@@ -1,7 +1,8 @@
 # Boxset dev toolchain images: dev, lock, work (plus the host redactor and
 # capture validator build stages). Every direct artifact below is pinned by
-# exact version and SHA-256/digest; docs/spikes/s5-version-admission.md lists
-# the same pins and `scripts/s5-toolchain.sh --admission` cross-checks both.
+# exact version and SHA-256/digest; the benchstat module is additionally pinned
+# by its normalized h1. docs/spikes/s5-version-admission.md lists the same pins
+# and `scripts/s5-toolchain.sh --admission` cross-checks both.
 # No Node and no alternative JS package manager is installed anywhere, and no
 # full Chrome archive: every accepted browser proof is headless with no
 # channel, which resolves to Playwright's chromium-headless-shell.
@@ -33,7 +34,10 @@ RUN set -eu; \
 FROM base AS fetch
 ARG TARGETARCH
 RUN test "$TARGETARCH" = amd64 || { echo "dev image admits linux/amd64 only" >&2; exit 1; }
+# ca-certificates is the already-admitted os-data pin (ADM-010); the fetch stage
+# needs it for the TLS Go module proxy/checksum-database download below.
 ARG APT_FETCH_PACKAGES="\
+    ca-certificates=20250419 \
     unzip=6.0-29+deb13u1 \
 "
 RUN apt-get update \
@@ -71,12 +75,34 @@ RUN set -eu; \
     cp /usr/share/doc/unzip/copyright /out/evidence/apt-fetch/unzip.copyright; \
     chmod 0755 /out/bin/bun /out/bin/golangci-lint /out/bin/sqlc
 
-# dev: Go, Bun, golangci-lint, sqlc, C compiler, CA/timezone data, QEMU user
-# emulation and Playwright's pinned chromium-headless-shell. Host runner/driver
-# and the Docker CLI/socket are never copied in. The proof child is the fixed
-# unprivileged user boxset 1000:1000 whatever the host UID. Everything under
-# /usr and /etc, the toolchain trees and the input manifest are normalized to
-# root without group/other write below.
+# benchstat: the official x/perf comparison tool, installed from the exact
+# module pseudo-version with checksum-database verification. The proxy ZIP and
+# the normalized module h1 are different digests and both are verified here.
+# Dev-only: the product go.mod/go.sum are never touched and the release export
+# below still carries only /boxset.
+FROM fetch AS benchstat
+ARG BENCHSTAT_VERSION=v0.0.0-20261009192801-be2c69fb417e
+ARG BENCHSTAT_SHA256=42b000aca577aab5c6c125216511bb253deb7f82c111f657386743959bbd8a0a
+ARG BENCHSTAT_H1=IB9P+pA897fozv0n9ldn+jTDNWtEMfbomaXXa4dKr74=
+RUN set -eu; \
+    export PATH=/out/go/bin:$PATH GOROOT=/out/go GOPATH=/tmp/go GOBIN=/out/bin \
+      GOCACHE=/tmp/go-cache GOTOOLCHAIN=local GOENV=off GOFLAGS= \
+      GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org CGO_ENABLED=0; \
+    go install "golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}"; \
+    zip="$(go env GOMODCACHE)/cache/download/golang.org/x/perf/@v/${BENCHSTAT_VERSION}.zip"; \
+    [ "$(sha256sum "$zip" | cut -d' ' -f1)" = "$BENCHSTAT_SHA256" ]; \
+    info=$(go version -m /out/bin/benchstat); \
+    printf '%s\n' "$info" | grep -Fxq "	mod	golang.org/x/perf	${BENCHSTAT_VERSION}	h1:${BENCHSTAT_H1}"; \
+    printf '%s\n' "$info" | grep -Fxq "	dep	github.com/aclements/go-moremath	v0.0.0-20210112150236-f10218a38794	h1:xlwdaKcTNVW4PtpQb8aKA4Pjy0CdJHEqvFbAnvR5m2g="; \
+    printf '%s\n' "$info" | grep -Fxq "	build	CGO_ENABLED=0"; \
+    chmod 0755 /out/bin/benchstat
+
+# dev: Go, Bun, golangci-lint, sqlc, benchstat, C compiler, CA/timezone data,
+# QEMU user emulation and Playwright's pinned chromium-headless-shell. Host
+# runner/driver and the Docker CLI/socket are never copied in. The proof child
+# is the fixed unprivileged user boxset 1000:1000 whatever the host UID.
+# Everything under /usr and /etc, the toolchain trees and the input manifest
+# are normalized to root without group/other write below.
 FROM base AS dev
 ARG APT_PACKAGES="\
     ca-certificates=20250419 \
@@ -117,6 +143,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=fetch /out/go /usr/local/go
 COPY --from=fetch /out/bin/ /usr/local/bin/
+COPY --from=benchstat /out/bin/benchstat /usr/local/bin/benchstat
 COPY --from=fetch /out/ms-playwright /ms-playwright
 COPY --from=fetch /out/evidence /usr/local/share/boxset/evidence
 ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
