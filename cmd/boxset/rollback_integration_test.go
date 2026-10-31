@@ -983,13 +983,86 @@ func requireObjects(t *testing.T, label string, got, want *observation) {
 	t.Logf("%s objects equal %s", label, want.label)
 }
 
-// requireDomain requires two observations to hold the same domain rows.
+// requireDomain requires two observations to hold the same domain rows. A
+// collection counter a later migration seeds is installation-local, so its row
+// is compared only under a name the parent era holds; a name no migration seeds
+// reddens.
 func requireDomain(t *testing.T, label string, got, want *observation) {
 	t.Helper()
 	for _, table := range domainOf(t, want) {
-		requireLines(t, label+" table "+table, got.rows[table], want.rows[table])
+		gotRows := got.rows[table]
+		if table == "collection_revision" {
+			gotRows = heldCollections(t, label, gotRows, want.rows[table])
+		}
+		requireLines(t, label+" table "+table, gotRows, want.rows[table])
 	}
 	t.Logf("%s domain equals %s tables=%d", label, want.label, len(domainOf(t, want)))
+}
+
+// heldCollections keeps the reference era's counters the parent era holds too,
+// so a row a later migration seeds is not compared across eras. Any other name
+// is unexpected and fails.
+func heldCollections(t *testing.T, label string, got, want []string) []string {
+	t.Helper()
+	held := make(map[string]bool, len(want))
+	for _, row := range want {
+		held[collectionName(t, row)] = true
+	}
+	seeded := seededCollections(t)
+	var kept []string
+	for _, row := range got {
+		name := collectionName(t, row)
+		switch {
+		case held[name]:
+			kept = append(kept, row)
+		case slices.Contains(seeded, name):
+			t.Logf("%s collection %q is a later migration's counter, not compared", label, name)
+		default:
+			t.Fatalf("%s holds the unexpected collection %q", label, name)
+		}
+	}
+	return kept
+}
+
+// seededCollections lists the collection counters the current chain inserts.
+func seededCollections(t *testing.T) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join("..", "..", "internal", "store", "migrations", "*.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := regexp.MustCompile(`INSERT INTO collection_revision \(name, revision\) VALUES \('([^']+)'`)
+	var names []string
+	for _, file := range files {
+		body, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, match := range seed.FindAllStringSubmatch(string(body), -1) {
+			if !slices.Contains(names, match[1]) {
+				names = append(names, match[1])
+			}
+		}
+	}
+	if len(names) == 0 {
+		t.Fatal("the migration chain seeds no collection counter")
+	}
+	slices.Sort(names)
+	return names
+}
+
+// collectionName is the name column of one collection_revision row's JSON line.
+func collectionName(t *testing.T, row string) string {
+	t.Helper()
+	var values []any
+	if err := json.Unmarshal([]byte(row), &values); err != nil || len(values) != 2 {
+		t.Fatalf("collection_revision row %s: %v", row, err)
+	}
+	name, ok := values[0].(string)
+	if !ok {
+		t.Fatalf("collection_revision row %s has a non-string name", row)
+	}
+	return name
 }
 
 // requireAllRows requires every table of one observation to equal another's,

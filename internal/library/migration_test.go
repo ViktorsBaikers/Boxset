@@ -204,12 +204,37 @@ func TestAdoptedPredecessorPassesCanonicalOracles(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy.SetMaxOpenConns(1)
-	var drops []string
+	// Classify the objects later migrations added against the exact version-one
+	// catalog and drop them dependents first: the triggers, then the explicit
+	// indexes, then the tables. An implicit index has no DDL of its own and goes
+	// with its table, so it is never dropped directly.
+	byName := make(map[string]catalogObject, len(keep))
+	for _, o := range keep {
+		byName[o.typ+" "+o.name] = o
+	}
+	var triggers, indexes, tables []string
 	for _, o := range catalog(t, legacy) {
-		if !slices.Contains(keep, o) && o.typ == "table" {
-			drops = append(drops, "DROP TABLE "+strconv.Quote(o.name))
+		if want, ok := byName[o.typ+" "+o.name]; ok {
+			if want != o {
+				t.Fatalf("the legacy fixture's %s %s differs from the first migration's: %+v, want %+v", o.typ, o.name, o, want)
+			}
+			continue
+		}
+		switch o.typ {
+		case "trigger":
+			triggers = append(triggers, "DROP TRIGGER "+strconv.Quote(o.name))
+		case "index":
+			if o.sql == "" {
+				continue
+			}
+			indexes = append(indexes, "DROP INDEX "+strconv.Quote(o.name))
+		case "table":
+			tables = append(tables, "DROP TABLE "+strconv.Quote(o.name))
+		default:
+			t.Fatalf("the legacy fixture holds an object of an unsupported kind: %+v", o)
 		}
 	}
+	drops := slices.Concat(triggers, indexes, tables)
 	for _, stmt := range append(drops, "DROP TABLE boxset_schema_hash", "DROP TABLE goose_db_version", "PRAGMA user_version=1") {
 		if _, err := legacy.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
