@@ -10,6 +10,7 @@
 //	redact -cap N [-raw S]
 //	redact -tail N
 //	redact -clock
+//	redact -bench-retain ACTION [ARG...]
 //	redact -run REPO RUNID TMPD TIMEOUT WRITE CAPTURE -- COMMAND [ARG...]
 //
 // -clock (the contract driver's private reader) prints one floored
@@ -125,11 +126,24 @@ func run(args []string, environ []string, stdin io.Reader, stdout io.Writer) int
 	capN := fs.Int64("cap", -1, "raw and emitted byte cap")
 	raw := fs.Int64("raw", -1, "required raw byte count (with -cap)")
 	tail := fs.Int64("tail", -1, "emit only the last N redacted bytes")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+	retain := fs.Bool("bench-retain", false, "retained acquisition diagnostics")
+	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
-	clockSet := false
-	fs.Visit(func(f *flag.Flag) { clockSet = clockSet || f.Name == "clock" })
+	retainSet, clockSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		retainSet = retainSet || f.Name == "bench-retain"
+		clockSet = clockSet || f.Name == "clock"
+	})
+	if retainSet {
+		if !*retain || fs.NArg() == 0 {
+			return exitUsage
+		}
+		return runRetain(fs.Args(), environ, stdin, stdout, os.Stderr)
+	}
+	if fs.NArg() != 0 {
+		return exitUsage
+	}
 	if clockSet {
 		if len(args) != 1 || args[0] != "-clock" || !*clock {
 			return exitUsage

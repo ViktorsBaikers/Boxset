@@ -31,6 +31,8 @@ export LC_ALL
 unset BOXSET_BENCH_CPUSET BOXSET_BENCH_CONFIG BOXSET_BENCH_CGROUP_PARENT
 
 SELFCHECK_ONLY=0
+WIRE_CHECK=0
+RETAIN_CHECK=0
 case "${1:-}" in
 --tools-failure | --benchmark-evidence)
 	printf 'DEV-RUN-TEST-UNOWNED: %s is owned by a later slice and is not implemented here\n' "$1" >&2
@@ -38,14 +40,22 @@ case "${1:-}" in
 	;;
 --classifier-self-check)
 	if [ $# != 1 ]; then
-		printf 'usage: scripts/dev-run-test.sh [--classifier-self-check]\n' >&2
+		printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check]\n' >&2
 		exit 2
 	fi
 	SELFCHECK_ONLY=1
 	;;
+--bench-wire-self-check)
+	[ $# = 1 ] || exit 2
+	WIRE_CHECK=1
+	;;
+--bench-retention-self-check)
+	[ $# = 1 ] || exit 2
+	RETAIN_CHECK=1
+	;;
 '') ;;
 *)
-	printf 'usage: scripts/dev-run-test.sh [--classifier-self-check]\n' >&2
+	printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check]\n' >&2
 	exit 2
 	;;
 esac
@@ -1592,7 +1602,26 @@ cleanup_extract() {
 	: >"$_ce_out" || return 1
 	for _ce_name in "$@"; do
 		[ "$(grep -c "^$_ce_name() {" "$_ce_src")" = 1 ] || return 1
-		sed -n "/^$_ce_name() {/,/^}\$/p" "$_ce_src" >>"$_ce_out" || return 1
+		# A function ends at a column-0 brace outside a shell string; an awk
+		# body keeps its own column-0 braces inside the single quotes. A single
+		# quote inside a double-quoted string is literal, not a string start.
+		awk -v name="$_ce_name" -v sq="'" -v dq='"' '
+			substr($0, 1, length(name) + 4) == name "() {" { on = 1; first = 1 }
+			on {
+				line = $0
+				for (i = 1; i <= length(line); i++) {
+					c = substr(line, i, 1)
+					if (c == "\\" && !q) { i++; continue }
+					if (c == "#" && !q && !d) break
+					if (c == sq && !d) { q = !q; continue }
+					if (c == dq && !q) d = !d
+				}
+				print
+				if (!q && !d && line == "}") exit
+				if (!q && !d && first && line ~ /\}[ \t]*$/) exit
+				first = 0
+			}
+		' "$_ce_src" >>"$_ce_out" || return 1
 	done
 }
 cleanup_mutate() {
@@ -1681,6 +1710,7 @@ cleanup_fixture() {
 		CTR=boxset-dev-run-$RUNID
 		CF_NAME=$CTR
 		[ "$CF_ROW" != validator ] || CF_NAME=$CTR-v-dev-desktop
+		# shellcheck disable=SC2034 # read by the sourced fake daemon/stubs
 		SAMPLER= OWN=1 CAPMADE=0 CAPDONE=0 CAPTURE= CLEANFAIL=0 PENDING= REMOVED= REMOVING= COMPLETE=1
 		BOUND="$CF_ID $CF_NAME
 "
@@ -1722,9 +1752,13 @@ cleanup_fixture() {
 			fi
 		fi
 		if [ "${5:-}" = lifecycle ]; then
+			# shellcheck disable=SC2034 # read by the sourced lifecycle stubs
 			COMPLETE=0
+			# shellcheck disable=SC2034 # read by the sourced lifecycle stubs
 			HAVE_WRITE=0 HAVE_CAPTURE=0 HAVE_BENCH=0
+			# shellcheck disable=SC2034 # read by the sourced export stubs
 			WRITE=docs/spikes/issue-drafts DRAFTS=s5-admission.md STREAMCAP=262144 WCAP=65536 R= EXPORT_CMD=:
+			# shellcheck disable=SC2034 # read by the sourced export stubs
 			[ "$CF_ROW" != child125-export-failed ] || HAVE_WRITE=1
 			cp_out() {
 				printf 'bounded redacted export diagnostic\n' >"$T/cperr"
@@ -1754,7 +1788,7 @@ cleanup_fixture() {
 	fi
 }
 cleanup_self_check() {
-	if ! cleanup_extract "$TMP/cleanup-runner.sh" "$SRC/scripts/dev-run.sh" die full_id bind_container container_absent remove_container cleanup export_one ||
+	if ! cleanup_extract "$TMP/cleanup-runner.sh" "$SRC/scripts/dev-run.sh" die full_id bind_container container_absent remove_container bench_leaf bench_ineligible cleanup bench_sampler_settle export_one ||
 		! cleanup_extract "$TMP/cleanup-driver.sh" "$SELF" driver_owned driver_run_owned driver_remove driver_cleanup_owned driver_cleanup; then
 		fail "cleanup fixture setup" "source extraction must match each function uniquely"
 		return
@@ -1779,8 +1813,8 @@ cleanup_self_check() {
 			expect "classifier self-check cleanup $_cf_owner: $_cf_row" "$(cleanup_fixture "$_cf_owner" "$_cf_row" "$_cf_source")" "$_cf_want"
 		done
 		cp "$_cf_source" "$TMP/cleanup-force.sh" || return
-		[ "$(grep -Fc 'timeout 60 docker rm "$1" >/dev/null 2>&1 || return 1' "$TMP/cleanup-force.sh")" = 1 ] || { fail "cleanup mutant setup" "removal seam is not unique"; return; }
-		mutate_file "$TMP/cleanup-force.sh" 'timeout 60 docker rm "$1" >/dev/null 2>&1 || return 1' 'timeout 60 docker rm -f "$1" >/dev/null 2>&1 || return 1' || return
+		[ "$(grep -Fc 'timeout 60 docker rm "$1" >/dev/null 2>&1' "$TMP/cleanup-force.sh")" = 1 ] || { fail "cleanup mutant setup" "removal seam is not unique"; return; }
+		mutate_file "$TMP/cleanup-force.sh" 'timeout 60 docker rm "$1" >/dev/null 2>&1' 'timeout 60 docker rm -f "$1" >/dev/null 2>&1' || return
 		expect "classifier self-check cleanup $_cf_owner: force-argv implementation mutant is caught only behind fake Docker" "$(cleanup_fixture "$_cf_owner" success "$TMP/cleanup-force.sh")" 125:retained:rm1:kill0:wait0:bad1
 		expect "classifier self-check cleanup $_cf_owner: restored source returns GREEN" "$(cleanup_fixture "$_cf_owner" success "$_cf_source")" 0:absent:rm1:kill0:wait0:bad0
 	done
@@ -1836,22 +1870,37 @@ cleanup_self_check() {
 		for _cf_row in wait-failed wait-empty wait-malformed post-wait-failed terminal-disagreement; do
 			expect "classifier self-check cleanup $_cf_owner: $_cf_row refuses removal and retains diagnostics" "$(cleanup_fixture "$_cf_owner" "$_cf_row" "$TMP/cleanup-$_cf_owner.sh")" 125:retained:rm0:kill1:wait1:bad0
 			cp "$TMP/cleanup-$_cf_owner.sh" "$TMP/cleanup-terminal-mutant.sh" || return
-			if [ "$_cf_owner" = runner ]; then _cf_wait_var=_rw; _cf_state_var=_rs; else _cf_wait_var=_dr_wait; _cf_state_var=_dr_state; fi
-			_cf_wait_line=$(printf '\t\t%s=$(timeout 60 docker wait "$1" 2>/dev/null) || return 1' "$_cf_wait_var")
-			_cf_agreement=$(printf '\t\t[ "$%s" = "exited $%s" ] || return 1' "$_cf_state_var" "$_cf_wait_var")
-			_cf_post_line=$(printf '\t\t%s=$(timeout 30 docker inspect --format '\''{{.State.Status}} {{.State.ExitCode}}'\'' "$1" 2>/dev/null) || return 1' "$_cf_state_var")
+			if [ "$_cf_owner" = runner ]; then
+				# The runner names its own leaf before the guard returns.
+				_cf_wait_var=_rw
+				_cf_state_var=_rs
+				_cf_wait_line=$(printf '\t\t%s=$(timeout 60 docker wait "$1" 2>/dev/null) || {\n\t\t\tbench_leaf "BD-STOP:cleanup:$_rr:wait:owned_terminal:status"\n\t\t\treturn 1\n\t\t}' "$_cf_wait_var")
+				_cf_wait_free=$(printf '\t\t%s=$(timeout 60 docker wait "$1" 2>/dev/null) || :' "$_cf_wait_var")
+				_cf_numeric=$(printf '\t\tcase $_rw in\n\t\t\047\047 | *[!0-9]*)\n\t\t\tbench_leaf "BD-STOP:cleanup:$_rr:wait:owned_terminal:shape"\n\t\t\treturn 1\n\t\t\t;;\n\t\tesac')
+				_cf_agreement=$(printf '\t\t[ "$%s" = "exited $%s" ] || {\n\t\t\tbench_leaf "BD-REMOVE:cleanup:$_rr:inspect:terminal:shape"\n\t\t\treturn 1\n\t\t}' "$_cf_state_var" "$_cf_wait_var")
+				_cf_post_line=$(printf '\t\t%s=$(timeout 30 docker inspect --format '\''{{.State.Status}} {{.State.ExitCode}}'\'' "$1" 2>/dev/null) || {\n\t\t\tbench_leaf "BD-REMOVE:cleanup:$_rr:inspect:terminal:read"\n\t\t\treturn 1\n\t\t}' "$_cf_state_var")
+				_cf_post_free=$(printf '\t\t%s=$(timeout 30 docker inspect --format '\''{{.State.Status}} {{.State.ExitCode}}'\'' "$1" 2>/dev/null) || :' "$_cf_state_var")
+			else
+				_cf_wait_var=_dr_wait
+				_cf_state_var=_dr_state
+				_cf_wait_line=$(printf '\t\t%s=$(timeout 60 docker wait "$1" 2>/dev/null) || return 1' "$_cf_wait_var")
+				_cf_wait_free=${_cf_wait_line% || return 1}
+				_cf_numeric=$(grep -F "case \$$_cf_wait_var in" "$TMP/cleanup-terminal-mutant.sh")
+				_cf_agreement=$(printf '\t\t[ "$%s" = "exited $%s" ] || return 1' "$_cf_state_var" "$_cf_wait_var")
+				_cf_post_line=$(printf '\t\t%s=$(timeout 30 docker inspect --format '\''{{.State.Status}} {{.State.ExitCode}}'\'' "$1" 2>/dev/null) || return 1' "$_cf_state_var")
+				_cf_post_free=${_cf_post_line% || return 1}
+			fi
 			case $_cf_row in
 			wait-failed)
-				cleanup_mutate "$TMP/cleanup-terminal-mutant.sh" "$_cf_wait_line" "${_cf_wait_line% || return 1}" || return
+				cleanup_mutate "$TMP/cleanup-terminal-mutant.sh" "$_cf_wait_line" "$_cf_wait_free" || return
 				;;
 			wait-empty | wait-malformed)
-				_cf_numeric=$(grep -F "case \$$_cf_wait_var in" "$TMP/cleanup-terminal-mutant.sh")
 				cleanup_mutate "$TMP/cleanup-terminal-mutant.sh" "$_cf_numeric" ':' || return
 				cleanup_mutate "$TMP/cleanup-terminal-mutant.sh" "$_cf_agreement" ':' || return
 				;;
 			post-wait-failed)
 				cleanup_mutate "$TMP/cleanup-terminal-mutant.sh" "$_cf_post_line
-$_cf_agreement" "${_cf_post_line% || return 1}
+$_cf_agreement" "$_cf_post_free
 $_cf_agreement" || return
 				;;
 			terminal-disagreement)
@@ -1862,7 +1911,7 @@ $_cf_agreement" || return
 			expect "classifier self-check cleanup $_cf_owner: $_cf_row restored guard returns GREEN" "$(cleanup_fixture "$_cf_owner" "$_cf_row" "$TMP/cleanup-$_cf_owner.sh")" 125:retained:rm0:kill1:wait1:bad0
 		done
 	done
-	_cf_export='if [ "$HAVE_WRITE" = 1 ] && { [ "$WRITE" = docs/spikes/issue-drafts ] || [ "$CHILD" = 0 ]; }; then'
+	_cf_export='bench_export_staging() {'
 	[ "$(grep -Fxc "$_cf_export" "$SRC/scripts/dev-run.sh")" = 1 ] || { fail "cleanup fixture setup" "export phase is not unique"; return; }
 	awk -v anchor="$_cf_export" '$0 == anchor { phase=1 } phase' "$SRC/scripts/dev-run.sh" >"$TMP/cleanup-lifecycle.sh" || return
 	expect "classifier self-check cleanup lifecycle: child125 plus actual export failure retains diagnostics" "$(cleanup_fixture runner child125-export-failed "$TMP/cleanup-runner.sh" "$TMP/cleanup-lifecycle.sh" lifecycle)" 125:retained:rm1:kill0:wait0:bad0:diagnostics1:reference1
@@ -2007,6 +2056,7 @@ EOF
 		PATH=$OF/bin:$PATH
 		export PATH OF OF_CASE
 		. "$2"
+		# shellcheck disable=SC2034 # read by the sourced observer stubs
 		SENTINEL=observer-canary RRENV=BOXSET_SECRET_TEST=file RC= OWN=1 LIVE= OBS_FAIL=0
 		obs_setup || exit 125
 		mkdir -p "$S/tmp5/older/cap" || exit 125
@@ -2381,6 +2431,2051 @@ completion_self_check() {
 	expect "completion existing registered capture keeps its accounting" "$(completion_fixture registered retained "$TMP/completion-functions.sh")" '0:pass1:present0:registered1:evidence0:bad0:primary125:oracle0:reached1'
 	expect "completion positive pre-create refusal needs no invented child identity" "$(completion_fixture precreate pre-create "$TMP/completion-functions.sh")" '0:pass1:present0:registered0:evidence0:bad0:primary125:oracle0:reached1'
 }
+# --- actual shell producers: bench_emit and the retained-leaf writer -------------------
+# shellcheck disable=SC2034 # the extracted producer reads these globals.
+bench_wire_self_check() {
+	_bw=$TMP/wire
+	mkdir -p "$_bw" || exit 125
+	# bench_emit's awk body has column-0 braces, so the function ends after its
+	# awk-close line, not at the first column-0 brace.
+	awk '
+		/^bench_emit\(\) \{/ { f = 1 }
+		f { print; if ($0 ~ /^\}.*"\$2" >"\$3"$/) { d = 1; next } if (d && $0 == "}") exit }
+	' "$SRC/scripts/dev-run.sh" >"$_bw/emit.sh"
+	grep -q '^bench_emit() {' "$_bw/emit.sh" && grep -q '^}$' "$_bw/emit.sh" ||
+		{ printf 'BENCH-WIRE-FAIL emit-extraction\n' >&2; exit 1; }
+	. "$_bw/emit.sh"
+	T=$_bw
+	mkdir -p "$T/f" || exit 125
+	bench_topology() { TOPO_CPUS=4; TOPO_CORES=4; TOPO_TPC=2; TOPO_SIBOUT=4; TOPO_NUMA=1; }
+	_bw_rel=docs/spikes/data/bench-20261031T120000Z
+	_bw_run=$ISO/$_bw_rel
+	BENCHRUN=$_bw_rel
+	IMG=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+	INPUTS=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+	HAVE_BENCHDATA=1
+	FACT_MEM=4294967296
+	FACT_SWAP=4294967296
+	FACT_CPUSET=true
+	FACT_RO=true
+	printf '%s\n' '1792232100 0 0 20 16777216 7 9 ext4 1 0 0 ext4 1 1 1 1' >"$_bw/obs"
+	mkdir -p "$_bw_run" || exit 125
+	for _bw_stage in before during after; do
+		bench_emit "$_bw_stage" "$_bw/obs" "$_bw_run/$_bw_stage.json" ||
+			{ printf 'BENCH-WIRE-FAIL emit-%s\n' "$_bw_stage" >&2; exit 1; }
+	done
+	# The canonical runner executes the real consumer from an image that admitted
+	# these three producer bytes; the producer input is explicit, never inferred.
+	# go test runs in the package directory, so the container path is /src/<rel>.
+	rg_reset
+	rrx "$ISO" "$RUNNER" -- env CGO_ENABLED=0 go test -count=1 -v ./bench/internal/benchprofile \
+		-run '^TestRunnerEmittedRecordSet$' -args -runner-emitted-run "/src/$_bw_rel"
+	if [ "$RS" != 0 ] || ! grep -Fq -- '--- PASS: TestRunnerEmittedRecordSet' "$TMP/rout"; then
+		printf 'BENCH-WIRE-FAIL consumer status=%s\n' "$RS" >&2
+		sed -n '1,40p' "$TMP/rout" >&2
+		sed -n '1,40p' "$TMP/rerr" >&2
+		exit 1
+	fi
+	_bw_bytes=0
+	for _bw_stage in before during after; do
+		_bw_n=$(wc -c <"$_bw_run/$_bw_stage.json" | tr -d ' ')
+		_bw_bytes=$((_bw_bytes + _bw_n))
+	done
+	rm -rf "$_bw_run" || exit 125
+	rmdir "$ISO/docs/spikes/data" 2>/dev/null || :
+	printf 'BENCH-WIRE-PASS run=%s records=3 bytes=%s decoder=TestRunnerEmittedRecordSet\n' \
+		"${_bw_rel##*/}" "$_bw_bytes"
+	exit 0
+}
+
+# --- shell-owned retention seam fixtures -------------------------------------
+# Each fixture initializes a real retention artifact, drives one shell producer
+# function through its own seam with a disposable fake resource, and the caller
+# asserts the persisted event names the annex leaf, its outcome and reason, and
+# the annex decision. The expected inventory is the annex's own expansion of
+# every host leaf the shell owns; helper-owned retained-artifact rows and the
+# helper's artifact open/initialize rows are excluded.
+_br_shim() { # DIR NAME BODY
+	printf '#!/bin/sh\n%s\n' "$3" >"$1/bin/$2" || return 1
+	chmod 0755 "$1/bin/$2"
+	# The fixture shell has already run some of these commands; a cached path
+	# would keep bypassing the shim it just wrote.
+	hash -r 2>/dev/null || :
+}
+_br_sandbox() { # DIR: healthy sysfs, fake df, and a real initialized artifact
+	mkdir -p "$1/bin" "$1/f" "$1/cfg" "$1/run/work" "$1/docs/spikes/diagnostics" || return 1
+	mkdir -m 0700 "$1/docs/spikes/diagnostics/d" || return 1
+	_bd=$1/sys/block/nvme0n1
+	mkdir -p "$_bd/queue" "$1/sys/pci0000:00/0000:00:01.0/nvme/nvme0" || return 1
+	printf '0\n' >"$_bd/queue/rotational" || return 1
+	ln -s ../../pci0000:00/0000:00:01.0/nvme/nvme0 "$_bd/device" || return 1
+	printf 'NVMe\n' >"$1/sys/pci0000:00/0000:00:01.0/nvme/nvme0/vendor" || return 1
+	_br_shim "$1" df 'printf "FILESYSTEM TYPE\n/dev/nvme0n1 ext4\n"' || return 1
+	(
+		cd "$1" || exit 1
+		"$R" -bench-retain init -dir docs/spikes/diagnostics/d -run bench-20261031T120000Z \
+			-attempt "$_br_attempt" -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+			-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+			-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+			-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
+			-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+	) || return 1
+}
+_brd_storage() { # STAGE RESOURCE EMITTER PREDICATE CHECK
+	_st=$1 _res=$2 _emit=$3 _pred=$4 _chk=$5
+	_bd=$PWD/sys/block/nvme0n1
+	case $_emit:$_pred:$_chk in
+	df:backing:read) _br_shim "$PWD" df 'exit 1' ;;
+	df:backing:shape) _br_shim "$PWD" df 'printf "FILESYSTEM TYPE\nonly-one-field\n"' ;;
+	classify:filesystem:bounds) _br_shim "$PWD" df 'printf "FILESYSTEM TYPE\n/dev/nvme0n1 btrfs\n"'
+		_brd_expect ineligible ineligible_observation ;;
+	nvme:source_name:shape) _br_shim "$PWD" df 'printf "FILESYSTEM TYPE\n/dev/../nvme0n1 ext4\n"' ;;
+	nvme:sys_block:read) _br_shim "$PWD" df 'printf "FILESYSTEM TYPE\n/dev/nvme9n1 ext4\n"' ;;
+	nvme:slave_list:read) mkdir -p "$_bd/slaves" && chmod 000 "$_bd/slaves" ;;
+	nvme:slave_list:bounds) mkdir -p "$_bd/slaves" ;;
+	nvme:member_directory:read) mkdir -p "$_bd/slaves" && : >"$_bd/slaves/not-a-dir" ;;
+	readlink:member_disk:read) _br_shim "$PWD" readlink 'exit 1' ;;
+	readlink:member_disk:bounds) _br_shim "$PWD" readlink 'exit 0' ;;
+	rotational:attribute:read) rm -f "$_bd/queue/rotational" ;;
+	device_link:attribute:identity) rm -f "$_bd/device" ;;
+	device_link:attribute:read) _br_shim "$PWD" readlink 'case $* in */device) exit 1 ;; esac
+exec /usr/bin/readlink "$@"' ;;
+	device_link:attribute:bounds) rm -f "$_bd/device" && ln -s ../../missing/nvme0 "$_bd/device"
+		_br_shim "$PWD" readlink 'case $* in */device) printf "/nonexistent\n"; exit 0 ;; esac
+exec /usr/bin/readlink "$@"' ;;
+	classify:nvme_local:bounds) printf '1\n' >"$_bd/queue/rotational"
+		_brd_expect ineligible ineligible_observation ;;
+	esac
+	BENCHCFG=$PWD/cfg BENCHRUN=$PWD/run WORKSRC=$PWD/run/work SYSROOT=$PWD/sys BENCH_OBS_STAGE=$_st
+	if [ "$_res" = config ]; then bench_config; else bench_data_obs 0; fi
+}
+_brd_confstat() { # STAGE CHECK
+	_st=$1 _chk=$2
+	_cfgid=$(/usr/bin/stat -c '%d:%i' -- "$PWD/cfg")
+	case $_chk in
+	read) _br_shim "$PWD" stat 'case $* in *cfg*) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+	shape) _br_shim "$PWD" stat 'case $* in *cfg*) printf "garbage\n"; exit 0 ;; esac
+exec /usr/bin/stat "$@"' ;;
+	identity) CFG_ID=1:1
+		_brd_expect ineligible ineligible_observation ;;
+	esac
+	CFG_ID=${CFG_ID:-$_cfgid}
+	BENCHCFG=$PWD/cfg BENCHRUN=$PWD/run WORKSRC=$PWD/run/work SYSROOT=$PWD/sys BENCH_OBS_STAGE=$_st
+	bench_config
+}
+_brd_confscan() { # STAGE CHECK
+	_st=$1 _chk=$2
+	case $_chk in
+	read) _br_shim "$PWD" find 'exit 1' ;;
+	bounds) : >"$PWD/cfg/present"
+		_brd_expect ineligible ineligible_observation ;;
+	esac
+	CFG_ID=$(/usr/bin/stat -c '%d:%i' -- "$PWD/cfg")
+	BENCHCFG=$PWD/cfg BENCHRUN=$PWD/run WORKSRC=$PWD/run/work SYSROOT=$PWD/sys BENCH_OBS_STAGE=$_st
+	bench_config
+}
+_brd_mounts_stub() {
+	_br_shim "$PWD" docker 'case $* in
+*"{{range .Mounts}}"*) printf "bind %s /config false\nbind %s /bench-data true\n" "$BENCHCFG" "$WORKSRC" ;;
+*"{{.State.Pid}}"*) printf "0 false\n" ;;
+*) exit 1 ;;
+esac'
+}
+_brd_dataid() { # STAGE EMITTER PREDICATE CHECK
+	_st=$1 _emit=$2 _pred=$3 _chk=$4
+	_rd=$(/usr/bin/stat -c '%d:%i' -- "$PWD/run")
+	_wd=$(/usr/bin/stat -c '%d:%i' -- "$PWD/run/work")
+	case $_emit:$_pred:$_chk in
+	stat:owner_mode_inode:read) _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */work) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+	stat:owner_mode_inode:shape) _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */work) printf "1000\n"; exit 0 ;; esac
+exec /usr/bin/stat "$@"' ;;
+	stat:owner_mode_inode:identity) _wd=9:9
+		_brd_expect ineligible ineligible_observation ;;
+	stat:owner_mode_inode:bounds) chmod 0777 "$PWD/run/work"
+		_brd_expect ineligible ineligible_observation ;;
+	stat:parent:read) _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */run) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+	stat:parent:identity) _rd=9:9
+		_brd_expect ineligible ineligible_observation ;;
+	find:empty:read) _br_shim "$PWD" find 'exit 1' ;;
+	find:empty:bounds) : >"$PWD/run/work/entry"
+		_brd_expect ineligible ineligible_observation ;;
+	esac
+	_brd_mounts_stub
+	BENCHCFG=$PWD/cfg BENCHRUN=$PWD/run WORKSRC=$PWD/run/work SYSROOT=$PWD/sys BENCH_OBS_STAGE=$_st
+	HAVE_BENCH=1 HAVE_BENCHDATA=1 RUN_DEVID=$_rd WORK_DEVID=$_wd
+	export BENCHCFG WORKSRC HAVE_BENCH HAVE_BENCHDATA RUN_DEVID WORK_DEVID
+	bench_data_obs "$([ "$_st" = before ] && printf 1 || printf 0)"
+}
+_brd_obs() { # STAGE EMITTER PREDICATE CHECK
+	_st=$1 _emit=$2 _pred=$3 _chk=$4
+	mkdir -p "$PWD/proc" || return 1
+	printf '0.00 0.00 0.00 1/1 1\n' >"$PWD/proc/loadavg"
+	printf 'MemAvailable: 1024\n' >"$PWD/proc/meminfo"
+	printf 'pswpin 1\npswpout 2\n' >"$PWD/proc/vmstat"
+	case $_emit:$_pred:$_chk in
+	date:unix_seconds:read) _br_shim "$PWD" date 'exit 1' ;;
+	date:unix_seconds:shape) _br_shim "$PWD" date 'printf "soon\n"' ;;
+	awk:load_milli:read) rm -f "$PWD/proc/loadavg" ;;
+	awk:load_milli:shape) printf 'abc\n' >"$PWD/proc/loadavg"
+		_br_shim "$PWD" awk 'case $* in *loadavg*) printf "x\n"; exit 0 ;; esac
+exec /usr/bin/awk "$@"' ;;
+	awk:available_kib:read) rm -f "$PWD/proc/meminfo" ;;
+	awk:available_kib:shape) printf 'MemAvailable: abc\n' >"$PWD/proc/meminfo" ;;
+	awk:swap_in:read) rm -f "$PWD/proc/vmstat" ;;
+	awk:swap_in:shape) : >"$PWD/proc/vmstat" ;;
+	awk:swap_out:read) printf 'pswpin 1\n' >"$PWD/proc/vmstat"
+		_br_shim "$PWD" awk 'case $* in *pswpout*) exit 2 ;; esac
+exec /usr/bin/awk "$@"' ;;
+	awk:swap_out:shape) printf 'pswpin 1\n' >"$PWD/proc/vmstat" ;;
+	esac
+	PROCROOT=$PWD/proc BENCH_OBS_STAGE=$_st
+	_obs_file=$PWD/before.obs
+	case $_st in
+	during_live) _obs_file=$PWD/during.obs BENCH_SAMPLER=1 ;;
+	during_final) _obs_file=$PWD/during.obs BENCH_SAMPLER=0 ;;
+	after) _obs_file=$PWD/after.obs ;;
+	esac
+	export BENCH_SAMPLER
+	bench_obs "$_obs_file" "$([ "$_st" = before ] && printf 1 || printf 0)"
+}
+_brd_encode() { # STAGE EMITTER PREDICATE CHECK
+	_st=$1 _emit=$2 _pred=$3 _chk=$4
+	_cpu=$PWD/sys/devices/system/cpu/cpu0/topology
+	mkdir -p "$_cpu" || return 1
+	printf '0\n' >"$_cpu/physical_package_id"
+	printf '0\n' >"$_cpu/core_id"
+	printf '0\n' >"$_cpu/thread_siblings_list"
+	case $_emit:$_pred:$_chk in
+	read:stage_input:read) rm -f "$PWD/obs" ;;
+	read:stage_input:bounds) : >"$PWD/obs" ;;
+	read:stage_input:shape) printf '0 0 0 0 0 0 0 ext4 1 1\n' >"$PWD/obs" ;;
+	write:canonical_record:write)
+		mkdir -p "$PWD/out.json"
+		printf '1792232100 0 0 20 16777216 7 9 ext4 1 1 0\n' >"$PWD/obs"
+		;;
+	esac
+	BENCH_TOPO_STAGE="encode_${_st#encode_}" SYSROOT=$PWD/sys SYSCPU=$PWD/sys/devices/system/cpu
+	BENCHLIST='0' BENCH_OBS_STAGE=$_st
+	export BENCH_TOPO_STAGE SYSROOT SYSCPU BENCHLIST
+	bench_emit "${_st#encode_}" "$PWD/obs" "$PWD/out.json"
+}
+_brd_topo() { # STAGE EMITTER PREDICATE CHECK
+	_st=$1 _emit=$2 _pred=$3 _chk=$4
+	_cpu=$PWD/sys/devices/system/cpu/cpu0
+	mkdir -p "$_cpu/topology" "$PWD/f" || return 1
+	printf '0\n' >"$_cpu/topology/physical_package_id"
+	printf '0\n' >"$_cpu/topology/core_id"
+	printf '0\n' >"$_cpu/topology/thread_siblings_list"
+	case $_emit:$_pred:$_chk in
+	write:initialize:write)
+		case $_res in
+		cores_scratch) mkdir -p "$PWD/f/cores" ;;
+		nodes_scratch) mkdir -p "$PWD/f/nodes" ;;
+		esac
+		;;
+	read:package_id:read) rm -f "$_cpu/topology/physical_package_id" ;;
+	read:package_id:shape) printf 'x\n' >"$_cpu/topology/physical_package_id" ;;
+	read:core_id:read) rm -f "$_cpu/topology/core_id" ;;
+	read:core_id:shape) printf 'x\n' >"$_cpu/topology/core_id" ;;
+	read:sibling_list:read) rm -f "$_cpu/topology/thread_siblings_list" ;;
+	read:sibling_list:shape) printf 'bad\n' >"$_cpu/topology/thread_siblings_list" ;;
+	find:numa_membership:read) _br_shim "$PWD" find 'exit 1' ;;
+	find:numa_membership:shape) mkdir -p "$PWD/sys/devices/system/node" ;;
+	aggregate:unique_cores:read) _br_shim "$PWD" sort 'case $* in */f/cores) exit 1 ;; esac
+exec /usr/bin/sort "$@"' ;;
+	aggregate:unique_nodes:read) _br_shim "$PWD" sort 'case $* in */f/nodes) exit 1 ;; esac
+exec /usr/bin/sort "$@"' ;;
+	aggregate:unique_cores:shape) _br_shim "$PWD" wc 'exit 1' ;;
+	aggregate:unique_nodes:shape) _br_shim "$PWD" wc 'n=$(cat "$PWD/wc.n" 2>/dev/null || printf 0); n=$((n + 1)); printf "%s" "$n" >"$PWD/wc.n"
+[ "$n" -gt 1 ] && exit 1
+exec /usr/bin/wc "$@"' ;;
+	classify:reference_shape:bounds) printf '0-1\n' >"$_cpu/topology/thread_siblings_list"
+		_brd_expect ineligible ineligible_observation ;;
+	append:package_core:write) ln -s /dev/full "$PWD/f/cores" ;;
+	esac
+	BENCH_TOPO_STAGE=$_st SYSROOT=$PWD/sys SYSCPU=$PWD/sys/devices/system/cpu BENCHLIST='0'
+	export BENCH_TOPO_STAGE SYSROOT SYSCPU BENCHLIST
+	bench_topology
+}
+# --- shell-owned acquisition, cleanup, publish and export leaves ---------------
+# The disposable daemon: $FD holds the next answer per operation; a *.fail
+# marker makes that operation fail. No real container, network or host path is
+# touched.
+_br_fake_docker() {
+	cat >"$1/bin/docker" <<'EOF'
+#!/bin/sh
+op=$1
+shift
+case $op in
+create)
+	[ ! -e "$FD/create.fail" ] || exit 1
+	[ ! -e "$FD/create.empty" ] || exit 0
+	_prev=
+	for _a in "$@"; do
+		[ "$_prev" = --name ] && printf '%s\n' "$_a" >"$FD/name"
+		_prev=$_a
+	done
+	if [ -e "$FD/create.id" ]; then cat "$FD/create.id"; else printf '%064d\n' 1; fi
+	;;
+cp)
+	[ ! -e "$FD/cp.fail" ] || exit 1
+	_last=
+	for _a in "$@"; do _last=$_a; done
+	case $* in
+	*:/usr/local/share/boxset/inputs.sha256\ *)
+		[ ! -e "$FD/inputs.fail" ] || exit 1
+		[ ! -e "$FD/cp.none" ] || exit 0
+		cp "$FD/inputs" "$_last" ;;
+	*closure-diagnostic.json)
+		[ ! -e "$FD/no_diag" ] || { printf 'Could not find the file' >&2; exit 1; }
+		[ ! -e "$FD/tar" ] || cat "$FD/tar" ;;
+	*)
+		[ ! -e "$FD/no_payload" ] || { printf 'Could not find the file' >&2; exit 1; }
+		[ ! -e "$FD/payload" ] || cat "$FD/payload" ;;
+	esac
+	;;
+inspect)
+	fmt=$2
+	case $fmt in
+	'{{.Id}}') tag=id ;;
+	'{{.Id}} '*) tag=identity ;;
+	'{{.State.Status}}'*) tag=state ;;
+	'{{.State.Pid}}'*) tag=pid ;;
+	'{{.State.Running}}') tag=running ;;
+	'{{.HostConfig.LogConfig.Type}}') tag=log ;;
+	'{{.HostConfig.Memory}}'*) tag=limits ;;
+	*'{{range .Config.Env}}'*) tag=env ;;
+	'{{range .Mounts}}'*) tag=mounts ;;
+	*'{{range .Mounts}}'*) tag=policy ;;
+	*) exit 1 ;;
+	esac
+	[ ! -e "$FD/$tag.fail" ] || exit 1
+	if [ -e "$FD/$tag.then" ]; then
+		if [ -e "$FD/$tag.seen" ]; then
+			[ ! -e "$FD/$tag.then.fail" ] || exit 1
+			cat "$FD/$tag.then"
+		else
+			: >"$FD/$tag.seen"
+			cat "$FD/$tag"
+		fi
+	elif [ -e "$FD/$tag" ]; then cat "$FD/$tag"; else
+		case $tag in
+		id) printf '%064d\n' 1 ;;
+		identity)
+			_last=
+			for _a in "$@"; do _last=$_a; done
+			_n=$(cat "$FD/name" 2>/dev/null)
+			[ -n "$_n" ] || _n=$_last
+			printf '%s /%s %s %s\n' "$FD_ID" "$_n" "$RUNID" "$IMG"
+			;;
+		state) printf 'created 0\n' ;;
+		pid) printf '0 false\n' ;;
+		running) printf 'false\n' ;;
+		log) printf 'none\n' ;;
+		limits) printf '4294967296 4294967296 0\n' ;;
+		env) cat "$FD/lit" 2>/dev/null ;;
+		mounts) printf 'bind %s /config false\nbind %s /bench-data true\n' "$BENCHCFG" "$WORKSRC" ;;
+		policy) printf 'none 1000:1000 /bench-data true\n' ;;
+		*) exit 1 ;;
+		esac
+	fi
+	;;
+image)
+	[ "$1" = inspect ] || exit 1
+	[ ! -e "$FD/imgenv.fail" ] || exit 1
+	cat "$FD/imgenv" 2>/dev/null
+	;;
+start)
+	[ ! -e "$FD/start.fail" ] || exit 1
+	cat "$FD/start.out" 2>/dev/null
+	_s=0
+	[ ! -e "$FD/start.status" ] || _s=$(cat "$FD/start.status")
+	exit "$_s"
+	;;
+kill) [ ! -e "$FD/kill.fail" ] || exit 1 ;;
+wait) [ ! -e "$FD/wait.fail" ] || exit 1; [ ! -e "$FD/wait" ] || cat "$FD/wait" ;;
+rm) [ ! -e "$FD/rm.fail" ] || exit 1 ;;
+ps) [ ! -e "$FD/ps.fail" ] || exit 1; [ ! -e "$FD/present" ] || cat "$FD/present"; exit 0 ;;
+info) printf 'kernel\n' ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod 0755 "$1/bin/docker"
+}
+_brd_prep() { # STAGE
+	CTR=boxset-dev-run-0123456789abcdef
+	RUNID=0123456789abcdef
+	IMG=sha256:$(printf '%064d' 3)
+	FD_ID=$(printf '%064d' 1)
+	CID=$FD_ID
+	BENCHCFG=$PWD/cfg BENCHRUN=$PWD/run WORKSRC=$PWD/run/work
+	RUN_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN")
+	WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN/work")
+	FD=$PWD/fd
+	mkdir -p "$FD" "$PWD/proc/self" "$PWD/sys/fs/cgroup" "$PWD/sys/devices/system/cpu" "$T/f" "$T/x" "$T/p" || return 1
+	printf '%s\n' "$CTR" >"$FD/name" || return 1
+	HAVE_BENCH=1 HAVE_BENCHDATA=1 BENCH_OBS_STAGE=$1 BENCHCPU=0 BENCHLIST=0 BENCHCG=
+	CLEANFAIL=0 REMOVED=
+	PROCROOT=$PWD/proc SYSROOT=$PWD/sys
+	DRAFTS='s5-admission.md s5-tools.md' WRITE=docs/spikes/issue-drafts
+	printf 'HOME=/home/boxset\nLANG=C.UTF-8\n' >"$T/lit" || return 1
+	cp "$T/lit" "$FD/lit" || return 1
+	_br_fake_docker "$PWD"
+	export CTR RUNID IMG FD_ID CID BENCHCFG BENCHRUN WORKSRC RUN_DEVID WORK_DEVID FD
+	export HAVE_BENCH HAVE_BENCHDATA BENCH_OBS_STAGE BENCHCPU BENCHLIST BENCHCG PROCROOT SYSROOT
+	export DRAFTS WRITE
+}
+_brd_proc_tree() { # minimal complete task and /proc tree
+	mkdir -p "$PROCROOT/self" "$PROCROOT/1000/task/1000" || return 1
+	printf '123 (sh) S 424242 2 3 4 5\n' >"$PROCROOT/self/stat"
+	printf 'Tgid:\t1000\nPPid:\t1\nState:\tS\nVmSize:\t1024 kB\nCpus_allowed_list:\t4\n' >"$PROCROOT/1000/task/1000/status"
+	printf '0::/x\n' >"$PROCROOT/1000/cgroup"
+	printf '1:cpuset:0-3\n' >"$PROCROOT/1000/task/1000/cgroup"
+	printf '1000 (task) S 1 2 3 4 5\n' >"$PROCROOT/1000/stat"
+	printf '0.00 0.00 0.00 1/1 1\n' >"$PROCROOT/loadavg"
+}
+# _brd_task PID STATE ALLOWED CGROUP STAT [TGID]: one foreign scan task. Its Tgid is a
+# real host pid by default, so the producer's own /proc/<tgid>/cgroup read succeeds and
+# the fake thread cgroup decides the classification.
+_brd_task() {
+	mkdir -p "$PROCROOT/$1/task/$1" || return 1
+	printf 'Tgid:\t%s\nPPid:\t0\nState:\t%s\nVmSize:\t1024 kB\nCpus_allowed_list:\t%s\n' "${6:-1}" "$2" "$3" >"$PROCROOT/$1/task/$1/status"
+	[ "$4" = - ] || printf '%s\n' "$4" >"$PROCROOT/$1/task/$1/cgroup"
+	case $5 in
+	short) printf '%s (foreign) R 0 1000 1000 4 5\n' "$1" >"$PROCROOT/$1/task/$1/stat" ;;
+	shape) printf 'M\n' >"$PROCROOT/$1/task/$1/stat" ;;
+	read) mkdir "$PROCROOT/$1/task/$1/stat" ;;
+	ok)
+		{
+			printf '%s (foreign) R' "$1"
+			awk 'BEGIN { for (i = 1; i <= 35; i++) printf " 0"; printf " 4 0\n" }'
+		} >"$PROCROOT/$1/task/$1/stat"
+		;;
+	esac
+}
+_brd_topology_ok() {
+	_cpu=$SYSROOT/devices/system/cpu/cpu0/topology
+	mkdir -p "$_cpu" || return 1
+	printf '0\n' >"$_cpu/physical_package_id"
+	printf '0\n' >"$_cpu/core_id"
+	printf '0\n' >"$_cpu/thread_siblings_list"
+}
+_brd_live() { # STAGE: healthy observations whose later classification stages are reachable
+	_brd_obs_env "$1" || return 1
+	CFG_ID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHCFG") || return 1
+	export CFG_ID
+	_brd_task 7000 S 0 - ok
+}
+_brd_obs_emit() { # STAGE: run the actual observation through that stage's own file
+	case $1 in
+	during_live) BENCH_SAMPLER=1 _brd_of=$PWD/during.obs ;;
+	during_final) BENCH_SAMPLER=0 _brd_of=$PWD/during.obs ;;
+	after) BENCH_SAMPLER=0 _brd_of=$PWD/after.obs ;;
+	*) BENCH_SAMPLER=0 _brd_of=$PWD/before.obs ;;
+	esac
+	export BENCH_SAMPLER
+	bench_obs "$_brd_of" "$([ "$1" = before ] && printf 1 || printf 0)"
+}
+_brd_obs_env() { # STAGE: a complete healthy observation environment
+	_brd_prep "$1" || return 1
+	HAVE_BENCHDATA=0
+	printf '0 0 0:0 / /proc rw - proc proc rw\n' >"$PROCROOT/self/mountinfo"
+	_brd_proc_tree
+	printf 'MemAvailable: 1024\n' >"$PROCROOT/meminfo"
+	printf 'pswpin 1\npswpout 2\n' >"$PROCROOT/vmstat"
+	printf 'bind %s /config false\n' "$BENCHCFG" >"$FD/mounts"
+	mkdir -p "$T/f"
+}
+_brd_shell() { # FAMILY STAGE RESOURCE EMITTER PREDICATE CHECK
+	_f=$1 _st=$2 _res=$3 _emit=$4 _pred=$5 _chk=$6
+	_brd_prep "$_st" || return 1
+	case $_f in
+	BD-ARTIFACT)
+		HAVE_BENCHDATA=1 BENCHRUN=d IMG=$IMG INPUTS=$(printf '%064d' 2)
+		bench_retain_init
+		;;
+	BD-DATA-ROOT)
+		case $_res:$_emit:$_pred:$_chk in
+		run:create:directory:write) mkdir -p -- "$BENCHRUN" ;;
+		work:create:directory:write) rm -rf -- "$BENCHRUN"; _br_shim "$PWD" mkdir 'case $* in */work) exit 1 ;; esac
+exec /usr/bin/mkdir "$@"' ;;
+		run:stat:device_inode:read) rm -rf -- "$BENCHRUN"; _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */run/work) ;; */run) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+		work:stat:device_inode:read) rm -rf -- "$BENCHRUN"; _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */work) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+		run:stat:device_inode:shape) rm -rf -- "$BENCHRUN"; _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */run/work) ;; */run) printf "garbage\n"; exit 0 ;; esac
+exec /usr/bin/stat "$@"' ;;
+		work:stat:device_inode:shape) rm -rf -- "$BENCHRUN"; _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */work) printf "garbage\n"; exit 0 ;; esac
+exec /usr/bin/stat "$@"' ;;
+		esac
+		bench_data_root
+		;;
+	BD-DATA-OWNER)
+		case $_emit:$_pred:$_chk in
+		produce:directory_entry:write) chmod 0500 "$T" ;;
+		produce:directory_entry:status) _br_shim "$PWD" tar 'exit 1' ;;
+		docker_cp:ownership_apply:status) : >"$FD/cp.fail" ;;
+		stat:owner_mode_inode:read) _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */work) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+		stat:owner_mode_inode:shape) _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */work) printf "garbage\n"; exit 0 ;; esac
+exec /usr/bin/stat "$@"' ;;
+		stat:owner_mode_inode:identity) _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */work) printf "2000 755 %s\n" "'"$WORK_DEVID"'"; exit 0 ;; esac
+exec /usr/bin/stat "$@"'
+			_brd_expect ineligible ineligible_observation ;;
+		find:initially_empty:read) _br_shim "$PWD" find 'exit 1' ;;
+		find:initially_empty:bounds) : >"$BENCHRUN/work/entry" ;;
+		stat:same_parent:read) _br_shim "$PWD" stat 'for _a in "$@"; do _p=$_a; done
+case $_p in */work) ;; */run) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+		stat:same_parent:identity) _brd_expect ineligible ineligible_observation
+			RUN_DEVID=9:9 ;;
+		esac
+		chmod 0700 "$BENCHRUN/work"
+		bench_root
+		chmod 0700 "$T"
+		;;
+	BD-CREATE)
+		case $_emit:$_pred:$_chk in
+		create:container:status) : >"$FD/create.fail" ;;
+		create:container:read) _br_shim "$PWD" cat 'case $* in */create.id) exit 1 ;; esac
+exec /usr/bin/cat "$@"' ;;
+		create:container:shape) printf 'xyz\n' >"$FD/create.id" ;;
+		inspect:ownership:read) : >"$FD/identity.fail" ;;
+		inspect:ownership:identity) printf '%s /other %s %s\n' "$CID" "$RUNID" "$IMG" >"$FD/identity" ;;
+		inspect:log_driver:read) : >"$FD/log.fail" ;;
+		inspect:log_driver:identity) printf 'json-file\n' >"$FD/log" ;;
+		esac
+		HAVE_BENCH=0 HAVE_BENCHDATA=0
+		bench_create_container /bin/true
+		;;
+	BD-ENV)
+		case $_emit:$_pred:$_chk in
+		inspect:effective:read) : >"$FD/env.fail" ;;
+		inspect:effective:bounds) : >"$FD/env" ;;
+		inspect:declared:read) : >"$FD/imgenv.fail" ;;
+		validate:extra_literal:identity) { cat "$T/lit"; printf 'EXTRA=1\n'; } >"$FD/env"
+			_brd_expect ineligible ineligible_observation ;;
+		validate:missing_literal:identity) sed '1d' "$T/lit" >"$FD/env"; : >"$FD/imgenv"
+			_brd_expect ineligible ineligible_observation ;;
+		esac
+		[ -e "$FD/imgenv.fail" ] || : >"$FD/imgenv"
+		bench_env
+		;;
+	BD-INPUTS)
+		case $_emit:$_pred:$_chk in
+		docker_cp:copy:status) : >"$FD/create.fail" ;;
+		validate:regular_file:identity) : >"$FD/cp.none" ;;
+		hash:digest:read) _br_shim "$PWD" sha256sum 'exit 1' ;;
+		hash:digest:shape) _br_shim "$PWD" sha256sum 'printf "zzz\n"' ;;
+		esac
+		printf '%064d\n' 2 >"$FD/inputs"
+		image_inputs
+		;;
+	BD-MOUNTS)
+		case $_emit:$_pred:$_chk in
+		inspect:mount_set:read) : >"$FD/mounts.fail" ;;
+		inspect:mount_set:identity) printf 'bind %s /other false\n' "$BENCHCFG" >"$FD/mounts"
+			_brd_expect ineligible ineligible_observation ;;
+		inspect:running_pid:read) : >"$FD/pid.fail" ;;
+		inspect:running_pid:shape) printf '1\n' >"$FD/pid" ;;
+		proc_stat:mounted_identity:read)
+			_br_shim "$PWD" stat 'case $* in */root/bench-data) exit 1 ;; esac
+exec /usr/bin/stat "$@"'
+			printf '123 true\n' >"$FD/pid"; printf 'true\n' >"$FD/running" ;;
+		proc_stat:mounted_identity:identity)
+			_br_shim "$PWD" stat 'case $* in */root/bench-data) printf "9:9\n"; exit 0 ;; esac
+exec /usr/bin/stat "$@"'
+			_brd_expect ineligible ineligible_observation
+			printf '123 true\n' >"$FD/pid"; printf 'true\n' >"$FD/running"
+			mkdir -p "$PROCROOT/123"
+			printf '0 0 9:9 / /bench-data rw - ext4 /dev/x rw\n' >"$PROCROOT/123/mountinfo"
+			_br_shim "$PWD" findmnt 'printf "1:1\n"' ;;
+		recheck:vanished_state:read)
+			_br_shim "$PWD" stat 'case $* in */root/bench-data) exit 1 ;; esac
+exec /usr/bin/stat "$@"'
+			printf '123 true\n' >"$FD/pid"; : >"$FD/running.fail" ;;
+		recheck:vanished_state:shape)
+			_br_shim "$PWD" stat 'case $* in */root/bench-data) exit 1 ;; esac
+exec /usr/bin/stat "$@"'
+			printf '123 true\n' >"$FD/pid"; printf 'maybe\n' >"$FD/running" ;;
+		esac
+		bench_mounts "$_st"
+		;;
+	BD-CONFIG-STAT)
+		if [ "$_st" = static ]; then
+			_brd_topology_ok || return 1
+			case $_chk in
+			read) _br_shim "$PWD" stat 'case $* in */cfg) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+			shape) _br_shim "$PWD" stat 'case $* in */cfg) printf "garbage\n"; exit 0 ;; esac
+exec /usr/bin/stat "$@"' ;;
+			esac
+			bench_static
+			return
+		fi
+		if [ "$_st" = running_proof ]; then
+			printf '123 true\n' >"$FD/pid"
+			mkdir -p "$PROCROOT/123"
+			printf '0::/system.slice/docker-%s.scope\n' "$CID" >"$PROCROOT/123/cgroup"
+			case $_emit:$_chk in
+			proc_stat:read) _br_shim "$PWD" stat 'case $* in */root/config) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+			proc_stat:identity) _br_shim "$PWD" stat 'case $* in */root/config) printf "9:9\n"; exit 0 ;; esac
+exec /usr/bin/stat "$@"'
+				_brd_expect ineligible ineligible_observation ;;
+			esac
+			CFG_ID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHCFG")
+			bench_prove
+			return
+		fi
+		_brd_confstat "$_st" "$_chk"
+		;;
+	BD-PROC-VIEW)
+		BENCH_OBS_ACTIVE=1
+		export BENCH_OBS_ACTIVE
+		case $_chk in
+		read) rm -f "$PROCROOT/self/mountinfo" ;;
+		identity) printf '0 0 0:0 / /proc rw - proc proc rw,hidepid=2\n' >"$PROCROOT/self/mountinfo" ;;
+		esac
+		[ "$_chk" = identity ] && _brd_expect ineligible ineligible_observation
+		bench_proc_ok "${_emit#scan_}"
+		;;
+	BD-STATE)
+		_brd_topology_ok || return 1
+		case $_emit in
+		inspect)
+			case $_pred in
+			container_id)
+				case $_chk in
+				read) : >"$FD/id.fail" ;;
+				shape) printf 'zz\n' >"$FD/id" ;;
+				esac
+				bench_static
+				;;
+			limits)
+				case $_chk in
+				read) : >"$FD/limits.fail" ;;
+				shape) printf '1\n' >"$FD/limits" ;;
+				bounds) printf '4294967296 4294967296 1\n' >"$FD/limits"
+					_brd_expect ineligible ineligible_observation ;;
+				esac
+				bench_static
+				;;
+			exit_state)
+				case $_chk in
+				read) printf '0' >"$T/st"; : >"$FD/state.fail" ;;
+				identity) printf '0' >"$T/st"; printf 'exited 5\n' >"$FD/state" ;;
+				*) printf '1' >"$T/st"; printf 'created 0\n' >"$FD/state" ;;
+				esac
+				bench_terminal_status
+				;;
+			esac
+			;;
+		read)
+			case $_chk in
+			read) rm -f "$T/st" ;;
+			shape) printf 'abc' >"$T/st" ;;
+			esac
+			bench_terminal_status
+			;;
+		stop) chmod 0500 "$T/f"; bench_sampler_stop; chmod 0700 "$T/f" ;;
+		join)
+			if [ "$_chk" = status ]; then
+				(exit 5) & SAMPLER=$!
+			else
+				(exit 1) & SAMPLER=$!
+				RET_SAMPLER_BASE=0
+				RET_JCOUNT=0
+			fi
+			export SAMPLER RET_SAMPLER_BASE RET_JCOUNT
+			bench_sampler_join
+			;;
+		esac
+		;;
+	BD-TIMEOUT)
+		printf '124' >"$T/st"
+		printf 'running 0\n' >"$FD/state"
+		printf '137\n' >"$FD/wait"
+		bench_terminal_status
+		;;
+	BD-OUTPUT)
+		case $_chk in
+		bounds) bench_output_status 3 ;;
+		write) bench_output_status 4 ;;
+		*) bench_output_status 1 ;;
+		esac
+		;;
+	BD-SAMPLES)
+		if [ "$_emit" = mkdir ]; then
+			HAVE_WRITE=1 CHILD=0
+			export HAVE_WRITE CHILD
+			bench_export_staging
+			return
+		fi
+		: >"$T/x/s5-admission.md" || return 1
+		_brd_lst=one _brd_sp=0 _brd_hs=0 _brd_cs=0 _brd_ds=0 _brd_dd= _brd_rs=0
+		case $_res:$_emit:$_pred:$_chk in
+		sample_tar:docker_cp:source:read) _brd_sp= ;;
+		sample_tar:docker_cp:source:status) _brd_sp=1 ;;
+		copy_diagnostic:cap:raw_bound:status) _brd_hs=1 ;;
+		copy_diagnostic:cap:raw_bound:bounds) _brd_dd='4097 bytes (seam)' ;;
+		copy_diagnostic:classify:missing_token:status) _brd_cs=1 ;;
+		copy_diagnostic:redact:safe_sink:read) _brd_ds=1 ;;
+		copy_diagnostic:redact:safe_sink:status) _brd_ds=2 ;;
+		sample_payload:redact:safe_sink:read) _brd_rs= ;;
+		sample_payload:redact:safe_sink:status) _brd_rs=2 ;;
+		sample_payload:redact:safe_sink:bounds) _brd_rs=3 ;;
+		sample_tar:validate:callback:shape) _brd_lst=bad ;;
+		esac
+		case $_res:$_emit:$_pred:$_chk in
+		sample_tar:validate:entry:bounds) _brd_cmd='printf size >"$DR_WHY"' ;;
+		sample_tar:validate:entry:shape) _brd_cmd='printf other >"$DR_WHY"' ;;
+		sample_tar:validate:callback:shape) _brd_cmd=':' ;;
+		sample_tar:validate:callback:status) _brd_cmd='printf ran >"$DR_SEEN"; printf 0 >"$DR_RS"; exit 2' ;;
+		sample_payload:*) _brd_cmd=$(printf 'printf ran >"$DR_SEEN"; printf %s >"$DR_RS"' "$_brd_rs") ;;
+		*) _brd_cmd='printf ran >"$DR_SEEN"; printf 0 >"$DR_RS"' ;;
+		esac
+		# The copy seam is the only stubbed producer: the actual export pipeline,
+		# classifier, caps and callback checks run unchanged.
+		cp_out() {
+			rm -f -- "$T/sp" "$T/hs" "$T/cs" "$T/ds" "$T/mis" "$T/cperr" "$T/dd"
+			tar -cf - -C "$T/x" s5-admission.md 2>/dev/null
+			printf '%s' "$_brd_sp" >"$T/sp"
+			printf '%s' "$_brd_hs" >"$T/hs"
+			printf '%s' "$_brd_cs" >"$T/cs"
+			printf '%s' "$_brd_ds" >"$T/ds"
+			[ -z "$_brd_dd" ] || printf '%s\n' "$_brd_dd" >"$T/dd"
+		}
+		list_one() { printf '%s' "$_brd_lst" >"$T/lst"; }
+		STREAMCAP=262144 WCAP=65536 EXPORT_CMD=$_brd_cmd
+		export STREAMCAP WCAP EXPORT_CMD
+		export_one s5-admission.md
+		;;
+	BD-CHILD-DIAG)
+		HAVE_BENCHDATA=1
+		export HAVE_BENCHDATA
+		if [ "$_pred:$_chk" = transfer:status ]; then
+			: >"$T/diag"
+			bench_child_diag
+			return
+		fi
+		_brd_sp=0 _brd_hs=0 _brd_cs=0 _brd_ds=0 _brd_rs=0 _brd_lst=one _brd_dd=
+		printf '%s\n' '{"schema":1,"attempt":"0123456789abcdef0123456789abcdef","run":"bench-20261031T120000Z","image":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","inputs":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","protocol":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","fixture":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","build":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"BC-START:execution:worker:launch:production_binary:status","reason":"observation_failed"}}' >"$T/envelope.json" || return 1
+		case $_pred:$_chk in
+		transfer:read) _brd_sp= ;;
+		stream:status) _brd_ds=2 ;;
+		stream:read) _brd_rs= ;;
+		esac
+		case $_pred:$_chk in
+		single_regular:bounds) _brd_cmd='printf size >"$DR_WHY"' ;;
+		single_regular:shape) _brd_cmd=':' ;;
+		canonical:shape) printf 'junk\n' >"$T/envelope.json"
+			_brd_cmd='printf ran >"$DR_SEEN"; printf 0 >"$DR_RS"; cat "$T/envelope.json" >"$DR_OUT"' ;;
+		canonical:identity) sed 's/0123456789abcdef0123456789abcdef/ffffffffffffffffffffffffffffffff/' "$T/envelope.json" >"$T/envelope.other"
+			_brd_cmd='printf ran >"$DR_SEEN"; printf 0 >"$DR_RS"; cat "$T/envelope.other" >"$DR_OUT"' ;;
+		*) _brd_cmd=$(printf 'printf ran >"$DR_SEEN"; printf %s >"$DR_RS"; cat "$T/envelope.json" >"$DR_OUT"' "$_brd_rs") ;;
+		esac
+		cp_out() {
+			rm -f -- "$T/sp" "$T/hs" "$T/cs" "$T/ds" "$T/mis" "$T/cperr" "$T/dd"
+			tar -cf - -C "$T/x" closure-diagnostic.json 2>/dev/null
+			printf '%s' "$_brd_sp" >"$T/sp"
+			printf '%s' "$_brd_hs" >"$T/hs"
+			printf '%s' "$_brd_cs" >"$T/cs"
+			printf '%s' "$_brd_ds" >"$T/ds"
+		}
+		list_one() { printf '%s' "$_brd_lst" >"$T/dlst"; }
+		: >"$T/x/closure-diagnostic.json" || return 1
+		EXPORT_CMD=$_brd_cmd
+		export EXPORT_CMD
+		bench_child_diag
+		;;
+	BD-SIGNAL)
+		_brd_trap=$(sed -n '/^trap .*HUP INT TERM$/p' "$SRC/scripts/dev-run.sh")
+		[ -n "$_brd_trap" ] || return 1
+		sh -c '
+			set +u
+			. "$1"
+			RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 SIGNALLED=0 R=$2 T=$3
+			export RET_PROTECT RET_DIR RET_EVENTS SIGNALLED R T
+			eval "$4"
+			kill -TERM $$
+			sleep 5
+		' sh "$_br/functions.sh" "$R" "$PWD" "$_brd_trap" >/dev/null 2>&1
+		return 1
+		;;
+	BD-CHILD) HAVE_BENCHDATA=1 CHILD=1 CHILD_LEAF= bench_child_exit ;;
+	BD-PUBLISH)
+		case $_emit:$_pred:$_chk in
+		stat:owned_identity:read)
+			HAVE_BENCHDATA=1
+			_br_shim "$PWD" stat 'case $* in */run) exit 1 ;; esac
+exec /usr/bin/stat "$@"'
+			bench_publish_run ;;
+		stat:owned_identity:identity) _brd_expect ineligible ineligible_observation
+			HAVE_BENCHDATA=1 RUN_DEVID=9:9 bench_publish_run ;;
+		find:initially_empty:read) HAVE_BENCHDATA=1
+			_br_shim "$PWD" find 'exit 1'
+			bench_publish_run ;;
+		find:initially_empty:bounds) HAVE_BENCHDATA=1
+			: >"$BENCHRUN/unexpected"
+			bench_publish_run ;;
+		sync:published_directory:sync) _br_shim "$PWD" sync 'for _a in "$@"; do [ "$_a" = -- ] && continue; [ -d "$_a" ] && exit 1; done
+exec /usr/bin/sync "$@"'
+			: >"$T/f/before.json"; : >"$T/f/during.json"; : >"$T/f/after.json"
+			bench_publish_records ;;
+		create:private_part:write) mkdir -p "$PWD/no"; chmod 0500 "$PWD/no"
+			publish_part "$T/lit" "$PWD/no/out" "$_res" ;;
+		create:private_part:identity) _br_shim "$PWD" mktemp 'mkdir -p "$PWD/fakepart"; printf "%s\n" "$PWD/fakepart"'
+			publish_part "$T/lit" "$PWD/out" "$_res" ;;
+		copy:staged_bytes:write) publish_part "$PWD/missing" "$PWD/out" "$_res" ;;
+		chmod:published_mode:status) _br_shim "$PWD" chmod 'exit 1'
+			publish_part "$T/lit" "$PWD/out" "$_res" ;;
+		sync:staged_file:sync) _br_shim "$PWD" sync 'exit 1'
+			publish_part "$T/lit" "$PWD/out" "$_res" ;;
+		rename:publish_leaf:status) _br_shim "$PWD" mv 'exit 1'
+			publish_part "$T/lit" "$PWD/out" "$_res" ;;
+		esac
+		;;
+	BD-HOST-RECORDS)
+		_brd_rec=$T/f/${_res%_record}.json
+		: >"$T/f/during.json"; : >"$T/f/after.json"; : >"$T/f/before.json"
+		_brd_n=0
+		case $_res in before_record) _brd_n=1 ;; during_record) _brd_n=2 ;; after_record) _brd_n=3 ;; esac
+		case $_chk in
+		read) rm -f "$_brd_rec" ;;
+		shape) : >"$_brd_rec"
+			_br_shim "$PWD" wc 'n=$(cat "$PWD/wc.n" 2>/dev/null || printf 0); n=$((n + 1)); printf "%s" "$n" >"$PWD/wc.n"
+[ "$n" = '"$_brd_n"' ] && { printf "xx\n"; exit 0; }
+exec /usr/bin/wc "$@"' ;;
+		bounds) dd if=/dev/zero of="$_brd_rec" bs=1 count=65537 2>/dev/null ;;
+		esac
+		bench_publish_records
+		;;
+	BD-TASK-SCAN | BD-AFFINITY | BD-CGROUP)
+		case $_emit in
+		inspect)
+			case $_chk in
+			read) : >"$FD/pid.fail" ;;
+			shape) printf '1\n' >"$FD/pid" ;;
+			bounds) printf '0 false\n' >"$FD/pid"
+				_br_shim "$PWD" sleep ':' ;;
+			esac
+			bench_prove
+			return
+			;;
+		proc_read)
+			printf '123 true\n' >"$FD/pid"
+			mkdir -p "$PROCROOT/123"
+			case $_chk in
+			read) mkdir "$PROCROOT/123/cgroup" ;;
+			identity) printf '0::/other\n' >"$PROCROOT/123/cgroup"
+				_brd_expect ineligible ineligible_observation ;;
+			esac
+			bench_prove
+			return
+			;;
+		esac
+		_brd_obs_env "$_st" || return 1
+		CID=boxset-dev-run-0123456789abcdef
+		case $_res:$_emit:$_pred:$_chk in
+		kernel_tasks:loadavg:total:*)
+			_brd_live "$_st" || return 1
+			case $_chk in
+			read) _br_shim "$PWD" awk 'case $* in *"split(\$4"*) exit 1 ;; esac
+exec /usr/bin/awk "$@"' ;;
+			shape) printf 'abc\n' >"$PROCROOT/loadavg" ;;
+			bounds) printf '0.00 0.00 0.00 1/1000 1\n' >"$PROCROOT/loadavg" ;;
+			esac
+			_brd_obs_emit "$_st"
+			;;
+		*)
+			case $_res:$_emit:$_pred:$_chk in
+			task_list:find:enumeration:status) _br_shim "$PWD" find 'exit 2' ;;
+			task_list:find:enumeration:shape) _br_shim "$PWD" find 'exit 1' ;;
+			find_diagnostic:classify:live_ancestor:status)
+				printf "find: '/proc/1/task/1/status': Permission denied\n" >"$PWD/f/finderr"
+				_br_shim "$PWD" find 'cat "$PWD/f/finderr" >&2; exit 1' ;;
+			scanner_stat:read:parent_identity:read) rm -f "$PROCROOT/self/stat" ;;
+			scanner_stat:read:parent_identity:shape) printf 'x (sh) S y\n' >"$PROCROOT/self/stat" ;;
+			task_status:read:complete_live:read) rm -rf "$PROCROOT/1000/task/1000/status"
+				mkdir "$PROCROOT/1000/task/1000/status" ;;
+			task_status:read:complete_live:shape) printf 'Tgid:\t1000\nPPid:\t1\nState:\tS\nVmSize:\t1 kB\n' >"$PROCROOT/1000/task/1000/status" ;;
+			task_status:parse:allowed_list:shape) printf 'Tgid:\t1000\nPPid:\t1\nCpus_allowed_list:\tbad\n' >"$PROCROOT/1000/task/1000/status" ;;
+			overlap_result:parse:aggregate:shape) _br_shim "$PWD" awk 'case $* in *readthread*) printf "1 2 3\n"; exit 0 ;; esac
+exec /usr/bin/awk "$@"' ;;
+			foreign_tasks:classify:reserved_overlap:bounds)
+				_brd_task 7000 S 0 '' ok
+				_brd_expect ineligible ineligible_observation ;;
+			task_stat:read:sibling_running:read) TOPO_SIBLIST='2'
+				export TOPO_SIBLIST
+				_brd_task 7001 R 0 - read ;;
+			task_stat:read:sibling_running:shape) TOPO_SIBLIST='2'
+				export TOPO_SIBLIST
+				_brd_task 7001 R 0 - shape ;;
+			thread_cgroup:read:cpuset_membership:read) _brd_task 7002 S 0 x ok
+				rm -f "$PROCROOT/7002/task/7002/cgroup" && mkdir "$PROCROOT/7002/task/7002/cgroup" ;;
+			thread_cgroup:read:cpuset_membership:shape) _brd_task 7002 S 0 '0::bad' ok ;;
+			effective_cpuset:read:ancestor_value:read)
+				_brd_task 7003 S 0 '1:cpuset:0-3' ok
+				mkdir -p "$SYSROOT/fs/cgroup/cpuset0-3/cpuset.effective_cpus" ;;
+			effective_cpuset:read:ancestor_value:shape) _brd_task 7003 S 0 '0::bad' ok ;;
+			process_cgroup:read:container_membership:read)
+				mkdir -p "$PWD/cg" && mkdir "$PWD/cg/cgroup"
+				_brd_task 7004 S 0 - ok "../${PWD#/}/cg" ;;
+			process_cgroup:read:container_membership:shape)
+				mkdir -p "$PWD/cg" && : >"$PWD/cg/cgroup"
+				_brd_task 7004 S 0 - ok "../${PWD#/}/cg" ;;
+			esac
+			bench_overlap
+			;;
+		esac
+		;;
+	BD-ENCODE)
+		if [ "$_emit" = append ]; then
+			_brd_live "$_st" || return 1
+			mkdir -p "$PWD/obs.out/$_st" || return 1
+			BENCH_SAMPLER=$([ "$_st" = during_live ] && printf 1 || printf 0)
+			export BENCH_SAMPLER
+			bench_obs "$PWD/obs.out/$_st" "$([ "$_st" = before ] && printf 1 || printf 0)"
+			return
+		fi
+		_brd_obs_env "$_st" || return 1
+		HAVE_BENCHDATA=0 BENCHLIST=0 TOPO_SIBLIST=
+		export HAVE_BENCHDATA BENCHLIST TOPO_SIBLIST
+		rm -rf "$PWD/before.obs"; mkdir "$PWD/before.obs"
+		BENCH_OBS_STAGE=before
+		bench_obs "$PWD/before.obs" 1
+		;;
+	BD-VMSTAT)
+		_brd_live before || return 1
+		HAVE_BENCHDATA=0 BENCHLIST=0 TOPO_SIBLIST=
+		export HAVE_BENCHDATA BENCHLIST TOPO_SIBLIST
+		bench_obs "$PWD/before.obs" 1 || exit 1
+		printf 'pswpin 2\npswpout 3\n' >"$PROCROOT/vmstat"
+		_brd_expect ineligible ineligible_observation
+		_brd_obs_emit "$_st"
+		;;
+	BD-CLEAN-RMDIR)
+		CLEANFAIL=0
+		if [ "$_res" = run ]; then
+			mkdir -p "$BENCHRUN/left" || :
+			DATAMADE=1 DATADONE=0 DATACLEANFAIL=0
+			RET_PROTECT=1 RET_CLEANUP_OK=1
+			# The erase block continues an acquisition whose terminal is already
+			# written; a terminal cleanup writes itself never authorizes erasing.
+			# The helper is stubbed so only the host rmdir seam is driven.
+			bench_data_cleanup() { return 0; }
+			RET_TERMINAL=1
+			cleanup
+		else
+			mkdir -p "$BENCHRUN/work/left" || :
+			printf 'exited 0\n' >"$FD/state"
+			WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN/work")
+			RET_PROTECT=1 RET_CLEANUP_OK=1
+			bench_data_cleanup
+		fi
+		;;
+	BD-STOP | BD-REMOVE)
+		_rt=measured
+		[ "$_res" = helper ] && _rn=$CTR-v-bench-data || _rn=$CTR
+		if [ "$_res" = helper ]; then _rt=helper; fi
+		printf '%s\n' "$_rn" >"$FD/name"
+		BOUND="$CID $_rn
+"
+		REMOVED= CLEANFAIL=0
+		if [ "$_st" = terminal_stop ]; then
+			printf '137' >"$T/st"
+			printf 'running 0\n' >"$FD/state"
+			case $_emit:$_pred:$_chk in
+			kill:owned_stop:status) : >"$FD/kill.fail" ;;
+			wait:owned_terminal:status) : >"$FD/wait.fail" ;;
+			wait:owned_terminal:shape) printf 'x\n' >"$FD/wait" ;;
+			esac
+			bench_terminal_status
+			return 0
+		fi
+		case $_emit:$_pred:$_chk in
+		inspect:ownership:read) : >"$FD/identity.fail" ;;
+		inspect:ownership:identity) printf '%s /other %s %s\n' "$CID" "$RUNID" "$IMG" >"$FD/identity" ;;
+		inspect:terminal:read) : >"$FD/state.fail" ;;
+		inspect:terminal:shape) printf 'weird\n' >"$FD/state" ;;
+		recheck:ownership:read) printf '%s\n' "$(printf '%064d' 1) /$_rn $RUNID $IMG" >"$FD/identity"
+			printf '%s\n' "garbage" >"$FD/identity.then"
+			: >"$FD/identity.then.fail" ;;
+		recheck:ownership:identity) printf '%s\n' "$(printf '%064d' 1) /$_rn $RUNID $IMG" >"$FD/identity"
+			printf '%s /other %s %s\n' "$CID" "$RUNID" "$IMG" >"$FD/identity.then" ;;
+		remove:container:status) : >"$FD/rm.fail" ;;
+		list:absent:read) : >"$FD/ps.fail" ;;
+		list:absent:identity) printf '%s\n' "$CID" >"$FD/present" ;;
+		kill:owned_stop:status) printf 'running 0\n' >"$FD/state"; printf 'exited 0\n' >"$FD/state.then"
+			: >"$FD/kill.fail" ;;
+		wait:owned_terminal:status) printf 'running 0\n' >"$FD/state"; printf 'exited 0\n' >"$FD/state.then"
+			: >"$FD/wait.fail" ;;
+		wait:owned_terminal:shape) printf 'running 0\n' >"$FD/state"; printf 'exited 0\n' >"$FD/state.then"
+			printf 'x\n' >"$FD/wait" ;;
+		esac
+		remove_container "$CID" "$_rn"
+		;;
+	BD-CLEAN-IDENTITY)
+		CLEANFAIL=0 RET_PROTECT=1 RET_CLEANUP_OK=1
+		case $_emit:$_pred:$_chk in
+		list:absent_before_work:read) : >"$FD/ps.fail" ;;
+		list:absent_before_work:identity) printf '%s\n' "$CID" >"$FD/present"
+			_brd_expect ineligible ineligible_observation ;;
+		stat:retained_identity:read)
+			case $_res in
+			run) _br_shim "$PWD" stat 'case $* in */run) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+			work) _br_shim "$PWD" stat 'case $* in */work) exit 1 ;; esac
+exec /usr/bin/stat "$@"' ;;
+			esac ;;
+		stat:retained_identity:identity)
+			case $_res in
+			run) RUN_DEVID=9:9 ;;
+			work) WORK_DEVID=9:9 ;;
+			esac
+			_brd_expect ineligible ineligible_observation ;;
+		esac
+		bench_data_cleanup
+		;;
+	BD-CLEAN-HELPER)
+		CLEANFAIL=0 RET_PROTECT=1 RET_CLEANUP_OK=1
+		printf 'exited 0\n' >"$FD/state"
+		case $_emit:$_pred:$_chk in
+		create:container:status) : >"$FD/create.fail" ;;
+		create:container:read) _br_shim "$PWD" cat 'case $* in */create.id) exit 1 ;; esac
+exec /usr/bin/cat "$@"' ;;
+		create:container:shape) printf 'xyz\n' >"$FD/create.id" ;;
+		bind:ownership:read) : >"$FD/identity.fail" ;;
+		bind:ownership:identity) printf '%s /other %s %s\n' "$CID" "$RUNID" "$IMG" >"$FD/identity" ;;
+		inspect:effective_policy:read) : >"$FD/policy.fail" ;;
+		inspect:effective_policy:identity) printf 'json 1000:1000 /bench-data true\n' >"$FD/policy"
+			_brd_expect ineligible ineligible_observation ;;
+		start:erase_after_success:status) : >"$FD/start.fail" ;;
+		inspect:successful_exit:read) : >"$FD/state.fail" ;;
+		inspect:successful_exit:status) printf 'exited 2\n' >"$FD/state" ;;
+		esac
+		bench_data_cleanup
+		;;
+	esac
+}
+_br_drive() { # ID: run the owning seam in a fresh sandbox and echo its persisted record
+	_id=$1
+	_brd_dir=$_br/drv/$(printf '%s' "$_id" | tr ':' '_')
+	rm -rf "$_brd_dir"
+	mkdir -p "$_brd_dir" || return 1
+	_br_sandbox "$_brd_dir" || return 1
+	_f=${_id%%:*}; _rest=${_id#*:}; _st=${_rest%%:*}; _rest=${_rest#*:}
+	_res=${_rest%%:*}; _rest=${_rest#*:}; _emit=${_rest%%:*}; _rest=${_rest#*:}
+	_pred=${_rest%%:*}; _chk=${_rest##*:}
+	(
+		cd "$_brd_dir" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_brd_dir/bin:$PATH" R=$R T=$_brd_dir RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0
+		export PATH R T RET_PROTECT RET_DIR RET_EVENTS
+		# The expected tuple is declared before the producer runs: a producer that
+		# ends the shell must not take the fixture's own statement with it.
+		_brd_expect() { printf '%s\n%s\n' "$1" "$2" >"$_brd_dir/want"; }
+		case $_chk in read | sync) _brd_out=unavailable ;; *) _brd_out=failed ;; esac
+		_brd_expect "$_brd_out" observation_failed
+		[ "$_f" = BD-STORAGE ] && _brd_expect "$_brd_out" storage_unavailable
+		[ "$_f" = BD-SIGNAL ] && _brd_expect interrupted signal
+		(
+			case "$_f" in
+			BD-STORAGE) _brd_storage "$_st" "$_res" "$_emit" "$_pred" "$_chk" ;;
+			BD-CONFIG-STAT)
+				if [ "$_st" = static ] || [ "$_st" = running_proof ]; then
+					_brd_shell "$_f" "$_st" "$_res" "$_emit" "$_pred" "$_chk"
+				else
+					_brd_confstat "$_st" "$_chk"
+				fi
+				;;
+			BD-CONFIG-SCAN) _brd_confscan "$_st" "$_chk" ;;
+			BD-DATA-IDENTITY) _brd_dataid "$_st" "$_emit" "$_pred" "$_chk" ;;
+			BD-LOADAVG | BD-MEMINFO | BD-VMSTAT)
+				if [ "$_f" = BD-VMSTAT ] && [ "$_emit" = compare ]; then
+					_brd_shell "$_f" "$_st" "$_res" "$_emit" "$_pred" "$_chk"
+				else
+					_brd_obs "$_st" "$_emit" "$_pred" "$_chk"
+				fi
+				;;
+			BD-ENCODE)
+				if [ "$_emit" = date ]; then
+					_brd_obs "$_st" "$_emit" "$_pred" "$_chk"
+				elif [ "$_emit" = append ]; then
+					_brd_shell "$_f" "$_st" "$_res" "$_emit" "$_pred" "$_chk"
+				else
+					_brd_encode "$_st" "$_emit" "$_pred" "$_chk"
+				fi
+				;;
+			BD-TOPOLOGY) _brd_topo "$_st" "$_emit" "$_pred" "$_chk" ;;
+			*) _brd_shell "$_f" "$_st" "$_res" "$_emit" "$_pred" "$_chk" ;;
+			esac
+			# The producer holds a pre-boundary leaf in PRE_LEAF; write it
+			# inside this subshell so the owned crediting row survives.
+			printf '%s' "${PRE_LEAF:-}" >"$_brd_dir/preleaf"
+		)
+	) >"$_brd_dir/driver.err" 2>&1
+	_rec=$(grep -F '"boundary_id":"'"$_id"'"' "$_brd_dir/docs/spikes/diagnostics/d/events.jsonl" 2>/dev/null)
+	if [ -z "$_rec" ] && [ "$(cat "$_brd_dir/preleaf" 2>/dev/null)" = "$_id" ]; then
+		printf 'pre\t%s\n' "$_id"
+		return 0
+	fi
+	printf '%s' "$_rec"
+}
+bench_retention_lifecycle_check() {
+	_lc=$_br/lifecycle
+	rm -rf "$_lc"
+	mkdir -p "$_lc" || return 1
+	cleanup_extract "$_lc/functions.sh" "$SRC/scripts/dev-run.sh" \
+		cleanup bench_sampler_settle bench_child_identity bench_retain_init bench_retain_terminal bench_journal bench_retain_event bench_retain_failed bench_leaf \
+		bench_ineligible bench_cleanup_allowed bench_success_cleanup bench_retain_storage \
+		bench_data_cleanup full_id bind_container container_absent remove_container || return 1
+	_lc_trap=$(sed -n '/^trap .*HUP INT TERM$/p' "$SRC/scripts/dev-run.sh")
+	[ -n "$_lc_trap" ] || return 1
+	_lc_published=$(sed -n '/^[[:blank:]]*RET_PUBLISHED=1$/p' "$SRC/scripts/dev-run.sh")
+	_lc_pub_line=$(grep -n '^[[:blank:]]*RET_PUBLISHED=1$' "$SRC/scripts/dev-run.sh" | cut -d: -f1)
+	_lc_pub_call=$(grep -n '^[[:blank:]]*bench_publish_records$' "$SRC/scripts/dev-run.sh" | cut -d: -f1)
+	_lc_pub_auth=$(grep -n '^[[:blank:]]*RET_CLEANUP_OK=1$' "$SRC/scripts/dev-run.sh" | cut -d: -f1)
+	[ -n "$_lc_published" ] && [ -n "$_lc_pub_line" ] && [ -n "$_lc_pub_call" ] &&
+		[ -n "$_lc_pub_auth" ] || return 1
+	case $_lc_pub_line:$_lc_pub_call:$_lc_pub_auth in
+	*[!0-9:]* | *::* | :* | *:) return 1 ;;
+	esac
+	# The flag is set after the publication call and before the cleanup is
+	# authorized: its position, not merely its presence, is the boundary.
+	[ "$_lc_pub_call" -lt "$_lc_pub_line" ] && [ "$_lc_pub_line" -lt "$_lc_pub_auth" ] || return 1
+	_lc_init() { # DIR
+		mkdir -p "$1/docs/spikes/diagnostics" || return 1
+		mkdir -m 0700 "$1/docs/spikes/diagnostics/d" || return 1
+		( cd "$1" && "$R" -bench-retain init -dir docs/spikes/diagnostics/d -run bench-20261031T120000Z \
+			-attempt "$_br_attempt" -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+			-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+			-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+			-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
+			-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee )
+	}
+	_lc_terminal_state() { # DIR
+		sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$1/docs/spikes/diagnostics/d/terminal.json"
+	}
+	# A protected acquisition interrupted by a catchable signal keeps its work and
+	# records exactly one interrupted terminal.
+	for _sig in TERM HUP; do
+		_d=$_lc/sig-$_sig
+		_lc_init "$_d" || { _br_bad "signal $_sig" init; continue; }
+		mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+		(
+			cd "$_d" || exit 1
+			set +u
+			. "$_lc/functions.sh"
+			R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1
+			BENCHRUN=$_d/run DATAMADE=1 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0
+			export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY BENCHRUN HAVE_BENCHDATA DATAMADE SIGNALLED OWN CAPMADE PENDING BOUND REMOVED
+			trap cleanup EXIT
+			eval "$_lc_trap"
+			: >"$_d/ready"
+			sleep 30
+		) >"$_d/out" 2>"$_d/err" &
+		_p=$!
+		_i=0
+		while [ ! -e "$_d/ready" ] && [ "$_i" -lt 200 ]; do
+			sleep 0.05
+			_i=$((_i + 1))
+		done
+		kill -"$_sig" "$_p" 2>/dev/null
+		wait "$_p"
+		_rc=$?
+		_nint=$(grep -c 'dev-run: interrupted' "$_d/err" 2>/dev/null)
+		_nsig=$(grep -c 'BD-SIGNAL:terminal:runner:signal:catchable:status' "$_d/docs/spikes/diagnostics/d/events.jsonl" 2>/dev/null)
+		[ "$_rc" = 125 ] && [ "$_nint" = 1 ] && [ "$_nsig" = 1 ] &&
+			[ "$(_lc_terminal_state "$_d")" = interrupted ] &&
+			[ -f "$_d/run/work/sentinel" ] ||
+			_br_bad "signal $_sig" "rc=$_rc interrupted=$_nint signal=$_nsig state=$(_lc_terminal_state "$_d") work=$([ -f "$_d/run/work/sentinel" ] && echo kept || echo gone)"
+	done
+	# A live sampler is stopped and joined before the terminal is written: its
+	# committed event is counted in the terminal, and the work stays retained.
+	_d=$_lc/sampler
+	_lc_init "$_d" || _br_bad "sampler join" init
+	mkdir -p "$_d/run/work" "$_d/f" && : >"$_d/run/work/sentinel" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1
+		BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL
+		(
+			while [ ! -e "$T/f/stop" ]; do sleep 0.05; done
+			bench_retain_event BD-STORAGE:before:config:df:backing:read observation failed sampler_stop
+		) &
+		SAMPLER=$!
+		trap cleanup EXIT
+		exit 1
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	_nt=$(grep -c 'private_work_retained' "$_d/err" 2>/dev/null)
+	[ "$_rc" = 1 ] && [ "$_nt" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
+		[ "$(_lc_terminal_state "$_d")" = failed ] &&
+		grep -Fq '"event_count":1' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		grep -Fq '"boundary_id":"BD-STORAGE:before:config:df:backing:read"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		_br_bad "sampler join" "rc=$_rc retained=$_nt state=$(_lc_terminal_state "$_d")"
+	# A sampler killed with a wait status the runner does not list is not a join:
+	# the terminal stays in flight and the run never claims completion.
+	_d=$_lc/sampler-status
+	_lc_init "$_d" || _br_bad "sampler status" init
+	mkdir -p "$_d/run/work" "$_d/f" && : >"$_d/run/work/sentinel" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1
+		BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL
+		( while :; do sleep 0.05; done ) &
+		SAMPLER=$!
+		kill -KILL "$SAMPLER" 2>/dev/null
+		trap cleanup EXIT
+		exit 1
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	_ne=$(grep -c 'dev-run: bench_evidence_failed' "$_d/err" 2>/dev/null)
+	[ "$_rc" = 1 ] && [ "$_ne" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
+		[ "$(_lc_terminal_state "$_d")" = in_flight ] &&
+		grep -Fq '"event_count":0' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		_br_bad "sampler status" "rc=$_rc failed=$_ne state=$(_lc_terminal_state "$_d")"
+	# A real post-boundary seam fault (no test-set failure flag) keeps diagnostics
+	# and private work: the positive success flag is never set, so cleanup cannot
+	# erase the work.
+	_d=$_lc/failed
+	_lc_init "$_d" || _br_bad "failed acquisition" init
+	mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1 RET_CLEANUP_OK=0
+		BENCHRUN=$_d/run DATAMADE=1 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY RET_CLEANUP_OK BENCHRUN HAVE_BENCHDATA DATAMADE SIGNALLED OWN CAPMADE PENDING BOUND REMOVED
+		bench_leaf BD-STORAGE:before:config:df:backing:read
+		bench_retain_terminal failed private_retained false || exit 1
+		false
+		cleanup
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	_nt=$(grep -c 'private_work_retained' "$_d/err" 2>/dev/null)
+	[ "$_nt" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
+		[ "$(_lc_terminal_state "$_d")" = failed ] &&
+		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		_br_bad "failed acquisition" "rc=$_rc retained=$_nt work=$([ -f "$_d/run/work/sentinel" ] && echo kept || echo gone)"
+	# The positive success flag is the only erasing authorization, and the
+	# complete terminal is written after that cleanup.
+	_lc_init "$_lc/success" || _br_bad "success relation" init
+	(
+		cd "$_lc/success" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		RET_PROTECT=1 RET_FAILED=0 SIGNALLED=0 RET_READY=1 RET_CLEANUP_OK=0 RET_DIR=docs/spikes/diagnostics/d RET_GEN=0
+		export RET_PROTECT RET_FAILED SIGNALLED RET_READY RET_CLEANUP_OK RET_DIR RET_GEN
+		bench_cleanup_allowed && exit 1
+		RET_CLEANUP_OK=1
+		bench_cleanup_allowed || exit 1
+		CHILD=0 RET_EVENTS=0
+		bench_retain_terminal complete removed_after_success true || exit 1
+		bench_cleanup_allowed || exit 1
+		exit 0
+	) || _br_bad "success relation" cleanup-gate
+	[ "$(_lc_terminal_state "$_lc/success")" = complete ] || _br_bad "success relation" terminal
+	# The actual success block: cleanup must succeed before the complete terminal,
+	# and a cleanup failure leaves a failed terminal with the work retained.
+	for _mode in ok fail; do
+		_d=$_lc/order-$_mode
+		_lc_init "$_d" || { _br_bad "success ordering $_mode" init; continue; }
+		mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+		(
+			cd "$_d" || exit 1
+			set +u
+			. "$_lc/functions.sh"
+			R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+			BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 CHILD=0
+			export R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA CHILD
+			bench_data_cleanup() {
+				_os=$(sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$RET_DIR/terminal.json")
+				[ "$_os" = in_flight ] || exit 9
+				[ "$_mode" = ok ] || return 1
+				return 0
+			}
+			bench_success_cleanup || exit 1
+			[ "$_mode" = ok ] || exit 1
+			[ "$(sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$RET_DIR/terminal.json")" = complete ]
+		)
+		_rc=$?
+		if [ "$_mode" = ok ]; then
+			[ "$_rc" = 0 ] && [ "$(_lc_terminal_state "$_d")" = complete ] ||
+				_br_bad "success ordering $_mode" "rc=$_rc state=$(_lc_terminal_state "$_d")"
+		else
+			[ "$_rc" = 1 ] && [ "$(_lc_terminal_state "$_d")" = failed ] &&
+				grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+				grep -Fq '"published":true' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+				[ -f "$_d/run/work/sentinel" ] ||
+				_br_bad "success ordering $_mode" "rc=$_rc state=$(_lc_terminal_state "$_d")"
+		fi
+	done
+	# A successful erase followed by a failed later inspect still records the work
+	# as removed: the marker is set at the irreversible point, not after every
+	# later step.
+	_d=$_lc/erase-then-inspect-fail
+	_lc_init "$_d" || _br_bad "erase then inspect failure" init
+	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	cat >"$_d/bin/docker" <<'EOF'
+#!/bin/sh
+_op=$1
+shift
+case $_op in
+create)
+	_prev=
+	for _a in "$@"; do
+		[ "$_prev" = --name ] && printf '%s\n' "$_a" >"$T/name"
+		_prev=$_a
+	done
+	printf '%064d\n' 7
+	;;
+inspect)
+	case $2 in
+	*State.Status*) exit 1 ;;
+	*HostConfig.LogConfig.Type*) printf 'none 1000:1000 /bench-data true\n' ;;
+	*) printf '%064d /%s %s %s\n' 7 "$(cat "$T/name")" "$RUNID" "$IMG" ;;
+	esac
+	;;
+start) rm -f -- "$WORKSRC/sentinel"; exit 0 ;;
+esac
+EOF
+	chmod 0755 "$_d/bin/docker" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		PATH="$_d/bin:$PATH"
+		R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d
+		RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+		BENCHRUN=$_d/run WORKSRC=$_d/run/work
+		RUN_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN")
+		WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$WORKSRC")
+		CID= CTR=boxset-dev-run-bench-20261031T120000Z RUNID=bench-20261031T120000Z
+		IMG=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+		HAVE_BENCHDATA=1 DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0
+		CLEANFAIL=0 PENDING= BOUND= REMOVED=
+		export PATH R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
+		export BENCHRUN WORKSRC RUN_DEVID WORK_DEVID CID CTR RUNID IMG
+		export HAVE_BENCHDATA DATAMADE DATADONE DATACLEANED DATACLEANFAIL CLEANFAIL PENDING BOUND REMOVED
+		bench_success_cleanup
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	[ "$_rc" = 1 ] && [ ! -e "$_d/run/work/sentinel" ] &&
+		grep -Fq '"boundary_id":"BD-CLEAN-HELPER:cleanup:helper:inspect:successful_exit:read"' "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
+		[ "$(_lc_terminal_state "$_d")" = failed ] &&
+		grep -Fq '"work_state":"removed_after_success"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		_br_bad "erase then inspect failure" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+	# A destructive start that emptied the work and then failed still erased it:
+	# the identity-checked empty directory records the irreversible point, so the
+	# terminal never claims retained work that no longer exists.
+	_d=$_lc/erase-then-start-fail
+	_lc_init "$_d" || _br_bad "erase then start failure" init
+	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	cat >"$_d/bin/docker" <<'EOF'
+#!/bin/sh
+_op=$1
+shift
+case $_op in
+create)
+	_prev=
+	for _a in "$@"; do
+		[ "$_prev" = --name ] && printf '%s\n' "$_a" >"$T/name"
+		_prev=$_a
+	done
+	printf '%064d\n' 7
+	;;
+inspect)
+	case $2 in
+	*HostConfig.LogConfig.Type*) printf 'none 1000:1000 /bench-data true\n' ;;
+	*) printf '%064d /%s %s %s\n' 7 "$(cat "$T/name")" "$RUNID" "$IMG" ;;
+	esac
+	;;
+start) rm -f -- "$WORKSRC/sentinel"; exit 1 ;;
+esac
+EOF
+	chmod 0755 "$_d/bin/docker" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		PATH="$_d/bin:$PATH"
+		R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d
+		RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+		BENCHRUN=$_d/run WORKSRC=$_d/run/work
+		RUN_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN")
+		WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$WORKSRC")
+		CID= CTR=boxset-dev-run-bench-20261031T120000Z RUNID=bench-20261031T120000Z
+		IMG=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+		HAVE_BENCHDATA=1 DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0
+		CLEANFAIL=0 PENDING= BOUND= REMOVED=
+		export PATH R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
+		export BENCHRUN WORKSRC RUN_DEVID WORK_DEVID CID CTR RUNID IMG
+		export HAVE_BENCHDATA DATAMADE DATADONE DATACLEANED DATACLEANFAIL CLEANFAIL PENDING BOUND REMOVED
+		bench_success_cleanup
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	[ "$_rc" = 1 ] && [ ! -e "$_d/run/work/sentinel" ] &&
+		grep -Fq '"boundary_id":"BD-CLEAN-HELPER:cleanup:helper:start:erase_after_success:status"' "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
+		[ "$(_lc_terminal_state "$_d")" = failed ] &&
+		grep -Fq '"work_state":"removed_after_success"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		_br_bad "erase then start failure" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+	# A destructive start that failed before emptying the work leaves it populated:
+	# the identity-checked emptiness probe keeps the work unremoved, so the terminal
+	# reports it retained and no erase is claimed.
+	_d=$_lc/start-fail-kept
+	_lc_init "$_d" || _br_bad "start failure keeps work" init
+	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	cat >"$_d/bin/docker" <<'EOF'
+#!/bin/sh
+_op=$1
+shift
+case $_op in
+create)
+	_prev=
+	for _a in "$@"; do
+		[ "$_prev" = --name ] && printf '%s\n' "$_a" >"$T/name"
+		_prev=$_a
+	done
+	printf '%064d\n' 7
+	;;
+inspect)
+	case $2 in
+	*HostConfig.LogConfig.Type*) printf 'none 1000:1000 /bench-data true\n' ;;
+	*) printf '%064d /%s %s %s\n' 7 "$(cat "$T/name")" "$RUNID" "$IMG" ;;
+	esac
+	;;
+start) exit 1 ;;
+esac
+EOF
+	chmod 0755 "$_d/bin/docker" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		PATH="$_d/bin:$PATH"
+		R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d
+		RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+		BENCHRUN=$_d/run WORKSRC=$_d/run/work
+		RUN_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN")
+		WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$WORKSRC")
+		CID= CTR=boxset-dev-run-bench-20261031T120000Z RUNID=bench-20261031T120000Z
+		IMG=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+		HAVE_BENCHDATA=1 DATAMADE=1 DATADONE=0 DATACLEANFAIL=0
+		CLEANFAIL=0 PENDING= BOUND= REMOVED=
+		export PATH R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
+		export BENCHRUN WORKSRC RUN_DEVID WORK_DEVID CID CTR RUNID IMG
+		export HAVE_BENCHDATA DATAMADE DATADONE DATACLEANFAIL CLEANFAIL PENDING BOUND REMOVED
+		bench_success_cleanup
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	[ "$_rc" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
+		grep -Fq '"boundary_id":"BD-CLEAN-HELPER:cleanup:helper:start:erase_after_success:status"' "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
+		[ "$(_lc_terminal_state "$_d")" = failed ] &&
+		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		_br_bad "start failure keeps work" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+	# A signal between publication and the erase records the interrupted relation
+	# it can justify: the work is still on disk, so the terminal says retained with
+	# the published flag the runner knows, and the erasing helper is never invoked
+	# even though the positive success flag already authorizes it.
+	_d=$_lc/post-publish
+	_lc_init "$_d" || _br_bad "post-publication cleanup" init
+	mkdir -p "$_d/run/work" "$_d/f" && : >"$_d/run/work/sentinel" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1
+		RET_CLEANUP_OK=1 RET_PUBLISHED=0 RET_TERMINAL=0
+		eval "$_lc_published"
+		BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 SIGNALLED=1 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY RET_CLEANUP_OK RET_PUBLISHED RET_TERMINAL BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL
+		bench_data_cleanup() { : >"$T/erased"; return 0; }
+		trap cleanup EXIT
+		exit 125
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	_nt=$(grep -c 'private_work_retained' "$_d/err" 2>/dev/null)
+	[ "$_rc" = 125 ] && [ "$_nt" = 1 ] && [ ! -e "$_d/erased" ] && [ -f "$_d/run/work/sentinel" ] &&
+		[ "$(_lc_terminal_state "$_d")" = interrupted ] &&
+		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		grep -Fq '"published":true' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		_br_bad "post-publication cleanup" "rc=$_rc retained=$_nt erased=$([ -e "$_d/erased" ] && echo yes || echo no)"
+	# A failure before the data root exists records not_created: the terminal may
+	# not claim private work the runner never made.
+	_d=$_lc/pre-work
+	_lc_init "$_d" || _br_bad "pre-work cleanup" init
+	mkdir -p "$_d/f" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1
+		RET_CLEANUP_OK=0 RET_PUBLISHED=0 RET_TERMINAL=0
+		BENCHRUN=$_d/run DATAMADE=0 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY RET_CLEANUP_OK RET_PUBLISHED RET_TERMINAL BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL
+		bench_data_cleanup() { : >"$T/erased"; return 0; }
+		false
+		cleanup
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	[ "$_rc" = 1 ] && [ ! -e "$_d/erased" ] &&
+		[ "$(_lc_terminal_state "$_d")" = failed ] &&
+		grep -Fq '"work_state":"not_created"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		_br_bad "pre-work cleanup" "rc=$_rc state=$(_lc_terminal_state "$_d")"
+	# The terminal journals what was committed, never the parent's counter or the
+	# last leaf a failed call left in the shell.
+	_d=$_lc/journal
+	_lc_init "$_d" || _br_bad "journal terminal" init
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN
+		bench_retain_event BD-STORAGE:before:config:df:backing:read observation failed first_reason 1 || exit 1
+		bench_retain_event BD-STORAGE:after:config:df:backing:read observation failed second_reason 1 || exit 1
+		RET_EVENTS=99
+		# shellcheck disable=SC2034 # deliberately divergent: the journal must win
+		RET_PRIMARY=BD-STORAGE:after:config:df:backing:write
+		# shellcheck disable=SC2034 # deliberately divergent: the journal must win
+		RET_LAST_STAGE=after
+		CHILD=unavailable
+		bench_retain_terminal failed private_retained false || exit 1
+	) || _br_bad "journal terminal" write
+	_jt=$_d/docs/spikes/diagnostics/d/terminal.json
+	grep -Fq '"event_count":2' "$_jt" && grep -Fq '"last_stage":"after"' "$_jt" &&
+		grep -Fq '"boundary_id":"BD-STORAGE:before:config:df:backing:read"' "$_jt" ||
+		_br_bad "journal terminal" "$(cat "$_jt" 2>/dev/null)"
+	# The runner generates a fresh attempt and the fixed protocol/fixture/build
+	# identities, and a fresh artifact follows a failed one.
+	_lc_runner_init() { # DIR; prints attempt protocol fixture build
+		mkdir -p "$1" || return 1
+		(
+			cd "$1" || exit 1
+			set +u
+			. "$_lc/functions.sh"
+			R=$R T=$1 HAVE_BENCHDATA=1 BENCHRUN=$1/bench-20261031T120000Z
+			IMG=sha256:$(printf '%064d' 3) INPUTS=$(printf '%064d' 2)
+			RET_PROTECT=1 RET_DIR= RET_EVENTS=0 RET_GEN=0
+			export R T HAVE_BENCHDATA BENCHRUN IMG INPUTS RET_PROTECT RET_DIR RET_EVENTS RET_GEN
+			bench_retain_init || exit 1
+			_id=$RET_DIR/identity.json
+			printf '%s %s %s %s\n' \
+				"$(sed -n 's/.*"attempt":"\([0-9a-f]*\)".*/\1/p' "$_id")" \
+				"$(sed -n 's/.*"protocol":"\([0-9a-f]*\)".*/\1/p' "$_id")" \
+				"$(sed -n 's/.*"fixture":"\([0-9a-f]*\)".*/\1/p' "$_id")" \
+				"$(sed -n 's/.*"build":"\([0-9a-f]*\)".*/\1/p' "$_id")"
+		)
+	}
+	_r1=$(_lc_runner_init "$_lc/init-1") || _br_bad "runner init" first
+	_r2=$(_lc_runner_init "$_lc/init-2") || _br_bad "runner init" second
+	set -- $_r1
+	_i1=$1 _p1=$2 _f1=$3 _b1=$4
+	set -- $_r2
+	_i2=$1 _p2=$2 _f2=$3 _b2=$4
+	_wp=$(printf '%s' closure-v1 | sha256sum)
+	_wp=${_wp%% *}
+	_wf=$(printf '%s' closure-fixture-v1 | sha256sum)
+	_wf=${_wf%% *}
+	_wb=$(printf '%s' "sha256:$(printf '%064d' 3):$(printf '%064d' 2)" | sha256sum)
+	_wb=${_wb%% *}
+	[ "${#_i1}" = 32 ] && [ "$_i1" != "$_i2" ] && [ "$_p1" = "$_wp" ] && [ "$_p2" = "$_wp" ] &&
+		[ "$_f1" = "$_wf" ] && [ "$_f2" = "$_wf" ] && [ "$_b1" = "$_wb" ] && [ "$_b2" = "$_wb" ] ||
+		_br_bad "runner init" "a1=$_i1 a2=$_i2 p=$_p1 f=$_f1 b=$_b1"
+	_d=$_lc/init-fail
+	mkdir -p "$_d/docs/spikes/diagnostics" && : >"$_d/docs/spikes/diagnostics/bench-20261031T120000Z" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d HAVE_BENCHDATA=1 BENCHRUN=$_d/bench-20261031T120000Z IMG=sha256:$(printf '%064d' 3) INPUTS=$(printf '%064d' 2)
+		RET_PROTECT=1 RET_DIR= RET_EVENTS=0 RET_GEN=0
+		export R T HAVE_BENCHDATA BENCHRUN IMG INPUTS RET_PROTECT RET_DIR RET_EVENTS RET_GEN
+		! bench_retain_init && [ "$RET_FAILED" = 1 ]
+	)
+	_ff=$?
+	rm -f "$_d/docs/spikes/diagnostics/bench-20261031T120000Z"
+	_r3=$(_lc_runner_init "$_d") || _br_bad "runner init" "fresh-after-failure"
+	[ "$_ff" = 0 ] && [ -n "$_r3" ] || _br_bad "runner init" "fail=$_ff fresh=$_r3"
+	# The build context admits the three public docs, docs/spikes/*.md and the bounded
+	# bench evidence leaves, and excludes diagnostics, work, archives and prototypes.
+	_ctx=$_lc/ctx
+	rm -rf "$_ctx" "$_lc/ctxout"
+	mkdir -p "$_ctx/docs/user" "$_ctx/docs/spikes/data/bench-20261031T120000Z/samples" \
+		"$_ctx/docs/spikes/data/closure-baselines" \
+		"$_ctx/docs/spikes/data/bench-20261031T120000Z/work" \
+		"$_ctx/docs/spikes/diagnostics/run" "$_ctx/.devrites" "$_ctx/prototypes" "$_ctx/archive" || exit 125
+	cp "$SRC/.dockerignore" "$_ctx/.dockerignore" || exit 125
+	for _f in docs/user/development.md docs/user/first-access-recovery.md docs/parity-matrix.md \
+		docs/spikes/s5-admission.md docs/spikes/data/bench-20261031T120000Z/inputs.json \
+		docs/spikes/data/bench-20261031T120000Z/before.json docs/spikes/data/bench-20261031T120000Z/during.json \
+		docs/spikes/data/bench-20261031T120000Z/after.json \
+		docs/spikes/data/bench-20261031T120000Z/samples/samples.jsonl \
+		docs/spikes/data/bench-20261031T120000Z/samples/head.bin \
+		docs/spikes/data/bench-20261031T120000Z/samples/query.bin \
+		docs/spikes/data/bench-20261031T120000Z/samples/base.bin \
+		docs/spikes/data/closure-baselines/foundation.json \
+		docs/spikes/data/bench-20261031T120000Z/work/private.bin \
+		docs/spikes/data/bench-20261031T120000Z/extra.txt \
+		docs/spikes/diagnostics/run/identity.json .devrites/state.md prototypes/p.html archive/a.tar; do
+		: >"$_ctx/$_f" || exit 125
+	done
+	printf 'FROM scratch\nCOPY . /out\n' >"$_ctx/Dockerfile" || exit 125
+	if docker build --file "$_ctx/Dockerfile" --output "type=local,dest=$_lc/ctxout" "$_ctx" >/dev/null 2>&1; then
+		_admitted=$(cd "$_lc/ctxout/out" && find . -type f ! -name Dockerfile | sed 's|^\./||' | LC_ALL=C sort | tr '\n' ' ')
+		_want='docs/parity-matrix.md docs/spikes/data/bench-20261031T120000Z/after.json docs/spikes/data/bench-20261031T120000Z/before.json docs/spikes/data/bench-20261031T120000Z/during.json docs/spikes/data/bench-20261031T120000Z/inputs.json docs/spikes/data/bench-20261031T120000Z/samples/base.bin docs/spikes/data/bench-20261031T120000Z/samples/head.bin docs/spikes/data/bench-20261031T120000Z/samples/query.bin docs/spikes/data/bench-20261031T120000Z/samples/samples.jsonl docs/spikes/data/closure-baselines/foundation.json docs/spikes/s5-admission.md docs/user/development.md docs/user/first-access-recovery.md '
+		[ "$_admitted" = "$_want" ] || _br_bad "admission set" "$_admitted"
+	else
+		_br_bad "admission set" build-failed
+	fi
+}
+
+bench_retention_drivers() { # EXPECTED_FILE: one reached fixture per shell-family leaf
+	_brd_n=0 _brd_miss=0
+	while IFS="$(printf '\t')" read -r _id _decision; do
+		_rec=$(_br_drive "$_id")
+		_drv=$_br/drv/$(printf '%s' "$_id" | tr ':' '_')
+		_got_dec=$(awk -F"$(printf '\t')" -v id="$_id" '$1 == id { print $2 }' "$_br/actual")
+		_want_out=$(sed -n '1p' "$_drv/want" 2>/dev/null)
+		_want_rsn=$(sed -n '2p' "$_drv/want" 2>/dev/null)
+		_got_out=
+		_got_rsn=
+		_got_att=
+		case $_rec in
+		pre*) ;; # pre-boundary: the owned crediting row is the fixed leaf alone
+		'')
+			printf 'not ok - seam %s: no record\n' "$_id" >&2
+			_brd_miss=$((_brd_miss + 1))
+			continue
+			;;
+		*)
+			_got_out=$(printf '%s' "$_rec" | sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p')
+			_got_rsn=$(printf '%s' "$_rec" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')
+			_got_att=$(printf '%s' "$_rec" | sed -n 's/.*"attempt":"\([^"]*\)".*/\1/p')
+			;;
+		esac
+		if [ -z "$_rec" ] || [ "$_got_dec" != "$_decision" ] ||
+			{ [ "${_rec#pre}" = "$_rec" ] && { [ "$_got_out" != "$_want_out" ] || [ "$_got_rsn" != "$_want_rsn" ] || [ "$_got_att" != "$_br_attempt" ]; }; }; then
+			printf 'not ok - seam %s: record=%s decision=%s want=%s outcome=%s/%s reason=%s/%s attempt=%s/%s\n' \
+				"$_id" "${_rec:-none}" "${_got_dec:-none}" "$_decision" "$_got_out" "$_want_out" "$_got_rsn" "$_want_rsn" "$_got_att" "$_br_attempt" >&2
+			_brd_miss=$((_brd_miss + 1))
+			continue
+		fi
+		_brd_n=$((_brd_n + 1))
+	done <"$1"
+	[ "$_brd_miss" = 0 ] || return 1
+	printf '%s' "$_brd_n"
+}
+
+# shellcheck disable=SC2034 # the extracted producers read these globals.
+bench_retention_self_check() {
+	command -v docker >/dev/null 2>&1 || { printf 'BENCH-RETENTION-NOT-RUN docker-unavailable\n' >&2; exit 2; }
+	_br=$TMP/retain
+	mkdir -p "$_br/prod" "$_br/bin" || exit 125
+	# The helper is the pinned host-redact export of the development image, never
+	# a host-toolchain build: the tested bytes are the shipped bytes.
+	timeout --kill-after=10s 600s docker build --file "$SRC/deploy/dev/Dockerfile" --target host-redact \
+		--output "type=local,dest=$_br/bin" "$SRC" >/dev/null 2>&1 || {
+		printf 'BENCH-RETENTION-FAIL build\n' >&2
+		exit 1
+	}
+	[ -f "$_br/bin/redact" ] || {
+		printf 'BENCH-RETENTION-FAIL build\n' >&2
+		exit 1
+	}
+	R=$_br/bin/redact
+	"$R" -check </dev/null >/dev/null 2>&1 || {
+		printf 'BENCH-RETENTION-FAIL build\n' >&2
+		exit 1
+	}
+	printf 'BENCH-RETENTION-HELPER target=host-redact sha256=%s\n' "$(sha256sum "$R" | cut -d' ' -f1)"
+	cleanup_extract "$_br/functions.sh" "$SRC/scripts/dev-run.sh" \
+		die full_id bind_container container_absent remove_container cleanup bench_sampler_settle \
+		bench_leaf bench_ineligible bench_retain_failed bench_retain_event bench_journal bench_retain_terminal bench_retain_storage bench_retain_fault bench_retain_init bench_child_identity \
+		bench_cleanup_allowed bench_success_cleanup bench_backing bench_config bench_data_obs backing_nvme bench_mount_devfs bench_mounts \
+		bench_root bench_data_root bench_ids bench_topology bench_obs bench_emit bench_proc_ok bench_diag_ok bench_overlap_emit bench_overlap \
+		bench_static bench_prove bench_sampler bench_terminal_status bench_output_status bench_sampler_stop bench_sampler_join bench_child_identity_copy bench_run_child \
+		create_ctr bench_create_container bench_env image_inputs bench_publish_run bench_publish_parts bench_publish_records publish_part publish_leaf \
+		bench_data_cleanup bench_child_diag bench_export_staging export_one cp_out cp_raw_over list_one bench_child_exit || {
+		printf 'BENCH-RETENTION-FAIL extraction\n' >&2
+		exit 1
+	}
+	# bench_emit and bench_overlap end at their own closing braces: the extractor
+	# keeps the awk bodies' braces inside their quotes.
+	grep -q '^bench_emit() {' "$_br/functions.sh" &&
+		grep -q '^bench_overlap() {' "$_br/functions.sh" || {
+		printf 'BENCH-RETENTION-FAIL extraction\n' >&2
+		exit 1
+	}
+	_br_fail=0
+	_br_bad() { printf 'not ok - %s: %s\n' "$1" "$2"; _br_fail=$((_br_fail + 1)); }
+
+	# Pre-boundary refusal: the image inputs are read through one throwaway reader
+	# container before RUN, its work and the diagnostic directory exist, so a reader
+	# or inputs failure is the fixed inputs_unavailable with nothing left behind.
+	cleanup_extract "$_br/reader.sh" "$SRC/scripts/dev-run.sh" \
+		die bench_leaf bench_ineligible image_inputs bench_retain_prepare full_id bind_container container_absent remove_container || {
+		printf 'BENCH-RETENTION-FAIL extraction\n' >&2
+		exit 1
+	}
+	_br_reader() { # CALL MODE ROW: the reader seam's observed outcome on a fake daemon
+		_rd=$_br/reader-$1-$2-$3
+		rm -rf "$_rd"
+		mkdir -p "$_rd/bin" "$_rd/sandbox" "$_rd/scratch" || return 1
+		cat >"$_rd/bin/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$1" >>"$RD/ops"
+case $1 in
+create)
+	[ "$RD_ROW" != create-failed ] || exit 1
+	_n=
+	_prev=
+	for _a in "$@"; do
+		[ "$_prev" = --name ] && _n=$_a
+		_prev=$_a
+	done
+	printf '%s' "$_n" >"$RD/name"
+	: >"$RD/state"
+	printf '%s\n' "$RD_ID"
+	;;
+cp)
+	[ "$RD_ROW" != cp-failed ] || exit 1
+	[ "$RD_ROW" != cp-none ] || exit 0
+	printf '%s\n' "$RD_DIGEST  -" >"$3"
+	;;
+	inspect)
+	case $3 in
+	'{{.Id}} {{.Name}} {{index .Config.Labels "boxset.dev-run"}} {{.Image}}')
+		printf '%s /%s %s %s\n' "$RD_ID" "$(cat "$RD/name")" "$RUNID" "$IMG" ;;
+	'{{.State.Status}} {{.State.ExitCode}}') printf 'created 0\n' ;;
+	*) exit 1 ;;
+	esac
+	;;
+	rm)
+	[ "$#" = 2 ] || exit 1
+	rm -f "$RD/state"
+	;;
+	ps)
+	[ ! -e "$RD/state" ] || printf '%s\n' "$RD_ID"
+	;;
+	*) exit 1 ;;
+	esac
+EOF
+		chmod 0755 "$_rd/bin/docker" || return 1
+		case $3 in
+		hash-read|hash-shape)
+			{ [ "$3" = hash-read ] && printf '#!/bin/sh\nexit 1\n' || printf '#!/bin/sh\nprintf "zzz\\n"\n'; } \
+				>"$_rd/bin/sha256sum" && chmod 0755 "$_rd/bin/sha256sum" || return 1
+			;;
+		esac
+		(
+			_cr_call=$1
+			_cr_mode=$2
+			cd "$_rd/sandbox" || exit 1
+			PATH="$_rd/bin:$PATH"
+			RD=$_rd RD_ROW=$3 RD_ID=$(printf '%064d' 1) RD_DIGEST=$(printf '%064d' 2)
+			RUNID=0123456789abcdef IMG=sha256:$(printf '%064d' 3)
+			CTR=boxset-dev-run-$RUNID
+			T=$_rd/scratch
+			BOUND= REMOVED= PENDING= CLEANFAIL=0 REMOVING=
+			export PATH RD RD_ROW RD_ID RD_DIGEST RUNID IMG
+			. "$_br/reader.sh"
+			case $_cr_mode in
+			nested) ( "$_cr_call" ) 2>"$_rd/err" ;;
+			*) "$_cr_call" 2>"$_rd/err" ;;
+			esac
+			_rc=$?
+			printf 'rc=%s inputs=%s err=%s state=%s docs=%s rm=%s preleaf=%s\n' "$_rc" "${INPUTS:-}" \
+				"$(tr -d '\n' <"$_rd/err")" \
+				"$([ -e "$_rd/state" ] && printf present || printf absent)" \
+				"$([ -e "$_rd/sandbox/docs" ] && printf 1 || printf 0)" \
+				"$(grep -c '^rm$' "$_rd/ops")" \
+				"${PRE_LEAF:-}"
+		)
+	}
+	_br_rdigest=$(printf '%s\n' "$(printf '%064d' 2)  -" | sha256sum | cut -d' ' -f1)
+	_br_reader_ok=$(_br_reader image_inputs direct ok)
+	[ "$_br_reader_ok" = "rc=0 inputs=$_br_rdigest err= state=absent docs=0 rm=1 preleaf=" ] ||
+		_br_bad "reader container" "$_br_reader_ok"
+	_br_reader_ref=$(_br_reader bench_retain_prepare nested cp-failed)
+	[ "$_br_reader_ref" = "rc=125 inputs= err=dev-run: inputs_unavailable state=absent docs=0 rm=1 preleaf=" ] ||
+		_br_bad "pre-boundary refusal" "$_br_reader_ref"
+	_br_reader_cf=$(_br_reader bench_retain_prepare nested create-failed)
+	[ "$_br_reader_cf" = "rc=125 inputs= err=dev-run: inputs_unavailable state=absent docs=0 rm=0 preleaf=" ] ||
+		_br_bad "pre-boundary reader create refusal" "$_br_reader_cf"
+	# The four BD-INPUTS rows are pre-boundary refusals: each named leaf is held,
+	# never persisted, and the reader container is still removed.
+	for _brp in \
+		cp-failed:BD-INPUTS:prepare:input_manifest:docker_cp:copy:status \
+		cp-none:BD-INPUTS:prepare:input_manifest:validate:regular_file:identity \
+		hash-read:BD-INPUTS:prepare:input_manifest:hash:digest:read \
+		hash-shape:BD-INPUTS:prepare:input_manifest:hash:digest:shape; do
+		_brp_row=${_brp%%:*}
+		_brp_leaf=${_brp#*:}
+		_brp_out=$(_br_reader image_inputs direct "$_brp_row")
+		[ "$_brp_out" = "rc=1 inputs= err= state=absent docs=0 rm=1 preleaf=$_brp_leaf" ] ||
+			_br_bad "pre-boundary leaf $_brp_row" "$_brp_out"
+	done
+
+	# The runner conveys one enumerated read-only identity file; an envelope built
+	# from that real writer output is accepted and persists its BC leaf.
+	_f3=$_br/identity
+	rm -rf "$_f3" && mkdir -p "$_f3/docs/spikes/diagnostics" "$_f3/scratch" || exit 125
+	_f3run=bench-20261031T120000Z
+	(
+		cd "$_f3" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		R=$R T=$_f3/scratch BENCHRUN=docs/spikes/data/$_f3run
+		IMG=sha256:$(printf '%064d' 3) INPUTS=$(printf '%064d' 2)
+		HAVE_BENCHDATA=1
+		export R T BENCHRUN IMG INPUTS HAVE_BENCHDATA
+		bench_retain_init
+	) || _br_bad "child identity" writer
+	# The runner's own copy into the stopped child is the receipt: the one
+	# enumerated file, the fixed child path, and the daemon status 0.
+	_f3cp=$_f3/cp
+	mkdir -p "$_f3cp/bin" || exit 125
+	cat >"$_f3cp/bin/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$RD/cp"
+EOF
+	chmod 0755 "$_f3cp/bin/docker" || exit 125
+	(
+		cd "$_f3" || exit 1
+		set +u
+		PATH="$_f3cp/bin:$PATH"
+		T=$_f3/scratch CTR=boxset-dev-run-0123456789abcdef RD=$_f3cp
+		export PATH T CTR RD
+		. "$_br/functions.sh"
+		bench_child_identity_copy
+	) || _br_bad "child identity" copy
+	[ "$(cat "$_f3cp/cp" 2>/dev/null)" = "cp $_f3/scratch/child-identity.json boxset-dev-run-0123456789abcdef:/closure-identity.json" ] ||
+		_br_bad "child identity" "receipt=$(cat "$_f3cp/cp" 2>/dev/null)"
+	_ci=$_f3/scratch/child-identity.json
+	[ "$(stat -c '%a' "$_ci" 2>/dev/null)" = 444 ] ||
+		_br_bad "child identity" "mode=$(stat -c '%a' "$_ci" 2>/dev/null)"
+	_crun=$(sed -n 's/.*"run":"\([^"]*\)".*/\1/p' "$_ci")
+	_catt=$(sed -n 's/.*"attempt":"\([^"]*\)".*/\1/p' "$_ci")
+	_cimg=$(sed -n 's/.*"image":"\([^"]*\)".*/\1/p' "$_ci")
+	_cin=$(sed -n 's/.*"inputs":"\([^"]*\)".*/\1/p' "$_ci")
+	_cpro=$(sed -n 's/.*"protocol":"\([^"]*\)".*/\1/p' "$_ci")
+	_cfix=$(sed -n 's/.*"fixture":"\([^"]*\)".*/\1/p' "$_ci")
+	_cbld=$(sed -n 's/.*"build":"\([^"]*\)".*/\1/p' "$_ci")
+	_bcleaf=BC-START:execution:worker:launch:production_binary:status
+	printf '{"schema":1,"attempt":"%s","run":"%s","image":"%s","inputs":"%s","protocol":"%s","fixture":"%s","build":"%s","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"%s","reason":"observation_failed"}}\n' \
+		"$_catt" "$_crun" "$_cimg" "$_cin" "$_cpro" "$_cfix" "$_cbld" "$_bcleaf" >"$_f3/envelope" || exit 125
+	_cout=$("$R" -bench-retain diagnostic -dir "$_f3/docs/spikes/diagnostics/$_f3run" -child-exit 1 \
+		<"$_f3/envelope" 2>"$_f3/err")
+	_crc=$?
+	[ "$_crc" = 0 ] && [ "$_cout" = "$_bcleaf" ] ||
+		_br_bad "child identity" "rc=$_crc out=$_cout err=$(tr -d '\n' <"$_f3/err")"
+	[ "$(grep -c "\"boundary_id\":\"$_bcleaf\"" "$_f3/docs/spikes/diagnostics/$_f3run/events.jsonl" 2>/dev/null)" = 1 ] ||
+		_br_bad "child identity" "event"
+
+	# The independent inventory is the annex's own expansion, never the helper's table.
+	_br_annex=$SRC/.devrites/work/boxset-m00a-closure/references/closure-contracts.md
+	if [ ! -f "$_br_annex" ]; then
+		printf 'BENCH-RETENTION-NOT-RUN annex\n' >&2
+		exit 2
+	fi
+	awk -F'|' '
+	/^\| *(BD|BC)-/ {
+		for (i = 2; i <= 8; i++) gsub(/^ +| +$/, "", $i)
+		ns = split($3, st, ","); nr = split($4, rs, ","); nc = split($7, ch, ";")
+		for (s = 1; s <= ns; s++) for (r = 1; r <= nr; r++) for (c = 1; c <= nc; c++) {
+			split(ch[c], kv, "=")
+			gsub(/^ +| +$/, "", kv[1])
+			print $2 ":" st[s] ":" rs[r] ":" $5 ":" $6 ":" kv[1] "\t" $8
+		}
+	}' "$_br_annex" | LC_ALL=C sort >"$_br/expected"
+	"$R" -bench-retain leaves | LC_ALL=C sort >"$_br/actual"
+	_br_leaves=$(wc -l <"$_br/actual" | tr -d ' ')
+	_br_host=$(awk -F: '$1 ~ /^BD-/' "$_br/actual" | wc -l | tr -d ' ')
+	_br_child=$(awk -F: '$1 ~ /^BC-/' "$_br/actual" | wc -l | tr -d ' ')
+	_br_missing=$(LC_ALL=C comm -23 "$_br/expected" "$_br/actual" | wc -l | tr -d ' ')
+	_br_extra=$(LC_ALL=C comm -13 "$_br/expected" "$_br/actual" | wc -l | tr -d ' ')
+	_br_dup=$(cut -f1 "$_br/actual" | uniq -d | wc -l | tr -d ' ')
+	[ "$_br_leaves" = 712 ] && [ "$_br_host" = 617 ] && [ "$_br_child" = 95 ] &&
+		[ "$_br_missing" = 0 ] && [ "$_br_extra" = 0 ] && [ "$_br_dup" = 0 ] ||
+		_br_bad "annex inventory" "leaves=$_br_leaves host=$_br_host child=$_br_child missing=$_br_missing extra=$_br_extra duplicates=$_br_dup"
+
+	# One fixture per shell-owned host leaf. The inventory is the annex's own
+	# expansion: the four pre-boundary BD-INPUTS rows are accounted separately,
+	# the helper's retained-artifact writer/sync/final rows are driven by the
+	# typed provider, and the shell's own BD-ARTIFACT create row stays in.
+	_br_attempt=0123456789abcdef0123456789abcdef
+	awk -F"$(printf '\t')" '
+	{
+		split($1, p, ":"); f = p[1]
+		if (f !~ /^BD-/) next
+		if (f == "BD-INPUTS") next
+		if (f ~ /^BD-RETAIN-/) next
+		if (f == "BD-ARTIFACT" && $1 != "BD-ARTIFACT:prepare:diagnostics:create:exclusive_directory:write") next
+		print
+	}' "$_br/expected" >"$_br/shell-expected"
+	_br_shell=$(wc -l <"$_br/shell-expected" | tr -d ' ')
+	_br_preboundary=$(awk -F"$(printf '\t')" '$1 ~ /^BD-INPUTS:/ {n++} END {print n + 0}' "$_br/expected")
+	# The host partition is exact: shell fixtures plus the four pre-boundary
+	# BD-INPUTS refusals plus the helper's 21 writer leaves are all 617 host leaves.
+	_br_helper=21
+	[ "$_br_preboundary" = 4 ] ||
+		_br_bad "annex partition" "pre_boundary=$_br_preboundary"
+	[ "$((_br_shell + _br_preboundary + _br_helper))" = 617 ] ||
+		_br_bad "annex partition" "shell=$_br_shell pre_boundary=$_br_preboundary helper=$_br_helper"
+	_br_reached=$(bench_retention_drivers "$_br/shell-expected") || {
+		printf 'BENCH-RETENTION-FAIL drivers\n' >&2
+		exit 1
+	}
+	_br_missing_shell=$((_br_shell - _br_reached))
+	[ "$_br_missing_shell" = 0 ] || _br_bad "shell seam inventory" "missing=$_br_missing_shell"
+	bench_retention_lifecycle_check || _br_bad "lifecycle" failed
+
+	# Actual storage producers: config and work are distinct df leaves; shape and
+	# NVMe failures keep their own IDs.
+	_br_fixture() { # fixture NAME FAKE_DF CALL
+		_brf=$_br/fixture-$1
+		mkdir -p "$_brf/bin" "$_brf/docs/spikes/diagnostics" || return 1
+		printf '%s\n' "$2" >"$_brf/bin/df" || return 1
+		chmod 0755 "$_brf/bin/df" || return 1
+		mkdir -m 0700 -- "$_brf/docs/spikes/diagnostics/d" || return 1
+		"$R" -bench-retain init -dir "$_brf/docs/spikes/diagnostics/d" -run bench-20261031T120000Z \
+			-attempt "$_br_attempt" -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+			-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+			-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+			-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
+			-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee || return 1
+		(
+			cd "$_brf" || exit 1
+			PATH="$_brf/bin:$PATH"
+			export PATH
+			. "$_br/functions.sh"
+			RET_PROTECT=1
+			RET_DIR=docs/spikes/diagnostics/d
+			BENCH_OBS_STAGE=before
+			BENCHCFG=/config
+			BENCHRUN=run
+			eval "$3" >/dev/null 2>&1
+			grep -o '"boundary_id":"[^"]*"' "$RET_DIR/events.jsonl" | sed 's/.*:"//; s/"$//'
+		)
+	}
+	_br_config=$(_br_fixture configdf '#!/bin/sh
+exit 1' 'bench_config')
+	_br_work=$(_br_fixture workdf '#!/bin/sh
+exit 1' 'bench_data_obs')
+	[ "$_br_config" = "BD-STORAGE:before:config:df:backing:read" ] ||
+		_br_bad "config df read" "$_br_config"
+	[ "$_br_work" = "BD-STORAGE:before:work:df:backing:read" ] ||
+		_br_bad "work df read" "$_br_work"
+	_br_shape=$(_br_fixture shape '#!/bin/sh
+printf "only-one-field\n"' 'bench_config')
+	[ "$_br_shape" = "BD-STORAGE:before:config:df:backing:shape" ] ||
+		_br_bad "df shape" "$_br_shape"
+	_br_nvme=$(_br_fixture nvme '#!/bin/sh
+printf "FILESYSTEM TYPE\n/dev/nvme0n1p1 ext4\n"' 'SYSROOT=$PWD/no-sys
+bench_config')
+	[ "$_br_nvme" = "BD-STORAGE:before:config:nvme:sys_block:read" ] ||
+		_br_bad "nvme sys_block" "$_br_nvme"
+
+	# The collision mutant changes only the work producer's resource token; both IDs
+	# are legal, so the assertion must be the reached resource, not membership.
+	_br_mut=$_br/mutant-functions.sh
+	sed 's/bench_retain_storage "$BENCH_OBS_STAGE" work/bench_retain_storage "$BENCH_OBS_STAGE" config/' \
+		"$_br/functions.sh" >"$_br_mut"
+	_br_mutated=$(_br_fixture mutant '#!/bin/sh
+exit 1' '. "$_br_mut"
+bench_data_obs')
+	_br_collisions=0
+	if [ "$_br_mutated" = "BD-STORAGE:before:config:df:backing:read" ]; then
+		_br_collisions=1
+	else
+		_br_bad "collision mutant" "$_br_mutated"
+	fi
+
+	# Cleanup survival: a failed terminal keeps work and diagnostics; only a complete
+	# durable terminal permits the destructive helper. An unknown identity is never
+	# traversed.
+	mkdir -p "$_br/prod/docs/spikes/diagnostics" || exit 125
+	mkdir -m 0700 -- "$_br/prod/docs/spikes/diagnostics/failed" || exit 125
+	"$R" -bench-retain init -dir "$_br/prod/docs/spikes/diagnostics/failed" -run bench-20261031T120000Z \
+		-attempt "$_br_attempt" -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+		-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+		-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+		-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
+		-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee ||
+		{ _br_bad "cleanup survival" init; }
+	(
+		cd "$_br/prod" || exit 1
+		. "$_br/functions.sh"
+		RET_PROTECT=1
+		RET_DIR=docs/spikes/diagnostics/failed
+		RET_EVENTS=0
+		CHILD=1
+		bench_cleanup_allowed && exit 1
+		bench_retain_terminal failed private_retained false || exit 1
+		bench_cleanup_allowed && exit 1
+		RET_DIR=docs/spikes/diagnostics/missing
+		{ bench_retain_event BD-STORAGE:before:config:df:backing:read observation failed retention_fault; } 2>/dev/null && exit 1
+		[ "$RET_FAILED" = 1 ] || exit 1
+		exit 0
+	) || _br_bad "cleanup survival" failed-terminal
+	(
+		cd "$_br/prod" || exit 1
+		. "$_br/functions.sh"
+		RET_PROTECT=1
+		RET_DIR=docs/spikes/diagnostics/complete
+		mkdir -m 0700 -p "$RET_DIR" || exit 1
+		"$R" -bench-retain init -dir "$RET_DIR" -run bench-20261031T120000Z -attempt "$_br_attempt" \
+			-image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+			-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+			-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+			-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
+			-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee || exit 1
+		CHILD=0
+		RET_EVENTS=0
+		RET_CLEANUP_OK=1
+		RET_GEN=0
+		bench_retain_terminal complete removed_after_success true || exit 1
+		bench_cleanup_allowed || exit 1
+		exit 0
+	) || _br_bad "cleanup survival" complete-terminal
+
+	[ "$_br_reached" = "$_br_shell" ] || _br_bad "shell seam inventory" "reached=$_br_reached want=$_br_shell"
+	if [ "$_br_fail" != 0 ]; then
+		printf 'BENCH-RETENTION-FAIL failed=%s leaves=%s shell=%s host=%s child=%s missing=%s extra=%s duplicates=%s\n' \
+			"$_br_fail" "$_br_leaves" "$_br_shell" "$_br_host" "$_br_child" "$_br_missing" "$_br_extra" "$_br_dup" >&2
+		exit 1
+	fi
+	printf 'BENCH-RETENTION-LEAVES-PASS leaves=%s faults=%s host=%s child=%s missing=0 extra=0 duplicates=%s collisions_rejected=%s pre_boundary=%s\n' \
+		"$_br_shell" "$_br_reached" "$_br_host" "$_br_child" "$_br_dup" "$_br_collisions" "$_br_preboundary"
+	printf 'BENCH-RETENTION-PASS producer-faults=%s shell=%s\n' "$_br_reached" "$_br_shell"
+	exit 0
+}
+
 classifier_self_check() {
 	META=1
 	: >"$TMP/sc-mut"
@@ -2551,6 +4646,9 @@ bg_end() { # bg_end NAME: wait for the background runner, sets RS and copies its
 }
 # The in-container barrier: announce, then wait for the host's release.
 CBAR='touch /tmp/ready; n=0; while [ ! -e /tmp/go ] && [ "$n" -lt 900 ]; do sleep 1; n=$((n + 1)); done'
+if [ "$RETAIN_CHECK" = 1 ]; then
+	bench_retention_self_check
+fi
 classifier_self_check
 META=0
 # The three benchmark values are scrubbed above; this control fails if a caller's value survived to a gate.
@@ -2585,6 +4683,11 @@ printf 'OWNER_SECRET_CANARY=do-not-leak\n' >"$ISO/.env" || exit 125
 printf 'canary\n' >"$ISO/prototypes/canary.txt" || exit 125
 printf 'canary\n' >"$ISO/design/canary.txt" || exit 125
 printf 'outside canary\n' >"$CANARY/canary.txt" || exit 125
+# The wire provider needs the isolated checkout: its image admits the emitted
+# records and the canonical runner executes the real consumer.
+if [ "$WIRE_CHECK" = 1 ]; then
+	bench_wire_self_check
+fi
 ctl_begin
 expect "runner copy is SHA-256 identical" "$(fhash "$SRC/scripts/dev-run.sh")" "$(fhash "$ISO/scripts/dev-run.sh")"
 REV=$(grep '^ARG PLAYWRIGHT_CHROMIUM_REVISION=' "$ISO/deploy/dev/Dockerfile")
@@ -3219,7 +5322,7 @@ expect "refusals changed nothing else" "$(tree_hash)" "$before"
 # bench_must that publishes through it — is extracted and driven with a fake date, a fake awk and a fake scan whose thread
 # count is short for the first OBS_SHORT readings, so the readings a shortfall buys are observed, not guessed.
 obs_fns() { # obs_fns: the real bench_obs, bench_must and die in $TMP/obs-fns.sh, status 1 when one could not be extracted
-	cleanup_extract "$TMP/obs-fns.sh" "$SRC/scripts/dev-run.sh" bench_obs die || return 1
+	cleanup_extract "$TMP/obs-fns.sh" "$SRC/scripts/dev-run.sh" bench_obs die bench_leaf || return 1
 	sed -n '/^	bench_must() {$/,/^	}$/p' "$SRC/scripts/dev-run.sh" >>"$TMP/obs-fns.sh" || return 1
 	grep -q 'die bench_evidence_failed' "$TMP/obs-fns.sh"
 }
@@ -3237,7 +5340,8 @@ case $* in
 *'split($4'*) printf '%s\n' "$OBS_TOTAL" ;;
 */proc/loadavg*) printf '%s\n' 1200 ;;
 */proc/meminfo*) printf '%s\n' 8192 ;;
-*/proc/vmstat*) printf '%s\n' '0 0' ;;
+*pswpin*) printf '%s\n' 0 ;;
+*pswpout*) printf '%s\n' 0 ;;
 *) exit 1 ;;
 esac
 AWK
@@ -3256,7 +5360,11 @@ SCAN
 		. "$TMP/obs-fns.sh" || exit 200
 		bench_proc_ok() { printf 'o\n' >>"$OBS_DIR/proc"; }
 		bench_overlap() { "$_ob/scan"; }
+		# shellcheck disable=SC2034 # the extracted bench_obs reads these
 		bench_config() { CFG_FS=ext4; CFG_NVME=1; CFG_EMPTY=1; }
+		# shellcheck disable=SC2034 # the extracted bench_obs reads these
+		PROCROOT=/proc
+		SYSROOT=/sys
 		HAVE_BENCHDATA=0
 		(bench_must bench_obs "$_ob/f/out.obs") 2>"$_ob/err"
 		_st=$?

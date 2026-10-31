@@ -3,6 +3,7 @@ package benchprofile
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,10 @@ import (
 	"testing"
 	"time"
 )
+
+// TestRunnerEmittedRecordSet consumes the three V2 records the real shell
+// bench_emit wrote. A missing explicit producer input is NOT-RUN, never a pass.
+var runnerEmittedRun = flag.String("runner-emitted-run", "", "directory holding the runner-emitted before/during/after records")
 
 // v1Before is one V1 record of the parser judge's cohort, byte for byte: the
 // before record of its eligible control. The bytes are the wire the host runner
@@ -507,5 +512,411 @@ func TestImageLocate(t *testing.T) {
 		if reason, ok := InvalidReason(err); run != "" || !ok || reason != "run_location" {
 			t.Fatalf("%q = %q, %v, want INVALID run_location", notARun, run, err)
 		}
+	}
+}
+
+func closureBuild() Build {
+	return Build{
+		GoVersion: "go1.27.2", GOOS: "linux", GOARCH: "amd64", Compiler: "gc",
+		Trimpath: true, GOMAXPROCS: 4, Tags: []string{}, Modules: []Module{},
+		ModulesHash: sha256Hex([]byte("[]")),
+	}
+}
+
+func modulesDigest(modules []Module) string {
+	data, err := json.Marshal(modules)
+	if err != nil {
+		panic(err)
+	}
+	return sha256Hex(data)
+}
+
+func closureSourceFixture(kind string) Source {
+	s := Source{
+		Kind: kind, Identity: "sha256:" + strings.Repeat("a", 64),
+		ArchiveSHA256: strings.Repeat("b", 64),
+		Files:         []File{{Path: "cmd/boxset/main.go", Mode: 420, Bytes: 10, SHA256: strings.Repeat("d", 64)}},
+	}
+	s.SourceSHA256 = sourceDigest(s.Files)
+	return s
+}
+
+func sourceDigest(files []File) string {
+	data, err := json.Marshal(files)
+	if err != nil {
+		panic(err)
+	}
+	return sha256Hex(data)
+}
+
+func validClosureInputs() ClosureInputs {
+	head := closureSourceFixture("image")
+	return ClosureInputs{
+		Schema: 1, Kind: "closure-inputs", Run: "bench-20261031T120000Z",
+		CaptureImage:        "sha256:" + strings.Repeat("a", 64),
+		CaptureInputsSHA256: strings.Repeat("a", 64), HarnessSHA256: strings.Repeat("b", 64),
+		ProtocolSHA256: strings.Repeat("c", 64), FixtureRecipeSHA256: strings.Repeat("d", 64),
+		SchemaSHA256: strings.Repeat("e", 64), ToolchainSHA256: strings.Repeat("f", 64),
+		BenchstatSHA256: strings.Repeat("1", 64), ProfileSHA256: strings.Repeat("2", 64),
+		EmbeddedShellSHA256: strings.Repeat("3", 64), BaselineDisposition: "first_candidate",
+		BaselineManifestSHA256: "none", Head: head,
+		Base: json.RawMessage(`"none"`),
+		Builds: []BuildArtifact{
+			{Role: "head", Leaf: "samples/head.bin", SourceSHA256: head.SourceSHA256,
+				OverlaySHA256: strings.Repeat("5", 64), BinarySHA256: strings.Repeat("6", 64), Build: closureBuild()},
+			{Role: "query", Leaf: "samples/query.bin", SourceSHA256: head.SourceSHA256,
+				OverlaySHA256: strings.Repeat("5", 64), BinarySHA256: strings.Repeat("7", 64), Build: closureBuild()},
+		},
+	}
+}
+
+func TestClosureInputsStrict(t *testing.T) {
+	valid, err := json.Marshal(validClosureInputs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeClosureInputs(valid)
+	if err != nil {
+		t.Fatalf("valid inputs: %v", err)
+	}
+	if got.Head.Files[0].Path != "cmd/boxset/main.go" || len(got.Builds) != 2 {
+		t.Fatalf("decoded = %+v", got)
+	}
+	for name, mutate := range map[string]func([]byte) []byte{
+		"duplicate key": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"schema":1`), []byte(`"schema":1,"schema":1`), 1)
+		},
+		"null": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"kind":"closure-inputs"`), []byte(`"kind":null`), 1)
+		},
+		"trailing": func(b []byte) []byte { return append(append([]byte{}, b...), []byte("{}")...) },
+		"unknown key": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"kind":"closure-inputs"`), []byte(`"kind":"closure-inputs","x":1`), 1)
+		},
+		"missing key": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`,"schema_sha256":"`+strings.Repeat("e", 64)+`"`), nil, 1)
+		},
+		"wrong disposition": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"baseline_disposition":"first_candidate"`), []byte(`"baseline_disposition":"later"`), 1)
+		},
+		"first needs none base": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"base":"none"`), []byte(`"base":{"kind":"image"}`), 1)
+		},
+		"bad file path": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"cmd/boxset/main.go"`), []byte(`"../main.go"`), 1)
+		},
+		"bad mode": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"mode":420`), []byte(`"mode":644`), 1)
+		},
+		"wrong leaf": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"samples/query.bin"`), []byte(`"samples/base.bin"`), 1)
+		},
+		"nested unknown key": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"kind":"image"`), []byte(`"kind":"image","extra":1`), 1)
+		},
+		"nested duplicate key": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"compiler":"gc"`), []byte(`"compiler":"gc","compiler":"gc"`), 1)
+		},
+		"nested null": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"identity":"sha256:`+strings.Repeat("a", 64)+`"`), []byte(`"identity":null`), 1)
+		},
+		"cgo drift": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"cgo_enabled":false`), []byte(`"cgo_enabled":true`), 1)
+		},
+		"race drift": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"race":false`), []byte(`"race":true`), 1)
+		},
+		"trimpath drift": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"trimpath":true`), []byte(`"trimpath":false`), 1)
+		},
+		"gomaxprocs drift": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"gomaxprocs":4`), []byte(`"gomaxprocs":5`), 1)
+		},
+		"module digest disagreement": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"modules":[]`), []byte(`"modules":[{"path":"golang.org/x/text","version":"v0.1.0","sum":"h1:0000000000000000000000000000000000000000000="}]`), 1)
+		},
+		"empty files": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"files":[{"path":"cmd/boxset/main.go","mode":420,"bytes":10,"sha256":"`+strings.Repeat("d", 64)+`"}]`), []byte(`"files":[]`), 1)
+		},
+		"source digest mismatch": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"source_sha256":"`+closureSourceFixture("image").SourceSHA256+`"`),
+				[]byte(`"source_sha256":"`+strings.Repeat("8", 64)+`"`), 1)
+		},
+		"query arm from another source": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"role":"query","leaf":"samples/query.bin","source_sha256":"`+closureSourceFixture("image").SourceSHA256+`"`),
+				[]byte(`"role":"query","leaf":"samples/query.bin","source_sha256":"`+strings.Repeat("8", 64)+`"`), 1)
+		},
+	} {
+		if _, err := DecodeClosureInputs(mutate(valid)); err == nil {
+			t.Fatalf("%s decoded", name)
+		}
+	}
+	unsorted := validClosureInputs()
+	unsorted.Head.Files = []File{
+		{Path: "cmd/boxset/main.go", Mode: 420, Bytes: 10, SHA256: strings.Repeat("d", 64)},
+		{Path: "cmd/boxset/alias.go", Mode: 420, Bytes: 10, SHA256: strings.Repeat("d", 64)},
+	}
+	if data, err := json.Marshal(unsorted); err == nil {
+		if _, err := DecodeClosureInputs(data); err == nil {
+			t.Fatal("unsorted files decoded")
+		}
+	}
+}
+
+// closureComparisonFixture is one valid later-candidate bundle: a retained
+// baseline source and the third build artifact that the comparison branch
+// requires.
+func closureComparisonFixture() ClosureInputs {
+	c := validClosureInputs()
+	c.BaselineDisposition = "comparison_required"
+	c.BaselineManifestSHA256 = strings.Repeat("8", 64)
+	base := closureSourceFixture("retained-baseline")
+	base.Identity = strings.Repeat("9", 64)
+	base.ArchiveSHA256 = strings.Repeat("a", 64)
+	base.Files = []File{{Path: "cmd/boxset/main.go", Mode: 420, Bytes: 11, SHA256: strings.Repeat("e", 64)}}
+	base.SourceSHA256 = sourceDigest(base.Files)
+	c.Base, _ = json.Marshal(base)
+	c.Builds = append(c.Builds, BuildArtifact{
+		Role: "base", Leaf: "samples/base.bin", SourceSHA256: base.SourceSHA256,
+		OverlaySHA256: strings.Repeat("c", 64), BinarySHA256: strings.Repeat("d", 64), Build: closureBuild(),
+	})
+	return c
+}
+
+// TestClosureInputsComparison: the later-candidate branch decodes when its base
+// source and third artifact are complete, and refuses each disagreement.
+func TestClosureInputsComparison(t *testing.T) {
+	valid := closureComparisonFixture()
+	data, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeClosureInputs(data)
+	if err != nil {
+		t.Fatalf("valid comparison inputs: %v", err)
+	}
+	var base Source
+	if err := json.Unmarshal(got.Base, &base); err != nil || base.Kind != "retained-baseline" || len(got.Builds) != 3 {
+		t.Fatalf("decoded = %+v", got)
+	}
+	for name, fixture := range map[string]func(ClosureInputs) ClosureInputs{
+		"missing base": func(c ClosureInputs) ClosureInputs {
+			c.Base = json.RawMessage(`"none"`)
+			return c
+		},
+		"swapped base disposition": func(c ClosureInputs) ClosureInputs {
+			c.BaselineManifestSHA256 = "none"
+			return c
+		},
+		"base leaf swapped": func(c ClosureInputs) ClosureInputs {
+			c.Builds[2].Leaf = "samples/query.bin"
+			return c
+		},
+		"missing base artifact": func(c ClosureInputs) ClosureInputs {
+			c.Builds = c.Builds[:2]
+			return c
+		},
+		"base arm from head source": func(c ClosureInputs) ClosureInputs {
+			c.Builds[2].SourceSHA256 = c.Head.SourceSHA256
+			return c
+		},
+		"bad git identity": func(c ClosureInputs) ClosureInputs {
+			c.Head.Kind = "git"
+			c.Head.Identity = strings.Repeat("a", 39)
+			return c
+		},
+		"bad retained-baseline identity": func(c ClosureInputs) ClosureInputs {
+			var s Source
+			_ = json.Unmarshal(c.Base, &s)
+			s.Identity = "sha256:" + strings.Repeat("a", 64)
+			c.Base, _ = json.Marshal(s)
+			return c
+		},
+		"module path unsorted": func(c ClosureInputs) ClosureInputs {
+			c.Builds[0].Build.Modules = []Module{
+				{Path: "golang.org/x/text", Version: "v0.1.0", Sum: "h1:" + strings.Repeat("A", 43) + "="},
+				{Path: "golang.org/x/net", Version: "v0.1.0", Sum: "h1:" + strings.Repeat("A", 43) + "="},
+			}
+			c.Builds[0].Build.ModulesHash = modulesDigest(c.Builds[0].Build.Modules)
+			return c
+		},
+		"module sum not canonical": func(c ClosureInputs) ClosureInputs {
+			modules := []Module{{Path: "golang.org/x/text", Version: "v0.1.0", Sum: "h1:" + strings.Repeat("A", 43)}}
+			c.Builds[0].Build.Modules = modules
+			c.Builds[0].Build.ModulesHash = modulesDigest(modules)
+			return c
+		},
+		"module empty version": func(c ClosureInputs) ClosureInputs {
+			modules := []Module{{Path: "golang.org/x/text", Version: "", Sum: "h1:" + strings.Repeat("A", 43) + "="}}
+			c.Builds[0].Build.Modules = modules
+			c.Builds[0].Build.ModulesHash = modulesDigest(modules)
+			return c
+		},
+		"cgo drift": func(c ClosureInputs) ClosureInputs {
+			c.Builds[2].Build.CGOEnabled = true
+			return c
+		},
+		"race drift": func(c ClosureInputs) ClosureInputs {
+			c.Builds[2].Build.Race = true
+			return c
+		},
+		"trimpath drift": func(c ClosureInputs) ClosureInputs {
+			c.Builds[2].Build.Trimpath = false
+			return c
+		},
+		"gomaxprocs drift": func(c ClosureInputs) ClosureInputs {
+			c.Builds[2].Build.GOMAXPROCS = 5
+			return c
+		},
+		"unsorted files": func(c ClosureInputs) ClosureInputs {
+			c.Head.Files = []File{
+				{Path: "cmd/boxset/zz.go", Mode: 420, Bytes: 10, SHA256: strings.Repeat("d", 64)},
+				{Path: "cmd/boxset/main.go", Mode: 420, Bytes: 10, SHA256: strings.Repeat("d", 64)},
+			}
+			return c
+		},
+		"empty files": func(c ClosureInputs) ClosureInputs {
+			c.Head.Files = nil
+			return c
+		},
+	} {
+		mutated, err := json.Marshal(fixture(valid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecodeClosureInputs(mutated); err == nil {
+			t.Fatalf("%s decoded", name)
+		}
+	}
+	git := closureComparisonFixture()
+	git.Head.Kind = "git"
+	git.Head.Identity = strings.Repeat("a", 40)
+	if data, err := json.Marshal(git); err == nil {
+		if _, err := DecodeClosureInputs(data); err != nil {
+			t.Fatalf("valid git identity: %v", err)
+		}
+	}
+	modules := []Module{{Path: "golang.org/x/text", Version: "v0.1.0", Sum: "h1:" + strings.Repeat("A", 43) + "="}}
+	withModules := closureComparisonFixture()
+	withModules.Builds[0].Build.Modules = modules
+	withModules.Builds[0].Build.ModulesHash = modulesDigest(modules)
+	if data, err := json.Marshal(withModules); err == nil {
+		if _, err := DecodeClosureInputs(data); err != nil {
+			t.Fatalf("valid module identity: %v", err)
+		}
+	}
+}
+
+func validBaseline() BaselineManifest {
+	run := func(run, mode, verdict string) RunRef {
+		return RunRef{Run: run, Mode: mode, SamplesSHA256: strings.Repeat("1", 64),
+			BeforeSHA256: strings.Repeat("2", 64), DuringSHA256: strings.Repeat("3", 64),
+			AfterSHA256: strings.Repeat("4", 64), InputsSHA256: strings.Repeat("5", 64),
+			HeadSourceSHA256: strings.Repeat("6", 64), HealthyBinarySHA256: strings.Repeat("7", 64),
+			ControlBinarySHA256: strings.Repeat("8", 64), Verdict: verdict}
+	}
+	return BaselineManifest{
+		Schema: 1, Kind: "closure-baseline", CompatibilitySHA256: strings.Repeat("a", 64),
+		Inputs:  ArtifactRef{Run: "bench-20261031T120000Z", Leaf: "inputs.json", SHA256: strings.Repeat("b", 64)},
+		Healthy: run("bench-20261031T120100Z", "aa", "PASS"),
+		Query:   run("bench-20261031T120200Z", "query-slow", "EXPECTED_CONTROL_FAIL"),
+		Block:   run("bench-20261031T120300Z", "write-block", "EXPECTED_CONTROL_FAIL"),
+		BaselineSource: SourceRef{SourceSHA256: strings.Repeat("c", 64), ArchiveSHA256: strings.Repeat("d", 64),
+			InputRun: "bench-20261031T120000Z", SourceLeaf: "head.src.tar"},
+		HarnessSHA256: strings.Repeat("e", 64), ProtocolSHA256: strings.Repeat("f", 64),
+		FixtureRecipeSHA256: strings.Repeat("1", 64), FixtureLogicalSHA256: strings.Repeat("2", 64),
+		SchemaSHA256: strings.Repeat("3", 64), ToolchainSHA256: strings.Repeat("4", 64),
+		BenchstatSHA256: strings.Repeat("5", 64), ProfileSHA256: strings.Repeat("6", 64),
+	}
+}
+
+func TestBaselineManifestStrict(t *testing.T) {
+	valid, err := json.Marshal(validBaseline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeBaselineManifest(valid); err != nil {
+		t.Fatalf("valid baseline: %v", err)
+	}
+	for name, mutate := range map[string]func([]byte) []byte{
+		"duplicate": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"schema":1`), []byte(`"schema":1,"schema":1`), 1)
+		},
+		"missing": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`,"profile_sha256":"`+strings.Repeat("6", 64)+`"`), nil, 1)
+		},
+		"control verdict": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"verdict":"EXPECTED_CONTROL_FAIL"`), []byte(`"verdict":"PASS"`), 1)
+		},
+		"wrong control mode": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"mode":"query-slow"`), []byte(`"mode":"aa"`), 1)
+		},
+		"wrong leaf": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"leaf":"inputs.json"`), []byte(`"leaf":"inputs.bin"`), 1)
+		},
+		"nested unknown key": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"mode":"aa"`), []byte(`"mode":"aa","extra":1`), 1)
+		},
+		"oversized": func(b []byte) []byte {
+			return append(b, bytes.Repeat([]byte(" "), 65536)...)
+		},
+	} {
+		if _, err := DecodeBaselineManifest(mutate(valid)); err == nil {
+			t.Fatalf("%s decoded", name)
+		}
+	}
+}
+
+// TestRunnerEmittedRecordSet is the consumer of actual shell bench_emit bytes.
+// The wire driver publishes the three records into a fresh run directory and
+// supplies it explicitly; there is no provider substitution.
+func TestRunnerEmittedRecordSet(t *testing.T) {
+	if *runnerEmittedRun == "" {
+		t.Skip("NOT-RUN runner-emitted records not supplied")
+	}
+	run := filepath.Base(filepath.Clean(*runnerEmittedRun))
+	if !ValidRunName(run) {
+		t.Fatalf("run directory %q is not a run", *runnerEmittedRun)
+	}
+	var datas [3][]byte
+	for i, name := range []string{"before.json", "during.json", "after.json"} {
+		data, _, err := ReadRegular(filepath.Join(*runnerEmittedRun, name), MaxFactBytes, "record")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(data) == 0 {
+			t.Fatalf("%s is empty", name)
+		}
+		datas[i] = data
+	}
+	recs, err := DecodeRecordSet(datas)
+	if err != nil {
+		t.Fatalf("runner bytes do not decode: %v", err)
+	}
+	for i, stage := range RecordStages {
+		r := recs[i]
+		if r.Stage != stage || r.Run != run {
+			t.Fatalf("record %d = %s/%s, want %s/%s", i, r.Stage, r.Run, stage, run)
+		}
+		if r.Image != "sha256:"+strings.Repeat("a", 64) || r.Inputs != strings.Repeat("b", 64) {
+			t.Fatalf("%s identity = %s/%s", stage, r.Image, r.Inputs)
+		}
+		if r.Host.CPUs != 4 || r.Host.Cores != 4 || r.Host.NUMANodes != 1 ||
+			r.Host.StartUnix != 1792232100 || r.Host.EndUnix != 1792232100 ||
+			r.Host.ThreadsPerCoreMax != 2 || r.Host.SiblingsOutsideSet != 4 ||
+			r.Host.SiblingRunnableMax != 0 || r.Host.ForeignAllowedMax != 0 || r.Host.ForeignRunnableMax != 0 ||
+			r.Host.Load1MilliMax != 20 || r.Host.MemAvailableKiBMin != 16777216 ||
+			r.Host.SwapInStart != 7 || r.Host.SwapInEnd != 7 || r.Host.SwapOutStart != 9 || r.Host.SwapOutEnd != 9 ||
+			r.Host.MemLimitBytes != RequiredMemory || r.Host.MemSwapLimitBytes != RequiredMemory ||
+			!r.Host.CpusetMatches || r.Host.ConfigFS != ConfigFSExt4 || !r.Host.ConfigNVMe ||
+			r.Host.ConfigEmpty || !r.Host.ConfigReadOnly {
+			t.Fatalf("%s host = %+v", stage, r.Host)
+		}
+		if r.Data.FS != ConfigFSExt4 || !r.Data.NVMe || !r.Data.Writable || !r.Data.Bound || !r.Data.Mounted {
+			t.Fatalf("%s data = %+v", stage, r.Data)
+		}
+	}
+	if recs[0].Host.Observations != 1 || recs[2].Host.Observations != 1 || recs[1].Host.Observations != 1 {
+		t.Fatalf("observation counts = %d/%d/%d", recs[0].Host.Observations, recs[1].Host.Observations, recs[2].Host.Observations)
 	}
 }

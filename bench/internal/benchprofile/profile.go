@@ -8,6 +8,7 @@ package benchprofile
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -708,4 +709,453 @@ func (im *Image) ReadImported(path string, max int64, what string) ([]byte, erro
 func sha256Hex(data []byte) string {
 	s := sha256.Sum256(data)
 	return hex.EncodeToString(s[:])
+}
+
+// Closure wire inputs and the authoritative baseline are the two strict JSON
+// documents the acquisition helper consumes. They are decoded here, beside the
+// V1/V2 records, so there is one answer to what a complete input bundle is.
+
+// Module is one admitted production module.
+type Module struct {
+	Path    string `json:"path"`
+	Version string `json:"version"`
+	Sum     string `json:"sum"`
+}
+
+// Build is the actual executed binary's build identity.
+type Build struct {
+	GoVersion   string   `json:"go_version"`
+	GOOS        string   `json:"goos"`
+	GOARCH      string   `json:"goarch"`
+	Compiler    string   `json:"compiler"`
+	CGOEnabled  bool     `json:"cgo_enabled"`
+	Trimpath    bool     `json:"trimpath"`
+	Race        bool     `json:"race"`
+	Coverage    bool     `json:"coverage"`
+	GOMAXPROCS  int64    `json:"gomaxprocs"`
+	Tags        []string `json:"tags"`
+	Modules     []Module `json:"modules"`
+	ModulesHash string   `json:"modules_sha256"`
+}
+
+// File is one admitted source file.
+type File struct {
+	Path   string `json:"path"`
+	Mode   int64  `json:"mode"`
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
+}
+
+// Source is one frozen arm source.
+type Source struct {
+	Kind          string `json:"kind"`
+	Identity      string `json:"identity"`
+	ArchiveSHA256 string `json:"archive_sha256"`
+	SourceSHA256  string `json:"source_sha256"`
+	Files         []File `json:"files"`
+}
+
+// BuildArtifact is one published arm binary.
+type BuildArtifact struct {
+	Role          string `json:"role"`
+	Leaf          string `json:"leaf"`
+	SourceSHA256  string `json:"source_sha256"`
+	OverlaySHA256 string `json:"overlay_sha256"`
+	BinarySHA256  string `json:"binary_sha256"`
+	Build         Build  `json:"build"`
+}
+
+// ClosureInputs is the frozen input bundle written by prepare.
+type ClosureInputs struct {
+	Schema                 int64           `json:"schema"`
+	Kind                   string          `json:"kind"`
+	Run                    string          `json:"run"`
+	CaptureImage           string          `json:"capture_image"`
+	CaptureInputsSHA256    string          `json:"capture_inputs_sha256"`
+	HarnessSHA256          string          `json:"harness_sha256"`
+	ProtocolSHA256         string          `json:"protocol_sha256"`
+	FixtureRecipeSHA256    string          `json:"fixture_recipe_sha256"`
+	SchemaSHA256           string          `json:"schema_sha256"`
+	ToolchainSHA256        string          `json:"toolchain_sha256"`
+	BenchstatSHA256        string          `json:"benchstat_sha256"`
+	ProfileSHA256          string          `json:"profile_sha256"`
+	EmbeddedShellSHA256    string          `json:"embedded_shell_sha256"`
+	BaselineDisposition    string          `json:"baseline_disposition"`
+	BaselineManifestSHA256 string          `json:"baseline_manifest_sha256"`
+	Head                   Source          `json:"head"`
+	Base                   json.RawMessage `json:"base"`
+	Builds                 []BuildArtifact `json:"builds"`
+}
+
+// ArtifactRef names one published input artifact.
+type ArtifactRef struct {
+	Run    string `json:"run"`
+	Leaf   string `json:"leaf"`
+	SHA256 string `json:"sha256"`
+}
+
+// SourceRef names the retained source archive behind a baseline.
+type SourceRef struct {
+	SourceSHA256  string `json:"source_sha256"`
+	ArchiveSHA256 string `json:"archive_sha256"`
+	InputRun      string `json:"input_run"`
+	SourceLeaf    string `json:"source_leaf"`
+}
+
+// RunRef names one complete raw run joined to a baseline.
+type RunRef struct {
+	Run                 string `json:"run"`
+	Mode                string `json:"mode"`
+	SamplesSHA256       string `json:"samples_sha256"`
+	BeforeSHA256        string `json:"before_sha256"`
+	DuringSHA256        string `json:"during_sha256"`
+	AfterSHA256         string `json:"after_sha256"`
+	InputsSHA256        string `json:"inputs_sha256"`
+	HeadSourceSHA256    string `json:"head_source_sha256"`
+	HealthyBinarySHA256 string `json:"healthy_binary_sha256"`
+	ControlBinarySHA256 string `json:"control_binary_sha256"`
+	Verdict             string `json:"verdict"`
+}
+
+// BaselineManifest is the one authoritative foundation baseline.
+type BaselineManifest struct {
+	Schema               int64       `json:"schema"`
+	Kind                 string      `json:"kind"`
+	CompatibilitySHA256  string      `json:"compatibility_sha256"`
+	Inputs               ArtifactRef `json:"inputs"`
+	Healthy              RunRef      `json:"healthy"`
+	Query                RunRef      `json:"query"`
+	Block                RunRef      `json:"block"`
+	BaselineSource       SourceRef   `json:"baseline_source"`
+	HarnessSHA256        string      `json:"harness_sha256"`
+	ProtocolSHA256       string      `json:"protocol_sha256"`
+	FixtureRecipeSHA256  string      `json:"fixture_recipe_sha256"`
+	FixtureLogicalSHA256 string      `json:"fixture_logical_sha256"`
+	SchemaSHA256         string      `json:"schema_sha256"`
+	ToolchainSHA256      string      `json:"toolchain_sha256"`
+	BenchstatSHA256      string      `json:"benchstat_sha256"`
+	ProfileSHA256        string      `json:"profile_sha256"`
+}
+
+// closureDecode is the one strict body for both documents: exact object keys at
+// every depth, no duplicate key, no null, no trailing token and a size cap.
+func closureDecode(data []byte, schema any, typ reflect.Type, max int64, reason string) error {
+	if int64(len(data)) > max {
+		return Invalid(reason + "_oversized")
+	}
+	if err := strictJSON(data, typ, reason); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, schema); err != nil {
+		return Invalid(reason + "_malformed")
+	}
+	return nil
+}
+
+// strictJSON walks the declared type, not the decoded value: every object must
+// hold exactly its declared keys, every array its declared elements.
+func strictJSON(data []byte, typ reflect.Type, reason string) error {
+	bad := Invalid(reason + "_malformed")
+	if typ == reflect.TypeFor[json.RawMessage]() {
+		if !json.Valid(data) {
+			return bad
+		}
+		return nil
+	}
+	switch typ.Kind() {
+	case reflect.Struct:
+		fields := make(map[string]reflect.Type, typ.NumField())
+		for i := range typ.NumField() {
+			f := typ.Field(i)
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if name == "" || name == "-" {
+				continue
+			}
+			fields[name] = f.Type
+		}
+		dec := json.NewDecoder(bytes.NewReader(data))
+		tok, err := dec.Token()
+		if err != nil || tok != json.Delim('{') {
+			return bad
+		}
+		seen := make(map[string]bool, len(fields))
+		for dec.More() {
+			kt, err := dec.Token()
+			if err != nil {
+				return bad
+			}
+			k, ok := kt.(string)
+			if !ok || seen[k] {
+				return bad
+			}
+			ft, declared := fields[k]
+			if !declared {
+				return Invalid(reason + "_unexpected")
+			}
+			seen[k] = true
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				return bad
+			}
+			if err := strictJSON(raw, ft, reason); err != nil {
+				return err
+			}
+		}
+		if tok, err = dec.Token(); err != nil || tok != json.Delim('}') {
+			return bad
+		}
+		if len(seen) != len(fields) {
+			return Invalid(reason + "_incomplete")
+		}
+		return closureTrailing(dec, reason)
+	case reflect.Slice:
+		dec := json.NewDecoder(bytes.NewReader(data))
+		tok, err := dec.Token()
+		if err != nil || tok != json.Delim('[') {
+			return bad
+		}
+		for dec.More() {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				return bad
+			}
+			if err := strictJSON(raw, typ.Elem(), reason); err != nil {
+				return err
+			}
+		}
+		if tok, err = dec.Token(); err != nil || tok != json.Delim(']') {
+			return bad
+		}
+		return closureTrailing(dec, reason)
+	case reflect.Interface:
+		return nil
+	}
+	if !json.Valid(data) {
+		return bad
+	}
+	return nil
+}
+
+func closureTrailing(dec *json.Decoder, reason string) error {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Invalid(reason + "_trailing")
+	}
+	return nil
+}
+
+func closureHash(s string) bool { return IsLowerHex(s, HexSHA256Len) }
+
+func closureFileValid(f File) bool {
+	if f.Path == "" || len(f.Path) > 256 || strings.HasPrefix(f.Path, "/") || strings.ContainsAny(f.Path, "\\\n\r") {
+		return false
+	}
+	for _, part := range strings.Split(f.Path, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return (f.Mode == 420 || f.Mode == 493) && f.Bytes >= 0 && f.Bytes <= 32<<20 && closureHash(f.SHA256)
+}
+
+func closureSourceValid(s Source) bool {
+	switch s.Kind {
+	case "image":
+		if !strings.HasPrefix(s.Identity, "sha256:") || !closureHash(strings.TrimPrefix(s.Identity, "sha256:")) {
+			return false
+		}
+	case "git":
+		if !IsLowerHex(s.Identity, 40) && !IsLowerHex(s.Identity, 64) {
+			return false
+		}
+	case "retained-baseline":
+		if !closureHash(s.Identity) {
+			return false
+		}
+	default:
+		return false
+	}
+	if !closureHash(s.ArchiveSHA256) || !closureHash(s.SourceSHA256) || len(s.Files) == 0 {
+		return false
+	}
+	for i, f := range s.Files {
+		if !closureFileValid(f) || i > 0 && s.Files[i-1].Path >= f.Path {
+			return false
+		}
+	}
+	canonical, err := json.Marshal(s.Files)
+	return err == nil && sha256Hex(canonical) == s.SourceSHA256
+}
+
+// closureModuleValid is the Module domain: a canonical module path and version
+// and one canonical h1: sum. The main module is an arm source identity, never a
+// fabricated module entry.
+func closureModuleValid(m Module) bool {
+	if m.Path == "" || len(m.Path) > 256 || strings.ContainsAny(m.Path, "\\\n\r ") ||
+		strings.HasPrefix(m.Path, "/") || strings.HasSuffix(m.Path, "/") {
+		return false
+	}
+	for _, part := range strings.Split(m.Path, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	if m.Version == "" || len(m.Version) > 128 || strings.ContainsAny(m.Version, " \n\r") {
+		return false
+	}
+	sum, ok := strings.CutPrefix(m.Sum, "h1:")
+	if !ok || len(sum) != 44 {
+		return false
+	}
+	decoded, err := base64.StdEncoding.Strict().DecodeString(sum)
+	return err == nil && len(decoded) == sha256.Size && base64.StdEncoding.EncodeToString(decoded) == sum
+}
+
+// closureModulesValid requires the declared array to be the canonical one: every
+// module in its domain, strictly increasing paths (so sorted and unique), and the
+// declared digest to be the digest of exactly that array. A module/build
+// disagreement is invalid.
+func closureModulesValid(b Build) bool {
+	if !closureHash(b.ModulesHash) {
+		return false
+	}
+	modules := b.Modules
+	if modules == nil {
+		modules = []Module{}
+	}
+	for i, m := range modules {
+		if !closureModuleValid(m) || i > 0 && modules[i-1].Path >= m.Path {
+			return false
+		}
+	}
+	canonical, err := json.Marshal(modules)
+	if err != nil {
+		return false
+	}
+	return sha256Hex(canonical) == b.ModulesHash
+}
+
+func closureBuildValid(b Build) bool {
+	return b.GoVersion == "go1.27.2" && b.GOOS == "linux" && b.GOARCH == "amd64" && b.Compiler == "gc" &&
+		!b.CGOEnabled && b.Trimpath && !b.Race && !b.Coverage && b.GOMAXPROCS == 4 &&
+		(len(b.Tags) == 0 || len(b.Tags) == 1 && b.Tags[0] == "benchqueryslow") &&
+		closureModulesValid(b)
+}
+
+func closureInputsValid(c ClosureInputs) error {
+	bad := Invalid("closure_inputs_malformed")
+	if c.Schema != 1 || c.Kind != "closure-inputs" || !ValidRunName(c.Run) ||
+		!strings.HasPrefix(c.CaptureImage, "sha256:") || !closureHash(strings.TrimPrefix(c.CaptureImage, "sha256:")) {
+		return bad
+	}
+	for _, h := range []string{c.CaptureInputsSHA256, c.HarnessSHA256, c.ProtocolSHA256, c.FixtureRecipeSHA256,
+		c.SchemaSHA256, c.ToolchainSHA256, c.BenchstatSHA256, c.ProfileSHA256, c.EmbeddedShellSHA256} {
+		if !closureHash(h) {
+			return bad
+		}
+	}
+	if !closureSourceValid(c.Head) {
+		return bad
+	}
+	wantRoles := map[string]string{"head": "samples/head.bin", "query": "samples/query.bin"}
+	wantSource := map[string]string{"head": c.Head.SourceSHA256, "query": c.Head.SourceSHA256}
+	switch c.BaselineDisposition {
+	case "comparison_required":
+		wantRoles["base"] = "samples/base.bin"
+		if !closureHash(c.BaselineManifestSHA256) || !validClosureSourceRaw(c.Base) {
+			return bad
+		}
+		var base Source
+		if err := json.Unmarshal(c.Base, &base); err != nil {
+			return bad
+		}
+		wantSource["base"] = base.SourceSHA256
+	case "first_candidate":
+		if c.BaselineManifestSHA256 != "none" || string(c.Base) != `"none"` {
+			return bad
+		}
+	default:
+		return bad
+	}
+	if len(c.Builds) != len(wantRoles) {
+		return bad
+	}
+	seen := map[string]bool{}
+	for _, a := range c.Builds {
+		leaf, ok := wantRoles[a.Role]
+		if !ok || seen[a.Role] || a.Leaf != leaf || a.SourceSHA256 != wantSource[a.Role] ||
+			!closureHash(a.SourceSHA256) ||
+			!closureHash(a.OverlaySHA256) || !closureHash(a.BinarySHA256) || !closureBuildValid(a.Build) {
+			return bad
+		}
+		seen[a.Role] = true
+	}
+	return nil
+}
+
+func validClosureSourceRaw(raw json.RawMessage) bool {
+	var s Source
+	if err := closureDecode(raw, &s, reflect.TypeFor[Source](), 1<<20, "closure_inputs"); err != nil {
+		return false
+	}
+	return closureSourceValid(s)
+}
+
+// DecodeClosureInputs strictly decodes one frozen input bundle.
+func DecodeClosureInputs(data []byte) (ClosureInputs, error) {
+	var c ClosureInputs
+	if err := closureDecode(data, &c, reflect.TypeFor[ClosureInputs](), 1<<20, "closure_inputs"); err != nil {
+		return c, err
+	}
+	if err := closureInputsValid(c); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+func closureRunRefValid(r RunRef) bool {
+	return ValidRunName(r.Run) && closureHash(r.SamplesSHA256) && closureHash(r.BeforeSHA256) &&
+		closureHash(r.DuringSHA256) && closureHash(r.AfterSHA256) && closureHash(r.InputsSHA256) &&
+		closureHash(r.HeadSourceSHA256) && closureHash(r.HealthyBinarySHA256) && closureHash(r.ControlBinarySHA256)
+}
+
+func closureBaselineValid(m BaselineManifest) error {
+	bad := Invalid("closure_baseline_malformed")
+	if m.Schema != 1 || m.Kind != "closure-baseline" || !closureHash(m.CompatibilitySHA256) {
+		return bad
+	}
+	for _, h := range []string{m.HarnessSHA256, m.ProtocolSHA256, m.FixtureRecipeSHA256, m.FixtureLogicalSHA256,
+		m.SchemaSHA256, m.ToolchainSHA256, m.BenchstatSHA256, m.ProfileSHA256} {
+		if !closureHash(h) {
+			return bad
+		}
+	}
+	if !ValidRunName(m.Inputs.Run) || m.Inputs.Leaf != "inputs.json" || !closureHash(m.Inputs.SHA256) {
+		return bad
+	}
+	for _, r := range []struct {
+		ref     RunRef
+		mode    string
+		verdict string
+	}{{m.Healthy, "aa", "PASS"}, {m.Query, "query-slow", "EXPECTED_CONTROL_FAIL"}, {m.Block, "write-block", "EXPECTED_CONTROL_FAIL"}} {
+		if !closureRunRefValid(r.ref) || r.ref.Mode != r.mode || r.ref.Verdict != r.verdict {
+			return bad
+		}
+	}
+	if !closureHash(m.BaselineSource.SourceSHA256) || !closureHash(m.BaselineSource.ArchiveSHA256) ||
+		!ValidRunName(m.BaselineSource.InputRun) || m.BaselineSource.SourceLeaf != "head.src.tar" {
+		return bad
+	}
+	return nil
+}
+
+// DecodeBaselineManifest strictly decodes the one authoritative baseline.
+func DecodeBaselineManifest(data []byte) (BaselineManifest, error) {
+	var m BaselineManifest
+	if err := closureDecode(data, &m, reflect.TypeFor[BaselineManifest](), 65536, "closure_baseline"); err != nil {
+		return m, err
+	}
+	if err := closureBaselineValid(m); err != nil {
+		return m, err
+	}
+	return m, nil
 }

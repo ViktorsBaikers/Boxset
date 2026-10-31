@@ -106,6 +106,20 @@
 # `dev-run: bench_data_cleanup_failed` and nothing is published; a mismatch or a failed cleanup never
 # authorizes traversing a substituted path and may leave a reported synthetic residual
 # (`dev-run: bench_data_residual=PATH`) for the owner to remove.
+# A data run keeps its failure evidence outside the run and work it may erase: after the image
+# build, and before RUN, its work and the measured container exist, the host reads the image's
+# inputs.sha256 through one throwaway reader container (created, copied and removed; a reader
+# failure is the pre-boundary inputs_unavailable with nothing created) and then creates
+# docs/spikes/diagnostics/RUN
+# (current-user 0700, files 0600) through `deploy/dev/redact -bench-retain`, with the immutable
+# identity and the in-flight terminal written durably first and every reached storage, config
+# and data-identity leaf appended as one validated event. A failed or unknown acquisition writes
+# its terminal (`failed`, or `interrupted` for HUP/INT/TERM) and leaves the private work and the
+# run in place,
+# reporting `dev-run: private_work_retained=RUN`; the destructive helper runs only for a complete,
+# durable terminal. `dev-run: retention_failed` means the evidence itself could not be persisted:
+# the last synced artifact and the private work both stay. No SIGKILL is promised and no unknown
+# path is traversed.
 # Bootstrap before the redactor exists prints only a fixed reason word; recovery:
 # docs/spikes/s5-version-admission.md.
 #
@@ -130,6 +144,11 @@ set -f
 LC_ALL=C
 export LC_ALL
 umask 022
+# The host tables every observation reads. Plain shell constants, never taken
+# from the caller's environment: an invocation cannot point the proof at a
+# substitute view. The seam fixtures set them to a disposable tree.
+PROCROOT=/proc
+SYSROOT=/sys
 
 CAP=262144
 DRAFTS='s5-admission.md s5-tools.md'
@@ -165,7 +184,6 @@ RUN_DEVID=
 WORK_DEVID=
 DATADONE=0
 DATAMADE=0
-DATACLEANED=0
 DATACLEANFAIL=0
 DATARES=
 DMNT=
@@ -179,6 +197,7 @@ REMOVING=
 PENDING=
 CLEANFAIL=0
 COMPLETE=0
+RET_PUBLISHED=0
 
 die() {
 	printf 'dev-run: %s\n' "$1" >&2
@@ -194,16 +213,20 @@ usage() {
 # shows it; status 1 when any fact cannot be read (the disks are never named). The members are the slaves of
 # an md or device-mapper block (the block itself without slaves); a partition resolves to its parent disk.
 # Every disk must be non-rotational, local (a pci or platform device path, no network transport word) and
-# NVMe (vendor text, or a device path component naming nvme but not nvmf). Production passes the literal /sys.
+# NVMe (vendor text, or a device path component naming nvme but not nvmf). A fact that reads but is not
+# eligible is `_bn_ineligible`, recorded by the caller rather than refused. Production passes $SYSROOT.
 backing_nvme() {
-	[ $# = 2 ] || return 1
-	case $2 in /dev/*) _bc=${2#/dev/} ;; *) return 1 ;; esac
-	case $_bc in '' | . | .. | *[!A-Za-z0-9._-]*) return 1 ;; esac
+	_bn_leaf=
+	_bn_ineligible=
+	[ $# = 2 ] || { _bn_leaf=nvme:source_name:shape; return 1; }
+	case $2 in /dev/*) _bc=${2#/dev/} ;; *) _bn_leaf=nvme:source_name:shape; return 1 ;; esac
+	case $_bc in '' | . | .. | *[!A-Za-z0-9._-]*) _bn_leaf=nvme:source_name:shape; return 1 ;; esac
 	_bk=$1/block/$_bc
-	[ -d "$_bk" ] || return 1
+	[ -d "$_bk" ] || { _bn_leaf=nvme:sys_block:read; return 1; }
 	if [ -d "$_bk/slaves" ]; then
-		_bm=$(timeout 30 find "$_bk/slaves" -mindepth 1 -maxdepth 1 -print 2>/dev/null) || return 1
-		[ -n "$_bm" ] || return 1
+		_bm=$(timeout 30 find "$_bk/slaves" -mindepth 1 -maxdepth 1 -print 2>/dev/null) ||
+			{ _bn_leaf=nvme:slave_list:read; return 1; }
+		[ -n "$_bm" ] || { _bn_leaf=nvme:slave_list:bounds; return 1; }
 	else
 		_bm=$_bk
 	fi
@@ -211,24 +234,26 @@ backing_nvme() {
 '
 	_bd=
 	while IFS= read -r _bi; do
-		[ -d "$_bi" ] || return 1
-		_br=$(timeout 30 readlink -f -- "$_bi" 2>/dev/null) || return 1
+		[ -d "$_bi" ] || { _bn_leaf=nvme:member_directory:read; return 1; }
+		_br=$(timeout 30 readlink -f -- "$_bi" 2>/dev/null) || { _bn_leaf=readlink:member_disk:read; return 1; }
+		[ -n "$_br" ] || { _bn_leaf=readlink:member_disk:bounds; return 1; }
 		[ ! -e "$_bi/partition" ] || _br=${_br%/*}
 		case $_nl$_bd in *"$_nl$_br$_nl"*) ;; *) _bd=$_bd$_br$_nl ;; esac
 	done <<EOF
 $_bm
 EOF
-	[ -n "$_bd" ] || return 1
+	[ -n "$_bd" ] || { _bn_leaf=readlink:member_disk:bounds; return 1; }
 	CFG_NVME=1
 	while IFS= read -r _bx; do
 		[ -n "$_bx" ] || continue
 		_rv=
-		[ -r "$_bx/queue/rotational" ] || return 1
-		read -r _rv <"$_bx/queue/rotational" 2>/dev/null || [ -n "$_rv" ] || return 1
+		[ -r "$_bx/queue/rotational" ] || { _bn_leaf=rotational:attribute:read; return 1; }
+		read -r _rv <"$_bx/queue/rotational" 2>/dev/null || :
+		case $_rv in '' | *[!0-9]*) _bn_leaf=rotational:attribute:read; return 1 ;; esac
 		[ "$_rv" = 0 ] || CFG_NVME=0
-		[ -L "$_bx/device" ] || return 1
-		_dl=$(timeout 30 readlink -f -- "$_bx/device" 2>/dev/null) || return 1
-		[ -e "$_dl" ] || return 1
+		[ -L "$_bx/device" ] || { _bn_leaf=device_link:attribute:identity; return 1; }
+		_dl=$(timeout 30 readlink -f -- "$_bx/device" 2>/dev/null) || { _bn_leaf=device_link:attribute:read; return 1; }
+		[ -e "$_dl" ] || { _bn_leaf=device_link:attribute:bounds; return 1; }
 		_loc=0
 		_rem=0
 		_nv=0
@@ -246,6 +271,7 @@ EOF
 		[ ! -r "$_bx/device/vendor" ] || read -r _vn <"$_bx/device/vendor" 2>/dev/null || :
 		case $_vn in *[Nn][Vv][Mm][Ee]*) _nv=1 ;; esac
 		[ "$_nv" = 1 ] || CFG_NVME=0
+		[ "$CFG_NVME" = 1 ] || _bn_ineligible=1
 	done <<EOF
 $_bd
 EOF
@@ -265,62 +291,325 @@ full_id() {
 	case $1 in *[!0-9a-f]*) return 1 ;; esac
 }
 # A receipt alone is insufficient: creation facts must agree before it becomes owned.
+# BIND_LEAF names the reached BD-CREATE/BD-REMOVE ownership check for the caller.
+BIND_LEAF=
 bind_container() {
-	full_id "$1" || return 1
-	case $2 in "$CTR" | "$CTR-v-dev-desktop" | "$CTR-v-dev-mobile" | "$CTR-v-preview-desktop" | "$CTR-v-preview-mobile" | "$CTR-v-bench-data") ;; *) return 1 ;; esac
-	_bc=$(timeout 30 docker inspect --format '{{.Id}} {{.Name}} {{index .Config.Labels "boxset.dev-run"}} {{.Image}}' "$1" 2>/dev/null) || return 1
-	[ "$_bc" = "$1 /$2 $RUNID $IMG" ] || return 1
+	full_id "$1" || { BIND_LEAF=identity; return 1; }
+	case $2 in "$CTR" | "$CTR-read" | "$CTR-v-dev-desktop" | "$CTR-v-dev-mobile" | "$CTR-v-preview-desktop" | "$CTR-v-preview-mobile" | "$CTR-v-bench-data") ;; *) BIND_LEAF=identity; return 1 ;; esac
+	_bc=$(timeout 30 docker inspect --format '{{.Id}} {{.Name}} {{index .Config.Labels "boxset.dev-run"}} {{.Image}}' "$1" 2>/dev/null) || { BIND_LEAF=read; return 1; }
+	[ "$_bc" = "$1 /$2 $RUNID $IMG" ] || { BIND_LEAF=identity; return 1; }
 	BOUND="$BOUND$1 $2
 "
+	BIND_LEAF=
 	PENDING=
 }
+ABSENT_LEAF=
 container_absent() {
-	full_id "$1" || return 1
-	_ca=$(timeout 30 docker ps -a --no-trunc --filter "id=$1" --format '{{.ID}}' 2>/dev/null && printf x) || return 1
-	[ "$_ca" = x ]
+	ABSENT_LEAF=
+	full_id "$1" || { ABSENT_LEAF=identity; return 1; }
+	_ca=$(timeout 30 docker ps -a --no-trunc --filter "id=$1" --format '{{.ID}}' 2>/dev/null && printf x) || { ABSENT_LEAF=read; return 1; }
+	[ "$_ca" = x ] || { ABSENT_LEAF=identity; return 1; }
+	ABSENT_LEAF=
 }
 remove_container() {
-	full_id "$1" || return 1
+	case ${2:-} in *-v-bench-data) _rr=helper ;; *) _rr=measured ;; esac
+	full_id "$1" || { BIND_LEAF=identity; bench_leaf "BD-REMOVE:cleanup:$_rr:inspect:ownership:identity"; return 1; }
 	case "
 $BOUND" in *"
 $1 $2
-"*) ;; *) return 1 ;; esac
+"*) ;; *) BIND_LEAF=identity; bench_leaf "BD-REMOVE:cleanup:$_rr:inspect:ownership:identity"; return 1 ;; esac
 	case " $REMOVED " in *" $1 "*) return 0 ;; esac
-	_rc=$(timeout 30 docker inspect --format '{{.Id}} {{.Name}} {{index .Config.Labels "boxset.dev-run"}} {{.Image}}' "$1" 2>/dev/null) || return 1
-	[ "$_rc" = "$1 /$2 $RUNID $IMG" ] || return 1
-	_rs=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$1" 2>/dev/null) || return 1
+	_rc=$(timeout 30 docker inspect --format '{{.Id}} {{.Name}} {{index .Config.Labels "boxset.dev-run"}} {{.Image}}' "$1" 2>/dev/null) || { BIND_LEAF=read; bench_leaf "BD-REMOVE:cleanup:$_rr:inspect:ownership:read"; return 1; }
+	[ "$_rc" = "$1 /$2 $RUNID $IMG" ] || { BIND_LEAF=identity; bench_leaf "BD-REMOVE:cleanup:$_rr:inspect:ownership:identity"; return 1; }
+	_rs=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$1" 2>/dev/null) || {
+		bench_leaf "BD-REMOVE:cleanup:$_rr:inspect:terminal:read"
+		return 1
+	}
 	case $_rs in
 	running\ *)
-		timeout 30 docker kill "$1" >/dev/null 2>&1 || return 1
-		_rw=$(timeout 60 docker wait "$1" 2>/dev/null) || return 1
-		case $_rw in '' | *[!0-9]*) return 1 ;; esac
-		_rs=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$1" 2>/dev/null) || return 1
-		[ "$_rs" = "exited $_rw" ] || return 1
+		timeout 30 docker kill "$1" >/dev/null 2>&1 || {
+			bench_leaf "BD-STOP:cleanup:$_rr:kill:owned_stop:status"
+			return 1
+		}
+		_rw=$(timeout 60 docker wait "$1" 2>/dev/null) || {
+			bench_leaf "BD-STOP:cleanup:$_rr:wait:owned_terminal:status"
+			return 1
+		}
+		case $_rw in
+		'' | *[!0-9]*)
+			bench_leaf "BD-STOP:cleanup:$_rr:wait:owned_terminal:shape"
+			return 1
+			;;
+		esac
+		_rs=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$1" 2>/dev/null) || {
+			bench_leaf "BD-REMOVE:cleanup:$_rr:inspect:terminal:read"
+			return 1
+		}
+		[ "$_rs" = "exited $_rw" ] || {
+			bench_leaf "BD-REMOVE:cleanup:$_rr:inspect:terminal:shape"
+			return 1
+		}
 		;;
 	esac
 	case $_rs in
 	created\ * | exited\ *)
 		_re=${_rs#* }
-		case $_re in '' | *[!0-9]*) return 1 ;; esac
+		case $_re in
+		'' | *[!0-9]*)
+			bench_leaf "BD-REMOVE:cleanup:$_rr:inspect:terminal:shape"
+			return 1
+			;;
+		esac
 		;;
-	*) return 1 ;;
+	*)
+		bench_leaf "BD-REMOVE:cleanup:$_rr:inspect:terminal:shape"
+		return 1
+		;;
 	esac
 	# Attached output and stream/sink statuses precede this terminal observation.
-	_rc=$(timeout 30 docker inspect --format '{{.Id}} {{.Name}} {{index .Config.Labels "boxset.dev-run"}} {{.Image}}' "$1" 2>/dev/null) || return 1
-	[ "$_rc" = "$1 /$2 $RUNID $IMG" ] || return 1
+	_rc=$(timeout 30 docker inspect --format '{{.Id}} {{.Name}} {{index .Config.Labels "boxset.dev-run"}} {{.Image}}' "$1" 2>/dev/null) || {
+		bench_leaf "BD-REMOVE:cleanup:$_rr:recheck:ownership:read"
+		return 1
+	}
+	[ "$_rc" = "$1 /$2 $RUNID $IMG" ] || {
+		bench_leaf "BD-REMOVE:cleanup:$_rr:recheck:ownership:identity"
+		return 1
+	}
 	[ "$CLEANFAIL" = 0 ] || return 1
 	REMOVING=$1
-	timeout 60 docker rm "$1" >/dev/null 2>&1 || return 1
-	container_absent "$1" || return 1
+	timeout 60 docker rm "$1" >/dev/null 2>&1 || {
+		bench_leaf "BD-REMOVE:cleanup:$_rr:remove:container:status"
+		return 1
+	}
+	container_absent "$1" || {
+		case $ABSENT_LEAF in
+		read) bench_leaf "BD-REMOVE:cleanup:$_rr:list:absent:read" ;;
+		*) bench_leaf "BD-REMOVE:cleanup:$_rr:list:absent:identity" ;;
+		esac
+		return 1
+	}
 	REMOVED="$REMOVED $1"
 	REMOVING=
 }
+# --- retained acquisition diagnostics -------------------------------------------
+# A protected synthetic acquisition writes bounded diagnostics outside the run
+# and work it may later erase. The helper owns the schemas; the shell only names
+# its current stage and the fixed leaf it reached.
+RET_PROTECT=0
+# shellcheck disable=SC2034 # retained observation, read by the shell fixtures
+RET_FAILED=0
+RET_REPORTED=0
+RET_TERMINAL=0
+# shellcheck disable=SC2034 # retained observation, read by the shell fixtures
+RET_READY=0
+RET_CLEANUP_OK=0
+RET_EVENTS=0
+RET_GEN=0
+RET_PRIMARY=none
+RET_DIR=
+RET_ATTEMPT=
+RET_LAST_STAGE=prepare
+PRE_LEAF=
+BENCH_OBS_STAGE=before
+BENCH_OBS_ACTIVE=0
+BENCH_SAMPLER=0
+BENCH_TOPO_STAGE=static
+BACK_LEAF=
+BACK_INELIGIBLE=
+
+# bench_cleanup_allowed: destructive work cleanup requires either no protected
+# acquisition or the positive success flag the runner sets only after the
+# published artifacts and host records are durably staged. A failed, interrupted
+# or merely unknown acquisition keeps its private work and its last synced
+# diagnostics.
+bench_cleanup_allowed() {
+	[ "${RET_PROTECT:-0}" = 0 ] && return 0
+	[ "${RET_CLEANUP_OK:-0}" = 1 ]
+}
+bench_retain_failed() {
+	[ "${RET_REPORTED:-0}" = 1 ] && return 0
+	RET_REPORTED=1
+	# shellcheck disable=SC2034 # retained observation, read by the shell fixtures
+	RET_FAILED=1
+	printf 'dev-run: retention_failed\n' >&2
+}
+# bench_leaf ID [REASON] [OUTCOME]: the exact expansion of the seam just reached.
+# A read or sync failure is unavailable, an observed ineligibility is ineligible
+# and every other reached fault is failed; the helper validates the tuple. Before
+# the durable artifact exists the reached leaf is held for its pre-boundary
+# crediting row instead of being invented as a persisted event.
+bench_leaf() {
+	if [ "${RET_PROTECT:-0}" != 1 ]; then
+		# shellcheck disable=SC2034 # exported for the pre-boundary crediting fixture
+		PRE_LEAF=$1
+		return 0
+	fi
+	case ${1##*:} in read | sync) _bl=unavailable ;; *) _bl=${3:-failed} ;; esac
+	[ "${3:-}" != ineligible ] || _bl=ineligible
+	bench_retain_event "$1" observation "$_bl" "${2:-observation_failed}"
+}
+bench_ineligible() {
+	[ "${RET_PROTECT:-0}" = 1 ] || return 0
+	bench_retain_event "$1" observation ineligible "${2:-ineligible_observation}"
+}
+# bench_child_identity DEST: one enumerated read-only acquisition identity for
+# the measured child. The key set is fixed; the child echoes these values and
+# the host validator rejects any envelope for another acquisition.
+bench_child_identity() {
+	printf '{"run":"%s","attempt":"%s","image":"%s","inputs":"%s","protocol":"%s","fixture":"%s","build":"%s"}\n' \
+		"${BENCHRUN##*/}" "$RET_ATTEMPT" "$IMG" "$INPUTS" "$_rp" "$_rf" "$_rb" >"$1" || return 1
+	chmod 0444 -- "$1"
+}
+# bench_retain_init: the pre-boundary create of the diagnostic directory and the
+# durable identity with its in-flight terminal.
+bench_retain_init() {
+	[ "${HAVE_BENCHDATA:-0}" = 1 ] || return 0
+	RET_DIR=docs/spikes/diagnostics/${BENCHRUN##*/}
+	# Before the artifact exists a failed create is held as the pre-boundary
+	# crediting row; the helper has no directory to open yet and must not be called.
+	mkdir -p -m 0700 -- docs/spikes/diagnostics 2>/dev/null ||
+		{ bench_leaf BD-ARTIFACT:prepare:diagnostics:create:exclusive_directory:write; bench_retain_failed; return 1; }
+	mkdir -m 0700 -- "$RET_DIR" 2>/dev/null ||
+		{ bench_leaf BD-ARTIFACT:prepare:diagnostics:create:exclusive_directory:write; bench_retain_failed; return 1; }
+	RET_PROTECT=1
+	RET_ATTEMPT=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+	case $RET_ATTEMPT in '' | *[!0-9a-f]*) bench_retain_failed; return 1 ;; esac
+	[ "${#RET_ATTEMPT}" = 32 ] || { bench_retain_failed; return 1; }
+	# Protocol and fixture are the fixed recipe identities, never a hash of the
+	# run name; build is the image and its inputs. The produced fixture digest
+	# belongs to the acquisition input bundle and does not exist here.
+	_rp=$(printf '%s' closure-v1 | sha256sum) || { bench_retain_failed; return 1; }
+	_rp=${_rp%% *}
+	_rf=$(printf '%s' closure-fixture-v1 | sha256sum) || { bench_retain_failed; return 1; }
+	_rf=${_rf%% *}
+	_rb=$(printf '%s' "$IMG:$INPUTS" | sha256sum) || { bench_retain_failed; return 1; }
+	_rb=${_rb%% *}
+	timeout 5 "$R" -bench-retain init -dir "$RET_DIR" -run "${BENCHRUN##*/}" -attempt "$RET_ATTEMPT" \
+		-image "$IMG" -inputs "$INPUTS" -protocol "$_rp" -fixture "$_rf" -build "$_rb" ||
+		{ bench_retain_failed; return 1; }
+	bench_child_identity "$T/child-identity.json" || { bench_retain_failed; return 1; }
+	# shellcheck disable=SC2034 # retained observation, read by the shell fixtures
+	RET_READY=1
+}
+# bench_journal: recount the committed prefix and its earliest actionable
+# failure from events.jsonl. A torn final line is not a committed event. The
+# sampler appends through its own helper calls, so only the journal, never a
+# parent counter, decides what the terminal records.
+RET_JCOUNT=0
+RET_JPRIMARY=none
+RET_JSTAGE=prepare
+bench_journal() {
+	RET_JCOUNT=0
+	RET_JPRIMARY=none
+	RET_JSTAGE=prepare
+	_je=${RET_DIR:-}/events.jsonl
+	[ -r "$_je" ] || return 0
+	if [ -n "$(tail -c 1 -- "$_je" 2>/dev/null)" ]; then
+		sed '$d' "$_je" >"$T/f/jevents" 2>/dev/null || return 0
+		_je=$T/f/jevents
+	fi
+	while IFS= read -r _jl; do
+		RET_JCOUNT=$((RET_JCOUNT + 1))
+		_jid=$(printf '%s\n' "$_jl" | sed -n 's/.*"boundary_id":"\([^"]*\)".*/\1/p')
+		_jo=$(printf '%s\n' "$_jl" | sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p')
+		_js=$(printf '%s\n' "$_jl" | sed -n 's/.*"stage":"\([^"]*\)".*/\1/p')
+		[ -z "$_js" ] || RET_JSTAGE=$_js
+		[ -z "$_jid" ] || [ "$RET_JPRIMARY" != none ] || {
+			case $_jo in failed | interrupted) RET_JPRIMARY=$_jid ;; esac
+		}
+	done <"$_je"
+}
+# bench_retain_event BOUNDARY FAMILY OUTCOME REASON [ORIGINAL_EXIT]
+bench_retain_event() {
+	[ "${RET_PROTECT:-0}" = 1 ] || return 0
+	[ -n "${R:-}" ] || { bench_retain_failed; return 1; }
+	[ $# -ge 4 ] && [ $# -le 5 ] || { bench_retain_failed; return 1; }
+	_re_id=$1
+	RET_EVENTS=$(( ${RET_EVENTS:-0} + 1 ))
+	timeout 5 "$R" -bench-retain event -dir "${RET_DIR:-}" -boundary "$_re_id" -family "$2" -outcome "$3" \
+		-original-exit "${5:-0}" -producer-exit unavailable -sink-exit unavailable \
+		-observation "$RET_EVENTS" -operation "$RET_EVENTS" -completed "$RET_EVENTS" -reason "$4" ||
+		{ RET_EVENTS=$((RET_EVENTS - 1)); bench_retain_failed; return 1; }
+	case $3 in
+	failed | interrupted) [ "${RET_PRIMARY:-none}" != none ] || RET_PRIMARY=$_re_id ;;
+	esac
+	_bre_rest=${_re_id#*:}
+	RET_LAST_STAGE=${_bre_rest%%:*}
+}
+# bench_retain_terminal STATE WORK_STATE PUBLISHED [ARTIFACT_STATE]
+bench_retain_terminal() {
+	[ "${RET_PROTECT:-0}" = 1 ] || return 0
+	[ "${RET_TERMINAL:-0}" = 1 ] && return 0
+	bench_journal
+	_bt_count=$RET_JCOUNT
+	_bt_primary=$RET_JPRIMARY
+	_bt_stage=$RET_JSTAGE
+	if [ "$_bt_primary" = none ]; then
+		_bt_primary=${RET_PRIMARY:-none}
+		_bt_stage=${RET_LAST_STAGE:-prepare}
+	fi
+	RET_GEN=$(( ${RET_GEN:-0} + 1 ))
+	_bt_child=${CHILD:-unavailable}
+	case $_bt_child in '' | *[!0-9]*) _bt_child=unavailable ;; esac
+	if ! timeout 5 "$R" -bench-retain terminal -dir "${RET_DIR:-}" -state "$1" -generation "$RET_GEN" \
+		-primary "$_bt_primary" -last-stage "$_bt_stage" \
+		-last-operation "$_bt_count" -child-exit "$_bt_child" \
+		-artifact-state "${4:-durable}" -work-state "$2" -published="$3" -event-count "$_bt_count"; then
+		[ "$RET_GEN" -le 0 ] || RET_GEN=$((RET_GEN - 1))
+		bench_retain_failed
+		return 1
+	fi
+	RET_TERMINAL=1
+}
+bench_retain_storage() { # STAGE RESOURCE CHECK
+	bench_leaf "BD-STORAGE:$1:$2:$3" storage_unavailable
+}
+bench_retain_fault() { # BOUNDARY_ID [REASON]
+	bench_leaf "$1" "${2:-observation_failed}"
+}
+
+# bench_sampler_settle: stop and join the sampler from cleanup. An unknown wait
+# status means its relation cannot be established; the caller leaves the
+# terminal in flight instead of writing a stale relation.
+bench_sampler_settle() {
+	[ -n "${SAMPLER:-}" ] || return 0
+	true >"$T/f/stop" 2>/dev/null || return 1
+	wait "$SAMPLER" 2>/dev/null
+	_sms=$?
+	SAMPLER=
+	case $_sms in 0 | 1 | 3 | 4) return 0 ;; *) return 1 ;; esac
+}
+
 cleanup() {
 	_incoming=$?
 	trap - EXIT
+	_ce_erase=1
+	if [ "${RET_PROTECT:-0}" = 1 ] && [ "${RET_TERMINAL:-0}" = 0 ]; then
+		_ce_state=failed
+		[ "${SIGNALLED:-0}" = 0 ] || _ce_state=interrupted
+		_ce_work=private_retained
+		[ "${DATAMADE:-0}" = 0 ] && _ce_work=not_created
+		[ "${DATADONE:-0}" = 1 ] && _ce_work=removed_after_success
+		# A terminal that records retained work is never contradicted by erasing
+		# that work. This is not dead in this window: a published acquisition whose
+		# erase has not finished arrives with the positive success flag already set
+		# and DATADONE=0, so the relation just written, not that flag, decides.
+		[ "$_ce_work" = removed_after_success ] || _ce_erase=0
+		# The sampler must be stopped and joined before the terminal is written;
+		# if its state cannot be established the terminal stays in flight and this
+		# path never claims completion.
+		if bench_sampler_settle; then
+			bench_retain_terminal "$_ce_state" "$_ce_work" "${RET_PUBLISHED:-0}" || :
+		else
+			printf 'dev-run: bench_evidence_failed\n' >&2
+			[ "$_incoming" != 0 ] || _incoming=125
+		fi
+	elif ! bench_sampler_settle; then
+		printf 'dev-run: bench_evidence_failed\n' >&2
+		[ "$_incoming" != 0 ] || _incoming=125
+	fi
 	trap 'CLEANFAIL=1' HUP INT TERM
 	[ -z "$REMOVING" ] || CLEANFAIL=1
-	[ -z "$SAMPLER" ] || : >"$T/f/stop" 2>/dev/null
 	if [ -n "$PENDING" ]; then
 		_pi=$(timeout 30 docker inspect --format '{{.Id}}' "$PENDING" 2>/dev/null) && bind_container "$_pi" "$PENDING" || CLEANFAIL=1
 	fi
@@ -336,25 +625,37 @@ EOF
 		printf 'dev-run: cleanup_failed\n' >&2
 		[ "$_incoming" != 0 ] || _incoming=125
 	fi
-	# Every exit without publication attempts the same identity-gated cleanup of the data directory. A
-	# mismatch or a failed cleanup never traverses a substituted path and leaves a reported residual for
-	# the owner to remove. The reason word has one owner: this path prints it, once, and only for a
-	# cleanup that failed (the main path marks DATACLEANFAIL and stops without printing it), so one
-	# failure is never reported twice; a publication failure keeps its own word and leaves this path the
-	# residual of the directory it could not finish.
+	# The identity-gated cleanup of the data directory runs only for an acquisition the positive
+	# success flag authorizes whose work it has not already removed; every other exit retains the
+	# private work untouched. A mismatch or a failed cleanup never traverses a substituted path and
+	# leaves a reported residual for the owner to remove. The reason word has one owner: this path
+	# prints it, once, and only for a cleanup that failed (the main path marks DATACLEANFAIL and
+	# stops without printing it), so one failure is never reported twice; a publication failure
+	# keeps its own word and leaves this path the residual of the directory it could not finish.
 	if [ "${HAVE_BENCHDATA:-0}" = 1 ] && [ "${DATADONE:-0}" = 0 ] && [ "${DATAMADE:-0}" = 1 ]; then
-		if [ "${DATACLEANED:-0}" = 0 ] && [ "${DATACLEANFAIL:-0}" = 0 ]; then
-			bench_data_cleanup || DATACLEANFAIL=1
-		fi
-		DATARES=
-		{ [ "$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null)" = "$RUN_DEVID" ] && rmdir -- "$BENCHRUN" 2>/dev/null; } || DATARES=$BENCHRUN
-		if [ "${DATACLEANFAIL:-0}" = 1 ]; then
-			printf 'dev-run: bench_data_cleanup_failed\n' >&2
+		if [ "$_ce_erase" != 1 ] || [ "$CLEANFAIL" != 0 ] || ! bench_cleanup_allowed; then
+			# A terminal that records retained work, a failed cleanup, or an
+			# acquisition without the positive success flag: not one path below the
+			# run is traversed and the erasing helper never runs.
+			printf 'dev-run: private_work_retained=%s\n' "$BENCHRUN" >&2
 			[ "$_incoming" != 0 ] || _incoming=125
-		fi
-		if [ -n "$DATARES" ]; then
-			printf 'dev-run: bench_data_residual=%s\n' "$DATARES" >&2
-			[ "$_incoming" != 0 ] || _incoming=125
+		else
+			if [ "${DATACLEANFAIL:-0}" = 0 ]; then
+				bench_data_cleanup || DATACLEANFAIL=1
+			fi
+			DATARES=
+			if { [ "$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null)" = "$RUN_DEVID" ] && rmdir -- "$BENCHRUN" 2>/dev/null; }; then :; else
+				bench_leaf "BD-CLEAN-RMDIR:cleanup:run:rmdir:empty_owned:status"
+				DATARES=$BENCHRUN
+			fi
+			if [ "${DATACLEANFAIL:-0}" = 1 ]; then
+				printf 'dev-run: bench_data_cleanup_failed\n' >&2
+				[ "$_incoming" != 0 ] || _incoming=125
+			fi
+			if [ -n "$DATARES" ]; then
+				printf 'dev-run: bench_data_residual=%s\n' "$DATARES" >&2
+				[ "$_incoming" != 0 ] || _incoming=125
+			fi
 		fi
 	fi
 	# A capture directory this run created and did not finish publishing.
@@ -371,7 +672,8 @@ EOF
 	exit "$_incoming"
 }
 trap cleanup EXIT
-trap 'printf "dev-run: interrupted\n" >&2; exit 125' HUP INT TERM
+trap 'SIGNALLED=1; [ "${RET_PROTECT:-0}" = 0 ] || bench_retain_event BD-SIGNAL:terminal:runner:signal:catchable:status observation interrupted signal; printf "dev-run: interrupted\n" >&2; exit 125' HUP INT TERM
+SIGNALLED=0
 
 # --- arguments ---------------------------------------------------------------
 while [ $# -gt 0 ]; do
@@ -605,23 +907,6 @@ if [ "$HAVE_BENCH" = 1 ]; then
 	# /proc mount line at all is not proof either. The proof is repeated around every observation, so a mask
 	# applied after startup is rejected too; each observation also compares the tasks it read with the
 	# kernel's own total, only as a sanity bound against a gross failure, never as proof.
-	bench_proc_ok() {
-		awk '
-	{ for (i = 1; i <= NF && $i != "-"; i++) ; if (i > NF) next
-	  mp = $5
-	  if (mp ~ /^\/proc\/([0-9]+|self|thread-self)(\/|$)/) bad = 1
-	  if (mp != "/proc") next
-	  n++
-	  if ($(i + 1) != "proc") bad = 1
-	  s = $6 "," $(i + 3)
-	  c = split(s, o, ",")
-	  for (j = 1; j <= c; j++) {
-	    if (o[j] ~ /^hidepid=/ && o[j] != "hidepid=0" && o[j] != "hidepid=off") bad = 1
-	    if (o[j] ~ /^subset=/) bad = 1
-	  }
-	}
-	END { exit (n == 1 && !bad) ? 0 : 1 }' /proc/self/mountinfo 2>/dev/null
-	}
 	# bench_must CMD...: a benchmark step that must succeed: status 4 is the proc proof failing, anything
 	# else nonzero is an unreadable or incomplete observation.
 	bench_must() {
@@ -724,9 +1009,13 @@ bench_mount_devfs() {
 # process, not an unreadable observation, so one second inspection decides — no longer running makes the
 # leg not applicable (the read mount set stands), still running with an unreadable root stays status 1.
 bench_mounts() {
+	_bm_stage=${1:-${BENCH_OBS_STAGE:-prepare}}
 	DMNT=1
 	MOUNT_RW=0
-	_mi=$(timeout 30 docker inspect --format '{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}} {{.RW}}{{println}}{{end}}' "$CTR" 2>/dev/null) || return 1
+	_mi=$(timeout 30 docker inspect --format '{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}} {{.RW}}{{println}}{{end}}' "$CTR" 2>/dev/null) || {
+		bench_retain_fault "BD-MOUNTS:$_bm_stage:measured:inspect:mount_set:read"
+		return 1
+	}
 	_n=0
 	_cfg=0
 	while IFS= read -r _ml; do
@@ -745,16 +1034,35 @@ EOF
 	11) { [ "$_n" = 2 ] && [ "$_cfg" = 1 ] && [ "$MOUNT_RW" = 1 ]; } || DMNT=0 ;;
 	*) DMNT=0 ;;
 	esac
+	[ "$DMNT" = 1 ] || bench_ineligible "BD-MOUNTS:$_bm_stage:measured:inspect:mount_set:identity"
 	if [ "$HAVE_BENCHDATA" = 1 ]; then
-		_mp=$(timeout 30 docker inspect --format '{{.State.Pid}} {{.State.Running}}' "$CTR" 2>/dev/null) || return 1
+		_mp=$(timeout 30 docker inspect --format '{{.State.Pid}} {{.State.Running}}' "$CTR" 2>/dev/null) || {
+			bench_retain_fault "BD-MOUNTS:$_bm_stage:measured:inspect:running_pid:read"
+			return 1
+		}
 		set -- $_mp
-		[ $# = 2 ] || return 1
+		if [ $# != 2 ]; then
+			bench_retain_fault "BD-MOUNTS:$_bm_stage:measured:inspect:running_pid:shape"
+			return 1
+		fi
 		if [ "$2" = true ]; then
-			[ "$1" -gt 0 ] 2>/dev/null || return 1
-			if _md=$(timeout 30 stat -c '%d:%i' -- "/proc/$1/root/bench-data" 2>/dev/null); then
-				[ "$_md" = "$WORK_DEVID" ] || DMNT=0
+			[ "$1" -gt 0 ] 2>/dev/null || {
+				bench_retain_fault "BD-MOUNTS:$_bm_stage:measured:inspect:running_pid:shape"
+				return 1
+			}
+			if _md=$(timeout 30 stat -c '%d:%i' -- "$PROCROOT/$1/root/bench-data" 2>/dev/null); then
+				[ "$_md" = "$WORK_DEVID" ] ||
+					{ DMNT=0; bench_ineligible "BD-MOUNTS:$_bm_stage:work:proc_stat:mounted_identity:identity"; }
 			else
-				_mp=$(timeout 30 docker inspect --format '{{.State.Running}}' "$CTR" 2>/dev/null) || return 1
+				_mp=$(timeout 30 docker inspect --format '{{.State.Running}}' "$CTR" 2>/dev/null) || {
+					bench_retain_fault "BD-MOUNTS:$_bm_stage:measured:recheck:vanished_state:read"
+					return 1
+				}
+				case $_mp in true | false) ;; *)
+					bench_retain_fault "BD-MOUNTS:$_bm_stage:measured:recheck:vanished_state:shape"
+					return 1
+					;;
+				esac
 				# A product that made its own process non-dumpable
 				# (internal/child's PrepareManagedOwner) cannot expose
 				# /proc/<pid>/root to this user. The mount table is still
@@ -762,22 +1070,32 @@ EOF
 				# /bench-data, beside the inspected bind. A container that
 				# stopped meanwhile leaves the inspected mount set standing.
 				if [ "$_mp" = true ]; then
-					_mm=$(bench_mount_devfs "/proc/$1/mountinfo" 2>/dev/null)
+					_mm=$(bench_mount_devfs "$PROCROOT/$1/mountinfo" 2>/dev/null)
 					_awk=$?
 					# The re-inspection after a failed read: a table that went away because the task
 					# vanished is not a hard failure (the inspected mount set stands); a table that
 					# cannot be read while the task still runs is an unreadable observation.
 					if [ "$_awk" != 0 ]; then
-						_mp=$(timeout 30 docker inspect --format '{{.State.Running}}' "$CTR" 2>/dev/null) || return 1
-						[ "$_mp" != true ] || return 1
+						_mp=$(timeout 30 docker inspect --format '{{.State.Running}}' "$CTR" 2>/dev/null) || {
+							bench_retain_fault "BD-MOUNTS:$_bm_stage:measured:recheck:vanished_state:read"
+							return 1
+						}
+						[ "$_mp" != true ] || {
+							bench_retain_fault "BD-MOUNTS:$_bm_stage:work:proc_stat:mounted_identity:read"
+							return 1
+						}
 					else
 						# The mount must be the work directory's own filesystem: same major:minor as
 						# the host directory it binds, and a benchmark filesystem word.
-						_hm=$(timeout 30 findmnt -n -o MAJ:MIN --target "$BENCHRUN/work" 2>/dev/null) || return 1
+						_hm=$(timeout 30 findmnt -n -o MAJ:MIN --target "$BENCHRUN/work" 2>/dev/null) || {
+							bench_retain_fault "BD-MOUNTS:$_bm_stage:work:proc_stat:mounted_identity:read"
+							return 1
+						}
 						_hm=$(printf '%s\n' "$_hm" | awk 'NR == 1 { gsub(/[ \t]/, ""); print }')
 						case $_hm in '' | *[!0-9:]*) return 1 ;; esac
 						set -- $_mm
-						{ [ $# = 2 ] && [ "$1" = "$_hm" ]; } || DMNT=0
+						{ [ $# = 2 ] && [ "$1" = "$_hm" ]; } ||
+							{ DMNT=0; bench_ineligible "BD-MOUNTS:$_bm_stage:work:proc_stat:mounted_identity:identity"; }
 						case ${2:-} in
 						ext4 | xfs) ;;
 						*) DMNT=0 ;;
@@ -794,17 +1112,56 @@ EOF
 # applies that ownership and mode to the fresh mount root. The host then requires the directory it kept by
 # identity: uid 1000, mode 0700, the same device and inode, empty.
 bench_root() {
-	mkdir -m 0700 -- "$T/mnt" "$T/mnt/bench-data" || return 1
+	mkdir -m 0700 -- "$T/mnt" "$T/mnt/bench-data" || {
+		bench_leaf "BD-DATA-OWNER:prepare:ownership_tar:produce:directory_entry:write"
+		return 1
+	}
 	{ tar -cf - --format=ustar --numeric-owner --owner=1000 --group=1000 --mtime=@0 -C "$T/mnt" bench-data; printf '%s' "$?" >"$T/tars"; } |
 		timeout 60 docker cp -a - "$CTR:/" >/dev/null 2>&1
 	_cps=$?
-	{ [ "$(cat "$T/tars" 2>/dev/null)" = 0 ] && [ "$_cps" = 0 ]; } || return 1
-	_rf=$(timeout 30 stat -c '%u %a %d:%i' -- "$BENCHRUN/work" 2>/dev/null) || return 1
+	_ts=$(cat "$T/tars" 2>/dev/null)
+	[ "$_ts" = 0 ] || {
+		bench_leaf "BD-DATA-OWNER:prepare:ownership_tar:produce:directory_entry:status"
+		return 1
+	}
+	[ "$_cps" = 0 ] || {
+		bench_leaf "BD-DATA-OWNER:prepare:work:docker_cp:ownership_apply:status"
+		return 1
+	}
+	_rf=$(timeout 30 stat -c '%u %a %d:%i' -- "$BENCHRUN/work" 2>/dev/null) || {
+		bench_leaf "BD-DATA-OWNER:prepare:work:stat:owner_mode_inode:read"
+		return 1
+	}
 	set -- $_rf
-	{ [ $# = 3 ] && [ "$1" = 1000 ] && [ "$2" = 700 ] && [ "$3" = "$WORK_DEVID" ]; } || return 1
-	_rl=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || return 1
-	[ -z "$_rl" ] || return 1
-	[ "$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null)" = "$RUN_DEVID" ]
+	if [ $# != 3 ] || [ "$1" = "" ] || [ "$2" = "" ] || [ "$3" = "" ]; then
+		bench_leaf "BD-DATA-OWNER:prepare:work:stat:owner_mode_inode:shape"
+		return 1
+	fi
+	case $1 in *[!0-9]*) bench_leaf "BD-DATA-OWNER:prepare:work:stat:owner_mode_inode:shape"; return 1 ;; esac
+	case $2 in *[!0-9]*) bench_leaf "BD-DATA-OWNER:prepare:work:stat:owner_mode_inode:shape"; return 1 ;; esac
+	case $3 in *:*:*) bench_leaf "BD-DATA-OWNER:prepare:work:stat:owner_mode_inode:shape"; return 1 ;; esac
+	case $3 in *[!0-9]:* | *:*[!0-9]*) bench_leaf "BD-DATA-OWNER:prepare:work:stat:owner_mode_inode:shape"; return 1 ;; esac
+	if [ "$1" != 1000 ] || [ "$2" != 700 ] || [ "$3" != "$WORK_DEVID" ]; then
+		bench_ineligible "BD-DATA-OWNER:prepare:work:stat:owner_mode_inode:identity"
+		return 1
+	fi
+	_rl=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || {
+		bench_leaf "BD-DATA-OWNER:prepare:work:find:initially_empty:read"
+		return 1
+	}
+	[ -z "$_rl" ] || {
+		bench_leaf "BD-DATA-OWNER:prepare:work:find:initially_empty:bounds"
+		return 1
+	}
+	_rd=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null) || {
+		bench_leaf "BD-DATA-OWNER:prepare:run:stat:same_parent:read"
+		return 1
+	}
+	[ "$_rd" = "$RUN_DEVID" ] || {
+		bench_ineligible "BD-DATA-OWNER:prepare:run:stat:same_parent:identity"
+		return 1
+	}
+	return 0
 }
 # bench_data_cleanup: the recorded cleanup of the data directory, and nothing else. The measured container
 # must be gone and both identities must still match; a bounded same-image helper (fixed uid 1000, no
@@ -812,42 +1169,217 @@ bench_root() {
 # child owns, is removed with a checked removal, and the host removes the now-empty work through its own
 # run directory. A mismatch or any failure leaves the path alone and reports status 1.
 bench_data_cleanup() {
+	bench_cleanup_allowed || return 1
 	[ "$CLEANFAIL" = 0 ] || return 1
-	{ [ -z "$CID" ] || container_absent "$CID"; } || return 1
-	[ "$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null)" = "$RUN_DEVID" ] || return 1
-	[ "$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null)" = "$WORK_DEVID" ] || return 1
-	{ [ -d "$BENCHRUN" ] && [ ! -L "$BENCHRUN" ] && [ -d "$BENCHRUN/work" ] && [ ! -L "$BENCHRUN/work" ]; } || return 1
+	if [ -n "$CID" ]; then
+		container_absent "$CID" || {
+			case $ABSENT_LEAF in
+			read) bench_leaf "BD-CLEAN-IDENTITY:cleanup:measured:list:absent_before_work:read" ;;
+			*) bench_ineligible "BD-CLEAN-IDENTITY:cleanup:measured:list:absent_before_work:identity" ;;
+			esac
+			return 1
+		}
+	fi
+	_rd=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-IDENTITY:cleanup:run:stat:retained_identity:read"
+		return 1
+	}
+	if [ ! -d "$BENCHRUN" ] || [ -L "$BENCHRUN" ] || [ "$_rd" != "$RUN_DEVID" ]; then
+		bench_ineligible "BD-CLEAN-IDENTITY:cleanup:run:stat:retained_identity:identity"
+		return 1
+	fi
+	_rdw=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-IDENTITY:cleanup:work:stat:retained_identity:read"
+		return 1
+	}
+	if [ ! -d "$BENCHRUN/work" ] || [ -L "$BENCHRUN/work" ] || [ "$_rdw" != "$WORK_DEVID" ]; then
+		bench_ineligible "BD-CLEAN-IDENTITY:cleanup:work:stat:retained_identity:identity"
+		return 1
+	fi
 	_hc=$CTR-v-bench-data
 	PENDING=$_hc
 	timeout 60 docker create --name "$_hc" --label "boxset.dev-run=$RUNID" --network none \
 		--cap-drop ALL --security-opt no-new-privileges --log-driver=none --user 1000:1000 \
 		--mount "type=bind,source=$WORKSRC,target=/bench-data" "$IMG" \
-		sh -euc 'chmod -R u+rwX /bench-data; find /bench-data -mindepth 1 -delete' >"$T/create.id" 2>/dev/null || return 1
-	_hid=$(cat "$T/create.id" 2>/dev/null) || return 1
-	bind_container "$_hid" "$_hc" || return 1
-	_ho=$(timeout 30 docker inspect --format '{{.HostConfig.LogConfig.Type}} {{.Config.User}} {{range .Mounts}}{{.Destination}} {{.RW}}{{end}}' "$_hc" 2>/dev/null) || return 1
-	[ "$_ho" = 'none 1000:1000 /bench-data true' ] || return 1
-	timeout --foreground --kill-after=5s 120s docker start -a "$_hc" >/dev/null 2>&1 </dev/null || return 1
-	_hs=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$_hc" 2>/dev/null) || return 1
-	[ "$_hs" = 'exited 0' ] || return 1
+		sh -euc 'chmod -R u+rwX /bench-data; find /bench-data -mindepth 1 -delete' >"$T/create.id" 2>/dev/null || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:create:container:status"
+		return 1
+	}
+	_hid=$(cat "$T/create.id" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:create:container:read"
+		return 1
+	}
+	case $_hid in
+	'' | *[!0-9a-f]*)
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:create:container:shape"
+		return 1
+		;;
+	esac
+	bind_container "$_hid" "$_hc" || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:bind:ownership:${BIND_LEAF:-identity}"
+		return 1
+	}
+	_ho=$(timeout 30 docker inspect --format '{{.HostConfig.LogConfig.Type}} {{.Config.User}} {{range .Mounts}}{{.Destination}} {{.RW}}{{end}}' "$_hc" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:inspect:effective_policy:read"
+		return 1
+	}
+	[ "$_ho" = 'none 1000:1000 /bench-data true' ] || {
+		bench_ineligible "BD-CLEAN-HELPER:cleanup:helper:inspect:effective_policy:identity"
+		return 1
+	}
+	timeout --foreground --kill-after=5s 120s docker start -a "$_hc" >/dev/null 2>&1 </dev/null || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:start:erase_after_success:status"
+		# A start that failed after the helper already emptied the work still
+		# erased it: an identity-checked empty work is the same irreversible point.
+		if _rdw=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) &&
+			[ -d "$BENCHRUN/work" ] && [ ! -L "$BENCHRUN/work" ] && [ "$_rdw" = "$WORK_DEVID" ] &&
+			_wf=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -print -quit 2>/dev/null) && [ -z "$_wf" ]; then
+			DATADONE=1
+		fi
+		return 1
+	}
+	# The helper has emptied the work; this is the irreversible point. The marker
+	# is recorded here so a later inspect, removal or rmdir failure still reports
+	# the work as removed instead of retained.
+	DATADONE=1
+	_hs=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$_hc" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:inspect:successful_exit:read"
+		return 1
+	}
+	[ "$_hs" = 'exited 0' ] || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:inspect:successful_exit:status"
+		return 1
+	}
 	remove_container "$_hid" "$_hc" || return 1
-	rmdir -- "$BENCHRUN/work"
+	rmdir -- "$BENCHRUN/work" || {
+		bench_leaf "BD-CLEAN-RMDIR:cleanup:work:rmdir:empty_owned:status"
+		return 1
+	}
+}
+# --- image inputs and retention identity ----------------------------------------
+# The image inputs are read through one throwaway reader container before anything else exists, and
+# the retention identity with its in-flight terminal is written before RUN, its work and the measured
+# container: a reader or inputs failure is still the pre-boundary refusal, with no container, run,
+# work or diagnostic artifact left behind.
+CTR=boxset-dev-run-$RUNID
+# image_inputs: INPUTS = the digest of the image's inputs.sha256, read through the reader container
+# this run creates and removes again. Status 1 when any step fails; the reader is removed whether the
+# copy succeeded or not, and a reader created before a later step failed stays in PENDING or BOUND so
+# the exit cleanup removes it.
+image_inputs() {
+	_ir=$CTR-read
+	PENDING=$_ir
+	timeout 60 docker create --name "$_ir" --label "boxset.dev-run=$RUNID" --network none \
+		--cap-drop ALL --security-opt no-new-privileges --log-driver=none --user 1000:1000 "$IMG" \
+		>"$T/create.id" 2>/dev/null || {
+		# A create that reported failure may still have left the name behind: it belongs
+		# to the exit cleanup only while its identity agrees, and a name that does not
+		# exist leaves nothing behind at all.
+		_irp=$(timeout 30 docker inspect --format '{{.Id}}' "$_ir" 2>/dev/null) && bind_container "$_irp" "$_ir"
+		PENDING=
+		bench_leaf "BD-INPUTS:prepare:input_manifest:docker_cp:copy:status"
+		return 1
+	}
+	_iid=$(cat "$T/create.id" 2>/dev/null) || {
+		bench_leaf "BD-INPUTS:prepare:input_manifest:docker_cp:copy:status"
+		return 1
+	}
+	bind_container "$_iid" "$_ir" || {
+		bench_leaf "BD-INPUTS:prepare:input_manifest:docker_cp:copy:status"
+		return 1
+	}
+	timeout 60 docker cp "$_ir:/usr/local/share/boxset/inputs.sha256" "$T/inputs" >/dev/null 2>&1 || {
+		remove_container "$_iid" "$_ir" || return 1
+		bench_leaf "BD-INPUTS:prepare:input_manifest:docker_cp:copy:status"
+		return 1
+	}
+	if [ ! -f "$T/inputs" ] || [ -L "$T/inputs" ]; then
+		remove_container "$_iid" "$_ir" || return 1
+		bench_leaf "BD-INPUTS:prepare:input_manifest:validate:regular_file:identity"
+		return 1
+	fi
+	_iv=$(sha256sum <"$T/inputs") || {
+		remove_container "$_iid" "$_ir" || return 1
+		bench_leaf "BD-INPUTS:prepare:input_manifest:hash:digest:read"
+		return 1
+	}
+	_iv=${_iv%% *}
+	case $_iv in
+	'' | *[!0-9a-f]*)
+		remove_container "$_iid" "$_ir" || return 1
+		bench_leaf "BD-INPUTS:prepare:input_manifest:hash:digest:shape"
+		return 1
+		;;
+	esac
+	[ "${#_iv}" = 64 ] || {
+		remove_container "$_iid" "$_ir" || return 1
+		bench_leaf "BD-INPUTS:prepare:input_manifest:hash:digest:shape"
+		return 1
+	}
+	remove_container "$_iid" "$_ir" || return 1
+	INPUTS=$_iv
+}
+# bench_retain_prepare: the pre-boundary refusal and the retention identity in one seam. The reader
+# runs first, so its failure prints inputs_unavailable and exits before any run, work or artifact
+# exists; only then is the durable identity with its in-flight terminal created.
+bench_retain_prepare() {
+	image_inputs || die inputs_unavailable
+	bench_retain_init || exit 125
+}
+bench_retain_prepare
+# DATAROOT_FAIL names the reached preparation step for the caller's broad status.
+DATAROOT_FAIL=
+bench_data_root() {
+	DATAROOT_FAIL=
+	mkdir -p -- "${BENCHRUN%/*}" || { DATAROOT_FAIL=parent; return 1; }
+	mkdir -- "$BENCHRUN" 2>/dev/null || {
+		DATAROOT_FAIL=run
+		bench_leaf "BD-DATA-ROOT:prepare:run:create:directory:write"
+		return 1
+	}
+	DATAMADE=1
+	mkdir -m 0700 -- "$BENCHRUN/work" 2>/dev/null || {
+		DATAROOT_FAIL=work
+		bench_leaf "BD-DATA-ROOT:prepare:work:create:directory:write"
+		return 1
+	}
+	RUN_DEVID=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null) || {
+		DATAROOT_FAIL=stat
+		bench_leaf "BD-DATA-ROOT:prepare:run:stat:device_inode:read"
+		return 1
+	}
+	case $RUN_DEVID in [0-9]*:[0-9]*) ;; *)
+		DATAROOT_FAIL=stat
+		bench_leaf "BD-DATA-ROOT:prepare:run:stat:device_inode:shape"
+		return 1
+		;;
+	esac
+	WORK_DEVID=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) || {
+		DATAROOT_FAIL=stat
+		bench_leaf "BD-DATA-ROOT:prepare:work:stat:device_inode:read"
+		return 1
+	}
+	case $WORK_DEVID in [0-9]*:[0-9]*) ;; *)
+		DATAROOT_FAIL=stat
+		bench_leaf "BD-DATA-ROOT:prepare:work:stat:device_inode:shape"
+		return 1
+		;;
+	esac
+	return 0
 }
 if [ "$HAVE_BENCHDATA" = 1 ]; then
 	# The run directory and its work child exist before the container is created: plain checked mkdir, host
 	# owned, and both device:inode pairs are kept in memory for every later identity check.
-	mkdir -p -- "${BENCHRUN%/*}" || die publish_failed
-	mkdir -- "$BENCHRUN" 2>/dev/null || die 'bench_invalid side=data'
-	DATAMADE=1
-	mkdir -m 0700 -- "$BENCHRUN/work" 2>/dev/null || die bench_evidence_failed
-	RUN_DEVID=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null) || die bench_evidence_failed
-	WORK_DEVID=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) || die bench_evidence_failed
-	case $RUN_DEVID in [0-9]*:[0-9]*) ;; *) die bench_evidence_failed ;; esac
-	case $WORK_DEVID in [0-9]*:[0-9]*) ;; *) die bench_evidence_failed ;; esac
+	if ! bench_data_root; then
+		case $DATAROOT_FAIL in
+		parent) die publish_failed ;;
+		run) die 'bench_invalid side=data' ;;
+		*) die bench_evidence_failed ;;
+		esac
+	fi
 fi
 
 # --- container -------------------------------------------------------------------
-CTR=boxset-dev-run-$RUNID
 # The literal child environment, exactly as `docker create` receives it.
 cat >"$T/lit" <<'EOF' || die create_failed
 PATH=/usr/local/go/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -902,36 +1434,78 @@ create_ctr() {
 		${_mnt_cfg:+--mount "$_mnt_cfg"} ${_mnt_data:+--mount "$_mnt_data"} \
 		--env-file "$T/lit" "$IMG" "$@" >"$T/create.id" 2>/dev/null
 }
-if ! create_ctr "$@"; then
-	# A create that fails while a placement is set is the placement's own refusal (the slice may have
-	# gone, or the daemon may reject it), never the opaque create_failed.
-	[ -z "$BENCHCG" ] || die 'bench_invalid side=cgroup'
-	die create_failed
-fi
-CID=$(cat "$T/create.id" 2>/dev/null) || die create_failed
-bind_container "$CID" "$CTR" || die create_failed
-[ "$(timeout 30 docker inspect --format '{{.HostConfig.LogConfig.Type}}' "$CTR" 2>/dev/null)" = none ] || die log_driver_invalid
+bench_create_container() {
+	if ! create_ctr "$@"; then
+		# A create that fails while a placement is set is the placement's own refusal (the slice may have
+		# gone, or the daemon may reject it), never the opaque create_failed.
+		[ -z "$BENCHCG" ] || die 'bench_invalid side=cgroup'
+		bench_leaf "BD-CREATE:prepare:measured:create:container:status"
+		die create_failed
+	fi
+	CID=$(cat "$T/create.id" 2>/dev/null) || {
+		bench_leaf "BD-CREATE:prepare:measured:create:container:read"
+		die create_failed
+	}
+	case $CID in
+	'' | *[!0-9a-f]*)
+		bench_leaf "BD-CREATE:prepare:measured:create:container:shape"
+		die create_failed
+		;;
+	esac
+	[ "${#CID}" = 64 ] || {
+		bench_leaf "BD-CREATE:prepare:measured:create:container:shape"
+		die create_failed
+	}
+	bind_container "$CID" "$CTR" || {
+		bench_leaf "BD-CREATE:prepare:measured:inspect:ownership:${BIND_LEAF:-identity}"
+		die create_failed
+	}
+	_ld=$(timeout 30 docker inspect --format '{{.HostConfig.LogConfig.Type}}' "$CTR" 2>/dev/null) || {
+		bench_leaf "BD-CREATE:prepare:measured:inspect:log_driver:read"
+		die log_driver_invalid
+	}
+	[ "$_ld" = none ] || {
+		bench_leaf "BD-CREATE:prepare:measured:inspect:log_driver:identity"
+		die log_driver_invalid
+	}
+}
+bench_env() {
+	timeout 30 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CTR" >"$T/eff" 2>/dev/null || {
+		bench_leaf "BD-ENV:prepare:measured:inspect:effective:read"
+		return 1
+	}
+	timeout 30 docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMG" >"$T/img.env" 2>/dev/null || {
+		bench_leaf "BD-ENV:prepare:image:inspect:declared:read"
+		return 1
+	}
+	[ -s "$T/eff" ] || {
+		bench_leaf "BD-ENV:prepare:measured:inspect:effective:bounds"
+		return 1
+	}
+	while IFS= read -r _l; do
+		if ! grep -Fxq -- "$_l" "$T/lit" && ! grep -Fxq -- "$_l" "$T/img.env"; then
+			bench_ineligible "BD-ENV:prepare:measured:validate:extra_literal:identity"
+			return 1
+		fi
+	done <"$T/eff"
+	while IFS= read -r _l; do
+		if ! grep -Fxq -- "$_l" "$T/eff"; then
+			bench_ineligible "BD-ENV:prepare:measured:validate:missing_literal:identity"
+			return 1
+		fi
+	done <"$T/lit"
+	return 0
+}
+bench_create_container "$@"
 # Effective mounts: none, or with --bench exactly the one read-only /config bind of the owner's
 # directory, and with --bench-data the writable work bind beside it.
-bench_mounts || die mounts_invalid
+bench_mounts prepare || die mounts_invalid
 [ "$DMNT" = 1 ] || die mounts_invalid
 # With --bench-data the mount root is set here, while the container is stopped and its bind set verified.
 [ "$HAVE_BENCHDATA" = 0 ] || bench_root || die bench_evidence_failed
 # Effective environment: every created-container line is a literal above or the
 # image's own, and every literal survived unchanged (nothing injected, nothing replaced).
-timeout 30 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CTR" >"$T/eff" 2>/dev/null || die env_invalid
-timeout 30 docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMG" >"$T/img.env" 2>/dev/null || die env_invalid
-[ -s "$T/eff" ] || die env_invalid
-while IFS= read -r _l; do
-	grep -Fxq -- "$_l" "$T/lit" || grep -Fxq -- "$_l" "$T/img.env" || die env_invalid
-done <"$T/eff"
-while IFS= read -r _l; do
-	grep -Fxq -- "$_l" "$T/eff" || die env_invalid
-done <"$T/lit"
-timeout 60 docker cp "$CTR:/usr/local/share/boxset/inputs.sha256" "$T/inputs" >/dev/null 2>&1 || die inputs_unavailable
-{ [ -f "$T/inputs" ] && [ ! -L "$T/inputs" ]; } || die inputs_unavailable
-INPUTS=$(sha256sum <"$T/inputs") || die inputs_unavailable
-INPUTS=${INPUTS%% *}
+bench_env || die env_invalid
 printf 'dev-run: image=%s inputs=%s timeout=%ss container=%s log=none\n' "$IMG" "$INPUTS" "$TIMEOUT" "$CTR" >&2
 
 # --- benchmark host evidence (--bench) -----------------------------------------------------
@@ -944,22 +1518,51 @@ printf 'dev-run: image=%s inputs=%s timeout=%ss container=%s log=none\n' "$IMG" 
 # bench_topology: TOPO_CPUS, TOPO_CORES, TOPO_TPC (largest SMT sibling count of a member), TOPO_SIBOUT
 # (siblings that are not members) and TOPO_NUMA of the reserved set. An unreadable CPU zeroes cores,
 # threads and nodes, which the judge rejects.
-SYSCPU=/sys/devices/system/cpu
+SYSCPU=$SYSROOT/devices/system/cpu
 bench_topology() {
+	_ts=${BENCH_TOPO_STAGE:-static}
 	TOPO_CPUS=0
 	TOPO_TPC=0
 	TOPO_SIBOUT=0
 	TOPO_SIBLIST=
 	_unk=0
-	: >"$T/f/cores" && : >"$T/f/nodes" || return 1
+	true >"$T/f/cores" || {
+		bench_leaf "BD-TOPOLOGY:$_ts:cores_scratch:write:initialize:write"
+		return 1
+	}
+	true >"$T/f/nodes" || {
+		bench_leaf "BD-TOPOLOGY:$_ts:nodes_scratch:write:initialize:write"
+		return 1
+	}
 	for _c in $BENCHLIST; do
 		_d=$SYSCPU/cpu$_c
 		TOPO_CPUS=$((TOPO_CPUS + 1))
-		_pk=$(cat "$_d/topology/physical_package_id" 2>/dev/null) || _unk=1
-		_co=$(cat "$_d/topology/core_id" 2>/dev/null) || _unk=1
-		_sl=$(cat "$_d/topology/thread_siblings_list" 2>/dev/null) || _unk=1
-		case $_pk$_co in '' | *[!0-9]*) _unk=1 ;; esac
-		printf '%s:%s\n' "$_pk" "$_co" >>"$T/f/cores" || return 1
+		_pk=$(cat "$_d/topology/physical_package_id" 2>/dev/null) || {
+			bench_leaf "BD-TOPOLOGY:$_ts:cpu_package:read:package_id:read"
+			return 1
+		}
+		case $_pk in '' | *[!0-9]*)
+			bench_leaf "BD-TOPOLOGY:$_ts:cpu_package:read:package_id:shape"
+			return 1
+			;;
+		esac
+		_co=$(cat "$_d/topology/core_id" 2>/dev/null) || {
+			bench_leaf "BD-TOPOLOGY:$_ts:cpu_core:read:core_id:read"
+			return 1
+		}
+		case $_co in '' | *[!0-9]*)
+			bench_leaf "BD-TOPOLOGY:$_ts:cpu_core:read:core_id:shape"
+			return 1
+			;;
+		esac
+		_sl=$(cat "$_d/topology/thread_siblings_list" 2>/dev/null) || {
+			bench_leaf "BD-TOPOLOGY:$_ts:cpu_siblings:read:sibling_list:read"
+			return 1
+		}
+		printf '%s:%s\n' "$_pk" "$_co" >>"$T/f/cores" || {
+			bench_leaf "BD-TOPOLOGY:$_ts:cores_scratch:append:package_core:write"
+			return 1
+		}
 		if bench_ids "$_sl"; then
 			_k=0
 			for _s in $IDS; do
@@ -969,11 +1572,35 @@ bench_topology() {
 			[ "$_k" -le "$TOPO_TPC" ] || TOPO_TPC=$_k
 		else
 			_unk=1
+			bench_leaf "BD-TOPOLOGY:$_ts:cpu_siblings:read:sibling_list:shape"
 		fi
-		find "$_d" -maxdepth 1 -name 'node[0-9]*' -printf '%f\n' 2>/dev/null >>"$T/f/nodes"
+		find "$_d" -maxdepth 1 -name 'node[0-9]*' -printf '%f\n' 2>/dev/null >>"$T/f/nodes" || {
+			bench_leaf "BD-TOPOLOGY:$_ts:cpu_nodes:find:numa_membership:read"
+			return 1
+		}
 	done
-	TOPO_CORES=$(sort -u "$T/f/cores" | wc -l | tr -d ' ')
-	TOPO_NUMA=$(sort -u "$T/f/nodes" | wc -l | tr -d ' ')
+	sort -u "$T/f/cores" >"$T/f/cores.u" 2>/dev/null || {
+		bench_leaf "BD-TOPOLOGY:$_ts:cores_scratch:aggregate:unique_cores:read"
+		return 1
+	}
+	sort -u "$T/f/nodes" >"$T/f/nodes.u" 2>/dev/null || {
+		bench_leaf "BD-TOPOLOGY:$_ts:nodes_scratch:aggregate:unique_nodes:read"
+		return 1
+	}
+	TOPO_CORES=$(wc -l <"$T/f/cores.u" | tr -d ' ')
+	TOPO_NUMA=$(wc -l <"$T/f/nodes.u" | tr -d ' ')
+	case $TOPO_CORES in
+	'' | *[!0-9]*)
+		bench_leaf "BD-TOPOLOGY:$_ts:cores_scratch:aggregate:unique_cores:shape"
+		return 1
+		;;
+	esac
+	case $TOPO_NUMA in
+	'' | *[!0-9]*)
+		bench_leaf "BD-TOPOLOGY:$_ts:nodes_scratch:aggregate:unique_nodes:shape"
+		return 1
+		;;
+	esac
 	if [ "$_unk" = 1 ]; then
 		TOPO_CORES=0
 		TOPO_TPC=0
@@ -983,11 +1610,16 @@ bench_topology() {
 	# present; only an absent node sysfs (a kernel without NUMA) is inferred as exactly one node,
 	# never a scan that merely found nothing.
 	if [ "$TOPO_NUMA" = 0 ] && [ "$_unk" = 0 ]; then
-		if [ -r /sys/devices/system/node/possible ]; then
-			_np=$(cat /sys/devices/system/node/possible 2>/dev/null) && bench_ids "$_np" && set -- $IDS && TOPO_NUMA=$#
-		elif [ ! -e /sys/devices/system/node ]; then
+		if [ -r "$SYSROOT/devices/system/node/possible" ]; then
+			_np=$(cat "$SYSROOT/devices/system/node/possible" 2>/dev/null) && bench_ids "$_np" && set -- $IDS && TOPO_NUMA=$#
+		elif [ ! -e "$SYSROOT/devices/system/node" ]; then
 			TOPO_NUMA=1
+		else
+			bench_leaf "BD-TOPOLOGY:$_ts:cpu_nodes:find:numa_membership:shape"
 		fi
+	fi
+	if [ "$_unk" = 1 ] || [ "$TOPO_TPC" -gt 1 ] || [ "$TOPO_CORES" -lt 1 ] || [ "$TOPO_NUMA" -lt 1 ]; then
+		bench_ineligible "BD-TOPOLOGY:$_ts:reserved_set:classify:reference_shape:bounds"
 	fi
 }
 # bench_overlap: "ALLOWED RUNNABLE SEEN": the user threads outside this run's container (CID) whose
@@ -1020,16 +1652,83 @@ bench_diag_ok() {
 	esac
 	return 0
 }
+# bench_proc_ok PRE|POST: the whole-machine /proc view, proven again around
+# every observation. Status 4 is the proof's own refusal (the callers keep
+# `bench_invalid side=proc`); status 1 is an unreadable table. The reached leaf
+# is retained only while an observation is in flight, never for the pre-Build
+# refusal.
+bench_proc_ok() {
+	_pv=${1:-pre}
+	awk '
+	{ for (i = 1; i <= NF && $i != "-"; i++) ; if (i > NF) next
+	  mp = $5
+	  if (mp ~ /^\/(proc|[^\/]*proc[^\/]*)\/([0-9]+|self|thread-self)(\/|$)/) bad = 1
+	  if (mp != "/proc") next
+	  n++
+	  if ($(i + 1) != "proc") bad = 1
+	  s = $6 "," $(i + 3)
+	  c = split(s, o, ",")
+	  for (j = 1; j <= c; j++) {
+	    if (o[j] ~ /^hidepid=/ && o[j] != "hidepid=0" && o[j] != "hidepid=off") bad = 1
+	    if (o[j] ~ /^subset=/) bad = 1
+	  }
+	}
+	END { exit (n == 1 && !bad) ? 0 : 4 }' "$PROCROOT/self/mountinfo" 2>/dev/null
+	_pc=$?
+	case $_pc in
+	0) return 0 ;;
+	2)
+		[ "${RET_PROTECT:-0}" = 1 ] && [ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
+			bench_retain_fault "BD-PROC-VIEW:$BENCH_OBS_STAGE:mountinfo:scan_$_pv:whole_proc:read"
+		;;
+	*)
+		[ "${RET_PROTECT:-0}" = 1 ] && [ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
+			bench_ineligible "BD-PROC-VIEW:$BENCH_OBS_STAGE:mountinfo:scan_$_pv:whole_proc:identity"
+		;;
+	esac
+	return 4
+}
+# bench_overlap_emit: one reached leaf per fixed token the scan wrote, prefixed
+# with the observation stage. A token is a family and four fixed components, not
+# a caller string; the helper refuses anything outside the finite map.
+bench_overlap_emit() {
+	[ -s "$T/f/oleaf" ] || return 0
+	LC_ALL=C sort -u "$T/f/oleaf" >"$T/f/oleaf.u" || return 1
+	while IFS= read -r _tl; do
+		[ -n "$_tl" ] || continue
+		_tf=${_tl%%:*}
+		_tr=${_tl#*:}
+		case $_tr in
+		foreign_tasks:*) bench_ineligible "$_tf:$BENCH_OBS_STAGE:$_tr" ;;
+		*) bench_leaf "$_tf:$BENCH_OBS_STAGE:$_tr" observation_failed ;;
+		esac
+	done <"$T/f/oleaf.u"
+}
 bench_overlap() {
-	timeout 30 find /proc -mindepth 4 -maxdepth 4 -path '/proc/[0-9]*/task/[0-9]*/status' -print >"$T/f/tasks" 2>"$T/f/terr"
+	: >"$T/f/oleaf"
+	timeout 30 find "$PROCROOT" -mindepth 4 -maxdepth 4 -path "$PROCROOT/[0-9]*/task/[0-9]*/status" -print >"$T/f/tasks" 2>"$T/f/terr"
 	_frc=$?
-	case $_frc in 0 | 1) ;; *) return 1 ;; esac
-	[ "$_frc" = 0 ] || [ -s "$T/f/terr" ] || return 1
+	case $_frc in
+	0 | 1) ;;
+	*)
+		bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:task_list:find:enumeration:status"
+		return 1
+		;;
+	esac
+	[ "$_frc" = 0 ] || [ -s "$T/f/terr" ] || {
+		bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:task_list:find:enumeration:shape"
+		return 1
+	}
 	while IFS= read -r _ln; do
-		bench_diag_ok "$_ln" || return 1
+		bench_diag_ok "$_ln" || {
+			bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:find_diagnostic:classify:live_ancestor:status"
+			return 1
+		}
 	done <"$T/f/terr"
-	_ovo=$(awk -v set="$BENCHLIST" -v sibs="$TOPO_SIBLIST" -v cid="$CID" -v cgroot=/sys/fs/cgroup '
+	_ovo=$(awk -v set="$BENCHLIST" -v sibs="$TOPO_SIBLIST" -v cid="$CID" -v cgroot="$SYSROOT/fs/cgroup" -v procdir="$PROCROOT" -v leafout="$T/f/oleaf" '
 function exists(path) { return system("test -e \x27" path "\x27") == 0 }
+function leaf(s) { print s >> leafout }
+function validlist(s) { return s ~ /^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$/ }
 # inlist: whether CPU c is in a CPU list such as 0-3,8.
 function inlist(list, c,   i, k, p, rg, lo, hi) {
 	k = split(list, p, ",")
@@ -1074,6 +1773,7 @@ function effcpus(cgf,   line, rc, try, v1, v2, key, base, suffix, p, f, e) {
 		if (!exists(cgf)) return "GONE"
 		if (try == 3) {
 			bad = 1
+			leaf("BD-CGROUP:thread_cgroup:read:cpuset_membership:read")
 			return "GONE"
 		}
 	}
@@ -1089,6 +1789,11 @@ function effcpus(cgf,   line, rc, try, v1, v2, key, base, suffix, p, f, e) {
 		p = v2
 	} else return "ALL"
 	sub(/ \(deleted\)$/, "", p)
+	if (!validlist(p)) {
+		bad = 1
+		leaf("BD-CGROUP:effective_cpuset:read:ancestor_value:shape")
+		leaf("BD-CGROUP:thread_cgroup:read:cpuset_membership:shape")
+	}
 	if (key in cache) return cache[key]
 	cache[key] = "ALL"
 	for (;;) {
@@ -1097,15 +1802,24 @@ function effcpus(cgf,   line, rc, try, v1, v2, key, base, suffix, p, f, e) {
 		rc = (getline e < f)
 		if (rc >= 0) {
 			close(f)
+			if (e != "" && !validlist(e)) {
+				bad = 1
+				leaf("BD-CGROUP:effective_cpuset:read:ancestor_value:shape")
+				leaf("BD-CGROUP:thread_cgroup:read:cpuset_membership:shape")
+			}
 			cache[key] = e
 			break
 		}
 		if (exists(f)) {
 			bad = 1
+			leaf("BD-CGROUP:effective_cpuset:read:ancestor_value:read")
 			break
 		}
 		if (p == "") break
+		e = p
 		sub(/\/[^\/]*$/, "", p)
+		# A relative component with no slash cannot shorten: the root is next.
+		if (p == e) p = ""
 	}
 	return cache[key]
 }
@@ -1128,10 +1842,18 @@ function readthread(path,   line, f, tg, pp, st, vm, al, rc, try) {
 			else if (f[1] == "Cpus_allowed_list:") al = f[2]
 		}
 		close(path)
-		if (rc >= 0 && tg != "" && al != "") break
+		if (rc >= 0) {
+			if (tg != "" && al != "" && pp != "" && st != "") break
+			bad = 1
+			leaf("BD-TASK-SCAN:task_status:read:complete_live:shape")
+			if (al == "") leaf("BD-AFFINITY:task_status:parse:allowed_list:shape")
+			else if (!validlist(al)) leaf("BD-AFFINITY:task_status:parse:allowed_list:shape")
+			return
+		}
 		if (!exists(path)) return
 		if (try == 3) {
 			bad = 1
+			leaf("BD-TASK-SCAN:task_status:read:complete_live:read")
 			return
 		}
 	}
@@ -1162,23 +1884,44 @@ function inside(pid,   d) {
 BEGIN {
 	k = split(set, ids, " ")
 	for (i = 1; i <= k; i++) want[ids[i]] = 1
-	getline self < "/proc/self/stat"
+	if ((getline self < (procdir "/self/stat")) < 0 || self == "") {
+		bad = 1
+		leaf("BD-TASK-SCAN:scanner_stat:read:parent_identity:read")
+		exit 2
+	}
 	split(self, sf, " ")
 	scan = sf[4]
+	if (scan !~ /^[0-9]+$/) {
+		bad = 1
+		leaf("BD-TASK-SCAN:scanner_stat:read:parent_identity:shape")
+		exit 2
+	}
 }
 { readthread($0) }
 # cgroupof: 1 when the process is in the container of this run, 0 when it is not, -1 when it is gone;
 # a process that fails every read while it is still there fails the scan (bad).
-function cgroupof(pid,   cg, line, rc, mine, try) {
+function cgroupof(pid,   cg, line, rc, mine, well, try) {
 	cg = "/proc/" pid "/cgroup"
 	for (try = 1; try <= 3; try++) {
 		mine = 0
-		while ((rc = (getline line < cg)) > 0) if (cid != "" && index(line, cid)) mine = 1
+		well = 0
+		while ((rc = (getline line < cg)) > 0) {
+			if (line ~ /^[0-9]+:/) well = 1
+			if (cid != "" && index(line, cid)) mine = 1
+		}
 		close(cg)
-		if (rc >= 0) return mine
+		if (rc >= 0) {
+			if (!well) {
+				bad = 1
+				leaf("BD-CGROUP:process_cgroup:read:container_membership:shape")
+				return -1
+			}
+			return mine
+		}
 		if (!exists(cg)) return -1
 	}
 	bad = 1
+	leaf("BD-CGROUP:process_cgroup:read:container_membership:read")
 	return -1
 }
 # lastcpu: the CPU a thread is running on, when it is still running (field 39 of its stat file, read after
@@ -1204,8 +1947,15 @@ function lastcpu(sf,   line, rc, rec, s, f, try, nf) {
 		if (!exists(sf)) return ""
 		if (try == 3) {
 			bad = 1
+			if (rc >= 0) leaf("BD-AFFINITY:task_stat:read:sibling_running:shape")
+			else leaf("BD-AFFINITY:task_stat:read:sibling_running:read")
 			return ""
 		}
+	}
+	if (f[1] == "" || f[1] !~ /^[A-Za-z]$/ || f[37] !~ /^[0-9]+$/) {
+		bad = 1
+		leaf("BD-AFFINITY:task_stat:read:sibling_running:shape")
+		return ""
 	}
 	if (f[1] != "R") return ""
 	return f[37]
@@ -1233,36 +1983,87 @@ END {
 	}
 	if (bad) exit 2
 	print a + 0, r + 0, seen + 0, sb + 0
-}' "$T/f/tasks") || return 1
+}' "$T/f/tasks")
+	_orc=$?
+	bench_overlap_emit
+	[ "$_orc" = 0 ] || return 1
+	set -- $(printf '%s\n' "$_ovo")
+	if [ $# != 4 ]; then
+		bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:overlap_result:parse:aggregate:shape"
+		return 1
+	fi
+	for _ov in "$@"; do
+		case $_ov in '' | *[!0-9]*)
+			bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:overlap_result:parse:aggregate:shape"
+			return 1
+			;;
+		esac
+	done
+	[ "$3" -ge 1 ] || {
+		bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:overlap_result:parse:aggregate:shape"
+		return 1
+	}
+	if [ "$1" -gt 0 ] || [ "$4" -gt 0 ]; then
+		bench_ineligible "BD-AFFINITY:$BENCH_OBS_STAGE:foreign_tasks:classify:reserved_overlap:bounds"
+	fi
 	printf '%s\n' "$_ovo"
 }
 # bench_backing DIR: BACK_FS (the filesystem word DIR is on: ext4, xfs or other), BACK_OK (1 when BACK_FS
 # is a benchmark filesystem, ext4 or XFS) and BACK_NVME (1 when its block device is NVMe) from df and
 # backing_nvme; status 1 when any fact cannot be read (the device is never named).
+# shellcheck disable=SC2034 # BACK_LEAF is read by the observation callers.
 bench_backing() {
-	_bso=$(timeout 30 df --output=source,fstype -- "$1" 2>/dev/null) || return 1
+	BACK_LEAF=
+	BACK_INELIGIBLE=
+	_bso=$(timeout 30 df --output=source,fstype -- "$1" 2>/dev/null) || { BACK_LEAF=df:backing:read; return 1; }
 	set -- $(printf '%s\n' "$_bso" | awk 'NR == 2 { print $1, $2 }')
-	[ $# = 2 ] || return 1
+	[ $# = 2 ] || { BACK_LEAF=df:backing:shape; return 1; }
 	BACK_FS=other
 	BACK_OK=0
 	case $2 in ext4 | xfs) BACK_FS=$2 BACK_OK=1 ;; esac
-	backing_nvme /sys "$1" || return 1
+	backing_nvme "$SYSROOT" "$1" || { BACK_LEAF=${_bn_leaf:-nvme:sys_block:read}; return 1; }
 	BACK_NVME=$CFG_NVME
+	[ "$_bn_ineligible" = 1 ] && BACK_INELIGIBLE=classify:nvme_local:bounds
+	return 0
 }
 # bench_config: CFG_FS (the /config backing filesystem word: ext4, xfs or other), CFG_NVME and CFG_EMPTY
 # (1 or 0) of the read-only /config's backing directory, read now. A failed read of any kind (df, or the
 # directory scan: an unreadable directory is not an empty one), or a filesystem that is neither ext4 nor
 # XFS, fails the call before measurement; empty is only a scan that succeeded and found no entry. Names
-# found are never kept.
+# found are never kept. An observed ineligible value is retained as its eligibility leaf and continues.
 bench_config() {
-	bench_backing "$BENCHCFG" || return 1
+	bench_backing "$BENCHCFG" || {
+		bench_retain_storage "$BENCH_OBS_STAGE" config "${BACK_LEAF:-df:backing:read}"
+		return 1
+	}
 	CFG_FS=$BACK_FS
 	CFG_NVME=$BACK_NVME
-	[ "$BACK_OK" = 1 ] || return 1
-	_cid=$(timeout 30 stat -c '%d:%i' -- "$BENCHCFG" 2>/dev/null) || return 1
-	[ "$_cid" = "$CFG_ID" ] || return 1
-	_first=$(timeout 30 find "$BENCHCFG" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || return 1
+	if [ -n "$BACK_INELIGIBLE" ]; then
+		bench_ineligible "BD-STORAGE:$BENCH_OBS_STAGE:config:$BACK_INELIGIBLE"
+	fi
+	[ "$BACK_OK" = 1 ] || {
+		bench_ineligible "BD-STORAGE:$BENCH_OBS_STAGE:config:classify:filesystem:bounds"
+		return 1
+	}
+	_cid=$(timeout 30 stat -c '%d:%i' -- "$BENCHCFG" 2>/dev/null) || {
+		bench_retain_fault "BD-CONFIG-STAT:$BENCH_OBS_STAGE:config:stat:device_inode:read"
+		return 1
+	}
+	case $_cid in '' | *[!0-9:]* | *:*:*)
+		bench_retain_fault "BD-CONFIG-STAT:$BENCH_OBS_STAGE:config:stat:device_inode:shape"
+		return 1
+		;;
+	esac
+	[ "$_cid" = "$CFG_ID" ] || {
+		bench_ineligible "BD-CONFIG-STAT:$BENCH_OBS_STAGE:config:stat:device_inode:identity"
+		return 1
+	}
+	_first=$(timeout 30 find "$BENCHCFG" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || {
+		bench_retain_fault "BD-CONFIG-SCAN:$BENCH_OBS_STAGE:config:find:empty:read"
+		return 1
+	}
 	CFG_EMPTY=0
+	[ -z "$_first" ] || bench_ineligible "BD-CONFIG-SCAN:$BENCH_OBS_STAGE:config:find:empty:bounds"
 	[ -n "$_first" ] || CFG_EMPTY=1
 	_first=
 }
@@ -1270,31 +2071,64 @@ bench_config() {
 # device is NVMe), DWR (owned by the child's uid with owner write, no group or other write, and the
 # read-write bind), DBND (the work directory under the same run identity and, while EMPTY is 1, empty) and
 # DMNT (the mount) for one observation; status 1 when any value cannot be read or the filesystem is neither
-# ext4 nor XFS. A value that reads but does not hold is recorded as 0 and the judge decides, as for every
-# host fact.
+# ext4 nor XFS. A value that reads but does not hold is retained as its ineligible leaf and recorded as 0;
+# the judge decides.
 bench_data_obs() {
 	_eq=${1:-0}
-	bench_backing "$BENCHRUN/work" || return 1
+	bench_backing "$BENCHRUN/work" || {
+		bench_retain_storage "$BENCH_OBS_STAGE" work "${BACK_LEAF:-df:backing:read}"
+		return 1
+	}
 	DFS=$BACK_FS
 	DNV=$BACK_NVME
-	[ "$BACK_OK" = 1 ] || return 1
-	_ws=$(timeout 30 stat -c '%u %a %d:%i' -- "$BENCHRUN/work" 2>/dev/null) || return 1
+	if [ -n "$BACK_INELIGIBLE" ]; then
+		bench_ineligible "BD-STORAGE:$BENCH_OBS_STAGE:work:$BACK_INELIGIBLE"
+	fi
+	[ "$BACK_OK" = 1 ] || {
+		bench_ineligible "BD-STORAGE:$BENCH_OBS_STAGE:work:classify:filesystem:bounds"
+		return 1
+	}
+	_ws=$(timeout 30 stat -c '%u %a %d:%i' -- "$BENCHRUN/work" 2>/dev/null) || {
+		bench_retain_fault "BD-DATA-IDENTITY:$BENCH_OBS_STAGE:work:stat:owner_mode_inode:read"
+		return 1
+	}
 	set -- $_ws
-	[ $# = 3 ] || return 1
-	case $2 in '' | *[!0-7]*) return 1 ;; esac
+	[ $# = 3 ] || {
+		bench_retain_fault "BD-DATA-IDENTITY:$BENCH_OBS_STAGE:work:stat:owner_mode_inode:shape"
+		return 1
+	}
+	case $2 in '' | *[!0-7]*)
+		bench_retain_fault "BD-DATA-IDENTITY:$BENCH_OBS_STAGE:work:stat:owner_mode_inode:shape"
+		return 1
+		;;
+	esac
 	DWR=0
 	if [ "$1" = 1000 ] && [ $((0$2 & 0200)) -ne 0 ] && [ $((0$2 & 0022)) -eq 0 ]; then
 		DWR=1
+	else
+		bench_ineligible "BD-DATA-IDENTITY:$BENCH_OBS_STAGE:work:stat:owner_mode_inode:bounds"
 	fi
 	DBND=0
-	if [ "$3" = "$WORK_DEVID" ] && [ "$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null)" = "$RUN_DEVID" ]; then
+	_rd=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null) || {
+		bench_retain_fault "BD-DATA-IDENTITY:$BENCH_OBS_STAGE:run:stat:parent:read"
+		return 1
+	}
+	if [ "$3" = "$WORK_DEVID" ] && [ "$_rd" = "$RUN_DEVID" ]; then
 		DBND=1
+	else
+		[ "$3" = "$WORK_DEVID" ] ||
+			bench_ineligible "BD-DATA-IDENTITY:$BENCH_OBS_STAGE:work:stat:owner_mode_inode:identity"
+		[ "$_rd" = "$RUN_DEVID" ] ||
+			bench_ineligible "BD-DATA-IDENTITY:$BENCH_OBS_STAGE:run:stat:parent:identity"
 	fi
 	bench_mounts || return 1
 	[ "$MOUNT_RW" = 1 ] || DWR=0
 	if [ "$DBND" = 1 ] && [ "$_eq" = 1 ]; then
-		_we=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || return 1
-		[ -z "$_we" ] || DBND=0
+		_we=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || {
+			bench_retain_fault "BD-DATA-IDENTITY:before:work:find:empty:read"
+			return 1
+		}
+		[ -z "$_we" ] || { DBND=0; bench_ineligible "BD-DATA-IDENTITY:before:work:find:empty:bounds"; }
 	fi
 }
 # bench_obs FILE [EMPTY]: appends one observation line `unix allowed runnable load_milli mem_available_kib
@@ -1304,18 +2138,88 @@ bench_data_obs() {
 bench_obs() {
 	_of=$1
 	_oeq=${2:-0}
-	_u=$(date -u +%s) || return 1
-	_la=$(awk '{ printf "%d", $1 * 1000 }' /proc/loadavg 2>/dev/null) || return 1
-	_mem=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null) || return 1
-	_sw=$(awk '/^pswpin / { i = $2 } /^pswpout / { o = $2 } END { print i + 0, o + 0 }' /proc/vmstat 2>/dev/null) || return 1
+	case ${_of##*/} in
+	before.obs) BENCH_OBS_STAGE=before ;;
+	during.obs) [ "${BENCH_SAMPLER:-0}" = 1 ] && BENCH_OBS_STAGE=during_live || BENCH_OBS_STAGE=during_final ;;
+	after.obs) BENCH_OBS_STAGE=after ;;
+	*) BENCH_OBS_STAGE=${BENCH_OBS_STAGE:-before} ;;
+	esac
+	BENCH_OBS_ACTIVE=1
+	_u=$(date -u +%s 2>/dev/null) || {
+		bench_leaf "BD-ENCODE:$BENCH_OBS_STAGE:clock:date:unix_seconds:read"
+		return 1
+	}
+	case $_u in '' | *[!0-9]*)
+		bench_leaf "BD-ENCODE:$BENCH_OBS_STAGE:clock:date:unix_seconds:shape"
+		return 1
+		;;
+	esac
+	_la=$(awk '{ printf "%d", $1 * 1000 }' "$PROCROOT/loadavg" 2>/dev/null)
+	_rc=$?
+	[ "$_rc" = 0 ] || {
+		bench_leaf "BD-LOADAVG:$BENCH_OBS_STAGE:host_load:awk:load_milli:read"
+		return 1
+	}
+	case $_la in '' | *[!0-9]*)
+		bench_leaf "BD-LOADAVG:$BENCH_OBS_STAGE:host_load:awk:load_milli:shape"
+		return 1
+		;;
+	esac
+	_mem=$(awk '/^MemAvailable:/ { print $2 }' "$PROCROOT/meminfo" 2>/dev/null)
+	_rc=$?
+	[ "$_rc" = 0 ] || {
+		bench_leaf "BD-MEMINFO:$BENCH_OBS_STAGE:host_memory:awk:available_kib:read"
+		return 1
+	}
+	case $_mem in '' | *[!0-9]*)
+		bench_leaf "BD-MEMINFO:$BENCH_OBS_STAGE:host_memory:awk:available_kib:shape"
+		return 1
+		;;
+	esac
+	# The two required swap counters are two required reads: a readable table with
+	# no pswpin reaches the swap_out read after swap_in's shape decision, and one
+	# physical failure is never credited to both leaves.
+	_si=$(awk '/^pswpin / { print $2; f = 1 } END { if (!f) exit 3 }' "$PROCROOT/vmstat" 2>/dev/null)
+	_rc=$?
+	if [ "$_rc" != 0 ]; then
+		if [ "$_rc" = 3 ]; then
+			bench_leaf "BD-VMSTAT:$BENCH_OBS_STAGE:host_swap:awk:swap_in:shape"
+		else
+			bench_leaf "BD-VMSTAT:$BENCH_OBS_STAGE:host_swap:awk:swap_in:read"
+		fi
+		return 1
+	fi
+	case $_si in '' | *[!0-9]*)
+		bench_leaf "BD-VMSTAT:$BENCH_OBS_STAGE:host_swap:awk:swap_in:shape"
+		return 1
+		;;
+	esac
+	_so=$(awk '/^pswpout / { print $2; f = 1 } END { if (!f) exit 3 }' "$PROCROOT/vmstat" 2>/dev/null)
+	_rc=$?
+	if [ "$_rc" != 0 ]; then
+		if [ "$_rc" = 3 ]; then
+			bench_leaf "BD-VMSTAT:$BENCH_OBS_STAGE:host_swap:awk:swap_out:shape"
+		else
+			bench_leaf "BD-VMSTAT:$BENCH_OBS_STAGE:host_swap:awk:swap_out:read"
+		fi
+		return 1
+	fi
+	case $_so in '' | *[!0-9]*)
+		bench_leaf "BD-VMSTAT:$BENCH_OBS_STAGE:host_swap:awk:swap_out:shape"
+		return 1
+		;;
+	esac
 	# The mount table is proven again around every scan: a mask mounted after startup (a task hidden behind
 	# a tmpfs, or a restricted /proc) is rejected (status 4), never covered by the task-count bound.
-	bench_proc_ok || return 4
+	bench_proc_ok pre || return 4
 	_ov=$(bench_overlap) || return 1
-	bench_proc_ok || return 4
+	bench_proc_ok post || return 4
 	bench_config || return 1
 	set -- $_ov
-	{ [ $# = 4 ] && [ "$3" -ge 1 ]; } 2>/dev/null || return 1
+	{ [ $# = 4 ] && [ "$3" -ge 1 ]; } 2>/dev/null || {
+		bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:overlap_result:parse:aggregate:shape"
+		return 1
+	}
 	# The view must be the whole machine's: the tasks read are (nearly) all the kernel counts. The kernel's own
 	# total is read after the scan, so on a machine whose threads churn the running/total snapshot and the scan
 	# can land on either side of a burst and read short of the bound with no task masked; a shortfall is
@@ -1323,43 +2227,101 @@ bench_obs() {
 	# most three: the scan and total above, then two more of both.
 	_try=0
 	while :; do
-		_tot=$(awk '{ split($4, a, "/"); print a[2] }' /proc/loadavg 2>/dev/null) || return 1
-		case $_tot in '' | *[!0-9]*) return 1 ;; esac
+		_tot=$(awk '{ split($4, a, "/"); print a[2] }' "$PROCROOT/loadavg" 2>/dev/null) || {
+			bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:kernel_tasks:loadavg:total:read"
+			return 1
+		}
+		case $_tot in '' | *[!0-9]*)
+			bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:kernel_tasks:loadavg:total:shape"
+			return 1
+			;;
+		esac
 		[ $(($3 * 100)) -ge $((_tot * 97)) ] && break
-		[ "$_try" -lt 2 ] || return 1
+		[ "$_try" -lt 2 ] || {
+			bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:kernel_tasks:loadavg:total:bounds"
+			return 1
+		}
 		_try=$((_try + 1))
-		bench_proc_ok || return 4
+		bench_proc_ok pre || return 4
 		_ov=$(bench_overlap) || return 1
-		bench_proc_ok || return 4
+		bench_proc_ok post || return 4
 		set -- $_ov
-		{ [ $# = 4 ] && [ "$3" -ge 1 ]; } 2>/dev/null || return 1
+		{ [ $# = 4 ] && [ "$3" -ge 1 ]; } 2>/dev/null || {
+			bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:overlap_result:parse:aggregate:shape"
+			return 1
+		}
 	done
+	# A counter that moved (or went backwards) invalidates the sample: recorded as
+	# an ineligible observation, not a hard read failure.
+	if [ "$BENCH_OBS_STAGE" = before ]; then
+		SWAP_IN0=$_si
+		SWAP_OUT0=$_so
+	elif [ -n "${SWAP_IN0:-}" ]; then
+		[ "$_si" = "$SWAP_IN0" ] && [ "$_so" = "$SWAP_OUT0" ] ||
+			bench_ineligible "BD-VMSTAT:$BENCH_OBS_STAGE:host_swap:compare:swap_delta:bounds"
+	fi
 	# The whole line is composed before anything is appended: a fact that cannot be read leaves the
 	# observation file exactly as it was.
-	_line="$_u $1 $2 $_la $_mem $_sw $CFG_FS $CFG_NVME $CFG_EMPTY $4"
+	_line="$_u $1 $2 $_la $_mem $_si $_so $CFG_FS $CFG_NVME $CFG_EMPTY $4"
 	if [ "$HAVE_BENCHDATA" = 1 ]; then
 		bench_data_obs "$_oeq" || return 1
 		_line="$_line $DFS $DNV $DWR $DBND $DMNT"
 	fi
-	printf '%s\n' "$_line" >>"$_of"
+	printf '%s\n' "$_line" >>"$_of" || {
+		bench_leaf "BD-ENCODE:$BENCH_OBS_STAGE:observation:append:complete_line:write"
+		return 1
+	}
+	BENCH_OBS_ACTIVE=0
 }
 # bench_static: the container id and its limits as Docker created it, set once as CID and FACT_*.
 bench_static() {
-	CID=$(timeout 30 docker inspect --format '{{.Id}}' "$CTR" 2>/dev/null) || return 1
-	case $CID in '' | *[!0-9a-f]*) return 1 ;; esac
-	[ "${#CID}" = 64 ] || return 1
-	_lim=$(timeout 30 docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpusetCpus}}' "$CTR" 2>/dev/null) || return 1
+	CID=$(timeout 30 docker inspect --format '{{.Id}}' "$CTR" 2>/dev/null) || {
+		bench_retain_fault "BD-STATE:static:measured:inspect:container_id:read"
+		return 1
+	}
+	case $CID in '' | *[!0-9a-f]*)
+		bench_retain_fault "BD-STATE:static:measured:inspect:container_id:shape"
+		return 1
+		;;
+	esac
+	[ "${#CID}" = 64 ] || {
+		bench_retain_fault "BD-STATE:static:measured:inspect:container_id:shape"
+		return 1
+	}
+	_lim=$(timeout 30 docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpusetCpus}}' "$CTR" 2>/dev/null) || {
+		bench_retain_fault "BD-STATE:static:measured:inspect:limits:read"
+		return 1
+	}
 	set -- $_lim
-	[ $# = 3 ] || return 1
-	case $1$2 in '' | *[!0-9]*) return 1 ;; esac
+	[ $# = 3 ] || {
+		bench_retain_fault "BD-STATE:static:measured:inspect:limits:shape"
+		return 1
+	}
+	case $1$2 in
+	'' | *[!0-9]*)
+		bench_retain_fault "BD-STATE:static:measured:inspect:limits:shape"
+		return 1
+		;;
+	esac
 	FACT_MEM=$1
 	FACT_SWAP=$2
 	FACT_CPUSET=false
 	[ "$3" != "$BENCHCPU" ] || FACT_CPUSET=true
 	FACT_RO=true
-	CFG_ID=$(timeout 30 stat -c '%d:%i' -- "$BENCHCFG" 2>/dev/null) || return 1
-	case $CFG_ID in [0-9]*:[0-9]*) ;; *) return 1 ;; esac
+	if [ "$FACT_MEM" != 4294967296 ] || [ "$FACT_SWAP" != 4294967296 ] || [ "$FACT_CPUSET" != true ]; then
+		bench_ineligible "BD-STATE:static:measured:inspect:limits:bounds"
+	fi
+	CFG_ID=$(timeout 30 stat -c '%d:%i' -- "$BENCHCFG" 2>/dev/null) || {
+		bench_retain_fault "BD-CONFIG-STAT:static:config:stat:initial_identity:read"
+		return 1
+	}
+	case $CFG_ID in [0-9]*:[0-9]*) ;; *)
+		bench_retain_fault "BD-CONFIG-STAT:static:config:stat:initial_identity:shape"
+		return 1
+		;;
+	esac
 	# The reserved set's SMT siblings outside it, for the sibling-runnable count of every observation.
+	BENCH_TOPO_STAGE=static
 	bench_topology
 }
 # bench_emit STAGE OBSFILE OUTFILE: the stage record from its observation lines (every field a
@@ -1368,16 +2330,27 @@ bench_static() {
 # the V1 object; with it the record is V2, the same host fields unchanged under their own key, the five
 # identity keys on the envelope and the data block beside them.
 bench_emit() {
+	BENCH_TOPO_STAGE=encode_$1
 	bench_topology || return 1
+	if [ ! -r "$2" ]; then
+		bench_leaf "BD-ENCODE:encode_$1:observation:read:stage_input:read"
+		return 1
+	fi
+	if [ ! -s "$2" ]; then
+		bench_leaf "BD-ENCODE:encode_$1:observation:read:stage_input:bounds"
+		return 1
+	fi
+	: >"$T/f/e.leaf"
 	awk -v stage="$1" -v run="${BENCHRUN##*/}" -v image="$IMG" -v inputs="$INPUTS" -v data="$HAVE_BENCHDATA" \
 		-v cpus="$TOPO_CPUS" -v cores="$TOPO_CORES" -v tpc="$TOPO_TPC" -v sibout="$TOPO_SIBOUT" -v numa="$TOPO_NUMA" \
-		-v memlim="$FACT_MEM" -v swaplim="$FACT_SWAP" -v cpusetok="$FACT_CPUSET" -v ro="$FACT_RO" '
+		-v memlim="$FACT_MEM" -v swaplim="$FACT_SWAP" -v cpusetok="$FACT_CPUSET" -v ro="$FACT_RO" -v leafout="$T/f/e.leaf" '
+function leaf(s) { print s >> leafout }
 BEGIN { nf = data ? 16 : 11 }
-NF != nf { bad = 1; next }
+NF != nf { leaf("observation:read:stage_input:shape"); bad = 1; next }
 {
-	for (i = 1; i <= nf; i++) if (i != 8 && (!data || i != 12) && $i !~ /^[0-9]+$/) bad = 1
-	if ($8 !~ /^(ext4|xfs|other)$/) bad = 1
-	if (data && $12 !~ /^(ext4|xfs|other)$/) bad = 1
+	for (i = 1; i <= nf; i++) if (i != 8 && (!data || i != 12) && $i !~ /^[0-9]+$/) { leaf("observation:read:stage_input:shape"); bad = 1 }
+	if ($8 !~ /^(ext4|xfs|other)$/) { leaf("observation:read:stage_input:shape"); bad = 1 }
+	if (data && $12 !~ /^(ext4|xfs|other)$/) { leaf("observation:read:stage_input:shape"); bad = 1 }
 	n++
 	if (n == 1) { first = $1; mem = $5; si = $6; so = $7; fs = $8; nv = 1; em = 1; dfs = $12; dnve = 1; dwre = 1; dbde = 1; dmne = 1 }
 	last = $1
@@ -1400,7 +2373,8 @@ NF != nf { bad = 1; next }
 	}
 }
 END {
-	if (bad || n < 1) exit 1
+	if (n < 1) { leaf("observation:read:stage_input:bounds"); exit 1 }
+	if (bad) exit 1
 	if (data)
 		printf "{\"schema\":2,\"stage\":\"%s\",\"run\":\"%s\",\"image\":\"%s\",\"inputs\":\"%s\",\"host\":{", stage, run, image, inputs
 	else
@@ -1416,6 +2390,21 @@ END {
 	else
 		printf "}\n"
 }' "$2" >"$3"
+	_er=$?
+	if [ -s "$T/f/e.leaf" ]; then
+		while IFS= read -r _el; do
+			[ -n "$_el" ] || continue
+			bench_leaf "BD-ENCODE:encode_$1:$_el"
+		done <"$T/f/e.leaf"
+	fi
+	if [ "$_er" != 0 ]; then
+		[ -s "$T/f/e.leaf" ] || bench_leaf "BD-ENCODE:encode_$1:host_record:write:canonical_record:write"
+		return 1
+	fi
+	[ -s "$3" ] || {
+		bench_leaf "BD-ENCODE:encode_$1:host_record:write:canonical_record:write"
+		return 1
+	}
 }
 # bench_prove: the container runs on this machine's kernel and has the observed directory mounted. The
 # daemon reports the pid of the container's init in its own pid namespace; that pid must be a task of
@@ -1426,28 +2415,142 @@ END {
 bench_prove() {
 	_try=0
 	while :; do
-		_st=$(timeout 30 docker inspect --format '{{.State.Pid}} {{.State.Running}}' "$CTR" 2>/dev/null) || return 1
+		_st=$(timeout 30 docker inspect --format '{{.State.Pid}} {{.State.Running}}' "$CTR" 2>/dev/null) || {
+			bench_retain_fault "BD-CGROUP:running_proof:measured:inspect:pid_state:read"
+			return 1
+		}
 		set -- $_st
-		[ $# = 2 ] || return 1
+		if [ $# != 2 ]; then
+			bench_retain_fault "BD-CGROUP:running_proof:measured:inspect:pid_state:shape"
+			return 1
+		fi
 		if [ "$2" = true ] && [ "$1" -gt 0 ] 2>/dev/null; then break; fi
 		_try=$((_try + 1))
-		[ "$_try" -lt 50 ] || return 1
+		[ "$_try" -lt 50 ] || {
+			bench_retain_fault "BD-CGROUP:running_proof:measured:inspect:pid_state:bounds"
+			return 1
+		}
 		sleep 0.2
 	done
 	_pid=$1
-	grep -Fq -- "$CID" "/proc/$_pid/cgroup" 2>/dev/null || return 3
-	_mid=$(timeout 30 stat -c '%d:%i' -- "/proc/$_pid/root/config" 2>/dev/null) || return 1
-	[ "$_mid" = "$CFG_ID" ] || return 1
+	grep -Fq -- "$CID" "$PROCROOT/$_pid/cgroup" 2>/dev/null
+	_grc=$?
+	case $_grc in
+	0) ;;
+	1)
+		bench_ineligible "BD-CGROUP:running_proof:measured:proc_read:container_group:identity"
+		return 3
+		;;
+	*)
+		bench_retain_fault "BD-CGROUP:running_proof:measured:proc_read:container_group:read"
+		return 1
+		;;
+	esac
+	_mid=$(timeout 30 stat -c '%d:%i' -- "$PROCROOT/$_pid/root/config" 2>/dev/null) || {
+		bench_retain_fault "BD-CONFIG-STAT:running_proof:config:proc_stat:mounted_identity:read"
+		return 1
+	}
+	[ "$_mid" = "$CFG_ID" ] || {
+		bench_ineligible "BD-CONFIG-STAT:running_proof:config:proc_stat:mounted_identity:identity"
+		return 1
+	}
 }
 # bench_sampler: one observation per second into during.obs until the runner leaves the stop file. An
 # observation that fails ends it with status 1 (3 when the container is not this machine's), which the
 # runner checks before anything is published.
 bench_sampler() {
+	BENCH_SAMPLER=1
 	bench_prove || exit $?
 	while [ ! -e "$T/f/stop" ]; do
 		bench_obs "$T/f/during.obs" || exit $?
 		sleep 1
 	done
+}
+# bench_terminal_status: the attached status file and the stopped container's
+# terminal state, with the one host deadline rule. TERM_REASON names the broad
+# status for the caller.
+TERM_REASON=status_unknown
+bench_terminal_status() {
+	TERM_REASON=status_unknown
+	if [ ! -f "$T/st" ]; then
+		bench_leaf "BD-STATE:terminal:producer_status:read:attached_status:read"
+		return 1
+	fi
+	SS=$(cat "$T/st" 2>/dev/null)
+	case $SS in
+	'' | *[!0-9]*)
+		bench_leaf "BD-STATE:terminal:producer_status:read:attached_status:shape"
+		return 1
+		;;
+	esac
+	STATE=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$CTR" 2>/dev/null) || {
+		bench_leaf "BD-STATE:terminal:measured:inspect:exit_state:read"
+		return 1
+	}
+	case $STATE in
+	'exited '[0-9]*)
+		CHILD=${STATE#exited }
+		# `docker start -a` returns the child's code, so the two agree; only a fired
+		# host deadline (124, or 137 after timeout's KILL) may differ and then stays 124.
+		if [ "$SS" != "$CHILD" ]; then
+			case $SS in
+			124 | 137) CHILD=124 ;;
+			*)
+				bench_leaf "BD-STATE:terminal:measured:inspect:exit_state:identity"
+				return 1
+				;;
+			esac
+		fi
+		;;
+	'created 126' | 'created 127')
+		# The child never started: Docker's own result, with a failed `docker start`.
+		[ "$SS" != 0 ] || {
+			bench_leaf "BD-STATE:terminal:measured:inspect:exit_state:identity"
+			return 1
+		}
+		CHILD=${STATE#created }
+		;;
+	'running '*)
+		# Only a host deadline may leave the container running.
+		case $SS in
+		124 | 137) ;;
+		*)
+			bench_leaf "BD-STATE:terminal:measured:inspect:exit_state:identity"
+			return 1
+			;;
+		esac
+		timeout 30 docker kill "$CTR" >/dev/null 2>&1 || {
+			TERM_REASON=container_stop_failed
+			bench_leaf "BD-STOP:terminal_stop:measured:kill:owned_stop:status"
+			return 1
+		}
+		_rw=$(timeout 60 docker wait "$CTR" 2>/dev/null) || {
+			TERM_REASON=container_stop_failed
+			bench_leaf "BD-STOP:terminal_stop:measured:wait:owned_terminal:status"
+			return 1
+		}
+		case $_rw in
+		'' | *[!0-9]*)
+			TERM_REASON=container_stop_failed
+			bench_leaf "BD-STOP:terminal_stop:measured:wait:owned_terminal:shape"
+			return 1
+			;;
+		esac
+		CHILD=124
+		;;
+	*)
+		bench_leaf "BD-STATE:terminal:measured:inspect:exit_state:shape"
+		return 1
+		;;
+	esac
+	case $CHILD in
+	'' | *[!0-9]*)
+		bench_leaf "BD-STATE:terminal:measured:inspect:exit_state:shape"
+		return 1
+		;;
+	esac
+	[ "$CHILD" != 124 ] || bench_leaf "BD-TIMEOUT:terminal:measured:deadline:whole_invocation:status"
+	return 0
 }
 if [ "$HAVE_BENCH" = 1 ]; then
 	mkdir -m 0700 -- "$T/f" || die bench_evidence_failed
@@ -1460,59 +2563,84 @@ fi
 # Output comes only from the attached stream. The left side of the pipeline
 # reports its status through a fresh scratch file (POSIX sh keeps only the last
 # command's status); a missing or non-numeric value is a failure.
-if [ "$HAVE_BENCH" = 1 ]; then
-	bench_sampler >/dev/null 2>&1 </dev/null &
-	SAMPLER=$!
-fi
-rm -f -- "$T/st"
-{ timeout --foreground --kill-after=5s "${TIMEOUT}s" docker start -a "$CTR" 2>&1 </dev/null; printf '%s' "$?" >"$T/st"; } | "$R" -cap "$CAP"
-RS=$?
-if [ "$RS" != 0 ]; then
-	[ "$RS" != 3 ] || die output_overflow
-	die output_failed
-fi
-SS=$(cat "$T/st" 2>/dev/null)
-case $SS in '' | *[!0-9]*) die status_unknown ;; esac
-STATE=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$CTR" 2>/dev/null)
-case $STATE in
-'exited '[0-9]*)
-	CHILD=${STATE#exited }
-	# `docker start -a` returns the child's code, so the two agree; only a fired
-	# host deadline (124, or 137 after timeout's KILL) may differ and then stays 124.
-	if [ "$SS" != "$CHILD" ]; then
-		case $SS in 124 | 137) CHILD=124 ;; *) die status_unknown ;; esac
-	fi
-	;;
-'created 126' | 'created 127')
-	# The child never started: Docker's own result, with a failed `docker start`.
-	[ "$SS" != 0 ] || die status_unknown
-	CHILD=${STATE#created }
-	;;
-'running '*)
-	# Only a host deadline may leave the container running.
-	case $SS in 124 | 137) ;; *) die status_unknown ;; esac
-	timeout 30 docker kill "$CTR" >/dev/null 2>&1 || die container_stop_failed
-	timeout 60 docker wait "$CTR" >/dev/null 2>&1 || die container_stop_failed
-	CHILD=124
-	;;
-*) die status_unknown ;;
-esac
-case $CHILD in '' | *[!0-9]*) die status_unknown ;; esac
-if [ "$HAVE_BENCH" = 1 ]; then
-	# The stopped container is observed last: the sampler ends after its current observation.
-	: >"$T/f/stop" || die bench_evidence_failed
+# bench_output_status STATUS: the redactor's status maps to its own output leaf.
+bench_output_status() {
+	[ "${1:-0}" = 0 ] && return 0
+	case $1 in
+	3) bench_leaf "BD-OUTPUT:terminal:attached_stream:redact:cap:bounds"; die output_overflow ;;
+	4) bench_leaf "BD-OUTPUT:terminal:attached_stream:redact:cap:write"; die output_failed ;;
+	*) bench_leaf "BD-OUTPUT:terminal:attached_stream:redact:cap:read"; die output_failed ;;
+	esac
+}
+# bench_sampler_stop: request the sampler's own bounded stop. The stop file is
+# written by a non-special builtin: a redirection failure on a special builtin
+# ends the shell before the leaf below can record it.
+bench_sampler_stop() {
+	true >"$T/f/stop" || {
+		bench_leaf "BD-STATE:terminal:sampler:stop:stop_file:write"
+		die bench_evidence_failed
+	}
+}
+# bench_sampler_join: join the sampler before any destructive step, keeping its
+# own status and the journal relation separate.
+bench_sampler_join() {
 	wait "$SAMPLER" 2>/dev/null
 	_sst=$?
 	SAMPLER=
+	case $_sst in
+	0 | 1 | 3 | 4) ;;
+	*)
+		bench_leaf "BD-STATE:terminal:sampler:join:completed:status"
+		die bench_evidence_failed
+		;;
+	esac
+	[ "$_sst" = 0 ] || {
+		bench_journal
+		[ "$RET_JCOUNT" -gt "${RET_SAMPLER_BASE:-0}" ] ||
+			bench_leaf "BD-STATE:terminal:sampler:join:completed:identity"
+	}
 	# A sampler that failed after any observation must not be covered by the observations made now.
 	[ "$_sst" != 3 ] || die 'bench_invalid side=daemon'
 	[ "$_sst" = 4 ] && die 'bench_invalid side=proc'
 	[ "$_sst" = 0 ] || die bench_evidence_failed
-	bench_must bench_obs "$T/f/during.obs"
-	bench_must bench_emit during "$T/f/during.obs" "$T/f/during.json"
-	bench_must bench_obs "$T/f/after.obs"
-	bench_must bench_emit after "$T/f/after.obs" "$T/f/after.json"
-fi
+	BENCH_SAMPLER=0
+}
+# bench_child_identity_copy: the one enumerated read-only identity file enters
+# the stopped child before it runs; the daemon's own cp result is the receipt.
+bench_child_identity_copy() {
+	timeout 60 docker cp "$T/child-identity.json" "$CTR:/closure-identity.json" >/dev/null 2>&1 ||
+		die bench_evidence_failed
+}
+# bench_run_child: the attached run, its output status, the terminal status and
+# the sampler handoff, all in the one order the runner owns.
+bench_run_child() {
+	if [ "$HAVE_BENCH" = 1 ]; then
+		RET_SAMPLER_BASE=${RET_EVENTS:-0}
+		bench_sampler >/dev/null 2>&1 </dev/null &
+		SAMPLER=$!
+	fi
+	if [ "$HAVE_BENCHDATA" = 1 ]; then
+		# One enumerated read-only identity file, copied in before the child runs.
+		bench_child_identity_copy
+	fi
+	rm -f -- "$T/st"
+	{ timeout --foreground --kill-after=5s "${TIMEOUT}s" docker start -a "$CTR" 2>&1 </dev/null; printf '%s' "$?" >"$T/st"; } | "$R" -cap "$CAP"
+	RS=$?
+	bench_output_status "$RS"
+	bench_terminal_status || die "$TERM_REASON"
+	case $CHILD in '' | *[!0-9]*) die status_unknown ;; esac
+	if [ "$HAVE_BENCH" = 1 ]; then
+		bench_sampler_stop
+		bench_sampler_join
+		bench_must bench_obs "$T/f/during.obs"
+		bench_must bench_emit during "$T/f/during.obs" "$T/f/during.json"
+		bench_must bench_obs "$T/f/after.obs"
+		bench_must bench_emit after "$T/f/after.obs" "$T/f/after.json"
+	fi
+}
+bench_run_child
+
+# --- child diagnostic (stopped container, before measured removal) -------------------
 
 # --- export (stopped container), checked removal, publish ----------------------------
 # cp_out SRC: `docker cp` of one path of the stopped child as a tar stream on stdout. Its
@@ -1542,14 +2670,20 @@ list_one() {
 	printf '%s' "$_lt" >"$T/lst"
 }
 cp_out() {
-	rm -f -- "$T/sp" "$T/hs" "$T/cs" "$T/ds" "$T/mis" "$T/cperr"
+	rm -f -- "$T/sp" "$T/hs" "$T/cs" "$T/ds" "$T/mis" "$T/cperr" "$T/dd"
 	{
 		{ timeout 60 docker cp "$CTR:$1" - 2>&1 1>&3 3>&- </dev/null; printf '%s' "$?" >"$T/sp"; } |
-			{ head -c 4097; printf '%s' "$?" >"$T/hs"; } |
+			{ dd bs=4097 count=1 iflag=fullblock 2>"$T/dd"; printf '%s' "$?" >"$T/hs"; } |
 			{ sed -e '/Could not find the file/{' -e h -e 's/.*/M/' -e "w $T/mis" -e g -e '}'; printf '%s' "$?" >"$T/cs"; } |
 			"$R" -cap 4096 >"$T/cperr" 3>&-
 		printf '%s' "$?" >"$T/ds"
 	} 3>&1
+}
+# cp_raw_over: 1 when the bounded raw diagnostic read the whole 4097-byte cap,
+# i.e. more bytes existed than the copy diagnostic may retain.
+cp_raw_over() {
+	_rb=$(sed -n 's/^\([0-9][0-9]*\) bytes.*/\1/p' "$T/dd" 2>/dev/null)
+	[ "$_rb" = 4097 ]
 }
 export_one() {
 	rm -f -- "$T/ts" "$T/rs" "$T/why" "$T/seen" "$T/lst" "$T/p/$1"
@@ -1559,35 +2693,207 @@ export_one() {
 		head -c 4096 | list_one "$1"
 	case $(cat "$T/why" 2>/dev/null) in
 	'') ;;
-	size) die draft_overflow ;;
-	*) die export_invalid ;;
+	size)
+		bench_leaf "BD-SAMPLES:export:sample_tar:validate:entry:bounds"
+		die draft_overflow
+		;;
+	*)
+		bench_leaf "BD-SAMPLES:export:sample_tar:validate:entry:shape"
+		die export_invalid
+		;;
 	esac
 	_sp=$(cat "$T/sp" 2>/dev/null)
-	case $_sp in '' | *[!0-9]*) die export_failed ;; esac
-	[ "$(cat "$T/ds" 2>/dev/null)" = 0 ] && [ "$(cat "$T/hs" 2>/dev/null)" = 0 ] && [ "$(cat "$T/cs" 2>/dev/null)" = 0 ] || die export_failed
+	case $_sp in
+	'' | *[!0-9]*)
+		bench_leaf "BD-SAMPLES:export:sample_tar:docker_cp:source:read"
+		die export_failed
+		;;
+	esac
+	case $(cat "$T/hs" 2>/dev/null) in
+	0) ;;
+	*)
+		bench_leaf "BD-SAMPLES:export:copy_diagnostic:cap:raw_bound:status"
+		die export_failed
+		;;
+	esac
+	case $(cat "$T/cs" 2>/dev/null) in
+	0) ;;
+	*)
+		bench_leaf "BD-SAMPLES:export:copy_diagnostic:classify:missing_token:status"
+		die export_failed
+		;;
+	esac
+	case $(cat "$T/ds" 2>/dev/null) in
+	0) ;;
+	1)
+		bench_leaf "BD-SAMPLES:export:copy_diagnostic:redact:safe_sink:read"
+		die export_failed
+		;;
+	*)
+		bench_leaf "BD-SAMPLES:export:copy_diagnostic:redact:safe_sink:status"
+		die export_failed
+		;;
+	esac
+	if cp_raw_over; then
+		bench_leaf "BD-SAMPLES:export:copy_diagnostic:cap:raw_bound:bounds"
+		die export_failed
+	fi
 	if [ "$_sp" != 0 ]; then
 		# A draft the child never wrote is not an error; every other failure is.
 		if [ "$WRITE" = docs/spikes/issue-drafts ] && [ "$(cat "$T/mis" 2>/dev/null)" = M ] && [ ! -e "$T/seen" ]; then
 			rm -f -- "$T/p/$1"
 			return 0
 		fi
+		bench_leaf "BD-SAMPLES:export:sample_tar:docker_cp:source:status"
 		die export_failed
 	fi
-	[ "$(cat "$T/seen" 2>/dev/null)" = ran ] || die export_invalid
+	[ "$(cat "$T/seen" 2>/dev/null)" = ran ] || {
+		bench_leaf "BD-SAMPLES:export:sample_tar:validate:callback:shape"
+		die export_invalid
+	}
 	case $(cat "$T/rs" 2>/dev/null) in
-	3) die draft_overflow ;;
+	3)
+		bench_leaf "BD-SAMPLES:export:sample_payload:redact:safe_sink:bounds"
+		die draft_overflow
+		;;
 	0) ;;
-	*) die export_failed ;;
+	1 | '')
+		bench_leaf "BD-SAMPLES:export:sample_payload:redact:safe_sink:read"
+		die export_failed
+		;;
+	*)
+		bench_leaf "BD-SAMPLES:export:sample_payload:redact:safe_sink:status"
+		die export_failed
+		;;
 	esac
-	[ "$(cat "$T/lst" 2>/dev/null)" = one ] || die export_invalid
-	[ "$(cat "$T/ts" 2>/dev/null)" = 0 ] || die export_failed
+	[ "$(cat "$T/lst" 2>/dev/null)" = one ] || {
+		bench_leaf "BD-SAMPLES:export:sample_tar:validate:callback:shape"
+		die export_invalid
+	}
+	[ "$(cat "$T/ts" 2>/dev/null)" = 0 ] || {
+		bench_leaf "BD-SAMPLES:export:sample_tar:validate:callback:status"
+		die export_failed
+	}
 }
-if [ "$HAVE_WRITE" = 1 ] && { [ "$WRITE" = docs/spikes/issue-drafts ] || [ "$CHILD" = 0 ]; }; then
-	mkdir -m 0700 -- "$T/x" "$T/p" || die export_failed
+# bench_child_diag: the child's one fixed envelope, transferred from the stopped
+# container through the same bounded classify-then-redact tar pipeline and
+# validated by the helper against this artifact's identity. A declared legal
+# child failure becomes the primary event; a missing, linked, oversized,
+# malformed or foreign envelope is this host's transport leaf.
+CHILD_LEAF=
+bench_child_diag() {
+	[ "${HAVE_BENCHDATA:-0}" = 1 ] || return 0
+	[ "${RET_PROTECT:-0}" = 1 ] || return 0
+	mkdir -m 0700 -- "$T/diag" 2>/dev/null || {
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status"
+		return 1
+	}
+	rm -f -- "$T/dwhy" "$T/dseen" "$T/dts" "$T/drs" "$T/dlst" "$T/derr" "$T/diag/envelope"
+	cp_out "/bench-data/closure-diagnostic.json" | head -c 8193 |
+		{ env DR_NAME=closure-diagnostic.json DR_CAP=8192 DR_R="$R" DR_WHY="$T/dwhy" DR_SEEN="$T/dseen" DR_RS="$T/drs" DR_OUT="$T/diag/envelope" \
+			tar -C "$T/diag" -x -f - -v --to-command="$EXPORT_CMD" 2>/dev/null; printf '%s' "$?" >"$T/dts"; } |
+		head -c 4096 | list_one closure-diagnostic.json
+	case $(cat "$T/dwhy" 2>/dev/null) in
+	'') ;;
+	size)
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:tar:single_regular:bounds"
+		return 1
+		;;
+	*)
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:tar:single_regular:shape"
+		return 1
+		;;
+	esac
+	_sp=$(cat "$T/sp" 2>/dev/null)
+	case $_sp in
+	'' | *[!0-9]*)
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:read"
+		return 1
+		;;
+	esac
+	[ "$_sp" = 0 ] || {
+		if [ "${CHILD:-0}" = 0 ] && [ "$(cat "$T/mis" 2>/dev/null)" = M ]; then
+			# Until SLICE-005 supplies the child checkpoint writer, a zero-exit
+			# run has no envelope to transfer: record the relation as
+			# unavailable rather than a primary failure.
+			bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status" "" unavailable
+			return 0
+		fi
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status"
+		return 1
+	}
+	case "$(cat "$T/hs" 2>/dev/null)$(cat "$T/cs" 2>/dev/null)$(cat "$T/ds" 2>/dev/null)" in
+	000) ;;
+	*)
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:redact:stream:status"
+		return 1
+		;;
+	esac
+	[ "$(cat "$T/dseen" 2>/dev/null)" = ran ] || {
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:tar:single_regular:shape"
+		return 1
+	}
+	[ "$(cat "$T/dlst" 2>/dev/null)" = one ] || {
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:tar:single_regular:shape"
+		return 1
+	}
+	[ "$(cat "$T/dts" 2>/dev/null)" = 0 ] || {
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:tar:single_regular:shape"
+		return 1
+	}
+	case $(cat "$T/drs" 2>/dev/null) in
+	'') 
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:redact:stream:read"
+		return 1
+		;;
+	1)
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:redact:stream:read"
+		return 1
+		;;
+	0) ;;
+	*)
+		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:redact:stream:status"
+		return 1
+		;;
+	esac
+	_hl=$(timeout 5 "$R" -bench-retain diagnostic -dir "${RET_DIR:-}" -child-exit "${CHILD:-0}" <"$T/diag/envelope" 2>"$T/derr")
+	if [ $? != 0 ]; then
+		_hleaf=$(sed -n 's/^retention: \(BD-[A-Z-]*:[^ ]*\)$/\1/p' "$T/derr" 2>/dev/null)
+		case $_hleaf in
+		BD-*) bench_leaf "$_hleaf" ;;
+		*) bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:validate:canonical:shape" ;;
+		esac
+		return 1
+	fi
+	case $_hl in
+	none | '') ;;
+	*) CHILD_LEAF=$_hl ;;
+	esac
+	return 0
+}
+bench_child_diag || :
+# bench_export_staging: the one staging directory and each fixed draft through
+# its own export pipeline.
+bench_export_staging() {
+	[ "$HAVE_WRITE" = 1 ] || return 0
+	{ [ "$WRITE" = docs/spikes/issue-drafts ] || [ "$CHILD" = 0 ]; } || return 0
+	mkdir -m 0700 -- "$T/x" "$T/p" || {
+		bench_leaf "BD-SAMPLES:export:staging:mkdir:private:write"
+		die export_failed
+	}
 	for _n in $DRAFTS; do
 		export_one "$_n"
 	done
-fi
+}
+bench_export_staging
+# bench_child_exit: a nonzero child without its own accepted leaf.
+bench_child_exit() {
+	[ "${HAVE_BENCHDATA:-0}" = 1 ] || return 0
+	[ "$CHILD" != 0 ] || return 0
+	[ -z "${CHILD_LEAF:-}" ] || return 0
+	bench_leaf "BD-CHILD:terminal:measured:exit:nonzero:status"
+}
+bench_child_exit
 
 # --- capture (stopped container, child exit 0 only) --------------------------------------------
 # Each fixed file streams straight from the stopped child (cp_out, same classify-then-redact
@@ -1675,19 +2981,10 @@ if [ "$HAVE_CAPTURE" = 1 ] && [ "$CHILD" = 0 ]; then
 	[ "$VOBS" = 4 ] || die log_driver_invalid
 fi
 remove_container "$CID" "$CTR" || { CLEANFAIL=1; [ "$CHILD" != 0 ] && die cleanup_failed "$CHILD"; die cleanup_failed; }
-if [ "${HAVE_BENCHDATA:-0}" = 1 ]; then
-	# The recorded cleanup runs only now, after the measured container's checked removal, and only while
-	# both identities still match; nothing is published unless it completed. A failure only marks it and
-	# stops: the exit path prints the one reason word and the residual, so nothing is printed twice.
-	bench_data_cleanup || { DATACLEANFAIL=1; exit 125; }
-	DATACLEANED=1
-	if [ ! -f "$T/p/samples.jsonl" ]; then
-		# Nothing will be published: the run directory this invocation created goes with the data directory
-		# it held.
-		{ [ "$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null)" = "$RUN_DEVID" ] && rmdir -- "$BENCHRUN"; } ||
-			{ DATACLEANFAIL=1; exit 125; }
-		DATADONE=1
-	fi
+# A failed or unknown acquisition without samples keeps its private work and the
+# exit cleanup retains it; the process exits with the child's own status.
+if [ "${HAVE_BENCHDATA:-0}" = 1 ] && [ ! -f "$T/p/samples.jsonl" ]; then
+	ACQ_RETAINED=1
 fi
 if [ "$HAVE_CAPTURE" = 1 ] && [ "$CHILD" = 0 ]; then
 	printf 'boxset-capture 1\nchallenge %s\n' "$CHAL" >"$T/cap/capture.manifest" || die capture_copy_failed
@@ -1701,50 +2998,173 @@ if [ "$HAVE_CAPTURE" = 1 ] && [ "$CHILD" = 0 ]; then
 	done
 	CAPOK=1
 fi
-if [ "$HAVE_BENCH" = 1 ] && [ -f "$T/p/samples.jsonl" ]; then
+# bench_child_diag is defined above the export pipeline, beside cp_out.
+# publish_leaf RESOURCE CHECK...: the publish leaf of a retained publication
+# resource. A draft's name is not in the acquisition map and emits nothing; any
+# other unlisted resource means the publication relation itself is unknown, so
+# the run is retained as failed rather than silently publishing.
+publish_leaf() {
+	case ${1:-} in
+	samples | before_record | during_record | after_record)
+		shift
+		bench_leaf "BD-PUBLISH:publish:$1"
+		;;
+	'') ;;
+	*) bench_retain_failed ;;
+	esac
+}
+# publish_part SRC DEST RESOURCE: one private part, complete copy, mode, file
+# sync and atomic rename. Every step's own seam has its leaf.
+publish_part() {
+	_pp_dir=$(dirname -- "$2")
+	_pp_base=$(basename -- "$2")
+	_part=$(mktemp "$_pp_dir/.$_pp_base.part.XXXXXX") || {
+		publish_leaf "$3" "$3:create:private_part:write"
+		return 1
+	}
+	if ! { [ -f "$_part" ] && [ ! -L "$_part" ] && [ -O "$_part" ]; }; then
+		publish_leaf "$3" "$3:create:private_part:identity"
+		rm -f -- "$_part"
+		return 1
+	fi
+	if ! cat "$1" >"$_part"; then
+		publish_leaf "$3" "$3:copy:staged_bytes:write"
+		rm -f -- "$_part"
+		return 1
+	fi
+	if ! chmod 0644 "$_part"; then
+		publish_leaf "$3" "$3:chmod:published_mode:status"
+		rm -f -- "$_part"
+		return 1
+	fi
+	if ! sync -- "$_part"; then
+		publish_leaf "$3" "$3:sync:staged_file:sync"
+		rm -f -- "$_part"
+		return 1
+	fi
+	if ! mv -f -T -- "$_part" "$2"; then
+		publish_leaf "$3" "$3:rename:publish_leaf:status"
+		rm -f -- "$_part"
+		return 1
+	fi
+	return 0
+}
+# bench_publish_run: the run directory is either the identity-checked one the
+# data child already had or a fresh one, never a reused or replaced path.
+bench_publish_run() {
 	if [ "$HAVE_BENCHDATA" = 1 ]; then
 		# The run directory was created before the child started and holds nothing but the files published
 		# now: it is never reused, replaced or created a second time.
-		{ [ "$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null)" = "$RUN_DEVID" ] && [ ! -L "$BENCHRUN" ]; } || die 'bench_invalid side=samples'
-		_dir=$(timeout 30 find "$BENCHRUN" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || die 'bench_invalid side=samples'
-		[ -z "$_dir" ] || die 'bench_invalid side=samples'
+		_rd=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null) || {
+			bench_leaf "BD-PUBLISH:publish:run:stat:owned_identity:read"
+			die 'bench_invalid side=samples'
+		}
+		if [ "$_rd" != "$RUN_DEVID" ] || [ -L "$BENCHRUN" ]; then
+			bench_ineligible "BD-PUBLISH:publish:run:stat:owned_identity:identity"
+			die 'bench_invalid side=samples'
+		fi
+		_dir=$(timeout 30 find "$BENCHRUN" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || {
+			bench_leaf "BD-PUBLISH:publish:run:find:initially_empty:read"
+			die 'bench_invalid side=samples'
+		}
+		{ [ -z "$_dir" ] || [ "$_dir" = "$BENCHRUN/work" ]; } || {
+			bench_leaf "BD-PUBLISH:publish:run:find:initially_empty:bounds"
+			die 'bench_invalid side=samples'
+		}
 	else
 		# The fresh run directory is created now and never reused: an existing one stops the publication.
 		write_chain_ok || die write_root_invalid
 		mkdir -p -- "${BENCHRUN%/*}" || die publish_failed
 		mkdir -- "$BENCHRUN" 2>/dev/null || die 'bench_invalid side=samples'
 	fi
-fi
-if [ "$HAVE_WRITE" = 1 ]; then
+}
+# bench_publish_parts: each staged draft becomes one private part with its own
+# create, copy, mode, sync and rename leaves.
+bench_publish_parts() {
+	_samples_published=0
 	for _n in $DRAFTS; do
 		[ -f "$T/p/$_n" ] || continue
 		write_chain_ok || die write_root_invalid
 		mkdir -p -- "$WRITE" || die publish_failed
 		_final=$WRITE/$_n
 		if [ -L "$_final" ] || { [ -e "$_final" ] && [ ! -f "$_final" ]; }; then die publish_failed; fi
-		_part=$(mktemp "$WRITE/.$_n.part.XXXXXX") || die publish_failed
-		if ! { [ -f "$_part" ] && [ ! -L "$_part" ] && [ -O "$_part" ]; }; then die publish_failed; fi
-		if ! { cat "$T/p/$_n" >"$_part" && chmod 0644 "$_part" && mv -f -T -- "$_part" "$_final"; }; then
-			rm -f -- "$_part"
+		_pres=
+		case $_n in
+		samples.jsonl) _pres=samples _samples_published=1 ;;
+		esac
+		if ! publish_part "$T/p/$_n" "$_final" "$_pres"; then
 			die publish_failed
 		fi
 	done
+	if [ "$_samples_published" = 1 ]; then
+		sync -- "$WRITE" || {
+			bench_leaf "BD-PUBLISH:publish:run:sync:published_directory:sync"
+			die publish_failed
+		}
+	fi
+}
+# bench_publish_records: the host's own records beside the samples, then the
+# publication directory sync.
+bench_publish_records() {
+	for _n in before during after; do
+		_src=$T/f/$_n.json
+		if [ ! -r "$_src" ]; then
+			bench_leaf "BD-HOST-RECORDS:publish:${_n}_record:size:bounded:read"
+			die bench_evidence_failed
+		fi
+		_sz=$(wc -c <"$_src" | tr -d ' ')
+		case $_sz in
+		'' | *[!0-9]*)
+			bench_leaf "BD-HOST-RECORDS:publish:${_n}_record:size:bounded:shape"
+			die bench_evidence_failed
+			;;
+		esac
+		[ "$_sz" -le 65536 ] || {
+			bench_leaf "BD-HOST-RECORDS:publish:${_n}_record:size:bounded:bounds"
+			die bench_evidence_failed
+		}
+		publish_part "$_src" "$BENCHRUN/$_n.json" "${_n}_record" || die publish_failed
+	done
+	sync -- "$BENCHRUN" || {
+		bench_leaf "BD-PUBLISH:publish:run:sync:published_directory:sync"
+		die publish_failed
+	}
+}
+# bench_success_cleanup: the erasing cleanup is the success relation. A failed
+# cleanup keeps the private work and records a failed terminal; only an erased
+# work permits the complete terminal.
+bench_success_cleanup() {
+	if ! bench_data_cleanup; then
+		_sc_work=private_retained
+		[ "${DATADONE:-0}" = 1 ] && _sc_work=removed_after_success
+		bench_retain_terminal failed "$_sc_work" true || :
+		DATACLEANFAIL=1
+		return 1
+	fi
+	bench_retain_terminal complete removed_after_success true || {
+		DATACLEANFAIL=1
+		return 1
+	}
+	return 0
+}
+if [ "$HAVE_BENCH" = 1 ] && [ -f "$T/p/samples.jsonl" ]; then
+	bench_publish_run
+fi
+if [ "$HAVE_WRITE" = 1 ]; then
+	bench_publish_parts
 fi
 if [ "$HAVE_BENCH" = 1 ] && [ -f "$T/p/samples.jsonl" ]; then
-	# The host's own records, beside (never inside) the exported samples directory.
-	for _n in before during after; do
-		_sz=$(wc -c <"$T/f/$_n.json" | tr -d ' ')
-		case $_sz in '' | *[!0-9]*) die bench_evidence_failed ;; esac
-		[ "$_sz" -le 65536 ] || die bench_evidence_failed
-		_part=$(mktemp "$BENCHRUN/.$_n.part.XXXXXX") || die publish_failed
-		if ! { [ -f "$_part" ] && [ ! -L "$_part" ] && [ -O "$_part" ]; }; then die publish_failed; fi
-		if ! { cat "$T/f/$_n.json" >"$_part" && chmod 0644 "$_part" && mv -f -T -- "$_part" "$BENCHRUN/$_n.json"; }; then
-			rm -f -- "$_part"
-			die publish_failed
-		fi
-	done
+	bench_publish_records
+	# The publication boundary: the positive flag is set only after samples and
+	# host records are durably published, before cleanup is authorized.
+	RET_PUBLISHED=1
 	printf 'DEV-RUN-BENCH-PUBLISHED run=%s files=4\n' "${BENCHRUN##*/}"
-	[ "$HAVE_BENCHDATA" = 0 ] || DATADONE=1
+	if [ "$HAVE_BENCHDATA" = 1 ]; then
+		# The erasing cleanup is authorized only after that publication; no
+		# earlier path may erase the work.
+		RET_CLEANUP_OK=1
+		bench_success_cleanup || exit 125
+	fi
 fi
 if [ "$CAPOK" = 1 ]; then
 	chain_ok "${CAPTURE%/*}" || die capture_root_changed
@@ -1760,5 +3180,7 @@ if [ "$CAPOK" = 1 ]; then
 	CAPDONE=1
 	printf 'DEV-RUN-CAPTURE-PASS files=4 bytes=%s dir=%s challenge=%s\n' "$CAPBYTES" "$CAPTURE" "$CHAL"
 fi
+# A failed child keeps its bounded scratch instead of claiming completion.
+[ "${ACQ_RETAINED:-0}" = 0 ] || exit "$CHILD"
 COMPLETE=1
 exit "$CHILD"
