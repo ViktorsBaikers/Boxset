@@ -1,0 +1,1765 @@
+package main
+
+// Closure wire, judge and control tests over canonical types only: no copied
+// encoder and no assertion on production labels.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	storebench "github.com/ViktorsBaikers/Boxset/bench/store"
+
+	"github.com/ViktorsBaikers/Boxset/bench/internal/benchprofile"
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/jobs"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/server"
+	"github.com/ViktorsBaikers/Boxset/internal/store"
+)
+
+const closureTestDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func testBuild(tagged bool) benchprofile.Build {
+	modules := []benchprofile.Module{}
+	canonical, _ := json.Marshal(modules)
+	b := benchprofile.Build{
+		GoVersion: "go1.27.2", GOOS: "linux", GOARCH: "amd64", Compiler: "gc",
+		Trimpath: true, GOMAXPROCS: 4, Tags: []string{}, Modules: modules, ModulesHash: sha256Hex(canonical),
+	}
+	if tagged {
+		b.Tags = []string{"benchqueryslow"}
+	}
+	return b
+}
+
+func testProcess() closureProcess {
+	return closureProcess{
+		RSSStartBytes: 100, RSSEndBytes: 100, HWMBytes: 100,
+		HeapStartBytes: 10, HeapEndBytes: 10, GoSysStartBytes: 20, GoSysEndBytes: 20,
+		MallocsStart: 1, MallocsEnd: 1, AllocBytesStart: 1, AllocBytesEnd: 1,
+		ReadBytesStart: 5, ReadBytesEnd: 6, WriteBytesStart: 7, WriteBytesEnd: 10,
+		Operations: 1, LocalStartNS: 0, LocalEndNS: 1,
+	}
+}
+
+func testStore() closureStore {
+	return closureStore{
+		Settings: closureSettings{
+			Writer:      closurePolicy{ForeignKeys: 1, JournalMode: "wal", Synchronous: 2, CacheSize: -8192},
+			Reader:      closurePolicy{ForeignKeys: 1, JournalMode: "wal", Synchronous: 2, CacheSize: -8192},
+			ReaderCount: 2, WriterMaxOpen: 1, ReaderMaxOpen: 2,
+		},
+		ConnectsWriter: 1, ConnectsReader: 1, CommitsStart: 0, CommitsEnd: 1,
+		Probes:       []closureProbe{{WaitNS: 1, CommitNS: 1, Ordinal: 1}},
+		WAL:          closureWAL{FileBytes: 1, DBBytes: 1, PageSize: 4096, CheckpointBusy: 0, LogFrames: 1, Checkpointed: 1},
+		WrittenBytes: 3, LogicalBytes: 1,
+	}
+}
+
+func testCall(ordinal int64, elapsed int64) closureCall {
+	return closureCall{
+		Ordinal: ordinal, StartNS: 1000 + ordinal, EndNS: 1000 + ordinal + elapsed, ElapsedNS: elapsed,
+		ResultSHA256: closureTestDigest, ResultCount: 1,
+	}
+}
+
+func testWorker(id int64, execEnd int64) closureWorker {
+	kind := "cold"
+	cache := "cold"
+	cases := []closureCase{closureCases[(id-1)%26]}
+	if id == 131 {
+		kind, cache = "warm", "warm"
+		cases = closureCases
+	}
+	w := closureWorker{
+		ID: id, Kind: kind, BinarySHA256: closureTestDigest, BuildSHA256: closureTestDigest,
+		LaunchNS: 0, ExitNS: execEnd, LocalElapsedNS: execEnd,
+		Resources: testProcess(), Load: closureLoad{
+			Slots: 2, AcquiredNS: []int64{0, 0}, ReleasedNS: []int64{execEnd, execEnd},
+			Operations: []int64{1, 1}, Commits: []int64{1, 0},
+			IntervalOperations: [][]int64{{0, 1}},
+			live:               &closureLiveState{},
+		},
+		Store: testStore(),
+	}
+	for i, c := range cases {
+		warmups := int64(0)
+		count := 1
+		if id == 131 {
+			warmups, count = 20, 100
+		}
+		q := closureQuery{Case: c, Cache: cache, Warmups: warmups}
+		for n := range count {
+			q.Samples = append(q.Samples, testCall(int64(n+1), 500_000))
+		}
+		w.Queries = append(w.Queries, q)
+		_ = i
+	}
+	return w
+}
+
+func testJobs() []closureJob {
+	var jobs []closureJob
+	for i := range 50 {
+		jobs = append(jobs, closureJob{
+			Ordinal: int64(i + 1), Worker: 131, JobID: int64(i + 1),
+			AcceptStartNS: 1, AcceptEndNS: 2, RunningNS: 10, SucceededNS: 20,
+			StartNS: 9, PostAcceptNS: 8, WriterWaitNS: 1, BulkCommits: 1,
+		})
+	}
+	return jobs
+}
+
+func testExecution(set *closureRecordSet, pair, slot int64, arm string, end int64) closureExecution {
+	e := closureExecution{
+		Schema: 1, Type: "execution", HeaderSHA256: closureTestDigest,
+		Position: 2*(pair-1) + slot, Pair: pair, Slot: slot, Arm: arm,
+		StartNS: 0, EndNS: end, FixtureLogicalSHA256: set.Header.FixtureLogicalSHA256,
+		Jobs: testJobs(), Parent: testProcess(),
+		Container: closureContainer{
+			CurrentStartBytes: 1, CurrentEndBytes: 1, PeakBytes: 1,
+			OOMStart: 0, OOMEnd: 0, OOMKillStart: 0, OOMKillEnd: 0,
+		},
+		WorkPeakBytes: 1, ElapsedNS: end,
+	}
+	armSpec := armByID(set.Header.Arms, arm)
+	for id := int64(1); id <= 131; id++ {
+		w := testWorker(id, end)
+		w.BinarySHA256 = armSpec.BinarySHA256
+		w.BuildSHA256 = closureBuildDigest(armSpec.Build)
+		e.Workers = append(e.Workers, w)
+	}
+	return e
+}
+
+func testSet(mode string, taggedControl bool) *closureRecordSet {
+	head := closureArm{ID: "a1", SourceSHA256: closureTestDigest, BinarySHA256: closureTestDigest, Build: testBuild(false), Control: "none"}
+	second := closureArm{ID: "a2", SourceSHA256: closureTestDigest, BinarySHA256: closureTestDigest, Build: testBuild(false), Control: "none"}
+	switch mode {
+	case "compare":
+		head = closureArm{ID: "base", SourceSHA256: strings.Repeat("b", 64), BinarySHA256: strings.Repeat("c", 64), Build: testBuild(false), Control: "none"}
+		second = closureArm{ID: "head", SourceSHA256: closureTestDigest, BinarySHA256: closureTestDigest, Build: testBuild(false), Control: "none"}
+	case "query-slow":
+		head = closureArm{ID: "healthy", SourceSHA256: closureTestDigest, BinarySHA256: closureTestDigest, Build: testBuild(false), Control: "none"}
+		second = closureArm{ID: "control", SourceSHA256: closureTestDigest, BinarySHA256: strings.Repeat("e", 64), Build: testBuild(true), Control: "query-slow"}
+	case "write-block":
+		head = closureArm{ID: "healthy", SourceSHA256: closureTestDigest, BinarySHA256: closureTestDigest, Build: testBuild(false), Control: "none"}
+		second = closureArm{ID: "control", SourceSHA256: closureTestDigest, BinarySHA256: closureTestDigest, Build: testBuild(false), Control: "write-block"}
+	}
+	set := &closureRecordSet{Header: closureHeader{
+		Schema: 1, Type: "header", Run: "bench-20261029T120000Z", Attempt: strings.Repeat("a", 32),
+		Purpose: "acquisition", Mode: mode, Image: "sha256:" + closureTestDigest,
+		Inputs: closureTestDigest, SourceInputs: closureTestDigest, Protocol: closureProtocol,
+		ProtocolSHA256: closureTestDigest, FixtureRecipeSHA256: closureTestDigest, FixtureLogicalSHA256: closureTestDigest,
+		SchemaSHA256: closureTestDigest, HarnessSHA256: closureTestDigest, ToolchainSHA256: closureTestDigest,
+		BenchstatSHA256: closureTestDigest, ProfileSHA256: closureTestDigest, TimeUnit: "ns", ByteUnit: "B",
+		CounterUnit: "count", CacheDefinition: "process-sqlite-cold/kernel-uncontrolled",
+		Seed: closureSeed, Fixture: closureAcceptedPopulation,
+		Arms: []closureArm{head, second}, Expected: closureAcceptedInventory,
+	}}
+	if mode != "compare" && mode != "aa" && mode != "query-slow" && mode != "write-block" {
+		panic("mode")
+	}
+	for pair := int64(1); pair <= 10; pair++ {
+		first, secondID := set.Header.Arms[0].ID, set.Header.Arms[1].ID
+		if pair%2 == 0 {
+			first, secondID = secondID, first
+		}
+		base := int64(2 * (pair - 1))
+		set.Executions = append(set.Executions,
+			testExecution(set, pair, 1, first, 1_000_000_000+base),
+			testExecution(set, pair, 2, secondID, 1_000_000_001+base))
+	}
+	_ = taggedControl
+	return set
+}
+
+func encodeTestSet(t *testing.T, set *closureRecordSet) []byte {
+	t.Helper()
+	data, err := encodeClosureRecordSet(set)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if _, err := decodeClosureRecordSet(data); err != nil {
+		t.Fatalf("decode own encoding: %v", err)
+	}
+	return data
+}
+
+func TestClosureWire(t *testing.T) {
+	set := testSet("aa", false)
+	set.Header.Purpose = "rehearsal"
+	arm := set.Header.Arms[0]
+	epoch := time.Now()
+	nowCalls := 0
+	a := closureAcquisition{
+		out:  filepath.Join(t.TempDir(), "bench-20261029T120000Z", "samples", "samples.jsonl"),
+		mode: "aa",
+		testNow: func() time.Time {
+			nowCalls++
+			if nowCalls == 1 {
+				return epoch.Add(time.Second)
+			}
+			return epoch.Add(2 * time.Second)
+		},
+		testExecution: func(a *closureAcquisition, arm closureArm, pair, slot, start, end int64) (*closureExecution, error) {
+			exec := testExecution(set, pair, slot, arm.ID, end)
+			exec.StartNS, exec.EndNS, exec.ElapsedNS = start, end, end-start
+			for i := range exec.Workers {
+				w := &exec.Workers[i]
+				w.LaunchNS, w.ExitNS, w.LocalElapsedNS = start, end, end-start
+			}
+			exec.Parent.LocalStartNS, exec.Parent.LocalEndNS = start, end
+			first := &exec.Workers[0].Queries[0].Samples[0]
+			first.StartNS, first.EndNS, first.ElapsedNS = 1_000_000_123, 1_000_000_623, 500
+			return &exec, nil
+		},
+	}
+	exec, err := closureExecutionOnce(t.Context(), a, arm, nil, 1, 1, set.Header.FixtureLogicalSHA256, epoch)
+	if err != nil {
+		t.Fatalf("acquisition serializer: %v", err)
+	}
+	set.Executions = []closureExecution{*exec}
+	data := encodeTestSet(t, set)
+	got, err := decodeClosureRecordSet(data)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	// The acquisition serializer preserves the injected absolute monotonic ns
+	// value, never a millisecond conversion, and the execution window is the
+	// injected one.
+	call := got.Executions[0].Workers[0].Queries[0].Samples[0]
+	if call.StartNS != 1_000_000_123 || call.ElapsedNS != 500 {
+		t.Fatalf("call ticks = %d/%d, want 1000000123/500", call.StartNS, call.ElapsedNS)
+	}
+	if got.Executions[0].StartNS != 1_000_000_000 || got.Executions[0].EndNS != 2_000_000_000 {
+		t.Fatalf("execution window = %d..%d", got.Executions[0].StartNS, got.Executions[0].EndNS)
+	}
+	if got.Header.SourceInputs != set.Header.SourceInputs || got.Bytes != len(data) {
+		t.Fatalf("decoded identity/bytes differ")
+	}
+	if !bytes.HasSuffix(data, []byte("\n")) || bytes.Count(data, []byte{'\n'}) != 2 {
+		t.Fatalf("wire is not one header plus one LF-terminated execution")
+	}
+
+	mutations := map[string]func([]byte) []byte{
+		"unit literal": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"time_unit":"ns"`), []byte(`"time_unit":"ms"`), 1)
+		},
+		"field rename": func(b []byte) []byte { return bytes.Replace(b, []byte(`"start_ns"`), []byte(`"start_ms"`), 1) },
+		"null field": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"operations":1`), []byte(`"operations":null`), 1)
+		},
+		"duplicate key": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"schema":1`), []byte(`"schema":1,"schema":1`), 1)
+		},
+		"unknown key": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"operations":1`), []byte(`"operations":1,"extra":1`), 1)
+		},
+		"trailing token": func(b []byte) []byte { return append(append([]byte{}, b...), []byte(`{}`)...) },
+		"dropped execution": func(b []byte) []byte {
+			lines := bytes.SplitAfter(b, []byte{'\n'})
+			return bytes.Join(lines[:len(lines)-2], nil)
+		},
+		"broken join": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"arm":"a1"`), []byte(`"arm":"a2"`), 1)
+		},
+		"wrong worker count": func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"kind":"cold"`), []byte(`"kind":"warm"`), 1)
+		},
+	}
+	for name, mutate := range mutations {
+		mutated := mutate(append([]byte{}, data...))
+		if bytes.Equal(mutated, data) {
+			t.Fatalf("%s: mutation changed nothing", name)
+		}
+		if _, err := decodeClosureRecordSet(mutated); err == nil {
+			t.Fatalf("%s: decoder accepted mutated wire", name)
+		}
+	}
+}
+
+func TestClosureProtocol(t *testing.T) {
+	for _, mode := range []string{"aa", "compare", "query-slow", "write-block"} {
+		set := testSet(mode, false)
+		encodeTestSet(t, set)
+	}
+	// A missing, reordered or wrong-arm position is refused.
+	set := testSet("aa", false)
+	set.Executions[0], set.Executions[1] = set.Executions[1], set.Executions[0]
+	if _, err := encodeClosureRecordSet(set); err == nil {
+		t.Fatalf("encoder accepted reordered positions")
+	}
+	set = testSet("aa", false)
+	set.Executions[2].Arm = "a1"
+	if _, err := encodeClosureRecordSet(set); err == nil {
+		t.Fatalf("encoder accepted a wrong arm for position")
+	}
+	// A rehearsal carries exactly one selected execution.
+	set = testSet("aa", false)
+	set.Header.Purpose = "rehearsal"
+	set.Executions = set.Executions[:1]
+	encodeTestSet(t, set)
+	set.Executions = testSet("aa", false).Executions
+	if _, err := encodeClosureRecordSet(set); err == nil {
+		t.Fatalf("encoder accepted a rehearsal with twenty executions")
+	}
+	// A call ending at MaxInt64 cannot enter the exact median arithmetic.
+	set = testSet("aa", false)
+	sample := &set.Executions[0].Workers[0].Queries[0].Samples[0]
+	sample.EndNS = closureMaxTime
+	sample.ElapsedNS = closureMaxTime - sample.StartNS
+	if _, err := encodeClosureRecordSet(set); err == nil {
+		t.Fatalf("encoder accepted an overflowing call duration")
+	}
+}
+
+func TestClosureJudge(t *testing.T) {
+	pass := closureJudge(testSet("aa", false))
+	if pass.Status != 0 || pass.Marker != "CLOSURE-BENCH-PASS" {
+		t.Fatalf("healthy AA = %d/%s %v", pass.Status, pass.Marker, pass.Reasons)
+	}
+	// One exact value over the absolute FTS budget fails.
+	fail := testSet("aa", false)
+	for i := range fail.Executions {
+		for j := range fail.Executions[i].Workers {
+			w := &fail.Executions[i].Workers[j]
+			for k := range w.Queries {
+				if w.Queries[k].Case.ID == 24 {
+					for n := range w.Queries[k].Samples {
+						w.Queries[k].Samples[n].ElapsedNS = closureBudgetFTS + 1
+					}
+				}
+			}
+		}
+	}
+	if v := closureJudge(fail); v.Status != 1 || v.Marker != "CLOSURE-BENCH-FAIL" {
+		t.Fatalf("over-budget AA = %d/%s", v.Status, v.Marker)
+	}
+	// A zero median is malformed, not a fast sample.
+	zero := testSet("aa", false)
+	for i := range zero.Executions {
+		for j := range zero.Executions[i].Workers {
+			for k := range zero.Executions[i].Workers[j].Queries {
+				for n := range zero.Executions[i].Workers[j].Queries[k].Samples {
+					zero.Executions[i].Workers[j].Queries[k].Samples[n].ElapsedNS = 0
+				}
+			}
+		}
+	}
+	if v := closureJudge(zero); v.Status != 2 || v.Marker != "CLOSURE-BENCH-INVALID" {
+		t.Fatalf("zero AA = %d/%s", v.Status, v.Marker)
+	}
+	// A/A noise of at least ten percent invalidates the comparison.
+	noisy := testSet("aa", false)
+	for i := range noisy.Executions {
+		arm := noisy.Executions[i].Arm
+		for j := range noisy.Executions[i].Workers {
+			for k := range noisy.Executions[i].Workers[j].Queries {
+				for n := range noisy.Executions[i].Workers[j].Queries[k].Samples {
+					if arm == "a2" {
+						noisy.Executions[i].Workers[j].Queries[k].Samples[n].ElapsedNS = 600_000
+					}
+				}
+			}
+		}
+	}
+	if v := closureJudge(noisy); v.Status != 2 {
+		t.Fatalf("noisy AA = %d/%s", v.Status, v.Marker)
+	}
+	// Comparison: equality passes, more than ten percent fails.
+	compare := testSet("compare", false)
+	if v := closureJudge(compare); v.Status != 0 {
+		t.Fatalf("equal compare = %d/%s %v", v.Status, v.Marker, v.Reasons)
+	}
+	for i := range compare.Executions {
+		if compare.Executions[i].Arm != "head" {
+			continue
+		}
+		for j := range compare.Executions[i].Workers {
+			for k := range compare.Executions[i].Workers[j].Queries {
+				for n := range compare.Executions[i].Workers[j].Queries[k].Samples {
+					compare.Executions[i].Workers[j].Queries[k].Samples[n].ElapsedNS = 560_000
+				}
+			}
+		}
+	}
+	if v := closureJudge(compare); v.Status != 1 || v.Marker != "CLOSURE-BENCH-FAIL" {
+		t.Fatalf("relative compare = %d/%s", v.Status, v.Marker)
+	}
+	// Exactly 110% passes; one nanosecond over fails.
+	at110 := testSet("compare", false)
+	setArmElapsed(at110, "head", 550_000)
+	if v := closureJudge(at110); v.Status != 0 {
+		t.Fatalf("exact 110%% = %d/%s %v", v.Status, v.Marker, v.Reasons)
+	}
+	over110 := testSet("compare", false)
+	setArmElapsed(over110, "head", 550_001)
+	if v := closureJudge(over110); v.Status != 1 {
+		t.Fatalf("over 110%% = %d/%s", v.Status, v.Marker)
+	}
+	// Exact budgets pass; one nanosecond over each absolute gate fails.
+	atLimit := testSet("aa", false)
+	for i := range atLimit.Executions {
+		for j := range atLimit.Executions[i].Workers {
+			w := &atLimit.Executions[i].Workers[j]
+			for k := range w.Queries {
+				limit := closureBudgetList
+				if w.Queries[k].Case.ID >= 24 {
+					limit = closureBudgetFTS
+				}
+				for n := range w.Queries[k].Samples {
+					w.Queries[k].Samples[n].ElapsedNS = limit
+				}
+			}
+		}
+		for j := range atLimit.Executions[i].Jobs {
+			atLimit.Executions[i].Jobs[j].StartNS = closureBudgetStart
+		}
+	}
+	if v := closureJudge(atLimit); v.Status != 0 {
+		t.Fatalf("at-limit = %d/%s %v", v.Status, v.Marker, v.Reasons)
+	}
+	listOver := testSet("aa", false)
+	setCaseElapsed(listOver, 0, closureBudgetList+1)
+	if v := closureJudge(listOver); v.Status != 1 {
+		t.Fatalf("list one-over = %d/%s", v.Status, v.Marker)
+	}
+	startOver := testSet("aa", false)
+	for i := range startOver.Executions {
+		for j := range startOver.Executions[i].Jobs {
+			startOver.Executions[i].Jobs[j].StartNS = closureBudgetStart + 1
+		}
+	}
+	if v := closureJudge(startOver); v.Status != 1 {
+		t.Fatalf("start one-over = %d/%s", v.Status, v.Marker)
+	}
+	// A/A noise and a budget failure together remain INVALID, never FAIL.
+	both := testSet("aa", false)
+	setArmElapsed(both, "a2", 60_000_000)
+	if v := closureJudge(both); v.Status != 2 || v.Marker != "CLOSURE-BENCH-INVALID" {
+		t.Fatalf("noise plus budget = %d/%s", v.Status, v.Marker)
+	}
+	// A/A exactly ten percent is INVALID; 549_999 is still a valid comparison.
+	atTen := testSet("aa", false)
+	setArmElapsed(atTen, "a2", 550_000)
+	if v := closureJudge(atTen); v.Status != 2 || v.Marker != "CLOSURE-BENCH-INVALID" {
+		t.Fatalf("exact 10%% AA = %d/%s", v.Status, v.Marker)
+	}
+	underTen := testSet("aa", false)
+	setArmElapsed(underTen, "a2", 549_999)
+	if v := closureJudge(underTen); v.Status != 0 {
+		t.Fatalf("under 10%% AA = %d/%s %v", v.Status, v.Marker, v.Reasons)
+	}
+	// MaxInt64 durations cannot wrap the doubled median: they are INVALID.
+	huge := testSet("aa", false)
+	for i := range huge.Executions {
+		for j := range huge.Executions[i].Workers {
+			s := &huge.Executions[i].Workers[j].Queries[0].Samples[0]
+			s.EndNS = closureMaxTime
+			s.ElapsedNS = closureMaxTime - s.StartNS
+		}
+	}
+	if v := closureJudge(huge); v.Status != 2 || v.Marker != "CLOSURE-BENCH-INVALID" ||
+		!strings.Contains(strings.Join(v.Reasons, ","), "median_malformed") {
+		t.Fatalf("MaxInt64 = %d/%s %v", v.Status, v.Marker, v.Reasons)
+	}
+}
+
+func setArmElapsed(set *closureRecordSet, arm string, elapsed int64) {
+	for i := range set.Executions {
+		if set.Executions[i].Arm != arm {
+			continue
+		}
+		for j := range set.Executions[i].Workers {
+			for k := range set.Executions[i].Workers[j].Queries {
+				for n := range set.Executions[i].Workers[j].Queries[k].Samples {
+					c := &set.Executions[i].Workers[j].Queries[k].Samples[n]
+					c.ElapsedNS = elapsed
+					c.EndNS = c.StartNS + elapsed
+				}
+			}
+		}
+	}
+}
+
+func setCaseElapsed(set *closureRecordSet, caseID int64, elapsed int64) {
+	for i := range set.Executions {
+		for j := range set.Executions[i].Workers {
+			for k := range set.Executions[i].Workers[j].Queries {
+				if set.Executions[i].Workers[j].Queries[k].Case.ID != caseID {
+					continue
+				}
+				for n := range set.Executions[i].Workers[j].Queries[k].Samples {
+					c := &set.Executions[i].Workers[j].Queries[k].Samples[n]
+					c.ElapsedNS = elapsed
+					c.EndNS = c.StartNS + elapsed
+				}
+			}
+		}
+	}
+}
+
+func TestClosureControls(t *testing.T) {
+	// The control judge requires every applicable case/cache to fail both the
+	// absolute and the greater-than-ten-percent predicate.
+	control := testSet("query-slow", false)
+	for i := range control.Executions {
+		arm := control.Executions[i].Arm
+		for j := range control.Executions[i].Workers {
+			for k := range control.Executions[i].Workers[j].Queries {
+				for n := range control.Executions[i].Workers[j].Queries[k].Samples {
+					if arm == "control" {
+						control.Executions[i].Workers[j].Queries[k].Samples[n].ElapsedNS = 30_000_000
+					}
+				}
+			}
+		}
+	}
+	if v := closureJudgeControl(control, "query-slow"); v.Status != 0 || v.Marker != "CLOSURE-CONTROL-PASS kind=query-slow" {
+		t.Fatalf("query control = %d/%s %v", v.Status, v.Marker, v.Reasons)
+	}
+	// A Search-only bypass leaves the FTS cases fast and earns no control pass.
+	bypass := testSet("query-slow", false)
+	for i := range bypass.Executions {
+		arm := bypass.Executions[i].Arm
+		for j := range bypass.Executions[i].Workers {
+			for k := range bypass.Executions[i].Workers[j].Queries {
+				q := &bypass.Executions[i].Workers[j].Queries[k]
+				for n := range q.Samples {
+					if arm == "control" && q.Case.ID < 24 {
+						q.Samples[n].ElapsedNS = 30_000_000
+					}
+				}
+			}
+		}
+	}
+	if v := closureJudgeControl(bypass, "query-slow"); v.Status != 1 {
+		t.Fatalf("bypass mutant = %d/%s, want 1", v.Status, v.Marker)
+	}
+	block := testSet("write-block", false)
+	for i := range block.Executions {
+		if block.Executions[i].Arm != "control" {
+			continue
+		}
+		for j := range block.Executions[i].Jobs {
+			block.Executions[i].Jobs[j].StartNS = 200_000_000
+			block.Executions[i].Jobs[j].WriterWaitNS = 150_000_000
+			block.Executions[i].Jobs[j].ControlHoldNS = 150_000_000
+			block.Executions[i].Jobs[j].BulkCommits = 1
+		}
+	}
+	if v := closureJudgeControl(block, "write-block"); v.Status != 0 {
+		t.Fatalf("write-block control = %d/%s %v", v.Status, v.Marker, v.Reasons)
+	}
+	// A healthy accidental pass is not a control pass.
+	if v := closureJudgeControl(testSet("query-slow", false), "query-slow"); v.Status != 1 {
+		t.Fatalf("healthy accidental = %d, want 1", v.Status)
+	}
+	// The budget predicate alone is not the control: a high start with no actual
+	// hold, wait or bulk commit is INVALID.
+	zeroHold := testSet("write-block", false)
+	for i := range zeroHold.Executions {
+		if zeroHold.Executions[i].Arm != "control" {
+			continue
+		}
+		for j := range zeroHold.Executions[i].Jobs {
+			zeroHold.Executions[i].Jobs[j].StartNS = 200_000_000
+			zeroHold.Executions[i].Jobs[j].WriterWaitNS = 0
+			zeroHold.Executions[i].Jobs[j].ControlHoldNS = 0
+			zeroHold.Executions[i].Jobs[j].BulkCommits = 0
+		}
+	}
+	if v := closureJudgeControl(zeroHold, "write-block"); v.Status != 2 {
+		t.Fatalf("zero-hold control = %d/%s, want INVALID", v.Status, v.Marker)
+	}
+	// A fast control with no witnesses is INVALID, not FAIL.
+	if v := closureJudgeControl(testSet("write-block", false), "write-block"); v.Status != 2 {
+		t.Fatalf("fast zero-witness control = %d/%s, want INVALID", v.Status, v.Marker)
+	}
+	for name, mutate := range map[string]func(*closureRecordSet){
+		"zero-hold-only": func(s *closureRecordSet) {
+			for i := range s.Executions {
+				if s.Executions[i].Arm != "control" {
+					continue
+				}
+				for j := range s.Executions[i].Jobs {
+					s.Executions[i].Jobs[j].ControlHoldNS = 0
+				}
+			}
+		},
+		"zero-wait": func(s *closureRecordSet) {
+			for i := range s.Executions {
+				if s.Executions[i].Arm != "control" {
+					continue
+				}
+				for j := range s.Executions[i].Jobs {
+					s.Executions[i].Jobs[j].WriterWaitNS = 0
+				}
+			}
+		},
+		"zero-commits": func(s *closureRecordSet) {
+			for i := range s.Executions {
+				if s.Executions[i].Arm != "control" {
+					continue
+				}
+				for j := range s.Executions[i].Jobs {
+					s.Executions[i].Jobs[j].BulkCommits = 0
+				}
+			}
+		},
+		"healthy-hold": func(s *closureRecordSet) {
+			for i := range s.Executions {
+				if s.Executions[i].Arm != "healthy" {
+					continue
+				}
+				for j := range s.Executions[i].Jobs {
+					s.Executions[i].Jobs[j].ControlHoldNS = 1
+				}
+			}
+		},
+	} {
+		witness := writeBlockControlSet()
+		mutate(witness)
+		if v := closureJudgeControl(witness, "write-block"); v.Status != 2 {
+			t.Fatalf("%s control = %d/%s, want INVALID", name, v.Status, v.Marker)
+		}
+	}
+	// The actual production calls still answer the independent oracle.
+	world := newClosureWorld(t)
+	serving := &server.Serving{Effects: &server.Effects{Library: world.lib, DB: world.db}}
+	even, err := closureEvenLibraryID(t.Context(), serving)
+	if err != nil {
+		t.Fatalf("even library: %v", err)
+	}
+	for _, c := range closureCases {
+		ids, total, err := closureInvoke(t.Context(), serving, c, even)
+		if err != nil {
+			t.Fatalf("case %d: %v", c.ID, err)
+		}
+		if c.Search == "none" {
+			if total < int64(len(ids)) {
+				t.Fatalf("list case %d total/items = %d/%d", c.ID, total, len(ids))
+			}
+			continue
+		}
+		want := 1
+		if c.Search == "common-title" {
+			want = 3
+		}
+		if len(ids) != want {
+			t.Fatalf("fts case %d = %v, want %d ids", c.ID, ids, want)
+		}
+	}
+}
+
+func writeBlockControlSet() *closureRecordSet {
+	set := testSet("write-block", false)
+	for i := range set.Executions {
+		if set.Executions[i].Arm != "control" {
+			continue
+		}
+		for j := range set.Executions[i].Jobs {
+			job := &set.Executions[i].Jobs[j]
+			job.StartNS = 200_000_000
+			job.RunningNS = job.AcceptStartNS + job.StartNS
+			job.PostAcceptNS = job.RunningNS - job.AcceptEndNS
+			job.SucceededNS = job.RunningNS + 10
+			job.WriterWaitNS = 150_000_000
+			job.ControlHoldNS = 150_000_000
+			job.BulkCommits = 1
+		}
+	}
+	return set
+}
+
+type closureWorld struct {
+	db  *store.DB
+	lib *library.Library
+}
+
+func newClosureWorld(t *testing.T) *closureWorld {
+	t.Helper()
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "store.db"), store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	lib := library.New(db)
+	for _, name := range []string{closureAllLibrary, closureEvenLibrary} {
+		if _, err := lib.AddLibrary(t.Context(), library.LibrarySpec{
+			Name: name, Defaults: library.LibraryDefaults{NamingLanguage: "en", SearchLanguage: "en", Profile: "hd"},
+			Template: []library.TemplateSlot{{Key: "hd", Primary: true}},
+		}); err != nil {
+			t.Fatalf("AddLibrary %s: %v", name, err)
+		}
+	}
+	gen, err := lib.StageGeneration(t.Context(), closureDataset)
+	if err != nil {
+		t.Fatalf("StageGeneration: %v", err)
+	}
+	all, _ := closureLibraryByName(t.Context(), db, closureAllLibrary)
+	even, _ := closureLibraryByName(t.Context(), db, closureEvenLibrary)
+	for i := range 3 {
+		title, err := lib.AddMembership(t.Context(), library.MembershipRequest{
+			LibraryID: all, MetadataID: "tvdb:closure-movie-" + string(rune('0'+i)),
+			Kind: "movie", Name: "Closure title " + string(rune('0'+i)),
+		})
+		if err != nil {
+			t.Fatalf("AddMembership: %v", err)
+		}
+		if i%2 == 0 {
+			if _, err := lib.AddMembership(t.Context(), library.MembershipRequest{
+				LibraryID: even, MetadataID: "tvdb:closure-movie-" + string(rune('0'+i)),
+				Kind: "movie", Name: "Closure title " + string(rune('0'+i)),
+			}); err != nil {
+				t.Fatalf("AddMembership even: %v", err)
+			}
+		}
+		if err := lib.SetAliases(t.Context(), title.TitleID, &gen, []string{closureUniqueAlias(i), closureSharedAlias}); err != nil {
+			t.Fatalf("SetAliases: %v", err)
+		}
+	}
+	if err := lib.ActivateGeneration(t.Context(), gen); err != nil {
+		t.Fatalf("ActivateGeneration: %v", err)
+	}
+	return &closureWorld{db: db, lib: lib}
+}
+
+func closureLibraryByName(ctx context.Context, db *store.DB, name string) (library.LibraryID, error) {
+	var id int64
+	err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT id FROM library WHERE name = ?`, name).Scan(&id)
+	})
+	return library.LibraryID(id), err
+}
+
+func TestClosureResources(t *testing.T) {
+	p, err := closureReadProcess(1)
+	if err != nil {
+		t.Fatalf("read process: %v", err)
+	}
+	if p.RSSEndBytes == 0 || p.HWMBytes == 0 || p.ReadBytesEnd == 0 || p.WriteBytesEnd == 0 {
+		t.Fatalf("process readings are zero: %+v", p)
+	}
+	// A missing reading is never represented as zero.
+	if err := validateClosureProcess(closureProcess{}, false); err == nil {
+		t.Fatalf("validator accepted an empty process window")
+	}
+	// written_bytes is the already validated wchar delta.
+	w := testWorker(131, 1_000_000)
+	w.Resources.WriteBytesStart, w.Resources.WriteBytesEnd = 7, 10
+	w.Store.WrittenBytes = 3
+	if err := validateClosureStore(&w.Store, w.Resources); err != nil {
+		t.Fatalf("store window: %v", err)
+	}
+	w.Store.WrittenBytes = 4
+	if err := validateClosureStore(&w.Store, w.Resources); err == nil {
+		t.Fatalf("validator accepted a fabricated written_bytes")
+	}
+	if _, err := os.Stat("/sys/fs/cgroup/memory.peak"); err == nil {
+		c, err := closureReadContainer()
+		if err != nil {
+			t.Fatalf("read container: %v", err)
+		}
+		if c.PeakBytes <= 0 || c.CurrentStartBytes <= 0 {
+			t.Fatalf("container readings = %+v", c)
+		}
+	}
+}
+
+func TestClosureBenchstat(t *testing.T) {
+	set := testSet("aa", false)
+	for _, key := range closureBudgetKeys() {
+		rows, err := closureBenchstatRows(set, key)
+		if err != nil {
+			t.Fatalf("%s: %v", key.String(), err)
+		}
+		if got := strings.Count(rows, " ns/op\n"); got != 20 {
+			t.Fatalf("%s rows = %d, want 20", key.String(), got)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(rows), "\n") {
+			if !strings.HasSuffix(line, " ns/op") {
+				t.Fatalf("%s row %q is not exact ns/op", key.String(), line)
+			}
+		}
+	}
+	broken := testSet("aa", false)
+	broken.Executions = broken.Executions[:19]
+	if _, err := closureBenchstatRows(broken, closureBudgetKeys()[0]); err == nil {
+		t.Fatalf("benchstat accepted a missing execution row")
+	}
+}
+
+func TestClosureAdmissionClock(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "store.db"), store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	hasher := auth.NewHasher()
+	if _, err := auth.CreateUser(t.Context(), db, hasher, "closure-admin", closureSeedPassword, auth.RoleAdmin); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := storebench.CreateProbe(t.Context(), db); err != nil {
+		t.Fatalf("CreateProbe: %v", err)
+	}
+	rt, err := jobs.New(db, jobs.Config{Log: func(string, ...any) {}}, []jobs.Handler{jobs.PruneHandler(db)})
+	if err != nil {
+		t.Fatalf("jobs.New: %v", err)
+	}
+	if err := rt.Start(t.Context()); err != nil {
+		t.Fatalf("jobs.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = rt.Stop(stop)
+	})
+	serving := &server.Serving{Effects: &server.Effects{DB: db, Jobs: rt}}
+	cfg := closureWorkerConfig{id: 131, kind: "warm", control: true}
+	start := time.Now()
+	job, hold, commits, err := closureJourney(t.Context(), serving, cfg, 1, start, 1)
+	if err != nil {
+		t.Fatalf("controlled journey: %v", err)
+	}
+	if job.StartNS < int64(140*time.Millisecond) {
+		t.Fatalf("start %d ns does not include the writer hold", job.StartNS)
+	}
+	if hold < int64(140*time.Millisecond) || commits < 1 || job.AcceptStartNS >= job.AcceptEndNS {
+		t.Fatalf("control witnesses hold=%d commits=%d accept=%d..%d", hold, commits, job.AcceptStartNS, job.AcceptEndNS)
+	}
+	if job.JobID < 1 || job.RunningNS < job.AcceptEndNS || job.SucceededNS < job.RunningNS {
+		t.Fatalf("job journey = %+v", job)
+	}
+	controlledStart := job.StartNS
+	// The same admission without the writer hold is fast: the clock still starts
+	// before Accept, but there is no blocking transaction to include.
+	plain := closureWorkerConfig{id: 131, kind: "warm"}
+	job, hold, _, err = closureJourney(t.Context(), serving, plain, 1, start, 2)
+	if err != nil {
+		t.Fatalf("plain journey: %v", err)
+	}
+	if hold != 0 || job.StartNS >= controlledStart {
+		t.Fatalf("plain start/hold = %d/%d, controlled start = %d", job.StartNS, hold, controlledStart)
+	}
+}
+
+func TestClosureJudgeExitStatus(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "closure-judge")
+	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, ".")
+	cmd.Dir = "."
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build judge: %v\n%s", err, out)
+	}
+	run := func(args ...string) (int, string) {
+		cmd := exec.Command(bin, args...)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0, string(out)
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return exit.ExitCode(), string(out)
+		}
+		t.Fatalf("run %v: %v", args, err)
+		return -1, ""
+	}
+	if code, out := run("-closure-judge", filepath.Join(t.TempDir(), "bench-20261029T120000Z")); code != 2 || !strings.Contains(out, "CLOSURE-BENCH-INVALID") {
+		t.Fatalf("missing evidence status=%d out=%q", code, out)
+	}
+	if code, _ := run("-closure-judge", "x", "-expect-control", "unknown"); code != 2 {
+		t.Fatalf("unknown control status = %d, want 2", code)
+	}
+	for _, args := range [][]string{
+		{"-closure-judge", "x", "-closure-judge", "y"},
+		{"-closure-judge", "x", "-closure", "aa"},
+		{"-closure-establish", "-closure-judge", "x"},
+		{"-expect-control", "query-slow"},
+		{"-closure", "aa", "-closure-rehearse", "-arm", "a1"},
+		{"-unknown-flag"},
+	} {
+		if code, out := run(args...); code != 2 || strings.Contains(out, "CLOSURE-BENCH-PASS") {
+			t.Fatalf("argv %v status=%d out=%q", args, code, out)
+		}
+	}
+}
+
+// TestClosureSourceInputs and TestClosureBaseline exercise the canonical
+// decoders the acquisition and judge share.
+func TestClosureSourceInputs(t *testing.T) {
+	inputs := benchprofile.ClosureInputs{
+		Schema: 1, Kind: "closure-inputs", Run: "bench-20261029T120000Z",
+		CaptureImage: "sha256:" + closureTestDigest, CaptureInputsSHA256: closureTestDigest,
+		HarnessSHA256: closureTestDigest, ProtocolSHA256: closureTestDigest, FixtureRecipeSHA256: closureTestDigest,
+		SchemaSHA256: closureTestDigest, ToolchainSHA256: closureTestDigest, BenchstatSHA256: closureTestDigest,
+		ProfileSHA256: closureTestDigest, EmbeddedShellSHA256: closureTestDigest,
+		BaselineDisposition: "first_candidate", BaselineManifestSHA256: "none",
+		Head:   benchprofile.Source{Kind: "image", Identity: "sha256:" + closureTestDigest, ArchiveSHA256: closureTestDigest, SourceSHA256: closureTestDigest, Files: []benchprofile.File{{Path: "go.mod", Mode: 420, Bytes: 1, SHA256: closureTestDigest}}},
+		Base:   json.RawMessage(`"none"`),
+		Builds: []benchprofile.BuildArtifact{{Role: "head", Leaf: "samples/head.bin", SourceSHA256: closureTestDigest, OverlaySHA256: closureTestDigest, BinarySHA256: closureTestDigest, Build: testBuild(false)}, {Role: "query", Leaf: "samples/query.bin", SourceSHA256: closureTestDigest, OverlaySHA256: closureTestDigest, BinarySHA256: closureTestDigest, Build: testBuild(true)}},
+	}
+	// The canonical decoder recomputes source_sha256 from the file array.
+	files, _ := json.Marshal(inputs.Head.Files)
+	inputs.Head.SourceSHA256 = sha256Hex(files)
+	inputs.Builds[0].SourceSHA256 = inputs.Head.SourceSHA256
+	inputs.Builds[1].SourceSHA256 = inputs.Head.SourceSHA256
+	data, err := json.Marshal(&inputs)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := benchprofile.DecodeClosureInputs(data); err != nil {
+		t.Fatalf("decode inputs: %v", err)
+	}
+}
+
+func TestClosureImageRootFallback(t *testing.T) {
+	root := t.TempDir()
+	manifest := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  /src/example\n")
+	if err := os.WriteFile(filepath.Join(root, "inputs.sha256"), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOXSET_CLOSURE_IMAGE_ROOT", "")
+	t.Setenv("BOXSET_CLOSURE_MANIFEST", "")
+	im, err := closureImageFor(root)
+	if err != nil {
+		t.Fatalf("image fallback: %v", err)
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if im.Root != abs || string(im.Manifest) != string(manifest) {
+		t.Fatalf("image fallback root/manifest = %q/%q", im.Root, im.Manifest)
+	}
+}
+
+func TestClosureBaseline(t *testing.T) {
+	manifest := benchprofile.BaselineManifest{
+		Schema: 1, Kind: "closure-baseline", CompatibilitySHA256: closureTestDigest,
+		Inputs:         benchprofile.ArtifactRef{Run: "bench-20261029T120000Z", Leaf: "inputs.json", SHA256: closureTestDigest},
+		Healthy:        benchprofile.RunRef{Run: "bench-20261029T120001Z", Mode: "aa", SamplesSHA256: closureTestDigest, BeforeSHA256: closureTestDigest, DuringSHA256: closureTestDigest, AfterSHA256: closureTestDigest, InputsSHA256: closureTestDigest, HeadSourceSHA256: closureTestDigest, HealthyBinarySHA256: closureTestDigest, ControlBinarySHA256: closureTestDigest, Verdict: "PASS"},
+		Query:          benchprofile.RunRef{Run: "bench-20261029T120002Z", Mode: "query-slow", SamplesSHA256: closureTestDigest, BeforeSHA256: closureTestDigest, DuringSHA256: closureTestDigest, AfterSHA256: closureTestDigest, InputsSHA256: closureTestDigest, HeadSourceSHA256: closureTestDigest, HealthyBinarySHA256: closureTestDigest, ControlBinarySHA256: closureTestDigest, Verdict: "EXPECTED_CONTROL_FAIL"},
+		Block:          benchprofile.RunRef{Run: "bench-20261029T120003Z", Mode: "write-block", SamplesSHA256: closureTestDigest, BeforeSHA256: closureTestDigest, DuringSHA256: closureTestDigest, AfterSHA256: closureTestDigest, InputsSHA256: closureTestDigest, HeadSourceSHA256: closureTestDigest, HealthyBinarySHA256: closureTestDigest, ControlBinarySHA256: closureTestDigest, Verdict: "EXPECTED_CONTROL_FAIL"},
+		BaselineSource: benchprofile.SourceRef{SourceSHA256: closureTestDigest, ArchiveSHA256: closureTestDigest, InputRun: "bench-20261029T120000Z", SourceLeaf: "head.src.tar"},
+		HarnessSHA256:  closureTestDigest, ProtocolSHA256: closureTestDigest, FixtureRecipeSHA256: closureTestDigest,
+		FixtureLogicalSHA256: closureTestDigest, SchemaSHA256: closureTestDigest, ToolchainSHA256: closureTestDigest,
+		BenchstatSHA256: closureTestDigest, ProfileSHA256: closureTestDigest,
+	}
+	data, err := json.Marshal(&manifest)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := benchprofile.DecodeBaselineManifest(data); err != nil {
+		t.Fatalf("decode baseline: %v", err)
+	}
+	manifest.Healthy.Verdict = "FAIL"
+	data, _ = json.Marshal(&manifest)
+	if _, err := benchprofile.DecodeBaselineManifest(data); err == nil {
+		t.Fatalf("decoder accepted a non-PASS healthy reference")
+	}
+}
+
+// ---- built-judge image fixture -------------------------------------------
+
+func validClosureHost(stage string, run, image, inputs string, base int64) benchprofile.Record {
+	host := benchprofile.Host{
+		StartUnix: base, EndUnix: base + 1, Observations: 1,
+		CPUs: 4, Cores: 4, ThreadsPerCoreMax: 1, NUMANodes: 1,
+		MemLimitBytes: 4 << 30, MemSwapLimitBytes: 4 << 30, MemAvailableKiBMin: 4 << 20,
+		CpusetMatches: true, ConfigFS: "ext4", ConfigNVMe: true, ConfigEmpty: true, ConfigReadOnly: true,
+	}
+	if stage == benchprofile.StageDuring {
+		host.Observations = 2
+	}
+	return benchprofile.Record{
+		Envelope: benchprofile.Envelope{Schema: 2, Stage: stage, Run: run, Image: image, Inputs: inputs},
+		Host:     host,
+		Data:     benchprofile.Data{FS: "ext4", NVMe: true, Writable: true, Bound: true, Mounted: true},
+	}
+}
+
+// writeJudgeImage writes one run and the authoritative baseline under a
+// throwaway image root, then returns the root and per-run paths.
+func writeJudgeImage(t *testing.T, root string, runs map[string]*closureRecordSet, baseline *benchprofile.BaselineManifest) map[string]string {
+	t.Helper()
+	paths := map[string]string{}
+	type fileEntry struct {
+		rel  string
+		data []byte
+		mode os.FileMode
+	}
+	var files []fileEntry
+	for run, set := range runs {
+		dir := filepath.Join(root, "docs", "spikes", "data", run)
+		if err := os.MkdirAll(filepath.Join(dir, "samples"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		paths[run] = dir
+		stages := []string{benchprofile.StageBefore, benchprofile.StageDuring, benchprofile.StageAfter}
+		for i, stage := range stages {
+			record := validClosureHost(stage, run, set.Header.Image, set.Header.Inputs, 1_700_000_000+int64(i))
+			data, err := json.Marshal(&record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rel := filepath.Join("docs", "spikes", "data", run, stage+".json")
+			files = append(files, fileEntry{rel, data, 0o444})
+		}
+		samples, err := encodeClosureRecordSet(set)
+		if err != nil {
+			t.Fatalf("encode %s: %v", run, err)
+		}
+		files = append(files, fileEntry{filepath.Join("docs", "spikes", "data", run, "samples", "samples.jsonl"), samples, 0o444})
+	}
+	if baseline != nil {
+		data, err := json.Marshal(baseline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, fileEntry{filepath.Join("docs", "spikes", "data", "closure-baselines", "foundation.json"), data, 0o444})
+	}
+	var manifest strings.Builder
+	for _, f := range files {
+		full := filepath.Join(root, f.rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, f.data, f.mode); err != nil {
+			t.Fatal(err)
+		}
+		manifest.WriteString(sha256Hex(f.data))
+		manifest.WriteString("  /src/")
+		manifest.WriteString(filepath.ToSlash(f.rel))
+		manifest.WriteByte('\n')
+	}
+	manifestPath := filepath.Join(t.TempDir(), "inputs.sha256")
+	if err := os.WriteFile(manifestPath, []byte(manifest.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Everything the image reads must be owner-held and unwritable.
+	for _, dir := range []string{
+		filepath.Join(root, "docs"),
+		filepath.Join(root, "docs", "spikes"),
+		filepath.Join(root, "docs", "spikes", "data"),
+	} {
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for run := range runs {
+		_ = os.Chmod(filepath.Join(root, "docs", "spikes", "data", run), 0o555)
+		_ = os.Chmod(filepath.Join(root, "docs", "spikes", "data", run, "samples"), 0o555)
+	}
+	_ = os.Chmod(filepath.Join(root, "docs", "spikes", "data", "closure-baselines"), 0o555)
+	_ = os.Chmod(root, 0o555)
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(path, 0o755)
+			}
+			return nil
+		})
+	})
+	t.Setenv("BOXSET_CLOSURE_IMAGE_ROOT", root)
+	t.Setenv("BOXSET_CLOSURE_MANIFEST", manifestPath)
+	t.Setenv("BOXSET_CLOSURE_BASELINE", filepath.Join(root, "docs", "spikes", "data", "closure-baselines", "foundation.json"))
+	return paths
+}
+
+func writeClosureBaseline(t *testing.T, root string, baseline *benchprofile.BaselineManifest) {
+	t.Helper()
+	dataDir := filepath.Join(root, "docs", "spikes", "data")
+	_ = os.Chmod(dataDir, 0o755)
+	data, err := json.Marshal(baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "docs", "spikes", "data", "closure-baselines")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "foundation.json")
+	if err := os.WriteFile(path, data, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := os.Getenv("BOXSET_CLOSURE_MANIFEST")
+	manifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := sha256Hex(data) + "  /src/docs/spikes/data/closure-baselines/foundation.json\n"
+	if err := os.WriteFile(manifestPath, append(manifest, entry...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(dir, 0o555)
+	_ = os.Chmod(dataDir, 0o555)
+}
+
+func baselineFor(t *testing.T, healthy, query, block *closureRecordSet, runs map[string]string) *benchprofile.BaselineManifest {
+	t.Helper()
+	ref := func(set *closureRecordSet, run, mode, verdict string) benchprofile.RunRef {
+		dir := runs[run]
+		read := func(name string) string {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return sha256Hex(data)
+		}
+		return benchprofile.RunRef{
+			Run: run, Mode: mode, SamplesSHA256: read(filepath.Join("samples", "samples.jsonl")),
+			BeforeSHA256: read("before.json"), DuringSHA256: read("during.json"), AfterSHA256: read("after.json"),
+			InputsSHA256: set.Header.SourceInputs, HeadSourceSHA256: set.Header.Arms[0].SourceSHA256,
+			HealthyBinarySHA256: set.Header.Arms[0].BinarySHA256, ControlBinarySHA256: set.Header.Arms[1].BinarySHA256,
+			Verdict: verdict,
+		}
+	}
+	return &benchprofile.BaselineManifest{
+		Schema: 1, Kind: "closure-baseline", CompatibilitySHA256: closureTestDigest,
+		Inputs:  benchprofile.ArtifactRef{Run: "bench-20261029T120000Z", Leaf: "inputs.json", SHA256: closureTestDigest},
+		Healthy: ref(healthy, healthy.Header.Run, "aa", "PASS"),
+		Query:   ref(query, query.Header.Run, "query-slow", "EXPECTED_CONTROL_FAIL"),
+		Block:   ref(block, block.Header.Run, "write-block", "EXPECTED_CONTROL_FAIL"),
+		BaselineSource: benchprofile.SourceRef{SourceSHA256: closureTestDigest, ArchiveSHA256: closureTestDigest,
+			InputRun: "bench-20261029T120000Z", SourceLeaf: "head.src.tar"},
+		HarnessSHA256: closureTestDigest, ProtocolSHA256: closureTestDigest,
+		FixtureRecipeSHA256: closureTestDigest, FixtureLogicalSHA256: closureTestDigest,
+		SchemaSHA256: closureTestDigest, ToolchainSHA256: closureTestDigest,
+		BenchstatSHA256: closureTestDigest, ProfileSHA256: closureTestDigest,
+	}
+}
+
+func testControlSet(mode, run string) *closureRecordSet {
+	set := testSet(mode, false)
+	set.Header.Run = run
+	if mode == "write-block" {
+		for i := range set.Executions {
+			if set.Executions[i].Arm != "control" {
+				continue
+			}
+			for j := range set.Executions[i].Jobs {
+				job := &set.Executions[i].Jobs[j]
+				job.StartNS = 200_000_000
+				job.RunningNS = job.AcceptStartNS + job.StartNS
+				job.PostAcceptNS = job.RunningNS - job.AcceptEndNS
+				job.SucceededNS = job.RunningNS + 10
+				job.WriterWaitNS = 150_000_000
+				job.ControlHoldNS = 150_000_000
+				job.BulkCommits = 1
+			}
+		}
+	} else {
+		for i := range set.Executions {
+			if set.Executions[i].Arm != "control" {
+				continue
+			}
+			for j := range set.Executions[i].Workers {
+				for k := range set.Executions[i].Workers[j].Queries {
+					for n := range set.Executions[i].Workers[j].Queries[k].Samples {
+						c := &set.Executions[i].Workers[j].Queries[k].Samples[n]
+						c.ElapsedNS = 30_000_000
+						c.EndNS = c.StartNS + c.ElapsedNS
+					}
+				}
+			}
+		}
+	}
+	return set
+}
+
+func testSourceSHA(t *testing.T) (string, []benchprofile.File) {
+	t.Helper()
+	files := []benchprofile.File{{Path: "go.mod", Mode: 420, Bytes: 1, SHA256: closureTestDigest}}
+	data, err := json.Marshal(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha256Hex(data), files
+}
+
+func testClosureInputs(t *testing.T, run, source string, files []benchprofile.File) benchprofile.ClosureInputs {
+	t.Helper()
+	build := testBuild(false)
+	queryBuild := testBuild(true)
+	inputs := benchprofile.ClosureInputs{
+		Schema: 1, Kind: "closure-inputs", Run: run, CaptureImage: "sha256:" + closureTestDigest,
+		CaptureInputsSHA256: closureTestDigest, HarnessSHA256: closureTestDigest,
+		ProtocolSHA256: closureTestDigest, FixtureRecipeSHA256: closureTestDigest,
+		SchemaSHA256: closureTestDigest, ToolchainSHA256: closureTestDigest,
+		BenchstatSHA256: closureTestDigest, ProfileSHA256: closureTestDigest,
+		EmbeddedShellSHA256: closureTestDigest, BaselineDisposition: "first_candidate",
+		BaselineManifestSHA256: "none",
+		Head: benchprofile.Source{Kind: "image", Identity: "sha256:" + closureTestDigest,
+			ArchiveSHA256: closureTestDigest, SourceSHA256: source, Files: files},
+		Base: json.RawMessage(`"none"`),
+		Builds: []benchprofile.BuildArtifact{
+			{Role: "head", Leaf: "samples/head.bin", SourceSHA256: source, OverlaySHA256: closureTestDigest, BinarySHA256: closureTestDigest, Build: build},
+			{Role: "query", Leaf: "samples/query.bin", SourceSHA256: source, OverlaySHA256: closureTestDigest, BinarySHA256: strings.Repeat("e", 64), Build: queryBuild},
+		},
+	}
+	return inputs
+}
+
+func writeClosureInputs(t *testing.T, root, run string, inputs benchprofile.ClosureInputs) string {
+	t.Helper()
+	dataDir := filepath.Join(root, "docs", "spikes", "data")
+	_ = os.Chmod(dataDir, 0o755)
+	data, err := json.Marshal(&inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(dataDir, run)
+	_ = os.Chmod(dir, 0o755)
+	path := filepath.Join(dir, "inputs.json")
+	if err := os.WriteFile(path, data, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := os.Getenv("BOXSET_CLOSURE_MANIFEST")
+	manifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := sha256Hex(data) + "  /src/docs/spikes/data/" + run + "/inputs.json\n"
+	if err := os.WriteFile(manifestPath, append(manifest, entry...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(dir, 0o555)
+	_ = os.Chmod(dataDir, 0o555)
+	return path
+}
+
+func TestClosureEstablishAndCandidateJoin(t *testing.T) {
+	t.Setenv("BOXSET_CLOSURE_IMAGE", "sha256:"+closureTestDigest)
+	source, files := testSourceSHA(t)
+	healthy := testSet("aa", false)
+	healthy.Header.Run = "bench-20261029T130000Z"
+	for i := range healthy.Header.Arms {
+		healthy.Header.Arms[i].SourceSHA256 = source
+	}
+	query := testControlSet("query-slow", "bench-20261029T130001Z")
+	block := testControlSet("write-block", "bench-20261029T130002Z")
+	for _, set := range []*closureRecordSet{query, block} {
+		for i := range set.Header.Arms {
+			set.Header.Arms[i].SourceSHA256 = source
+		}
+	}
+	runs := map[string]*closureRecordSet{
+		healthy.Header.Run: healthy, query.Header.Run: query, block.Header.Run: block,
+	}
+	root := t.TempDir()
+	paths := map[string]string{}
+	for run := range runs {
+		paths[run] = filepath.Join(root, "docs", "spikes", "data", run)
+	}
+	writeJudgeImage(t, root, runs, nil)
+	writeClosureInputs(t, root, healthy.Header.Run,
+		testClosureInputs(t, "bench-20261029T130000Z", source, files))
+	need := closureNeed{
+		root: root, run: paths[healthy.Header.Run], queryRun: paths[query.Header.Run],
+		blockRun: paths[block.Header.Run], establish: true, inputs: paths[healthy.Header.Run],
+	}
+	var first, second bytes.Buffer
+	if code := closureEstablish(need, &first, &second); code != 0 {
+		t.Fatalf("establish status=%d stdout=%s stderr=%s", code, first.String(), second.String())
+	}
+	if !strings.Contains(first.String(), "CLOSURE-BASELINE-CANDIDATE sha256=") {
+		t.Fatalf("establish output = %q", first.String())
+	}
+	raw := first.String()
+	sep := strings.IndexByte(raw, '\n')
+	if sep < 0 {
+		t.Fatalf("establish output has no marker line")
+	}
+	suffix := raw[sep+1:]
+	if !strings.HasSuffix(suffix, "\n") || strings.HasSuffix(suffix, "\n\n") {
+		t.Fatalf("candidate suffix does not end in exactly one LF")
+	}
+	announced := strings.TrimPrefix(raw[:sep], "CLOSURE-BASELINE-CANDIDATE sha256=")
+	sum := sha256.Sum256([]byte(suffix))
+	if announced != hex.EncodeToString(sum[:]) {
+		t.Fatalf("announced digest does not cover emitted bytes")
+	}
+	var again bytes.Buffer
+	if code := closureEstablish(need, &again, &second); code != 0 {
+		t.Fatalf("establish replay status=%d", code)
+	}
+	if again.String() != first.String() {
+		t.Fatalf("establish replay changed the candidate")
+	}
+	missing := need
+	missing.inputs = filepath.Join(root, "missing-input-run")
+	var refused bytes.Buffer
+	if code := closureEstablish(missing, &refused, &second); code != 2 || !strings.Contains(refused.String(), "inputs_unavailable") {
+		t.Fatalf("missing inputs status=%d out=%q", code, refused.String())
+	}
+	t.Setenv("BOXSET_CLOSURE_IMAGE", "sha256:"+strings.Repeat("f", 64))
+	var badPin bytes.Buffer
+	if code := closureEstablish(need, &badPin, &second); code != 2 || !strings.Contains(badPin.String(), "image_binding") {
+		t.Fatalf("wrong image pin status=%d out=%q", code, badPin.String())
+	}
+	t.Setenv("BOXSET_CLOSURE_IMAGE", "sha256:"+closureTestDigest)
+	// A baseline whose healthy run differs still compares against the candidate
+	// source and admits the later candidate only with its comparison.
+	candidate := healthy
+	baseline := baselineFor(t, healthy, query, block, paths)
+	baseline.Healthy.Run = "bench-20261029T129999Z"
+	baseline.BaselineSource.SourceSHA256 = strings.Repeat("b", 64)
+	compare := testSet("compare", false)
+	compare.Header.Arms[0].SourceSHA256 = strings.Repeat("b", 64)
+	compare.Header.Arms[1].SourceSHA256 = candidate.Header.Arms[0].SourceSHA256
+	if err := closureCompatible(compare, candidate, *baseline); err != nil {
+		t.Fatalf("later candidate comparison: %v", err)
+	}
+	foreign := testControlSet("query-slow", "bench-20261029T130003Z")
+	foreign.Header.SourceInputs = strings.Repeat("f", 64)
+	if err := closureIdentityJoin(candidate, foreign); err == nil {
+		t.Fatalf("foreign control joined the candidate")
+	}
+}
+
+func TestClosureShellEstablishStaged(t *testing.T) {
+	image := "sha256:" + closureTestDigest
+	t.Setenv("BOXSET_CLOSURE_IMAGE", image)
+	source, files := testSourceSHA(t)
+	healthy := testSet("aa", false)
+	healthy.Header.Run = "bench-20261029T160000Z"
+	healthy.Header.Image = image
+	query := testControlSet("query-slow", "bench-20261029T160001Z")
+	block := testControlSet("write-block", "bench-20261029T160002Z")
+	for _, set := range []*closureRecordSet{healthy, query, block} {
+		set.Header.Image = image
+		for i := range set.Header.Arms {
+			set.Header.Arms[i].SourceSHA256 = source
+		}
+	}
+	runs := map[string]*closureRecordSet{
+		healthy.Header.Run: healthy, query.Header.Run: query, block.Header.Run: block,
+	}
+	root := t.TempDir()
+	paths := map[string]string{}
+	for run := range runs {
+		paths[run] = filepath.Join(root, "docs", "spikes", "data", run)
+	}
+	writeJudgeImage(t, root, runs, nil)
+	inputs := testClosureInputs(t, healthy.Header.Run, source, files)
+	inputs.CaptureImage = image
+	writeClosureInputs(t, root, healthy.Header.Run, inputs)
+	t.Setenv("BOXSET_CLOSURE_IMAGE", image)
+	var direct bytes.Buffer
+	var directErr bytes.Buffer
+	if code := closureEstablish(closureNeed{
+		root: root, run: paths[healthy.Header.Run], queryRun: paths[query.Header.Run],
+		blockRun: paths[block.Header.Run], establish: true, inputs: paths[healthy.Header.Run],
+	}, &direct, &directErr); code != 0 {
+		t.Fatalf("direct establish status=%d out=%s err=%s", code, direct.String(), directErr.String())
+	}
+	candidate := strings.TrimSpace(direct.String())
+	if i := strings.IndexByte(candidate, '\n'); i >= 0 {
+		candidate = candidate[i+1:]
+	}
+	baselineParent := t.TempDir()
+	baselineDir := filepath.Join(baselineParent, "closure-baselines")
+	if err := os.Mkdir(baselineDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	dockerStub := "#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ]; then printf '%s\\n' \"$FAKE_DOCKER_IMAGE\"; exit 0; fi\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "docker"), []byte(dockerStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "scripts/bench-compare.sh", "establish",
+		"--inputs", paths[healthy.Header.Run],
+		"--healthy", paths[healthy.Header.Run],
+		"--query", paths[query.Header.Run],
+		"--block", paths[block.Header.Run])
+	cmd.Dir = filepath.Join("..", "..")
+	cmd.Env = append(os.Environ(),
+		"BOXSET_CLOSURE_IMAGE="+image,
+		"BOXSET_CLOSURE_BASELINE_DIR="+baselineDir,
+		"FAKE_DOCKER_IMAGE="+image,
+		"PATH="+fakeBin+":"+os.Getenv("PATH"),
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("shell establish: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "CLOSURE-BASELINE-ESTABLISHED") {
+		t.Fatalf("shell establish output = %q", out)
+	}
+	leaf, err := os.ReadFile(filepath.Join(baselineDir, "foundation.json"))
+	if err != nil {
+		t.Fatalf("published leaf: %v", err)
+	}
+	if string(leaf) != candidate+"\n" {
+		t.Fatalf("published leaf differs from the private candidate")
+	}
+	published, err := os.Stat(filepath.Join(baselineDir, "foundation.json"))
+	if err != nil {
+		t.Fatalf("published leaf stat: %v", err)
+	}
+	if published.Mode().Perm() != 0o600 {
+		t.Fatalf("published leaf mode = %v, want 0600", published.Mode().Perm())
+	}
+	// The image owns the freeze: copy the published leaf, chmod 0444, and only
+	// then add its manifest line. Without that line the ordinary judge refuses
+	// the baseline as unavailable.
+	dataDir := filepath.Join(root, "docs", "spikes", "data")
+	if err := os.Chmod(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseDir := filepath.Join(dataDir, "closure-baselines")
+	if err := os.Mkdir(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "foundation.json"), leaf, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(baseDir, "foundation.json"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(baseDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dataDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	var missing, missingErr bytes.Buffer
+	if code := judgeClosure(closureNeed{
+		root: root, run: paths[healthy.Header.Run], queryRun: paths[query.Header.Run],
+		blockRun: paths[block.Header.Run],
+	}, &missing, &missingErr); code != 2 || !strings.Contains(missing.String(), "baseline_unavailable") {
+		t.Fatalf("missing manifest judge status=%d out=%s err=%s", code, missing.String(), missingErr.String())
+	}
+	manifestPath := os.Getenv("BOXSET_CLOSURE_MANIFEST")
+	manifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest = append(manifest, []byte(sha256Hex(leaf)+"  /src/docs/spikes/data/closure-baselines/foundation.json\n")...)
+	if err := os.WriteFile(manifestPath, manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var ordinary, ordinaryErr bytes.Buffer
+	if code := judgeClosure(closureNeed{
+		root: root, run: paths[healthy.Header.Run], queryRun: paths[query.Header.Run],
+		blockRun: paths[block.Header.Run],
+	}, &ordinary, &ordinaryErr); code != 0 {
+		t.Fatalf("ordinary judge status=%d out=%s err=%s", code, ordinary.String(), ordinaryErr.String())
+	}
+	if !strings.Contains(ordinary.String(), "relative_not_applicable") {
+		t.Fatalf("ordinary judge output = %q", ordinary.String())
+	}
+	// A relative baseline directory is absolutized against the repository, not
+	// the invoking cwd, and the published directory lives outside the checkout.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideAbs := t.TempDir()
+	if err := os.Chmod(outsideAbs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(repoRoot, outsideAbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	for depth := 0; depth < 8; depth++ {
+		if filepath.Clean(filepath.Join(cwd, relative)) != outsideAbs {
+			break
+		}
+		cwd = filepath.Join(cwd, "deeper")
+		if err := os.Mkdir(cwd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if filepath.Clean(filepath.Join(cwd, relative)) == outsideAbs {
+		t.Fatalf("relative baseline case is not discriminating: cwd-anchored %s equals repository-anchored %s",
+			filepath.Join(cwd, relative), outsideAbs)
+	}
+	relativeCmd := exec.Command("sh", filepath.Join(repoRoot, "scripts", "bench-compare.sh"), "establish",
+		"--inputs", paths[healthy.Header.Run],
+		"--healthy", paths[healthy.Header.Run],
+		"--query", paths[query.Header.Run],
+		"--block", paths[block.Header.Run])
+	relativeCmd.Dir = cwd
+	relativeCmd.Env = append(os.Environ(),
+		"BOXSET_CLOSURE_IMAGE="+image,
+		"BOXSET_CLOSURE_BASELINE_DIR="+relative,
+		"FAKE_DOCKER_IMAGE="+image,
+		"PATH="+fakeBin+":"+os.Getenv("PATH"),
+	)
+	relativeOut, err := relativeCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("relative establish: %v\n%s", err, relativeOut)
+	}
+	if !strings.Contains(string(relativeOut), "CLOSURE-BASELINE-ESTABLISHED") {
+		t.Fatalf("relative establish output = %q", relativeOut)
+	}
+	relativeLeaf, err := os.ReadFile(filepath.Join(outsideAbs, "foundation.json"))
+	if err != nil {
+		t.Fatalf("relative published leaf: %v", err)
+	}
+	if string(relativeLeaf) != candidate+"\n" {
+		t.Fatalf("relative published leaf differs from the private candidate")
+	}
+}
+
+func TestClosureLaterCandidateBuilt(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "judge")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	run := func(args ...string) (int, string) {
+		cmd := exec.Command(bin, args...)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0, string(out)
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("run %v: %v", args, err)
+		}
+		return exit.ExitCode(), string(out)
+	}
+	candidate := testSet("aa", false)
+	candidate.Header.Run = "bench-20261029T140000Z"
+	baselineRun := testSet("aa", false)
+	baselineRun.Header.Run = "bench-20261029T125959Z"
+	query := testControlSet("query-slow", "bench-20261029T140001Z")
+	block := testControlSet("write-block", "bench-20261029T140002Z")
+	compare := testSet("compare", false)
+	compare.Header.Run = "bench-20261029T140003Z"
+	runs := map[string]*closureRecordSet{
+		candidate.Header.Run: candidate, baselineRun.Header.Run: baselineRun,
+		query.Header.Run: query, block.Header.Run: block, compare.Header.Run: compare,
+	}
+	root := t.TempDir()
+	paths := map[string]string{}
+	for name := range runs {
+		paths[name] = filepath.Join(root, "docs", "spikes", "data", name)
+	}
+	writeJudgeImage(t, root, runs, nil)
+	baseline := baselineFor(t, baselineRun, query, block, paths)
+	baseline.BaselineSource.SourceSHA256 = strings.Repeat("b", 64)
+	writeClosureBaseline(t, root, baseline)
+	args := []string{"-closure-judge", paths[candidate.Header.Run],
+		"-query-run", paths[query.Header.Run], "-block-run", paths[block.Header.Run]}
+	if code, out := run(args...); code != 2 || !strings.Contains(out, "comparison_missing") {
+		t.Fatalf("missing comparison status=%d out=%q", code, out)
+	}
+	args = append(args, "-compare-run", paths[compare.Header.Run])
+	code, out := run(args...)
+	if code != 0 || !strings.Contains(out, "relative=comparison_required") || !strings.Contains(out, "CLOSURE-BENCH-PASS") {
+		t.Fatalf("later candidate status=%d out=%q", code, out)
+	}
+}
+
+func TestClosureJudgeBuiltStatus(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "judge")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	run := func(need ...string) (int, string) {
+		cmd := exec.Command(bin, need...)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0, string(out)
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("run %v: %v", need, err)
+		}
+		return exit.ExitCode(), string(out)
+	}
+	// PASS through the built binary.
+	healthy := testSet("aa", false)
+	query := testControlSet("query-slow", "bench-20261029T120001Z")
+	block := testControlSet("write-block", "bench-20261029T120002Z")
+	runs := map[string]*closureRecordSet{
+		healthy.Header.Run: healthy, query.Header.Run: query, block.Header.Run: block,
+	}
+	root := t.TempDir()
+	paths := map[string]string{
+		healthy.Header.Run: filepath.Join(root, "docs", "spikes", "data", healthy.Header.Run),
+		query.Header.Run:   filepath.Join(root, "docs", "spikes", "data", query.Header.Run),
+		block.Header.Run:   filepath.Join(root, "docs", "spikes", "data", block.Header.Run),
+	}
+	writeJudgeImage(t, root, runs, nil)
+	writeClosureBaseline(t, root, baselineFor(t, healthy, query, block, paths))
+	code, out := run("-closure-judge", paths[healthy.Header.Run],
+		"-query-run", paths[query.Header.Run], "-block-run", paths[block.Header.Run])
+	if code != 0 || !strings.Contains(out, "CLOSURE-BENCH-PASS") {
+		t.Fatalf("PASS status=%d out=%q", code, out)
+	}
+	// A control run used as the candidate is INVALID, never a relative PASS.
+	code, out = run("-closure-judge", paths[query.Header.Run],
+		"-query-run", paths[query.Header.Run], "-block-run", paths[block.Header.Run])
+	if code != 2 || strings.Contains(out, "CLOSURE-BENCH-PASS") {
+		t.Fatalf("non-aa candidate status=%d out=%q", code, out)
+	}
+	// FAIL through the built binary: an over-budget healthy run.
+	failing := testSet("aa", false)
+	for i := range failing.Executions {
+		for j := range failing.Executions[i].Workers {
+			for k := range failing.Executions[i].Workers[j].Queries {
+				for n := range failing.Executions[i].Workers[j].Queries[k].Samples {
+					c := &failing.Executions[i].Workers[j].Queries[k].Samples[n]
+					c.ElapsedNS = 30_000_000
+					c.EndNS = c.StartNS + c.ElapsedNS
+				}
+			}
+		}
+	}
+	fq := testControlSet("query-slow", "bench-20261029T120011Z")
+	fb := testControlSet("write-block", "bench-20261029T120012Z")
+	fruns := map[string]*closureRecordSet{failing.Header.Run: failing, fq.Header.Run: fq, fb.Header.Run: fb}
+	froot := t.TempDir()
+	fpaths := map[string]string{
+		failing.Header.Run: filepath.Join(froot, "docs", "spikes", "data", failing.Header.Run),
+		fq.Header.Run:      filepath.Join(froot, "docs", "spikes", "data", fq.Header.Run),
+		fb.Header.Run:      filepath.Join(froot, "docs", "spikes", "data", fb.Header.Run),
+	}
+	writeJudgeImage(t, froot, fruns, nil)
+	writeClosureBaseline(t, froot, baselineFor(t, failing, fq, fb, fpaths))
+	code, out = run("-closure-judge", fpaths[failing.Header.Run],
+		"-query-run", fpaths[fq.Header.Run], "-block-run", fpaths[fb.Header.Run])
+	if code != 1 || !strings.Contains(out, "CLOSURE-BENCH-FAIL") {
+		t.Fatalf("FAIL status=%d out=%q", code, out)
+	}
+}
+
+// TestClosureRetentionTransport drives the 95 child-owned BC leaves through the
+// actual redact -bench-retain validator: a child envelope is written, the
+// specialised executable accepts or refuses it, and the durable journal is
+// read back. The parent/worker I/O alias pair is independently distinguished.
+func TestClosureRetentionTransport(t *testing.T) {
+	root := filepath.Join("..", "..")
+	bin := filepath.Join(t.TempDir(), "redact")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, "./deploy/dev/redact")
+	build.Dir = root
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build redact: %v\n%s", err, out)
+	}
+	run := func(stdin []byte, args ...string) (int, string, string) {
+		cmd := exec.Command(bin, append([]string{"-bench-retain"}, args...)...)
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				t.Fatalf("run %v: %v", args, err)
+			}
+			code = exit.ExitCode()
+		}
+		return code, stdout.String(), stderr.String()
+	}
+	code, leaves, stderr := run(nil, "leaves")
+	if code != 0 {
+		t.Fatalf("leaves: %d %s", code, stderr)
+	}
+	var child []string
+	for _, line := range strings.Split(strings.TrimSpace(leaves), "\n") {
+		id := strings.SplitN(line, "\t", 2)[0]
+		if strings.HasPrefix(id, "BC-") {
+			child = append(child, id)
+		}
+	}
+	if len(child) != 95 {
+		t.Fatalf("child leaves = %d, want 95", len(child))
+	}
+	dir := filepath.Join(t.TempDir(), "diag")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	attempt := strings.Repeat("a", 32)
+	runID := "bench-20261029T120000Z"
+	image := "sha256:" + closureTestDigest
+	if code, _, stderr := run(nil, "init", "-dir", dir, "-run", runID, "-attempt", attempt,
+		"-image", image, "-inputs", closureTestDigest, "-protocol", closureTestDigest,
+		"-fixture", closureTestDigest, "-build", closureTestDigest); code != 0 {
+		t.Fatalf("init: %d %s", code, stderr)
+	}
+	envelope := func(boundary, stage string) []byte {
+		data, err := json.Marshal(map[string]any{
+			"schema": 1, "attempt": attempt, "run": runID, "image": image,
+			"inputs": closureTestDigest, "protocol": closureTestDigest,
+			"fixture": closureTestDigest, "build": closureTestDigest,
+			"state": "failed", "stage": stage, "operation": 1, "completed": 1,
+			"child_exit": 1,
+			"failure":    map[string]any{"boundary_id": boundary, "reason": "synthetic_fault"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	for _, id := range child {
+		parts := strings.Split(id, ":")
+		if len(parts) != 6 {
+			t.Fatalf("malformed leaf %q", id)
+		}
+		code, got, stderr := run(envelope(id, parts[1]), "diagnostic", "-dir", dir, "-child-exit", "1")
+		if code != 0 || strings.TrimSpace(got) != id {
+			t.Fatalf("leaf %s: %d %q %s", id, code, got, stderr)
+		}
+	}
+	journal, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatalf("journal: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(journal)), "\n") {
+		var event struct {
+			BoundaryID string `json:"boundary_id"`
+		}
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("event: %v", err)
+		}
+		seen[event.BoundaryID] = true
+	}
+	if len(seen) != 95 {
+		t.Fatalf("durable child leaves = %d, want 95", len(seen))
+	}
+	// Parent/worker aliases are individually legal and must not collapse.
+	parent := "BC-RESOURCES:execution:parent_proc:io_start:io_file:read"
+	worker := "BC-RESOURCES:execution:worker_proc:io_start:io_file:read"
+	for _, id := range []string{parent, worker} {
+		code, got, stderr := run(envelope(id, "execution"), "diagnostic", "-dir", dir, "-child-exit", "1")
+		if code != 0 || strings.TrimSpace(got) != id {
+			t.Fatalf("io alias %s: %d %q %s", id, code, got, stderr)
+		}
+	}
+	// An undeclared boundary and a crossed identity refuse without a pass.
+	invalid := envelope("BC-RESOURCES:execution:cgroup:read:unknown:read", "execution")
+	if code, _, _ := run(invalid, "diagnostic", "-dir", dir, "-child-exit", "1"); code == 0 {
+		t.Fatalf("undeclared child boundary was accepted")
+	}
+	var crossed map[string]any
+	_ = json.Unmarshal(envelope(parent, "execution"), &crossed)
+	crossed["attempt"] = strings.Repeat("b", 32)
+	data, _ := json.Marshal(crossed)
+	if code, _, _ := run(data, "diagnostic", "-dir", dir, "-child-exit", "1"); code == 0 {
+		t.Fatalf("crossed child identity was accepted")
+	}
+	t.Logf("CHILD-RETENTION-LEAVES-PASS leaves=%d faults=%d missing=0 extra=0 collisions_rejected=1", len(child), len(child))
+}

@@ -228,6 +228,13 @@ func (l *Library) Search(ctx context.Context, term string, limit int) ([]TitleID
 	if limit < 1 {
 		return nil, invalid("limit", "must be at least 1")
 	}
+	// The query control seam: a benchqueryslow build declares this method on
+	// *Library; an ordinary build declares none and pays one interface check.
+	if d, ok := any(l).(interface{ benchQueryDelay(context.Context) error }); ok {
+		if err := d.benchQueryDelay(ctx); err != nil {
+			return nil, err
+		}
+	}
 	quoted := `"` + strings.ReplaceAll(term, `"`, `""`) + `"`
 	var out []TitleID
 	err := l.db.Read(ctx, func(tx *sql.Tx) error {

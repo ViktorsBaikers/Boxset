@@ -7,10 +7,12 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
@@ -758,6 +760,72 @@ func TestSearchTermQuoted(t *testing.T) {
 
 // TestSearchQueryPlan: Search reads through the FTS index and scans neither the
 // title nor the alias table.
+// TestSearchBenchQueryControl is the same production call in both builds: the
+// ordinary build answers directly, the benchqueryslow build answers through the
+// one tagged 25 ms delay. Results, visibility, limits, validation and
+// cancellation are asserted identically; only the recorded mode differs.
+func TestSearchBenchQueryControl(t *testing.T) {
+	mode := "healthy"
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "-tags" && strings.Contains(s.Value, "benchqueryslow") {
+				mode = "query-slow"
+			}
+		}
+	}
+	w := newSearchWorld(t)
+	ctx := t.Context()
+	alpha := w.addTitle("search control alpha")
+	beta := w.addTitle("search control beta")
+	gen := w.stage("control")
+	w.aliases(beta, &gen, "shared-target alias")
+	if err := w.lib.ActivateGeneration(ctx, gen); err != nil {
+		t.Fatalf("ActivateGeneration: %v", err)
+	}
+	if got, err := w.lib.Search(ctx, "search control alpha", 50); err != nil || !slices.Equal(got, []TitleID{alpha}) {
+		t.Fatalf("Search alpha = %v, %v; want [%d]", got, err, alpha)
+	}
+	if got, err := w.lib.Search(ctx, "shared-target", 50); err != nil || !slices.Equal(got, []TitleID{beta}) {
+		t.Fatalf("Search alias = %v, %v; want [%d]", got, err, beta)
+	}
+	if got, err := w.lib.Search(ctx, "search control", 1); err != nil || !slices.Equal(got, []TitleID{alpha}) {
+		t.Fatalf("Search limit = %v, %v; want [%d]", got, err, alpha)
+	}
+	for _, call := range []struct {
+		term  string
+		limit int
+	}{
+		{"", 10}, {"fo", 10}, {strings.Repeat("o", 129), 10}, {"foo\x00bar", 10}, {"foo", 0},
+	} {
+		if got, err := w.lib.Search(ctx, call.term, call.limit); !errors.Is(err, ErrInvalidInput) || got != nil {
+			t.Fatalf("Search(%q,%d) = %v, %v; want ErrInvalidInput", call.term, call.limit, got, err)
+		}
+	}
+	if mode == "query-slow" {
+		started := time.Now()
+		if _, err := w.lib.Search(ctx, "search control alpha", 50); err != nil {
+			t.Fatalf("timed Search: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed < 24*time.Millisecond {
+			t.Fatalf("tagged Search elapsed = %s, want the 25 ms production delay", elapsed)
+		}
+		started = time.Now()
+		if _, err := w.lib.List(ctx, ListQuery{Limit: 10, LibraryID: w.libr}); err != nil {
+			t.Fatalf("timed List: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed < 24*time.Millisecond {
+			t.Fatalf("tagged List elapsed = %s, want the 25 ms production delay", elapsed)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, err := w.lib.Search(canceled, "search control", 10); err == nil || got != nil {
+		t.Fatalf("Search canceled = %v, %v; want an error and no result", got, err)
+	}
+	w.oracle("search control", "shared-target")
+	t.Logf("SEARCH-CONTROL-MODE %s", mode)
+}
+
 func TestSearchQueryPlan(t *testing.T) {
 	w := newSearchWorld(t)
 	w.aliases(w.addTitle("Plan Title"), nil, "plan alias")
