@@ -29,8 +29,8 @@ const (
 	sortKind = "kind"
 )
 
-// cursorInvalid is the one error of a malformed or query-mismatched cursor.
-var cursorInvalid = fmt.Errorf("%w: cursor_invalid", ErrInvalidInput)
+// errCursorInvalid is the one error of a malformed or query-mismatched cursor.
+var errCursorInvalid = fmt.Errorf("%w: cursor_invalid", ErrInvalidInput)
 
 // qListWhere is the filter of every page query: a library selects its titles by
 // membership existence, never by a join that multiplies a row, and kind is the
@@ -107,7 +107,7 @@ func (l *Library) List(ctx context.Context, in ListQuery) (ListPage, error) {
 		}
 		if after.V < 1 || after.Projection < 1 {
 			// No cursor this package wrote carries a zero version.
-			return ListPage{}, cursorInvalid
+			return ListPage{}, errCursorInvalid
 		}
 		if after.V != listContract {
 			return ListPage{}, ListCursorStale{Reason: "cursor_version"}
@@ -116,10 +116,10 @@ func (l *Library) List(ctx context.Context, in ListQuery) (ListPage, error) {
 			return ListPage{}, ListCursorStale{Reason: "projection_version"}
 		}
 		if after.Query != fingerprint {
-			return ListPage{}, cursorInvalid
+			return ListPage{}, errCursorInvalid
 		}
 		if after.ID < 1 || (q.sort == sortKind) != isKind(after.Key) {
-			return ListPage{}, cursorInvalid
+			return ListPage{}, errCursorInvalid
 		}
 	}
 	// The query control seam: a benchqueryslow build declares this method on
@@ -225,11 +225,11 @@ func isKind(s string) bool { return s == kindMovie || s == kindSeries }
 func (c *ListCursor) decode() (listCursor, error) {
 	b, err := base64.RawURLEncoding.DecodeString(c.token)
 	if err != nil || len(b) == 0 || b[0] != '{' {
-		return listCursor{}, cursorInvalid
+		return listCursor{}, errCursorInvalid
 	}
 	var out listCursor
 	if err := json.Unmarshal(b, &out); err != nil {
-		return listCursor{}, cursorInvalid
+		return listCursor{}, errCursorInvalid
 	}
 	return out, nil
 }

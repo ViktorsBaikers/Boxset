@@ -591,9 +591,11 @@ func TestSlowStreamStallsPastTheQueueAndDrainsToResync(t *testing.T) {
 	defer func() { _ = reader.Close() }()
 	go func() {
 		defer func() { _ = writer.Close() }()
-		fmt.Fprint(writer, "id: 1.b.0\nevent: hello\ndata: {\"watermark\":0}\n\n")
-		fmt.Fprint(writer, "id: 1.b.1\nevent: users\ndata: {\"revision\":1}\n\n")
-		fmt.Fprint(writer, "id: 1.b.1\nevent: resync\ndata: {\"reason\":\"overflow\"}\n\n")
+		// The stream's own assertions report a failed write: a closed pipe ends the
+		// frame series the reader is checked against.
+		_, _ = fmt.Fprint(writer, "id: 1.b.0\nevent: hello\ndata: {\"watermark\":0}\n\n")
+		_, _ = fmt.Fprint(writer, "id: 1.b.1\nevent: users\ndata: {\"revision\":1}\n\n")
+		_, _ = fmt.Fprint(writer, "id: 1.b.1\nevent: resync\ndata: {\"reason\":\"overflow\"}\n\n")
 	}()
 	done := make(chan struct{})
 	go func() {

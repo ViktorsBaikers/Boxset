@@ -106,7 +106,7 @@ func TestBudgetKeysBound(t *testing.T) {
 	var served atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served.Add(1)
-		fmt.Fprint(w, "ok")
+		_, _ = fmt.Fprint(w, "ok") // the test's body assertion reports a failed write
 	}))
 	defer srv.Close()
 	port := portOf(t, srv)

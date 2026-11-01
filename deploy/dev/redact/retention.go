@@ -771,18 +771,18 @@ func openRetainStore(dir string, ops retainOps) (*retainStore, error) {
 		return nil, err
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		syscall.Close(fd)
+		_ = syscall.Close(fd) // the caller gets the lock failure; this descriptor is abandoned here
 		return nil, errRetainLock
 	}
 	f := os.NewFile(uintptr(fd), dir)
 	fi, err := f.Stat()
 	if err != nil {
-		f.Close()
+		_ = f.Close() // the stat error is the result; this descriptor is abandoned here
 		return nil, err
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok || int(st.Uid) != os.Geteuid() || fi.Mode().Perm() != 0700 || !fi.IsDir() {
-		f.Close()
+		_ = f.Close() // the identity refusal is the result; this descriptor is abandoned here
 		return nil, errRetainRoot
 	}
 	return &retainStore{dir: dir, f: f, ops: ops}, nil
@@ -826,7 +826,7 @@ func (s *retainStore) statFile(name string) (syscall.Stat_t, error) {
 	if err != nil {
 		return st, err
 	}
-	defer syscall.Close(fd)
+	defer func() { _ = syscall.Close(fd) }() // closing the read-only descriptor cannot change the stat result
 	if err := syscall.Fstat(fd, &st); err != nil {
 		return st, err
 	}
@@ -862,7 +862,7 @@ func (s *retainStore) openFile(name string, flag int) (*os.File, error) {
 	}
 	f := os.NewFile(uintptr(fd), name)
 	if err := syscall.Fchmod(fd, 0600); err != nil {
-		f.Close()
+		_ = f.Close() // the chmod failure is the result; this descriptor is abandoned here
 		return nil, err
 	}
 	return f, nil
@@ -876,7 +876,7 @@ func (s *retainStore) read(name string, max int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }() // closing the read-only descriptor cannot change the read result
 	data, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
 	if err != nil {
 		return nil, err
@@ -1315,7 +1315,7 @@ func acceptDiagnostic(dir string, data []byte, childExit int64, environ []string
 // action, a missing flag or any tuple the finite map does not contain.
 func runRetain(args []string, environ []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "retention: usage")
+		_, _ = fmt.Fprintln(stderr, "retention: usage") // the exit status is the report
 		return exitUsage
 	}
 	action := args[0]
@@ -1326,7 +1326,7 @@ func runRetain(args []string, environ []string, stdin io.Reader, stdout, stderr 
 			return exitUsage
 		}
 		for _, l := range retentionTable {
-			fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision)
+			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision) // the exit status is the report
 		}
 		return exitOK
 	case "check":
@@ -1336,7 +1336,7 @@ func runRetain(args []string, environ []string, stdin io.Reader, stdout, stderr 
 			return exitUsage
 		}
 		if _, ok := lookupRetention(*boundary); !ok {
-			fmt.Fprintln(stderr, "retention: undeclared tuple")
+			_, _ = fmt.Fprintln(stderr, "retention: undeclared tuple") // the exit status is the report
 			return exitUsage
 		}
 		return exitOK
@@ -1357,9 +1357,9 @@ func runRetain(args []string, environ []string, stdin io.Reader, stdout, stderr 
 			Inputs: *inputs, Protocol: *protocol, Fixture: *fixture, Build: *build}
 		if err := initRetention(*dir, id, ops); err != nil {
 			if leaf := retainReachedLeaf(err); leaf != "" {
-				fmt.Fprintf(stderr, "retention: %s\n", leaf)
+				_, _ = fmt.Fprintf(stderr, "retention: %s\n", leaf) // the exit status is the report
 			} else {
-				fmt.Fprintln(stderr, "retention: init failed")
+				_, _ = fmt.Fprintln(stderr, "retention: init failed") // the exit status is the report
 			}
 			return 1
 		}
@@ -1382,7 +1382,7 @@ func runRetain(args []string, environ []string, stdin io.Reader, stdout, stderr 
 		}
 		leaf, ok := lookupRetention(*boundary)
 		if !ok {
-			fmt.Fprintln(stderr, "retention: undeclared tuple")
+			_, _ = fmt.Fprintln(stderr, "retention: undeclared tuple") // the exit status is the report
 			return exitUsage
 		}
 		pe, err := parseExit(*producer)
@@ -1399,9 +1399,9 @@ func runRetain(args []string, environ []string, stdin io.Reader, stdout, stderr 
 			Operation: *operation, Completed: *completed, Reason: *reason}
 		if err := appendRetention(*dir, e, environ, ops); err != nil {
 			if leaf := retainReachedLeaf(err); leaf != "" {
-				fmt.Fprintf(stderr, "retention: %s\n", leaf)
+				_, _ = fmt.Fprintf(stderr, "retention: %s\n", leaf) // the exit status is the report
 			} else {
-				fmt.Fprintln(stderr, "retention: event failed")
+				_, _ = fmt.Fprintln(stderr, "retention: event failed") // the exit status is the report
 			}
 			return 1
 		}
@@ -1418,19 +1418,19 @@ func runRetain(args []string, environ []string, stdin io.Reader, stdout, stderr 
 		}
 		data, err := io.ReadAll(io.LimitReader(stdin, 8193))
 		if err != nil || len(data) > 8192 {
-			fmt.Fprintln(stderr, "retention: BD-CHILD-DIAG:diagnostic:child_envelope:validate:canonical:shape")
+			_, _ = fmt.Fprintln(stderr, "retention: BD-CHILD-DIAG:diagnostic:child_envelope:validate:canonical:shape") // the exit status is the report
 			return 1
 		}
 		leafID, terr := acceptDiagnostic(*dir, data, *childExit, environ, ops)
 		if terr != "" {
 			if strings.Contains(terr, ":") {
-				fmt.Fprintf(stderr, "retention: %s\n", terr)
+				_, _ = fmt.Fprintf(stderr, "retention: %s\n", terr) // the exit status is the report
 			} else {
-				fmt.Fprintf(stderr, "retention: BD-CHILD-DIAG:diagnostic:child_envelope:validate:canonical:%s\n", terr)
+				_, _ = fmt.Fprintf(stderr, "retention: BD-CHILD-DIAG:diagnostic:child_envelope:validate:canonical:%s\n", terr) // the exit status is the report
 			}
 			return 1
 		}
-		fmt.Fprintln(stdout, leafID)
+		_, _ = fmt.Fprintln(stdout, leafID) // the exit status is the report
 		return exitOK
 	case "terminal":
 		fs := newRetainFlags("terminal")
@@ -1473,15 +1473,15 @@ func runRetain(args []string, environ []string, stdin io.Reader, stdout, stderr 
 		}
 		if err := finalizeRetention(*dir, t, ops); err != nil {
 			if leaf := retainReachedLeaf(err); leaf != "" {
-				fmt.Fprintf(stderr, "retention: %s\n", leaf)
+				_, _ = fmt.Fprintf(stderr, "retention: %s\n", leaf) // the exit status is the report
 			} else {
-				fmt.Fprintln(stderr, "retention: terminal failed")
+				_, _ = fmt.Fprintln(stderr, "retention: terminal failed") // the exit status is the report
 			}
 			return 1
 		}
 		return exitOK
 	default:
-		fmt.Fprintln(stderr, "retention: usage")
+		_, _ = fmt.Fprintln(stderr, "retention: usage") // the exit status is the report
 		return exitUsage
 	}
 }

@@ -30,7 +30,7 @@ func TestRedirectHopsAreValidated(t *testing.T) {
 				http.Redirect(w, r, "/next", http.StatusTemporaryRedirect)
 				return
 			}
-			fmt.Fprint(w, "moved")
+			_, _ = fmt.Fprint(w, "moved") // the test's body assertion reports a failed write
 		}))
 		defer srv.Close()
 		client, slot := newTestClient(loopbackResolver(), nil)
@@ -79,7 +79,7 @@ func TestRedirectHopsAreValidated(t *testing.T) {
 			URL:    mustURL(t, "https://example.com:"+strconv.Itoa(port)+"/start"),
 			Safe:   true,
 		}, nil)
-		wantError(t, err, ReasonRedirectDenied)
+		_ = wantError(t, err, ReasonRedirectDenied) // the helper fails the test itself
 		if plain != 0 {
 			t.Fatalf("the downgraded origin served %d requests, want none", plain)
 		}
@@ -111,7 +111,7 @@ func TestRedirectHopsAreValidated(t *testing.T) {
 			URL:  &url.URL{Scheme: "HTTPS", Host: "example.com:" + strconv.Itoa(port), Path: "/start"},
 			Safe: true,
 		}, nil)
-		wantError(t, err, ReasonRedirectDenied)
+		_ = wantError(t, err, ReasonRedirectDenied) // the helper fails the test itself
 		if plain != 0 {
 			t.Fatalf("the downgraded origin served %d requests, want none", plain)
 		}
@@ -199,7 +199,7 @@ func TestRedirectHopsAreValidated(t *testing.T) {
 				return
 			}
 			authorization = r.Header.Get("Authorization")
-			fmt.Fprint(w, "ok")
+			_, _ = fmt.Fprint(w, "ok") // the test's body assertion reports a failed write
 		}))
 		defer srv.Close()
 		client, _ := newTestClient(loopbackResolver(), nil)
@@ -295,7 +295,7 @@ func TestRedirectHopsAreValidated(t *testing.T) {
 			URL:    mustURL(t, srv.URL+"/start"),
 			Safe:   true,
 		}, nil)
-		wantError(t, err, ReasonHostForbidden)
+		_ = wantError(t, err, ReasonHostForbidden) // the helper fails the test itself
 		if served != 1 {
 			t.Fatalf("server served %d requests, want one: the hop was refused", served)
 		}

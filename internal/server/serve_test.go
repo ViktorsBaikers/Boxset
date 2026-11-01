@@ -510,7 +510,7 @@ func TestServeOutboundDrain(t *testing.T) {
 		served.Add(1)
 		select {
 		case <-held:
-			fmt.Fprint(w, "held")
+			_, _ = fmt.Fprint(w, "held") // the drain proof's own assertion reports a failed write
 		case <-r.Context().Done():
 		}
 	}))

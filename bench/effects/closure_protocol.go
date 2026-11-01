@@ -989,16 +989,10 @@ func validateClosureSeries(set *closureRecordSet) error {
 
 // ---- judging --------------------------------------------------------------
 
-type closureLine struct {
-	kind string
-	text string
-}
-
 type closureVerdict struct {
 	Status  int
 	Marker  string
 	Reasons []string
-	Lines   []closureLine
 }
 
 // closureJudge decides one decoded series against the frozen budgets.
@@ -1259,20 +1253,6 @@ func noiseExceeds(a, b int64) bool {
 	return diff.Cmp(new(big.Int).Mul(big.NewInt(smaller), big.NewInt(10))) >= 0
 }
 
-func abs64(v int64) int64 {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
-func min64(a, b int64) int64 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // closureBenchstatRows renders exactly ten ns/op rows per arm and key from the
 // per-execution p95s.
 func closureBenchstatRows(set *closureRecordSet, key closureBudgetKey) (string, error) {
@@ -1320,17 +1300,6 @@ func closureValidateBenchstat(set *closureRecordSet) error {
 	for _, key := range closureBudgetKeys() {
 		if _, err := closureBenchstatRows(set, key); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-// closureHostJoin is the host identity every execution must agree on.
-func closureHostJoin(set *closureRecordSet, recs [3]benchprofile.Record, run string) error {
-	for i := range recs {
-		if recs[i].Envelope.Run != run || recs[i].Envelope.Image != set.Header.Image ||
-			recs[i].Envelope.Inputs != set.Header.Inputs {
-			return benchprofile.Invalid("record_identity")
 		}
 	}
 	return nil
@@ -1433,8 +1402,8 @@ func loadClosureJudgeRun(im *benchprofile.Image, runDir string) (*closureJudgeIn
 	if err != nil {
 		return nil, err
 	}
-	if set.Header.Run != run || set.Header.Image != records[0].Envelope.Image ||
-		set.Header.Inputs != records[0].Envelope.Inputs {
+	if set.Header.Run != run || set.Header.Image != records[0].Image ||
+		set.Header.Inputs != records[0].Inputs {
 		return nil, benchprofile.Invalid("identity_mismatch")
 	}
 	return &closureJudgeInput{run: run, set: set, records: records, samples: closureDigestBytes(samples),

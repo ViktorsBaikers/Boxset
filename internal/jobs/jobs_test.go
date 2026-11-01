@@ -1028,9 +1028,20 @@ func TestJobRecovery(t *testing.T) {
 			row, err := db.ReadJob(ctx, good)
 			return err == nil && row.State == store.JobSucceeded
 		}, rt)
-		// A store that is gone is recorded too, instead of looking like an idle lane.
-		if err := db.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
+		// A lane's write can hold the store's admission lease at this instant. Close
+		// refuses once with ErrWriterBusy and then admits no writer, so waiting bound
+		// for the in-flight attempt to drain is enough; a lease that never drains is
+		// the test's failure, never a discarded refusal.
+		closeDeadline := time.Now().Add(5 * time.Second)
+		for {
+			err := db.Close()
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, store.ErrWriterBusy) || time.Now().After(closeDeadline) {
+				t.Fatalf("Close: %v", err)
+			}
+			time.Sleep(time.Millisecond)
 		}
 		stir(t, clock, "the claim and sweep failures", func() bool {
 			return recorder.has("claim_failed") && recorder.has("sweep_failed")

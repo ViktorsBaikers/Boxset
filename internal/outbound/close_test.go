@@ -63,14 +63,14 @@ func newHoldingPeer(t *testing.T) *holdingPeer {
 	}
 	peer.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Host, "held.test") {
-			fmt.Fprint(w, "admitted")
+			_, _ = fmt.Fprint(w, "admitted") // the requester's own assertion reports a failed write
 			return
 		}
 		peer.served.Add(1)
 		peer.receive <- r.URL.Path
 		select {
 		case <-peer.release:
-			fmt.Fprint(w, "held")
+			_, _ = fmt.Fprint(w, "held") // the requester's own assertion reports a failed write
 		case <-r.Context().Done():
 			peer.abort <- r.URL.Path
 		}
