@@ -38,7 +38,7 @@
 # BOXSET_BENCH_CONFIG (an absolute path, read from the environment at run time and never written
 # anywhere) mounted read-only at /config. It is valid only with --write of a fresh
 # docs/spikes/data/bench-<UTC YYYYMMDDTHHMMSSZ>/samples root and never with --capture; every other
-# form is rejected before Docker with `dev-run: bench_invalid side=<cpuset|write|samples|config|cgroup|daemon>`
+# form is rejected before Docker with `dev-run: bench_invalid side=<cpuset|write|samples|config|cgroup|daemon|image|input>`
 # or `dev-run: bench_unavailable side=config` (variable unset or empty), exit 125; the daemon must be
 # a unix socket of this machine that runs this machine's kernel (the host /proc and /sys are what is
 # observed), and no endpoint is ever printed. The container itself is proven to be this machine's: the pid
@@ -95,6 +95,19 @@
 # and inode under the same RUN identity, empty at before; the mount, read through `docker inspect` at
 # before and after and through /proc/<pid>/root/bench-data while the child runs. No path, user, host name
 # or inode number is recorded. Without --bench-data the records stay the V1 objects unchanged.
+#
+# --bench-input PATH (PATH = one existing prepared run directory, docs/spikes/data/bench-<UTC>) is valid only
+# with --bench; a missing --bench, an absolute path, a `..` component, another path shape, a link anywhere on
+# the path, a missing directory or a repeated flag is `dev-run: bench_invalid side=input` before Docker, exit
+# 125. The runner binds PATH read-only into the measured container at /src/PATH, so a frozen image can still
+# execute the prepared orchestrator and read its inputs.json; the mount readback records that extra read-only
+# bind as its own entry beside the /config and /bench-data binds.
+#
+# BOXSET_CLOSURE_IMAGE (--bench only) names the frozen capture image a series must run: when it is set to an
+# immutable `sha256:<64 hex>` id the runner uses that image instead of building the work image, resolving it
+# through `docker image inspect` and requiring the same id back; the image's inputs manifest is still read.
+# Any other shape is `dev-run: bench_invalid side=image` before Docker, and an id this daemon does not hold is
+# the same refusal before the work image is built or any container is created, exit 125. Unset keeps the build.
 #
 # Cleanup in data mode is the recorded sequence and nothing else: only after the measured container's
 # checked removal, and only while both identities still match, a bounded same-image helper container
@@ -179,6 +192,10 @@ BENCHCFG=
 BENCHCG=
 HAVE_BENCHDATA=0
 BENCHDATA=
+HAVE_BENCHINPUT=0
+BENCHINPUT=
+BENCHIMAGE=
+INSRC=
 WORKSRC=
 RUN_DEVID=
 WORK_DEVID=
@@ -205,7 +222,7 @@ die() {
 }
 
 usage() {
-	printf '%s\n' 'usage: scripts/dev-run.sh [--write docs/spikes/issue-drafts|docs/spikes/data/bench-<UTC>/samples|internal/outbound/testdata/fixtures/<set>] [--capture DIR] [--bench CPUSET] [--bench-data PATH] [--timeout SECONDS] -- COMMAND [ARG...]' >&2
+	printf '%s\n' 'usage: scripts/dev-run.sh [--write docs/spikes/issue-drafts|docs/spikes/data/bench-<UTC>/samples|internal/outbound/testdata/fixtures/<set>] [--capture DIR] [--bench CPUSET] [--bench-data PATH] [--bench-input PATH] [--timeout SECONDS] -- COMMAND [ARG...]' >&2
 	die usage
 }
 
@@ -697,6 +714,12 @@ while [ $# -gt 0 ]; do
 		BENCHDATA=$2
 		shift
 		;;
+	--bench-input)
+		{ [ $# -ge 2 ] && [ "$HAVE_BENCHINPUT" = 0 ]; } || die 'bench_invalid side=input'
+		HAVE_BENCHINPUT=1
+		BENCHINPUT=$2
+		shift
+		;;
 	--write)
 		{ [ $# -ge 2 ] && [ "$HAVE_WRITE" = 0 ]; } || usage
 		HAVE_WRITE=1
@@ -720,6 +743,7 @@ shift
 # --bench-data is valid only with --bench, whatever else the invocation gets wrong: a missing --bench is
 # never reported as side=write.
 if [ "$HAVE_BENCHDATA" = 1 ] && [ "$HAVE_BENCH" = 0 ]; then die 'bench_invalid side=data'; fi
+if [ "$HAVE_BENCHINPUT" = 1 ] && [ "$HAVE_BENCH" = 0 ]; then die 'bench_invalid side=input'; fi
 # --timeout is whole seconds. Until 600 s every run may ask for it; above that only a benchmark run may,
 # and never above 3600 s. The rule is checked here, before the benchmark configuration, so an out-of-range
 # deadline is refused as timeout_invalid whatever else the invocation asks for.
@@ -761,6 +785,22 @@ bench_ids() {
 		done
 	done
 }
+# bench_input_path PATH: INSRC = the absolute host directory of one prepared run, bound read-only into the
+# measured container at /src/PATH. PATH must be exactly one docs/spikes/data/bench-<UTC> leaf, every
+# component a real directory (the leaf included) with no link, and the absolute source free of the
+# characters a --mount option would split on. Status 1 for any other value, judged before Docker.
+bench_input_path() {
+	case $1 in
+	docs/spikes/data/bench-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
+	*) return 1 ;;
+	esac
+	for _bi_c in docs docs/spikes docs/spikes/data "$1"; do
+		{ [ -d "$_bi_c" ] && [ ! -L "$_bi_c" ]; } || return 1
+	done
+	_bi_r=$(pwd -P 2>/dev/null) || return 1
+	case $_bi_r in '' | *[,:]*) return 1 ;; esac
+	INSRC=$_bi_r/$1
+}
 if [ "$HAVE_BENCH" = 1 ]; then
 	[ "$HAVE_CAPTURE" = 0 ] || die capture_flag_invalid
 	bench_ids "$BENCHCPU" || die 'bench_invalid side=cpuset'
@@ -771,6 +811,17 @@ if [ "$HAVE_BENCH" = 1 ]; then
 	*) die 'bench_invalid side=samples' ;;
 	esac
 	BENCHRUN=${WRITE%/samples}
+	# BOXSET_CLOSURE_IMAGE, when this invocation sets it, selects a frozen capture image instead of a build:
+	# only the immutable id form is accepted here, before Docker. Whether this daemon holds it is judged
+	# where the image is resolved. Unset keeps the build.
+	BENCHIMAGE=${BOXSET_CLOSURE_IMAGE:-}
+	if [ -n "$BENCHIMAGE" ]; then
+		case $BENCHIMAGE in
+		sha256:????????????????????????????????????????????????????????????????) ;;
+		*) die 'bench_invalid side=image' ;;
+		esac
+		case ${BENCHIMAGE#sha256:} in *[!0-9a-f]*) die 'bench_invalid side=image' ;; esac
+	fi
 	if [ "$HAVE_BENCHDATA" = 1 ]; then
 		# --bench-data is exactly the work child of this invocation's own write run: the same stamp, a
 		# relative path without a link anywhere above it, and a run that does not exist yet.
@@ -795,6 +846,12 @@ if [ "$HAVE_BENCH" = 1 ]; then
 		_hr=$(pwd -P 2>/dev/null) || die 'bench_invalid side=data'
 		case $_hr in '' | *[,:]*) die 'bench_invalid side=data' ;; esac
 		WORKSRC=$_hr/$BENCHRUN/work
+	fi
+	if [ "$HAVE_BENCHINPUT" = 1 ]; then
+		# --bench-input is one existing prepared run directory bound read-only at its own /src path, so a
+		# frozen image still execs that run's orchestrator and reads its inputs.json. Any other value is
+		# refused here, before Docker.
+		bench_input_path "$BENCHINPUT" || die 'bench_invalid side=input'
 	fi
 	BENCHCFG=${BOXSET_BENCH_CONFIG:-}
 	[ -n "$BENCHCFG" ] || die 'bench_unavailable side=config'
@@ -892,6 +949,42 @@ write_chain_ok() {
 }
 [ "$HAVE_WRITE" = 0 ] || write_chain_ok || die write_root_invalid
 
+# bench_proc_ok PRE|POST: the whole-machine /proc view, proven again around
+# every observation. Status 4 is the proof's own refusal (the callers keep
+# `bench_invalid side=proc`); status 1 is an unreadable table. The reached leaf
+# is retained only while an observation is in flight, never for the pre-Build
+# refusal. Defined before the --bench preflight below calls it.
+bench_proc_ok() {
+	_pv=${1:-pre}
+	awk '
+	{ for (i = 1; i <= NF && $i != "-"; i++) ; if (i > NF) next
+	  mp = $5
+	  if (mp ~ /^\/(proc|[^\/]*proc[^\/]*)\/([0-9]+|self|thread-self)(\/|$)/) bad = 1
+	  if (mp != "/proc") next
+	  n++
+	  if ($(i + 1) != "proc") bad = 1
+	  s = $6 "," $(i + 3)
+	  c = split(s, o, ",")
+	  for (j = 1; j <= c; j++) {
+	    if (o[j] ~ /^hidepid=/ && o[j] != "hidepid=0" && o[j] != "hidepid=off") bad = 1
+	    if (o[j] ~ /^subset=/) bad = 1
+	  }
+	}
+	END { exit (n == 1 && !bad) ? 0 : 4 }' "$PROCROOT/self/mountinfo" 2>/dev/null
+	_pc=$?
+	case $_pc in
+	0) return 0 ;;
+	2)
+		[ "${RET_PROTECT:-0}" = 1 ] && [ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
+			bench_retain_fault "BD-PROC-VIEW:$BENCH_OBS_STAGE:mountinfo:scan_$_pv:whole_proc:read"
+		;;
+	*)
+		[ "${RET_PROTECT:-0}" = 1 ] && [ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
+			bench_ineligible "BD-PROC-VIEW:$BENCH_OBS_STAGE:mountinfo:scan_$_pv:whole_proc:identity"
+		;;
+	esac
+	return 4
+}
 for _t in docker mktemp timeout od tr rm mv mkdir rmdir cat find sha256sum chmod grep head tar env sed wc; do
 	command -v "$_t" >/dev/null 2>&1 || die host_tool_missing
 done
@@ -971,22 +1064,43 @@ timeout --kill-after=10s 1800s docker build --file deploy/dev/Dockerfile --targe
 "$R" -check </dev/null >/dev/null 2>&1 || die redact_unavailable
 
 # --- work image ----------------------------------------------------------------
-# Build output is kept only as a redacted tail and shown only when the build fails.
-# The build status goes through its own fresh scratch file and must be a number.
-rm -f -- "$T/bst"
-{ timeout --kill-after=10s 1800s docker build --file deploy/dev/Dockerfile --target work \
-	--iidfile "$T/iid" --progress plain . 2>&1 </dev/null; printf '%s' "$?" >"$T/bst"; } | "$R" -tail 16384 >"$T/tail"
-RS=$?
-SS=$(cat "$T/bst" 2>/dev/null)
-if [ "$SS" != 0 ] || [ "$RS" != 0 ]; then
-	[ "$RS" != 0 ] || cat "$T/tail" >&2
-	die build_failed
-fi
-IMG=$(cat "$T/iid" 2>/dev/null)
-case $IMG in
-sha256:????????????????????????????????????????????????????????????????) ;;
-*) die build_failed ;;
-esac
+# work_image: IMG is the immutable image this run executes. A --bench invocation that set
+# BOXSET_CLOSURE_IMAGE runs that frozen capture image instead of building one: the daemon resolves it to its
+# sha256:<64 hex> id, which must come back unchanged. Every other invocation builds the current allowlisted
+# inputs; its output is kept only as a redacted tail, shown only when the build fails, and its status goes
+# through its own fresh scratch file and must be a number. Status 1 is a frozen id this daemon does not hold,
+# status 2 a failed build.
+work_image() {
+	if [ -n "${BENCHIMAGE:-}" ]; then
+		IMG=$(timeout 30 docker image inspect --format '{{.Id}}' "$BENCHIMAGE" 2>/dev/null) || return 1
+		[ "$IMG" = "$BENCHIMAGE" ] || return 1
+		return 0
+	fi
+	rm -f -- "$T/bst"
+	{ timeout --kill-after=10s 1800s docker build --file deploy/dev/Dockerfile --target work \
+		--iidfile "$T/iid" --progress plain . 2>&1 </dev/null; printf '%s' "$?" >"$T/bst"; } | "$R" -tail 16384 >"$T/tail"
+	_wi_rs=$?
+	_wi_ss=$(cat "$T/bst" 2>/dev/null)
+	if [ "$_wi_ss" != 0 ] || [ "$_wi_rs" != 0 ]; then
+		[ "$_wi_rs" != 0 ] || cat "$T/tail" >&2
+		return 2
+	fi
+	IMG=$(cat "$T/iid" 2>/dev/null)
+	case $IMG in
+	sha256:????????????????????????????????????????????????????????????????) ;;
+	*) return 2 ;;
+	esac
+}
+# resolve_image: the work image or the run's own refusal word.
+resolve_image() {
+	work_image
+	case $? in
+	0) ;;
+	1) die 'bench_invalid side=image' ;;
+	*) die build_failed ;;
+	esac
+}
+resolve_image
 
 # --- benchmark data directory (--bench-data) ---------------------------------------------------
 # The host creates, observes and removes the child's data directory; the child only ever writes through
@@ -1002,9 +1116,10 @@ bench_mount_devfs() {
 }
 # bench_mounts: DMNT (1 or 0) for the created container's exact mount set — none, the one read-only
 # /config bind, or with data mode that bind beside the writable work bind, whose running container must
-# also show the work directory's device and inode at /bench-data — and MOUNT_RW (1 when the work bind is
-# the expected read-write bind). Status 1 when a fact cannot be read; a set that reads but is not the
-# expected one is DMNT=0 and stays recorded, so the judge decides. The /proc leg is a fact only while a
+# also show the work directory's device and inode at /bench-data; --bench-input adds its own read-only
+# bind at /src/<PATH> and its own count — and MOUNT_RW (1 when the work bind is the expected read-write
+# bind). Status 1 when a fact cannot be read; a set that reads but is not the expected one is DMNT=0 and
+# stays recorded, so the judge decides. The /proc leg is a fact only while a
 # running child shows it: a child that exits between the state read and the path read is a vanished
 # process, not an unreadable observation, so one second inspection decides — no longer running makes the
 # leg not applicable (the read mount set stands), still running with an unreadable root stays status 1.
@@ -1018,20 +1133,24 @@ bench_mounts() {
 	}
 	_n=0
 	_cfg=0
+	_in=0
 	while IFS= read -r _ml; do
 		[ -n "$_ml" ] || continue
 		_n=$((_n + 1))
 		case $_ml in
 		"bind $BENCHCFG /config false") _cfg=$((_cfg + 1)) ;;
 		"bind $WORKSRC /bench-data true") MOUNT_RW=1 ;;
+		"bind $INSRC /src/$BENCHINPUT false") _in=$((_in + 1)) ;;
 		esac
 	done <<EOF
 $_mi
 EOF
-	case $HAVE_BENCH$HAVE_BENCHDATA in
-	00) { [ "$_n" = 0 ] && [ "$_cfg" = 0 ] && [ "$MOUNT_RW" = 0 ]; } || DMNT=0 ;;
-	10) { [ "$_n" = 1 ] && [ "$_cfg" = 1 ] && [ "$MOUNT_RW" = 0 ]; } || DMNT=0 ;;
-	11) { [ "$_n" = 2 ] && [ "$_cfg" = 1 ] && [ "$MOUNT_RW" = 1 ]; } || DMNT=0 ;;
+	case $HAVE_BENCH$HAVE_BENCHDATA$HAVE_BENCHINPUT in
+	000) { [ "$_n" = 0 ] && [ "$_cfg" = 0 ] && [ "$_in" = 0 ] && [ "$MOUNT_RW" = 0 ]; } || DMNT=0 ;;
+	100) { [ "$_n" = 1 ] && [ "$_cfg" = 1 ] && [ "$_in" = 0 ] && [ "$MOUNT_RW" = 0 ]; } || DMNT=0 ;;
+	101) { [ "$_n" = 2 ] && [ "$_cfg" = 1 ] && [ "$_in" = 1 ] && [ "$MOUNT_RW" = 0 ]; } || DMNT=0 ;;
+	110) { [ "$_n" = 2 ] && [ "$_cfg" = 1 ] && [ "$_in" = 0 ] && [ "$MOUNT_RW" = 1 ]; } || DMNT=0 ;;
+	111) { [ "$_n" = 3 ] && [ "$_cfg" = 1 ] && [ "$_in" = 1 ] && [ "$MOUNT_RW" = 1 ]; } || DMNT=0 ;;
 	*) DMNT=0 ;;
 	esac
 	[ "$DMNT" = 1 ] || bench_ineligible "BD-MOUNTS:$_bm_stage:measured:inspect:mount_set:identity"
@@ -1413,25 +1532,27 @@ if [ "$HAVE_BENCHDATA" = 1 ]; then
 	printf 'BOXSET_DATA_DIR=/bench-data\n' >>"$T/lit" || die create_failed
 fi
 # create_ctr CHILD_ARGV...: docker create of the owned container, with no mount, or with --bench the
-# read-only /config bind and with --bench-data the writable work bind beside it; the image is followed by
-# the byte-exact child argv. The limits and the bind set are built once here and every mode shares the one
-# create below, so a change to either can never drift from the other; both mount readbacks still fail
-# closed on whatever this line produced.
+# read-only /config bind, with --bench-data the writable work bind beside it and with --bench-input the
+# read-only prepared-directory bind at /src/<PATH>; the image is followed by the byte-exact child argv. The
+# limits and the bind set are built once here and every mode shares the one create below, so a change to
+# either can never drift from the other; both mount readbacks still fail closed on whatever this line produced.
 create_ctr() {
 	PENDING=$CTR
 	_lim=
 	_mnt_cfg=
 	_mnt_data=
+	_mnt_in=
 	if [ "$HAVE_BENCH" = 1 ]; then
 		_lim=1
 		_mnt_cfg="type=bind,source=$BENCHCFG,target=/config,readonly"
 		[ "$HAVE_BENCHDATA" = 0 ] || _mnt_data="type=bind,source=$WORKSRC,target=/bench-data"
+		[ "$HAVE_BENCHINPUT" = 0 ] || _mnt_in="type=bind,source=$INSRC,target=/src/$BENCHINPUT,readonly"
 	fi
 	timeout 60 docker create --name "$CTR" --label "boxset.dev-run=$RUNID" --network none \
 		--cap-drop ALL --security-opt no-new-privileges --log-driver=none --user 1000:1000 --workdir /src \
 		${_lim:+--cpuset-cpus "$BENCHCPU" --memory 4g --memory-swap 4g} \
 		${_lim:+${BENCHCG:+--cgroup-parent "$BENCHCG"}} \
-		${_mnt_cfg:+--mount "$_mnt_cfg"} ${_mnt_data:+--mount "$_mnt_data"} \
+		${_mnt_cfg:+--mount "$_mnt_cfg"} ${_mnt_data:+--mount "$_mnt_data"} ${_mnt_in:+--mount "$_mnt_in"} \
 		--env-file "$T/lit" "$IMG" "$@" >"$T/create.id" 2>/dev/null
 }
 bench_create_container() {
@@ -1618,7 +1739,10 @@ bench_topology() {
 			bench_leaf "BD-TOPOLOGY:$_ts:cpu_nodes:find:numa_membership:shape"
 		fi
 	fi
-	if [ "$_unk" = 1 ] || [ "$TOPO_TPC" -gt 1 ] || [ "$TOPO_CORES" -lt 1 ] || [ "$TOPO_NUMA" -lt 1 ]; then
+	# Exactly the profile's topology: a member sharing a core with another member
+	# (Cores != CPUs) is an inside-set sibling; SMT siblings outside the set are
+	# allowed while idle, and a runnable one is refused with the workload.
+	if [ "$_unk" = 1 ] || [ "$TOPO_CORES" -ne "$TOPO_CPUS" ] || [ "$TOPO_CORES" -lt 1 ] || [ "$TOPO_NUMA" -lt 1 ]; then
 		bench_ineligible "BD-TOPOLOGY:$_ts:reserved_set:classify:reference_shape:bounds"
 	fi
 }
@@ -1651,42 +1775,6 @@ bench_diag_ok() {
 		;;
 	esac
 	return 0
-}
-# bench_proc_ok PRE|POST: the whole-machine /proc view, proven again around
-# every observation. Status 4 is the proof's own refusal (the callers keep
-# `bench_invalid side=proc`); status 1 is an unreadable table. The reached leaf
-# is retained only while an observation is in flight, never for the pre-Build
-# refusal.
-bench_proc_ok() {
-	_pv=${1:-pre}
-	awk '
-	{ for (i = 1; i <= NF && $i != "-"; i++) ; if (i > NF) next
-	  mp = $5
-	  if (mp ~ /^\/(proc|[^\/]*proc[^\/]*)\/([0-9]+|self|thread-self)(\/|$)/) bad = 1
-	  if (mp != "/proc") next
-	  n++
-	  if ($(i + 1) != "proc") bad = 1
-	  s = $6 "," $(i + 3)
-	  c = split(s, o, ",")
-	  for (j = 1; j <= c; j++) {
-	    if (o[j] ~ /^hidepid=/ && o[j] != "hidepid=0" && o[j] != "hidepid=off") bad = 1
-	    if (o[j] ~ /^subset=/) bad = 1
-	  }
-	}
-	END { exit (n == 1 && !bad) ? 0 : 4 }' "$PROCROOT/self/mountinfo" 2>/dev/null
-	_pc=$?
-	case $_pc in
-	0) return 0 ;;
-	2)
-		[ "${RET_PROTECT:-0}" = 1 ] && [ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
-			bench_retain_fault "BD-PROC-VIEW:$BENCH_OBS_STAGE:mountinfo:scan_$_pv:whole_proc:read"
-		;;
-	*)
-		[ "${RET_PROTECT:-0}" = 1 ] && [ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
-			bench_ineligible "BD-PROC-VIEW:$BENCH_OBS_STAGE:mountinfo:scan_$_pv:whole_proc:identity"
-		;;
-	esac
-	return 4
 }
 # bench_overlap_emit: one reached leaf per fixed token the scan wrote, prefixed
 # with the observation stage. A token is a family and four fixed components, not
@@ -1788,12 +1876,8 @@ function effcpus(cgf,   line, rc, try, v1, v2, key, base, suffix, p, f, e) {
 		suffix = "/cpuset.cpus.effective"
 		p = v2
 	} else return "ALL"
+	# p is a cgroup path, never a CPU list: only the file value is validated.
 	sub(/ \(deleted\)$/, "", p)
-	if (!validlist(p)) {
-		bad = 1
-		leaf("BD-CGROUP:effective_cpuset:read:ancestor_value:shape")
-		leaf("BD-CGROUP:thread_cgroup:read:cpuset_membership:shape")
-	}
 	if (key in cache) return cache[key]
 	cache[key] = "ALL"
 	for (;;) {
@@ -2220,11 +2304,13 @@ bench_obs() {
 		bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:overlap_result:parse:aggregate:shape"
 		return 1
 	}
-	# The view must be the whole machine's: the tasks read are (nearly) all the kernel counts. The kernel's own
-	# total is read after the scan, so on a machine whose threads churn the running/total snapshot and the scan
-	# can land on either side of a burst and read short of the bound with no task masked; a shortfall is
-	# therefore re-read, never assumed. A masked view reads short at every reading, so one observation takes at
-	# most three: the scan and total above, then two more of both.
+	# The view must be the whole machine's, and the kernel's own total is read after the scan, so on a machine
+	# whose threads churn — this run's own workers included — the snapshot and the scan can land on either side
+	# of a burst and read short with no task masked; a shortfall is therefore re-read after a bounded settle,
+	# never assumed. A masked view reads far short at every reading, so the comparison stays a gross-failure
+	# bound: the scan counts user threads against the kernel's all-task total (kernel threads included), so a
+	# legitimate window sits near the floor and a scan passes at 80% of the total; one observation takes at
+	# most five scans (the scan and total above, then four more of both).
 	_try=0
 	while :; do
 		_tot=$(awk '{ split($4, a, "/"); print a[2] }' "$PROCROOT/loadavg" 2>/dev/null) || {
@@ -2236,12 +2322,15 @@ bench_obs() {
 			return 1
 			;;
 		esac
-		[ $(($3 * 100)) -ge $((_tot * 97)) ] && break
-		[ "$_try" -lt 2 ] || {
+		[ $(($3 * 100)) -ge $((_tot * 80)) ] && break
+		[ "$_try" -lt 4 ] || {
+			printf 'dev-run: bench_scan stage=%s tasks=%s total=%s scans=%s\n' \
+				"$BENCH_OBS_STAGE" "$3" "$_tot" "$((_try + 1))" >&2
 			bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:kernel_tasks:loadavg:total:bounds"
 			return 1
 		}
 		_try=$((_try + 1))
+		sleep 0.1
 		bench_proc_ok pre || return 4
 		_ov=$(bench_overlap) || return 1
 		bench_proc_ok post || return 4

@@ -18,7 +18,9 @@
 #   --classifier-self-check runs only the permanent self-check (no container, no build, no clock helper): the shared classifier, its case
 #   latch and plain-credit gate, the plain-control targets, the parent-owned unknown observations, the lint-target shapes, the readiness
 #   probes, the driver clock reader, the host-loss result classes, registration and watcher and the bounded terminal helper on a virtual
-#   clock, the logging-shim receipts and natural-cell premise, the clock-recovery diagnostic and the hash-record oracle.
+#   clock, the logging-shim receipts and natural-cell premise, the clock-recovery diagnostic, the overlap scan's cgroup
+#   path and cpuset value, the observation's task-count bound, the hash-record oracle, the work image's sample-binary rule,
+#   the frozen capture image and its refusals, and the prepared-directory bind.
 #   It is the exact deterministic command root runs before the full proof, which also begins with it.
 # The runner is the shell lifecycle: it uses deploy/dev/redact only as -check, -cap and -tail and never execs -run, so no controller source is mutated
 # here; a runner mutant is a shell copy (variant) that changes a token of scripts/dev-run.sh, or a compiled copy of the host helper's main.go (gvariant).
@@ -27,8 +29,11 @@ set -f
 LC_ALL=C
 export LC_ALL
 # No benchmark value of the caller's shell reaches a gate: every benchmark case names its own, so a
-# caller-exported placement cannot move a measurement or mask a refusal.
-unset BOXSET_BENCH_CPUSET BOXSET_BENCH_CONFIG BOXSET_BENCH_CGROUP_PARENT
+# caller-exported placement or frozen image cannot move a measurement or mask a refusal.
+unset BOXSET_BENCH_CPUSET BOXSET_BENCH_CONFIG BOXSET_BENCH_CGROUP_PARENT BOXSET_CLOSURE_IMAGE
+# The runner's own initializers for the globals its extracted seams read; every benchmark case that drives
+# them sets its own values on top.
+HAVE_BENCHINPUT=0 BENCHIMAGE= INSRC= BENCHINPUT=
 
 SELFCHECK_ONLY=0
 WIRE_CHECK=0
@@ -2667,6 +2672,7 @@ _brd_encode() { # STAGE EMITTER PREDICATE CHECK
 }
 _brd_topo() { # STAGE EMITTER PREDICATE CHECK
 	_st=$1 _emit=$2 _pred=$3 _chk=$4
+	_topo_list=0
 	_cpu=$PWD/sys/devices/system/cpu/cpu0
 	mkdir -p "$_cpu/topology" "$PWD/f" || return 1
 	printf '0\n' >"$_cpu/topology/physical_package_id"
@@ -2695,11 +2701,25 @@ exec /usr/bin/sort "$@"' ;;
 	aggregate:unique_nodes:shape) _br_shim "$PWD" wc 'n=$(cat "$PWD/wc.n" 2>/dev/null || printf 0); n=$((n + 1)); printf "%s" "$n" >"$PWD/wc.n"
 [ "$n" -gt 1 ] && exit 1
 exec /usr/bin/wc "$@"' ;;
-	classify:reference_shape:bounds) printf '0-1\n' >"$_cpu/topology/thread_siblings_list"
+	classify:reference_shape:bounds)
+		# An SMT sibling outside the reserved set is eligible: nothing is recorded.
+		printf '0-1\n' >"$_cpu/topology/thread_siblings_list"
+		_ev=$PWD/docs/spikes/diagnostics/d/events.jsonl
+		_n0=$(wc -c <"$_ev" 2>/dev/null || printf 0)
+		BENCH_TOPO_STAGE=$_st SYSROOT=$PWD/sys SYSCPU=$PWD/sys/devices/system/cpu BENCHLIST='0'
+		export BENCH_TOPO_STAGE SYSROOT SYSCPU BENCHLIST
+		bench_topology || return 1
+		[ "$(wc -c <"$_ev" 2>/dev/null || printf 0)" = "$_n0" ] || return 1
+		# Two members on one physical core are an inside-set sibling: refused.
+		mkdir -p "$PWD/sys/devices/system/cpu/cpu1/topology" || return 1
+		printf '0\n' >"$PWD/sys/devices/system/cpu/cpu1/topology/physical_package_id"
+		printf '0\n' >"$PWD/sys/devices/system/cpu/cpu1/topology/core_id"
+		printf '0-1\n' >"$PWD/sys/devices/system/cpu/cpu1/topology/thread_siblings_list"
+		_topo_list='0 1'
 		_brd_expect ineligible ineligible_observation ;;
 	append:package_core:write) ln -s /dev/full "$PWD/f/cores" ;;
 	esac
-	BENCH_TOPO_STAGE=$_st SYSROOT=$PWD/sys SYSCPU=$PWD/sys/devices/system/cpu BENCHLIST='0'
+	BENCH_TOPO_STAGE=$_st SYSROOT=$PWD/sys SYSCPU=$PWD/sys/devices/system/cpu BENCHLIST="$_topo_list"
 	export BENCH_TOPO_STAGE SYSROOT SYSCPU BENCHLIST
 	bench_topology
 }
@@ -2724,9 +2744,16 @@ create)
 	if [ -e "$FD/create.id" ]; then cat "$FD/create.id"; else printf '%064d\n' 1; fi
 	;;
 cp)
-	[ ! -e "$FD/cp.fail" ] || exit 1
+	# A streamed stdin is drained before any status is returned: otherwise a
+	# producer (the ownership tar) sees EPIPE and changes the leaf under test.
 	_last=
-	for _a in "$@"; do _last=$_a; done
+	_stdin=0
+	for _a in "$@"; do
+		_last=$_a
+		[ "$_a" = - ] && _stdin=1
+	done
+	[ "$_stdin" = 0 ] || cat >/dev/null
+	[ ! -e "$FD/cp.fail" ] || exit 1
 	case $* in
 	*:/usr/local/share/boxset/inputs.sha256\ *)
 		[ ! -e "$FD/inputs.fail" ] || exit 1
@@ -3318,6 +3345,11 @@ exec /usr/bin/awk "$@"' ;;
 exec /usr/bin/awk "$@"' ;;
 			foreign_tasks:classify:reserved_overlap:bounds)
 				_brd_task 7000 S 0 '' ok
+				# A runnable thread on an SMT sibling outside the set competes
+				# for a reserved core: it is refused with the workload.
+				TOPO_SIBLIST='4'
+				export TOPO_SIBLIST
+				_brd_task 7001 R 4 '0::/other' ok
 				_brd_expect ineligible ineligible_observation ;;
 			task_stat:read:sibling_running:read) TOPO_SIBLIST='2'
 				export TOPO_SIBLIST
@@ -3327,11 +3359,17 @@ exec /usr/bin/awk "$@"' ;;
 				_brd_task 7001 R 0 - shape ;;
 			thread_cgroup:read:cpuset_membership:read) _brd_task 7002 S 0 x ok
 				rm -f "$PROCROOT/7002/task/7002/cgroup" && mkdir "$PROCROOT/7002/task/7002/cgroup" ;;
-			thread_cgroup:read:cpuset_membership:shape) _brd_task 7002 S 0 '0::bad' ok ;;
+			thread_cgroup:read:cpuset_membership:shape)
+				_brd_task 7002 S 0 '0::/system.slice/bad.scope' ok
+				mkdir -p "$SYSROOT/fs/cgroup/system.slice/bad.scope"
+				printf '0-3,x\n' >"$SYSROOT/fs/cgroup/system.slice/bad.scope/cpuset.cpus.effective" ;;
 			effective_cpuset:read:ancestor_value:read)
 				_brd_task 7003 S 0 '1:cpuset:0-3' ok
 				mkdir -p "$SYSROOT/fs/cgroup/cpuset0-3/cpuset.effective_cpus" ;;
-			effective_cpuset:read:ancestor_value:shape) _brd_task 7003 S 0 '0::bad' ok ;;
+			effective_cpuset:read:ancestor_value:shape)
+				_brd_task 7003 S 0 '0::/system.slice/bad.scope' ok
+				mkdir -p "$SYSROOT/fs/cgroup/system.slice/bad.scope"
+				printf '0-3,x\n' >"$SYSROOT/fs/cgroup/system.slice/bad.scope/cpuset.cpus.effective" ;;
 			process_cgroup:read:container_membership:read)
 				mkdir -p "$PWD/cg" && mkdir "$PWD/cg/cgroup"
 				_brd_task 7004 S 0 - ok "../${PWD#/}/cg" ;;
@@ -4476,6 +4514,447 @@ bench_data_obs')
 	exit 0
 }
 
+# The --bench preflight calls bench_proc_ok before any container exists; a
+# definition below that call dies `bench_proc_ok: not found` and exits 125, so
+# every benchmark invocation is lost. The order check reddens exactly that, and
+# the extracted proof is exercised against a stubbed whole-machine /proc.
+preflight_self_check() {
+	_runner=$SRC/scripts/dev-run.sh
+	_def=$(grep -n '^bench_proc_ok() {$' "$_runner" | cut -d: -f1)
+	_call=$(grep -n '^[[:blank:]]*bench_proc_ok || die .bench_invalid side=proc.$' "$_runner" | head -n 1 | cut -d: -f1)
+	expect "classifier self-check preflight: bench_proc_ok is defined before the --bench preflight calls it" \
+		"$(if [ -n "$_def" ] && [ -n "$_call" ] && [ "$_def" -lt "$_call" ]; then printf ordered; fi)" ordered
+	sed -n '/^bench_proc_ok() {$/,/^}$/p' "$_runner" >"$TMP/proc-ok.sh" || return
+	[ -s "$TMP/proc-ok.sh" ] || {
+		fail "classifier self-check preflight" "bench_proc_ok could not be extracted"
+		return
+	}
+	_pre=$TMP/preflight-proc
+	rm -rf "$_pre"
+	mkdir -p "$_pre/self" || return
+	printf '0 0 0:0 / /proc rw - proc proc rw\n' >"$_pre/self/mountinfo"
+	_ok=$( (PROCROOT=$_pre RET_PROTECT=0 BENCH_OBS_ACTIVE=0; . "$TMP/proc-ok.sh"; bench_proc_ok pre; printf '%s' "$?") )
+	expect "classifier self-check preflight: the proc proof accepts one whole-machine view" "$_ok" 0
+	printf '0 0 0:0 / /proc rw - proc proc hidepid=2\n' >"$_pre/self/mountinfo"
+	_bad=$( (PROCROOT=$_pre RET_PROTECT=0 BENCH_OBS_ACTIVE=0; . "$TMP/proc-ok.sh"; bench_proc_ok pre; printf '%s' "$?") )
+	expect "classifier self-check preflight: the proc proof refuses a hidden view" "$_bad" 4
+}
+
+# The overlap scan reads the effective cpuset of the cgroup a thread names. A real
+# cgroup v2 path is a path, never a CPU list: validating the path reddened every
+# live task. The scan runs here over synthetic /proc and /sys trees.
+overlap_self_check() {
+	_ovs=$TMP/overlap
+	rm -rf "$_ovs"
+	mkdir -p "$_ovs/proc/self" "$_ovs/proc/1000/task/1000" "$_ovs/proc/7002/task/7002" \
+		"$_ovs/sys/fs/cgroup/system.slice/docker-abc.scope" "$_ovs/sys/fs/cgroup/system.slice/bad.scope" "$_ovs/f" || {
+		fail "overlap fixture setup" "sandbox"
+		return 1
+	}
+	cleanup_extract "$TMP/overlap-functions.sh" "$SRC/scripts/dev-run.sh" \
+		bench_overlap bench_overlap_emit bench_diag_ok || {
+		fail "overlap fixture setup" "extraction"
+		return 1
+	}
+	printf '123 (sh) S 424242 2 3 4 5\n' >"$_ovs/proc/self/stat"
+	printf 'Tgid:\t1000\nPPid:\t1\nState:\tS\nVmSize:\t1024 kB\nCpus_allowed_list:\t4\n' >"$_ovs/proc/1000/task/1000/status"
+	printf 'Tgid:\t%s\nPPid:\t0\nState:\tS\nVmSize:\t1024 kB\nCpus_allowed_list:\t0\n' "$$" >"$_ovs/proc/7002/task/7002/status"
+	printf '0-3\n' >"$_ovs/sys/fs/cgroup/system.slice/docker-abc.scope/cpuset.cpus.effective"
+	printf '0-3,x\n' >"$_ovs/sys/fs/cgroup/system.slice/bad.scope/cpuset.cpus.effective"
+	# _ov_run CGROUP: the scan with thread 7002 in CGROUP, as "<status>|<aggregate>|<shape leaves>".
+	_ov_run() {
+		: >"$_ovs/leaves"
+		printf '%s\n' "$1" >"$_ovs/proc/7002/task/7002/cgroup"
+		(
+			# The scan owns _ov/_ovo/_orc: the fixture keeps its own underscore names.
+			T=$_ovs PROCROOT=$_ovs/proc SYSROOT=$_ovs/sys BENCHLIST=0 TOPO_SIBLIST= CID=
+			BENCH_OBS_STAGE=before
+			export T PROCROOT SYSROOT BENCHLIST TOPO_SIBLIST CID BENCH_OBS_STAGE
+			. "$TMP/overlap-functions.sh"
+			bench_leaf() { printf '%s\n' "$1" >>"$_ovs/leaves"; }
+			bench_ineligible() { printf '%s\n' "$1" >>"$_ovs/leaves"; }
+			_ov_out=$(bench_overlap) && _ov_rc=0 || _ov_rc=$?
+			printf '%s|%s|%s\n' "$_ov_rc" "$_ov_out" \
+				"$(grep 'shape$' "$_ovs/leaves" | LC_ALL=C sort | tr '\n' ' ')"
+		)
+	}
+	expect "overlap self-check: a real cgroup v2 path counts the thread its cpuset contains" \
+		"$(_ov_run '0::/system.slice/docker-abc.scope')" "0|1 0 2 0|"
+	expect "overlap self-check: malformed cpuset content still reddens shape" \
+		"$(_ov_run '0::/system.slice/bad.scope')" \
+		"1||BD-CGROUP:before:effective_cpuset:read:ancestor_value:shape BD-CGROUP:before:thread_cgroup:read:cpuset_membership:shape "
+}
+
+# workimage_exec_rule FILE: 1 when FILE's data-tree hardening sets the depth-three samples/*.bin files to 0555
+# after the 0444 rule and inside that same RUN.
+workimage_exec_rule() {
+	_wi_444=$(grep -nF -- 'find /src/docs/spikes/data -mindepth 1 -type f -exec chmod 0444 {} +' "$1" | cut -d: -f1)
+	_wi_bin=$(grep -nF -- "find /src/docs/spikes/data -mindepth 3 -maxdepth 3 -type f -path '*/samples/*.bin' -exec chmod 0555 {} +" "$1" | cut -d: -f1)
+	[ -n "$_wi_444" ] && [ -n "$_wi_bin" ] && [ "$_wi_bin" -gt "$_wi_444" ] || return 1
+	[ "$(sed -n "${_wi_444},${_wi_bin}p" "$1" | grep -c '^RUN ')" = 0 ]
+}
+# workimage_data_owner FILE: 1 when the work stage leaves the data tree and every ancestor the judge proves
+# (up to /src) owned by root:root, with every mode rule unchanged: ancestors 1777, data directories 0555,
+# files 0444 and the prepared samples/*.bin 0555. The judge's NewImage uses uid 0.
+workimage_data_owner() {
+	_wo_anc=$(grep -cF -- 'chown root:root "$d"; chmod 1777 "$d"' "$1")
+	_wo_tree=$(grep -cF -- 'find /src/docs/spikes/data -mindepth 1 -exec chown -h root:root {} +' "$1")
+	_wo_dir=$(grep -cF -- 'find /src/docs/spikes/data -mindepth 1 -type d -exec chmod 0555 {} +' "$1")
+	_wo_file=$(grep -cF -- 'find /src/docs/spikes/data -mindepth 1 -type f -exec chmod 0444 {} +' "$1")
+	_wo_bin=$(grep -cF -- "find /src/docs/spikes/data -mindepth 3 -maxdepth 3 -type f -path '*/samples/*.bin' -exec chmod 0555 {} +" "$1")
+	[ "$_wo_anc" = 1 ] && [ "$_wo_tree" = 1 ] && [ "$_wo_dir" = 1 ] && [ "$_wo_file" = 1 ] && [ "$_wo_bin" = 1 ]
+}
+workimage_self_check() {
+	_wi_df=$SRC/deploy/dev/Dockerfile
+	expect "classifier self-check work image: the prepared samples/*.bin rule follows the data-tree 0444 rule in the same RUN" "$(workimage_exec_rule "$_wi_df" && printf ordered || printf missing)" ordered
+	grep -vF -- '*/samples/*.bin' "$_wi_df" >"$TMP/workimage.removed"
+	expect "classifier self-check work image: removing the rule reddens the control" "$(workimage_exec_rule "$TMP/workimage.removed" && printf ordered || printf missing)" missing
+	awk '/samples\/\*\.bin/ && /chmod 0555/ { held = $0; next } /chmod 0444/ && !moved { print held; moved = 1 } { print }' "$_wi_df" >"$TMP/workimage.reordered"
+	expect "classifier self-check work image: moving the rule before the 0444 rule reddens the control" "$(workimage_exec_rule "$TMP/workimage.reordered" && printf ordered || printf missing)" missing
+	expect "classifier self-check work image: the data tree and its ancestors are owned by root with the modes unchanged" "$(workimage_data_owner "$_wi_df" && printf owned || printf missing)" owned
+	cp "$_wi_df" "$TMP/workimage.boxset-owned" || return
+	mutate_file "$TMP/workimage.boxset-owned" 'find /src/docs/spikes/data -mindepth 1 -exec chown -h root:root {} +' 'find /src/docs/spikes/data -mindepth 1 -exec chown -h boxset:boxset {} +' || return
+	expect "classifier self-check work image: a boxset-owned data copy reddens the owner control" "$(workimage_data_owner "$TMP/workimage.boxset-owned" && printf owned || printf missing)" missing
+	cp "$_wi_df" "$TMP/workimage.boxset-ancestor" || return
+	mutate_file "$TMP/workimage.boxset-ancestor" 'chown root:root "$d"; chmod 1777 "$d"' 'chown boxset:boxset "$d"; chmod 1777 "$d"' || return
+	expect "classifier self-check work image: a boxset-owned ancestor copy reddens the owner control" "$(workimage_data_owner "$TMP/workimage.boxset-ancestor" && printf owned || printf missing)" missing
+	cp "$_wi_df" "$TMP/workimage.writable" || return
+	mutate_file "$TMP/workimage.writable" 'find /src/docs/spikes/data -mindepth 1 -type f -exec chmod 0444 {} +' 'find /src/docs/spikes/data -mindepth 1 -type f -exec chmod 0644 {} +' || return
+	expect "classifier self-check work image: a writable record copy reddens the mode control" "$(workimage_data_owner "$TMP/workimage.writable" && printf owned || printf missing)" missing
+}
+
+# The frozen --bench image and the prepared-directory bind. The runner's own seams are extracted and driven by a
+# fake docker that records every call, so a frozen id is proved to skip the build, a frozen id this daemon does not
+# hold is proved to be the bench image refusal, and the prepared directory is proved to reach the container
+# read-only and to be counted by the mount readback as its own entry.
+benchimage_docker() { # DIR: a fake docker that records calls, resolves or builds an id, creates a container and shows mounts
+	mkdir -p "$1/bin" || return 1
+	cat >"$1/bin/docker" <<'EOF' || return 1
+#!/bin/sh
+printf '%s\n' "$*" >>"$FD/ops"
+case $1 in
+image)
+	[ "$2" = inspect ] || exit 1
+	shift 2
+	_id=
+	for _a in "$@"; do case $_a in sha256:*) _id=$_a ;; esac; done
+	[ ! -e "$FD/no-image" ] || exit 1
+	printf '%s\n' "$_id"
+	;;
+build)
+	while [ $# -gt 0 ]; do
+		[ "$1" != --iidfile ] || printf 'sha256:%064d\n' 0 >"$2"
+		shift
+	done
+	;;
+create)
+	printf '%064d\n' 7
+	;;
+inspect)
+	case $3 in
+	*'.Mounts'*) cat "$FD/mounts" ;;
+	*'.State.Pid'*) printf '0 false\n' ;;
+	*) exit 1 ;;
+	esac
+	;;
+*) exit 1 ;;
+esac
+EOF
+	printf '#!/bin/sh\ncat >/dev/null\n' >"$1/bin/redact" || return 1
+	chmod 0755 "$1/bin/docker" "$1/bin/redact"
+}
+a_frozen_image() { # RUNNER: a set BOXSET_CLOSURE_IMAGE is resolved to its immutable id and no build runs
+	_af=$TMP/frozen
+	rm -rf "$_af"
+	benchimage_docker "$_af" || { OBS="fake docker setup failed"; return 1; }
+	mkdir -p "$_af/t" || { OBS="scratch setup failed"; return 1; }
+	: >"$_af/ops"
+	(
+		PATH=$_af/bin:$PATH T=$_af/t R=$_af/bin/redact FD=$_af
+		BENCHIMAGE=$FROZEN_IMAGE IMG=
+		export PATH T R FD BENCHIMAGE IMG
+		cleanup_extract "$_af/fns.sh" "$1" work_image resolve_image die || exit 1
+		. "$_af/fns.sh"
+		resolve_image
+		_af_s=$?
+		printf '%s|%s|%s\n' "$_af_s" "$IMG" "$(grep -c '^build' "$FD/ops")"
+	) >"$_af/out" 2>"$_af/err"
+	OBS="status '$(cat "$_af/out")' stderr '$(head -c 120 "$_af/err" | tr '\n' ' ')'"
+	reached
+	[ "$(cat "$_af/out")" = "0|$FROZEN_IMAGE|0" ] &&
+		grep -Fq "image inspect --format {{.Id}} $FROZEN_IMAGE" "$_af/ops"
+}
+a_missing_image() { # RUNNER: a frozen id this daemon does not hold is bench_invalid side=image and no build runs
+	_am=$TMP/missing-image
+	rm -rf "$_am"
+	benchimage_docker "$_am" || { OBS="fake docker setup failed"; return 1; }
+	mkdir -p "$_am/t" || { OBS="scratch setup failed"; return 1; }
+	: >"$_am/ops"
+	: >"$_am/no-image"
+	(
+		PATH=$_am/bin:$PATH T=$_am/t R=$_am/bin/redact FD=$_am
+		BENCHIMAGE=$FROZEN_IMAGE IMG=
+		export PATH T R FD BENCHIMAGE IMG
+		cleanup_extract "$_am/fns.sh" "$1" work_image resolve_image die || exit 1
+		. "$_am/fns.sh"
+		resolve_image
+		printf 'no refusal\n'
+	) >"$_am/out" 2>"$_am/err"
+	_st=$?
+	OBS="status $_st, stdout '$(cat "$_am/out")', stderr '$(head -c 120 "$_am/err" | tr '\n' ' ')'"
+	reached
+	[ "$_st" = 125 ] && [ ! -s "$_am/out" ] &&
+		grep -Fxq 'dev-run: bench_invalid side=image' "$_am/err" &&
+		[ "$(grep -c '^build' "$_am/ops")" = 0 ]
+}
+a_benchimage_shape() { # RUNNER: a tagged BOXSET_CLOSURE_IMAGE is refused as bench_invalid side=image before Docker
+	rrx "$TMP/inputroot" env BOXSET_CLOSURE_IMAGE=boxset-closure:latest "$1" \
+		--bench 0 --write docs/spikes/data/bench-20260101T000010Z/samples -- true
+	OBS="status $RS, $(head -c 120 "$TMP/rerr" | tr '\n' ' ')"
+	[ "$RS" = 125 ] && grep -Eq 'dev-run: bench_(invalid|unavailable)' "$TMP/rerr" && reached
+	[ "$RS" = 125 ] && grep -Fxq 'dev-run: bench_invalid side=image' "$TMP/rerr" &&
+		! grep -Eq "$RUNNER_STARTED_RE" "$TMP/rerr"
+}
+benchimage_self_check() {
+	FROZEN_IMAGE=sha256:$(printf '%064d' 1)
+	mkdir -p "$TMP/inputroot/docs/spikes/data/bench-20260101T000010Z" || {
+		fail "bench image fixture setup" "input root"
+		return
+	}
+	holds "classifier self-check frozen image: a set BOXSET_CLOSURE_IMAGE is resolved to its immutable id and no build runs" a_frozen_image "$SRC/scripts/dev-run.sh"
+	variant mut-frozen-image 'if [ -n "${BENCHIMAGE:-}" ]; then' 'if false; then'
+	redgreen "classifier self-check frozen image: the frozen branch is what skips the build" a_frozen_image "$MUT/mut-frozen-image.sh" "$SRC/scripts/dev-run.sh"
+	holds "classifier self-check frozen image: an id this daemon does not hold is bench_invalid side=image and no build runs" a_missing_image "$SRC/scripts/dev-run.sh"
+	_img_refused() { # NAME: the last rrx stopped before Docker as bench_invalid side=image
+		if [ "$RS" = 125 ] && grep -Fxq 'dev-run: bench_invalid side=image' "$TMP/rerr" && ! grep -Eq "$RUNNER_STARTED_RE" "$TMP/rerr"; then
+			pass "$1"
+		else
+			fail "$1" "status $RS, $(head -c 200 "$TMP/rerr" | tr '\n' ' ')"
+		fi
+	}
+	for _bad in boxset-closure:latest sha256:abc "sha256:$(printf '%064d' 0 | tr 0 A)" "sha256:$(printf '%063d' 0)g"; do
+		rrx "$TMP/inputroot" env "BOXSET_CLOSURE_IMAGE=$_bad" "$SRC/scripts/dev-run.sh" \
+			--bench 0 --write docs/spikes/data/bench-20260101T000010Z/samples -- true
+		_img_refused "classifier self-check frozen image: '$_bad' is refused as bench_invalid side=image before Docker"
+	done
+	holds "classifier self-check frozen image: the image shape is what refuses a tagged value" a_benchimage_shape "$SRC/scripts/dev-run.sh"
+	variant mut-benchimage-shape 'BENCHIMAGE=${BOXSET_CLOSURE_IMAGE:-}' 'BENCHIMAGE='
+	redgreen "classifier self-check frozen image: the id shape is refused, not carried to the configuration stage" a_benchimage_shape "$MUT/mut-benchimage-shape.sh" "$SRC/scripts/dev-run.sh"
+}
+
+# The prepared-directory bind: PATH must be one existing prepared run directory, it is recorded as the absolute
+# bind source, the created container carries it read-only at /src/PATH, and the mount readback counts it as its
+# own entry. Every other value is the pre-Docker side=input refusal.
+BI_P=docs/spikes/data/bench-20260101T000010Z
+a_input_path() { # RUNNER: the prepared directory is accepted and recorded as its absolute bind source
+	_ap=$TMP/inputpath
+	(
+		cd "$TMP/inputroot" || exit 1
+		cleanup_extract "$_ap-fns.sh" "$1" bench_input_path || exit 1
+		. "$_ap-fns.sh"
+		bench_input_path "$BI_P" || exit 2
+		printf '%s\n' "$INSRC"
+	)
+}
+a_input_bind() { # RUNNER: the created container learns the read-only prepared-directory bind at /src/PATH
+	_ab=$TMP/inputbind
+	rm -rf "$_ab"
+	benchimage_docker "$_ab" || { OBS="fake docker setup failed"; return 1; }
+	mkdir -p "$_ab/t" || { OBS="scratch setup failed"; return 1; }
+	: >"$_ab/t/lit"
+	_ab_runner=$1
+	_ab_insrc=$(CDPATH= cd -- "$TMP/inputroot" && pwd -P)/$BI_P
+	_ab_run() { # HAVE_INPUT: the create argv of one container with that input mode
+		: >"$_ab/ops"
+		(
+			PATH=$_ab/bin:$PATH T=$_ab/t FD=$_ab
+			HAVE_BENCH=1 HAVE_BENCHDATA=0 HAVE_BENCHINPUT=$1
+			BENCHCFG=/cfg WORKSRC=/work INSRC=$_ab_insrc BENCHINPUT=$BI_P
+			BENCHCG= BENCHCPU=0 RUNID=0123456789abcdef IMG=sha256:$(printf '%064d' 2) CTR=boxset-dev-run-0123456789abcdef
+			export PATH T FD HAVE_BENCH HAVE_BENCHDATA HAVE_BENCHINPUT BENCHCFG WORKSRC INSRC BENCHINPUT BENCHCG BENCHCPU RUNID IMG CTR
+			cleanup_extract "$_ab/fns.sh" "$_ab_runner" create_ctr || exit 1
+			. "$_ab/fns.sh"
+			create_ctr /bin/true || exit 2
+		) >/dev/null 2>"$_ab/err"
+	}
+	OBS=
+	_ab_run 1
+	_ab_s=$?
+	[ "$_ab_s" = 0 ] &&
+		grep -Fq -- "--mount type=bind,source=$_ab_insrc,target=/src/$BI_P,readonly" "$_ab/ops" ||
+		OBS="$OBS [input create status $_ab_s: $(head -c 120 "$_ab/err" | tr '\n' ' ')]"
+	[ "$_ab_s" = 0 ] && grep -Fq -- "/bench-data" "$_ab/ops" && OBS="$OBS [input create carried a work bind]"
+	_ab_run 0
+	_ab_s=$?
+	[ "$_ab_s" = 0 ] && ! grep -Fq -- "/src/$BI_P" "$_ab/ops" || OBS="$OBS [plain create status $_ab_s]"
+	reached
+	[ -z "$OBS" ] && [ "$_ab_s" = 0 ]
+}
+a_input_mounts() { # RUNNER: the mount readback records the prepared-directory bind as its own read-only entry
+	_amf=$TMP/inputmounts
+	rm -rf "$_amf"
+	benchimage_docker "$_amf" || { OBS="fake docker setup failed"; return 1; }
+	mkdir -p "$_amf/t" || { OBS="scratch setup failed"; return 1; }
+	cleanup_extract "$_amf/fns.sh" "$1" bench_mounts || { OBS="extraction failed"; return 1; }
+	_amf_insrc=$(CDPATH= cd -- "$TMP/inputroot" && pwd -P)/$BI_P
+	OBS=
+	_amf_ok=1
+	_amf_row() { # NAME DATA INPUT MOUNTS WANT
+		printf '%s' "$4" >"$_amf/mounts" || return 1
+		_got=$(
+			PATH=$_amf/bin:$PATH FD=$_amf CTR=boxset-dev-run-0123456789abcdef
+			BENCHCFG=/cfg WORKSRC=/work INSRC=$_amf_insrc BENCHINPUT=$BI_P
+			HAVE_BENCH=1 HAVE_BENCHDATA=$2 HAVE_BENCHINPUT=$3
+			export PATH FD CTR BENCHCFG WORKSRC INSRC BENCHINPUT HAVE_BENCH HAVE_BENCHDATA HAVE_BENCHINPUT
+			. "$_amf/fns.sh"
+			bench_ineligible() { :; }
+			bench_retain_fault() { :; }
+			bench_mounts prepare >/dev/null 2>&1 || exit 1
+			printf '%s:%s\n' "$DMNT" "$MOUNT_RW"
+		)
+		case $_got in "$5") ;; *) OBS="$OBS [$1: want $5, got $_got]"; _amf_ok=0 ;; esac
+	}
+	_ro="bind /cfg /config false
+bind $_amf_insrc /src/$BI_P false
+"
+	_amf_row "prepared bind counted" 0 1 "$_ro" 1:0
+	_amf_row "prepared bind at another destination" 0 1 "bind /cfg /config false
+bind $_amf_insrc /src/docs/spikes/data/bench-20260101T000020Z false
+" 0:0
+	_amf_row "prepared bind mounted writable" 0 1 "bind /cfg /config false
+bind $_amf_insrc /src/$BI_P true
+" 0:0
+	_amf_row "prepared bind beside the work bind" 1 1 "bind /cfg /config false
+bind /work /bench-data true
+bind $_amf_insrc /src/$BI_P false
+" 1:1
+	_amf_row "no prepared bind" 1 0 "bind /cfg /config false
+bind /work /bench-data true
+" 1:1
+	_amf_row "bench without a prepared bind" 0 0 "bind /cfg /config false
+" 1:0
+	reached
+	[ "$_amf_ok" = 1 ]
+}
+benchinput_self_check() {
+	mkdir -p "$TMP/inputroot/$BI_P" || {
+		fail "bench input fixture setup" "sandbox"
+		return
+	}
+	expect "classifier self-check bench input: the prepared directory is accepted and recorded as its absolute path" \
+		"$(a_input_path "$SRC/scripts/dev-run.sh")" "$(CDPATH= cd -- "$TMP/inputroot" && pwd -P)/$BI_P"
+	_in_refused() { # NAME: the last rrx stopped before Docker as bench_invalid side=input
+		if [ "$RS" = 125 ] && grep -Fxq 'dev-run: bench_invalid side=input' "$TMP/rerr" && ! grep -Eq "$RUNNER_STARTED_RE" "$TMP/rerr"; then
+			pass "$1"
+		else
+			fail "$1" "status $RS, $(head -c 200 "$TMP/rerr" | tr '\n' ' ')"
+		fi
+	}
+	for _bad in /tmp/prepared "$BI_P/../bench-20260101T000010Z" "$BI_P/samples" docs/spikes/data/bench-20260101T000099Z; do
+		rrx "$TMP/inputroot" "$SRC/scripts/dev-run.sh" --bench 0 \
+			--write docs/spikes/data/bench-20260101T000010Z/samples --bench-input "$_bad" -- true
+		_in_refused "classifier self-check bench input: '$_bad' is refused as bench_invalid side=input before Docker"
+	done
+	ln -s "$TMP/inputroot/$BI_P" "$TMP/inputroot/docs/spikes/data/bench-20260101T000020Z" || { fail "bench input fixture setup" "leaf link"; return; }
+	rrx "$TMP/inputroot" "$SRC/scripts/dev-run.sh" --bench 0 \
+		--write docs/spikes/data/bench-20260101T000010Z/samples --bench-input docs/spikes/data/bench-20260101T000020Z -- true
+	_in_refused "classifier self-check bench input: a linked prepared directory is refused as side=input"
+	rm -f "$TMP/inputroot/docs/spikes/data/bench-20260101T000020Z" || { fail "bench input fixture setup" "leaf link removal"; return; }
+	mkdir -p "$TMP/linkreal/spikes/data/bench-20260101T000010Z" "$TMP/linkroot/docs" || { fail "bench input fixture setup" "ancestor link"; return; }
+	ln -s "$TMP/linkreal/spikes" "$TMP/linkroot/docs/spikes" || { fail "bench input fixture setup" "ancestor link"; return; }
+	rrx "$TMP/linkroot" "$SRC/scripts/dev-run.sh" --bench 0 \
+		--write docs/spikes/data/bench-20260101T000030Z/samples --bench-input "$BI_P" -- true
+	_in_refused "classifier self-check bench input: a linked ancestor of the prepared directory is refused as side=input"
+	rrx "$TMP/inputroot" "$SRC/scripts/dev-run.sh" --bench-input "$BI_P" -- true
+	_in_refused "classifier self-check bench input: --bench-input without --bench is refused as side=input"
+	rrx "$TMP/inputroot" "$SRC/scripts/dev-run.sh" --bench 0 \
+		--write docs/spikes/data/bench-20260101T000010Z/samples --bench-input "$BI_P" --bench-input "$BI_P" -- true
+	_in_refused "classifier self-check bench input: a repeated --bench-input is refused as side=input"
+	holds "classifier self-check bench input: the create learns the read-only bind and no other mount" a_input_bind "$SRC/scripts/dev-run.sh"
+	variant mut-input-bind '[ "$HAVE_BENCHINPUT" = 0 ] || _mnt_in="type=bind,source=$INSRC,target=/src/$BENCHINPUT,readonly"' ':'
+	redgreen "classifier self-check bench input: the prepared bind is what the create carries" a_input_bind "$MUT/mut-input-bind.sh" "$SRC/scripts/dev-run.sh"
+	holds "classifier self-check bench input: the mount readback counts the prepared bind as its own read-only entry" a_input_mounts "$SRC/scripts/dev-run.sh"
+	variant mut-input-mounts '"bind $INSRC /src/$BENCHINPUT false") _in=$((_in + 1)) ;;' '"bind $INSRC /src/$BENCHINPUT false") : ;;'
+	redgreen "classifier self-check bench input: the mount readback's own case is what counts the prepared bind" a_input_mounts "$MUT/mut-input-mounts.sh" "$SRC/scripts/dev-run.sh"
+}
+
+# The observation's whole-machine bound is re-read, not assumed: the kernel's task total is read after the scan, so a busy
+# machine's thread churn can leave one reading short of the bound with no task masked. The real bench_obs — and the real
+# bench_must that publishes through it — is extracted and driven with a fake date, a fake awk and a fake scan whose thread
+# count is short for the first OBS_SHORT readings, so the readings a shortfall buys are observed, not guessed. The bound is
+# a gross-failure check, not a measurement: the scan counts user threads against the kernel's all-task total (kernel threads
+# included), so a window that reads 85% of the total publishes, and a view that reads 70% at every reading spends all five
+# scans and reddens the bounds leaf.
+obs_fns() { # OUT RUNNER: the real bench_obs, bench_must and die in OUT from RUNNER, status 1 when one could not be extracted
+	cleanup_extract "$1" "$2" bench_obs die bench_leaf || return 1
+	sed -n '/^	bench_must() {$/,/^	}$/p' "$2" >>"$1" || return 1
+	grep -q 'die bench_evidence_failed' "$1"
+}
+obs_fixture() { # DIR SHORT [SCAN [FNS]]: `status:lines:proc-proofs:leaves:words:line` after the real bench_must bench_obs over a scan that reads 100 for its first SHORT readings and 1000 after, or SCAN at every reading; FNS defaults to $TMP/obs-fns.sh
+	_ob=$1
+	_obfns=${4:-$TMP/obs-fns.sh}
+	rm -rf "$_ob"
+	mkdir -p "$_ob/bin" "$_ob/f" || return 1
+	: >"$_ob/leaf" || return 1
+	cat >"$_ob/bin/date" <<'DATE'
+#!/bin/sh
+printf '%s\n' 1700000000
+DATE
+	cat >"$_ob/bin/awk" <<'AWK'
+#!/bin/sh
+case $* in
+*'split($4'*) printf '%s\n' "$OBS_TOTAL" ;;
+*/proc/loadavg*) printf '%s\n' 1200 ;;
+*/proc/meminfo*) printf '%s\n' 8192 ;;
+*pswpin*) printf '%s\n' 0 ;;
+*pswpout*) printf '%s\n' 0 ;;
+*) exit 1 ;;
+esac
+AWK
+	cat >"$_ob/scan" <<'SCAN'
+#!/bin/sh
+if [ -n "$OBS_SCAN" ]; then printf '%s\n' "0-3 0 $OBS_SCAN 0"; exit 0; fi
+_n=$(($(cat "$OBS_DIR/scans" 2>/dev/null || printf 0) + 1))
+printf '%s\n' "$_n" >"$OBS_DIR/scans" || exit 1
+if [ "$_n" -le "$OBS_SHORT" ]; then printf '%s\n' '0-3 0 100 0'; else printf '%s\n' '0-3 0 1000 0'; fi
+SCAN
+	chmod +x "$_ob/bin/date" "$_ob/bin/awk" "$_ob/scan" || return 1
+	(
+		PATH=$_ob/bin:$PATH
+		export PATH
+		OBS_DIR=$_ob OBS_SHORT=$2 OBS_SCAN=${3:-} OBS_TOTAL=1020
+		export OBS_DIR OBS_SHORT OBS_SCAN OBS_TOTAL
+		. "$_obfns" || exit 200
+		# The leaf the bound reddens is recorded here: the real recorder needs a retained artifact.
+		bench_leaf() { printf '%s\n' "$1" >>"$OBS_DIR/leaf"; }
+		bench_proc_ok() { printf 'o\n' >>"$OBS_DIR/proc"; }
+		bench_overlap() { "$_ob/scan"; }
+		# shellcheck disable=SC2034 # the extracted bench_obs reads these
+		bench_config() { CFG_FS=ext4; CFG_NVME=1; CFG_EMPTY=1; }
+		# shellcheck disable=SC2034 # the extracted bench_obs reads these
+		PROCROOT=/proc
+		SYSROOT=/sys
+		HAVE_BENCHDATA=0
+		(bench_must bench_obs "$_ob/f/out.obs") 2>"$_ob/err"
+		_st=$?
+		_nl=0
+		[ ! -f "$_ob/f/out.obs" ] || _nl=$(wc -l <"$_ob/f/out.obs" | tr -d ' ')
+		printf '%s:%s:%s:%s:%s:%s\n' "$_st" "$_nl" "$(wc -l <"$_ob/proc" | tr -d ' ')" \
+			"$(LC_ALL=C sort "$_ob/leaf" | tr '\n' ' ')" \
+			"$(head -n 2 "$_ob/err" | tr '\n' '|')" "$(cat "$_ob/f/out.obs" 2>/dev/null)"
+	)
+}
+scanbound_self_check() {
+	obs_fns "$TMP/obs-fns.sh" "$SRC/scripts/dev-run.sh" || {
+		fail "scanbound fixture setup" "extraction"
+		return 1
+	}
+	expect "scan task-count bound 1/4: a scan that read 96% of the kernel total is a legitimate window and publishes" "$(obs_fixture "$TMP/obs4" 0 980)" '0:1:2:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
+	expect "scan task-count bound 2/4: a scan that read 85% is still a legitimate window under the 80% floor and publishes" "$(obs_fixture "$TMP/obs6" 0 867)" '0:1:2:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
+	expect "scan task-count bound 3/4: a scan that read 70% is short at every reading, spends all five scans and reddens the bounds leaf with one bounded diagnostic" "$(obs_fixture "$TMP/obs7" 0 714)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=714 total=1020 scans=5|dev-run: bench_evidence_failed|:'
+	expect "scan task-count bound 4/4: a scan that read 50% is short at every reading, spends all five scans and reddens the bounds leaf with one bounded diagnostic" "$(obs_fixture "$TMP/obs5" 0 510)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=510 total=1020 scans=5|dev-run: bench_evidence_failed|:'
+}
+
 classifier_self_check() {
 	META=1
 	: >"$TMP/sc-mut"
@@ -4526,7 +5005,13 @@ classifier_self_check() {
 	natural_self_check
 	caught_self_check
 	transport_self_check
+	preflight_self_check
+	overlap_self_check
+	scanbound_self_check
 	oracle_self_check
+	workimage_self_check
+	benchimage_self_check
+	benchinput_self_check
 	cleanup_self_check || fail "cleanup fixture setup" "cleanup controls did not complete"
 	cleanup_setup_self_check
 	cleanup_late_self_check
@@ -4651,10 +5136,10 @@ if [ "$RETAIN_CHECK" = 1 ]; then
 fi
 classifier_self_check
 META=0
-# The three benchmark values are scrubbed above; this control fails if a caller's value survived to a gate.
+# The three benchmark values and the frozen capture image are scrubbed above; this control fails if a caller's value survived to a gate.
 rg_reset
 reached
-expect "the caller's benchmark environment is scrubbed" "${BOXSET_BENCH_CPUSET-}:${BOXSET_BENCH_CONFIG-}:${BOXSET_BENCH_CGROUP_PARENT-}" "::"
+expect "the caller's benchmark environment is scrubbed" "${BOXSET_BENCH_CPUSET-}:${BOXSET_BENCH_CONFIG-}:${BOXSET_BENCH_CGROUP_PARENT-}:${BOXSET_CLOSURE_IMAGE-}" ":::"
 if [ "$SELFCHECK_ONLY" = 1 ]; then
 	if [ "$FAILS" -eq 0 ]; then
 		printf 'DEV-RUN-TEST-SELFCHECK-PASS controls=%s\n' "$PASSES"
@@ -5317,70 +5802,25 @@ if [ "$RS" = 125 ] && grep -Fq 'dev-run: host_tool_missing' "$TMP/xerr"; then pa
 expect "refusals created no capture directory" "$(find "$ISO/.devrites" -mindepth 3 | wc -l | tr -d ' ')" 0
 expect "refusals changed nothing else" "$(tree_hash)" "$before"
 
-# The observation's whole-machine bound is re-read, not assumed: the kernel's task total is read after the scan, so a busy
-# machine's thread churn can leave one reading short of the bound with no task masked. The real bench_obs — and the real
-# bench_must that publishes through it — is extracted and driven with a fake date, a fake awk and a fake scan whose thread
-# count is short for the first OBS_SHORT readings, so the readings a shortfall buys are observed, not guessed.
-obs_fns() { # obs_fns: the real bench_obs, bench_must and die in $TMP/obs-fns.sh, status 1 when one could not be extracted
-	cleanup_extract "$TMP/obs-fns.sh" "$SRC/scripts/dev-run.sh" bench_obs die bench_leaf || return 1
-	sed -n '/^	bench_must() {$/,/^	}$/p' "$SRC/scripts/dev-run.sh" >>"$TMP/obs-fns.sh" || return 1
-	grep -q 'die bench_evidence_failed' "$TMP/obs-fns.sh"
-}
-obs_fixture() { # obs_fixture DIR SHORT: `status:lines:proc-proofs:word:line` after the real bench_must bench_obs over a scan that reads short for its first SHORT readings
-	_ob=$1
-	rm -rf "$_ob"
-	mkdir -p "$_ob/bin" "$_ob/f" || return 1
-	cat >"$_ob/bin/date" <<'DATE'
-#!/bin/sh
-printf '%s\n' 1700000000
-DATE
-	cat >"$_ob/bin/awk" <<'AWK'
-#!/bin/sh
-case $* in
-*'split($4'*) printf '%s\n' "$OBS_TOTAL" ;;
-*/proc/loadavg*) printf '%s\n' 1200 ;;
-*/proc/meminfo*) printf '%s\n' 8192 ;;
-*pswpin*) printf '%s\n' 0 ;;
-*pswpout*) printf '%s\n' 0 ;;
-*) exit 1 ;;
-esac
-AWK
-	cat >"$_ob/scan" <<'SCAN'
-#!/bin/sh
-_n=$(($(cat "$OBS_DIR/scans" 2>/dev/null || printf 0) + 1))
-printf '%s\n' "$_n" >"$OBS_DIR/scans" || exit 1
-if [ "$_n" -le "$OBS_SHORT" ]; then printf '%s\n' '0-3 0 100 0'; else printf '%s\n' '0-3 0 1000 0'; fi
-SCAN
-	chmod +x "$_ob/bin/date" "$_ob/bin/awk" "$_ob/scan" || return 1
-	(
-		PATH=$_ob/bin:$PATH
-		export PATH
-		OBS_DIR=$_ob OBS_SHORT=$2 OBS_TOTAL=1020
-		export OBS_DIR OBS_SHORT OBS_TOTAL
-		. "$TMP/obs-fns.sh" || exit 200
-		bench_proc_ok() { printf 'o\n' >>"$OBS_DIR/proc"; }
-		bench_overlap() { "$_ob/scan"; }
-		# shellcheck disable=SC2034 # the extracted bench_obs reads these
-		bench_config() { CFG_FS=ext4; CFG_NVME=1; CFG_EMPTY=1; }
-		# shellcheck disable=SC2034 # the extracted bench_obs reads these
-		PROCROOT=/proc
-		SYSROOT=/sys
-		HAVE_BENCHDATA=0
-		(bench_must bench_obs "$_ob/f/out.obs") 2>"$_ob/err"
-		_st=$?
-		_nl=0
-		[ ! -f "$_ob/f/out.obs" ] || _nl=$(wc -l <"$_ob/f/out.obs" | tr -d ' ')
-		printf '%s:%s:%s:%s:%s\n' "$_st" "$_nl" "$(wc -l <"$_ob/proc" | tr -d ' ')" \
-			"$(head -n 1 "$_ob/err")" "$(cat "$_ob/f/out.obs" 2>/dev/null)"
-	)
+# The observation's whole-machine bound is driven by the fixture the classifier self-check owns: a shortfall is re-read,
+# never assumed, and the pre-fix 95% rule reddens the 85% window the self-check asserts publishes.
+a_task_bound() { # RUNNER: an 85% window publishes under that runner's own task-count bound
+	obs_fns "$TMP/obs-bound-fns.sh" "$1" || {
+		OBS="extraction failed"
+		return 1
+	}
+	reached
+	[ "$(obs_fixture "$TMP/obsbound" 0 867 "$TMP/obs-bound-fns.sh")" = '0:1:2:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0' ]
 }
 ctl_begin
-if ! obs_fns; then
+if ! obs_fns "$TMP/obs-fns.sh" "$SRC/scripts/dev-run.sh"; then
 	fail "observation view" "the real bench_obs, bench_must and die could not be extracted from scripts/dev-run.sh"
 else
-	expect "observation view shortfall is re-read, never assumed: a scan read short once publishes the re-read" "$(obs_fixture "$TMP/obs1" 1)" '0:1:4::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
-	expect "observation view shortfall is re-read, never assumed: a second re-read is the last reading, and it publishes" "$(obs_fixture "$TMP/obs2" 2)" '0:1:6::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
-	expect "observation view shortfall is re-read, never assumed: a shortfall at every reading still fails closed as bench_evidence_failed" "$(obs_fixture "$TMP/obs3" 3)" '125:0:6:dev-run: bench_evidence_failed:'
+	expect "observation view shortfall is re-read, never assumed: a scan read short once publishes the re-read" "$(obs_fixture "$TMP/obs1" 1)" '0:1:4:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
+	expect "observation view shortfall is re-read, never assumed: a second re-read is the last reading, and it publishes" "$(obs_fixture "$TMP/obs2" 2)" '0:1:6:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
+	expect "observation view task-count bound: a shortfall at every reading still fails closed as bench_evidence_failed" "$(obs_fixture "$TMP/obs3" 5)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=100 total=1020 scans=5|dev-run: bench_evidence_failed|:'
+	variant mut-task-bound '-ge $((_tot * 80))' '-ge $((_tot * 95))'
+	redgreen "observation view task-count bound: the 85% window publishes only under the 80%/five-scan rule; the pre-fix 95% rule reddens it" a_task_bound "$MUT/mut-task-bound.sh" "$RUNNER"
 fi
 
 # ===== 9. capture provider: real pinned chrome-headless-shell, no Bun, no Playwright ==============================

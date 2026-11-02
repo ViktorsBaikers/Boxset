@@ -206,16 +206,19 @@ COPY --from=redact-build /redact /redact
 
 # work: allowlisted current inputs plus frozen dependencies. Rebuilt from the
 # current context on every runner invocation; dependency layers are cached by
-# their manifests/locks and never regenerate a lock. /src and the existing
-# ancestors of the issue-draft root stay root:root 1777, so the child can
-# create its own entries there but cannot replace a root-owned one; everything
-# else under /src belongs to the child, except the benchmark records the
-# context may carry under docs/spikes/data (a run's before/during/after.json and
-# samples/samples.jsonl): those files and every directory below data are
-# root:root read-only (0444/0555), so the child can overwrite, unlink or replace
-# none of them. `/capture` (1000:1000, 0700) is the
-# child's own private browser-capture directory, exported only after the
-# container stopped; it is never mounted.
+# their manifests/locks and never regenerate a lock. The measured child runs as
+# boxset 1000:1000; the image's records are root's because the image build wrote
+# them, and the judge's CheckParents proves owner equality against uid 0 up to
+# the image root. /src and the existing ancestors of the issue-draft root stay
+# root:root 1777, so the child can create its own entries there but cannot
+# replace a root-owned one; everything else under /src belongs to the child,
+# except the benchmark records the context may carry under docs/spikes/data (a
+# run's before/during/after.json and samples/samples.jsonl): those files, the
+# prepared samples/*.bin and every directory below data are root:root read-only
+# (0555 directories, 0444 files, 0555 bins), so no write bit ever makes a record
+# mutable. `/capture` (1000:1000, 0700) is the child's own private
+# browser-capture directory, exported only after the container stopped; it is
+# never mounted.
 FROM dev AS work
 WORKDIR /src
 COPY --from=capture-check-build /capture-check /usr/local/libexec/boxset/capture-check
@@ -238,6 +241,19 @@ RUN set -eu; \
     GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go mod download all; \
     rm -rf /tmp/dl
 COPY . /src/
+# The image-owner regression reads a record the build itself wrote. The native
+# isolated candidate carries no historical captures, so seed one explicitly
+# synthetic run whose manifest and root ownership are sealed by the normal rules
+# below; its {} records reach a deterministic record_incomplete refusal. This is
+# fixture evidence, never a measurement.
+RUN set -eu; \
+    run=/src/docs/spikes/data/bench-20000101T000000Z; \
+    mkdir -p "$run/samples"; \
+    printf '{}\n' > "$run/before.json"; \
+    printf '{}\n' > "$run/during.json"; \
+    printf '{}\n' > "$run/after.json"; \
+    printf '{}\n' > "$run/samples/samples.jsonl"
+# The measured container execs the prepared orchestrator from the read-only source tree.
 RUN set -eu; \
     find /src -path /src/web/node_modules -prune -o -type f -print0 \
       | LC_ALL=C sort -z | xargs -0 sha256sum > /usr/local/share/boxset/inputs.sha256; \
@@ -251,6 +267,7 @@ RUN set -eu; \
       find /src/docs/spikes/data -mindepth 1 -exec chown -h root:root {} +; \
       find /src/docs/spikes/data -mindepth 1 -type d -exec chmod 0555 {} +; \
       find /src/docs/spikes/data -mindepth 1 -type f -exec chmod 0444 {} +; \
+      find /src/docs/spikes/data -mindepth 3 -maxdepth 3 -type f -path '*/samples/*.bin' -exec chmod 0555 {} +; \
     fi; \
     install -d -o 1000 -g 1000 -m 0700 /capture; \
     find /usr /etc -xtype l -delete; \

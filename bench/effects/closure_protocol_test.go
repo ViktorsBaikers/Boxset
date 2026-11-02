@@ -815,7 +815,9 @@ func TestClosureAdmissionClock(t *testing.T) {
 	if err := storebench.CreateProbe(t.Context(), db); err != nil {
 		t.Fatalf("CreateProbe: %v", err)
 	}
-	rt, err := jobs.New(db, jobs.Config{Log: func(string, ...any) {}}, []jobs.Handler{jobs.PruneHandler(db)})
+	start := time.Now()
+	frames := newClosureJobFrames(start)
+	rt, err := jobs.New(db, jobs.Config{Log: func(string, ...any) {}, Publish: frames.publish}, []jobs.Handler{jobs.PruneHandler(db)})
 	if err != nil {
 		t.Fatalf("jobs.New: %v", err)
 	}
@@ -829,8 +831,7 @@ func TestClosureAdmissionClock(t *testing.T) {
 	})
 	serving := &server.Serving{Effects: &server.Effects{DB: db, Jobs: rt}}
 	cfg := closureWorkerConfig{id: 131, kind: "warm", control: true}
-	start := time.Now()
-	job, hold, commits, err := closureJourney(t.Context(), serving, cfg, 1, start, 1)
+	job, hold, commits, err := closureJourney(t.Context(), serving, cfg, 1, start, frames, 1)
 	if err != nil {
 		t.Fatalf("controlled journey: %v", err)
 	}
@@ -847,7 +848,7 @@ func TestClosureAdmissionClock(t *testing.T) {
 	// The same admission without the writer hold is fast: the clock still starts
 	// before Accept, but there is no blocking transaction to include.
 	plain := closureWorkerConfig{id: 131, kind: "warm"}
-	job, hold, _, err = closureJourney(t.Context(), serving, plain, 1, start, 2)
+	job, hold, _, err = closureJourney(t.Context(), serving, plain, 1, start, frames, 2)
 	if err != nil {
 		t.Fatalf("plain journey: %v", err)
 	}
@@ -924,24 +925,27 @@ func TestClosureSourceInputs(t *testing.T) {
 	}
 }
 
-func TestClosureImageRootFallback(t *testing.T) {
-	root := t.TempDir()
-	manifest := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  /src/example\n")
-	if err := os.WriteFile(filepath.Join(root, "inputs.sha256"), manifest, 0o644); err != nil {
-		t.Fatal(err)
+// TestClosureJudgeReadsRootOwnedImage runs the judge's image consumer in the
+// image's child (uid 1000) against the synthetic run the image build wrote as
+// uid 0. The expected owner is the image's, not the process's: a process-uid
+// reader stops at record_mutable instead of reaching the record's own refusal.
+func TestClosureJudgeReadsRootOwnedImage(t *testing.T) {
+	if os.Geteuid() != 1000 {
+		t.Skip("the immutable image is read by the image's uid 1000 child")
 	}
+	if _, err := os.Stat(inputsManifest); err != nil {
+		t.Skip("no immutable image manifest")
+	}
+	const run = "bench-20000101T000000Z"
 	t.Setenv("BOXSET_CLOSURE_IMAGE_ROOT", "")
 	t.Setenv("BOXSET_CLOSURE_MANIFEST", "")
-	im, err := closureImageFor(root)
+	t.Setenv("BOXSET_CLOSURE_IMAGE_UID", "")
+	im, err := closureImageFor("")
 	if err != nil {
-		t.Fatalf("image fallback: %v", err)
+		t.Fatalf("image: %v", err)
 	}
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if im.Root != abs || string(im.Manifest) != string(manifest) {
-		t.Fatalf("image fallback root/manifest = %q/%q", im.Root, im.Manifest)
+	if _, err := loadClosureJudgeRun(im, im.RunPath(run)); closureReason(err) != "record_incomplete" {
+		t.Fatalf("judge read of %s = %v (%s), want record_incomplete", run, err, closureReason(err))
 	}
 }
 

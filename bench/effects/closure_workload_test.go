@@ -1,0 +1,703 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/jobs"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/server"
+	"github.com/ViktorsBaikers/Boxset/internal/store"
+)
+
+func TestClosureOracleAliasSearch(t *testing.T) {
+	world := newClosureWorld(t)
+	oracle, err := closureReadOracle(t.Context(), world.db)
+	if err != nil {
+		t.Fatalf("read oracle: %v", err)
+	}
+	case24 := oracle.forCase(closureCases[24])
+	got, err := world.lib.Search(t.Context(), closureUniqueAlias(2), 50)
+	if err != nil {
+		t.Fatalf("Library.Search: %v", err)
+	}
+	if !slices.Equal(case24.ids, got) || len(got) != 1 {
+		t.Fatalf("oracle alias ids = %v, Library.Search = %v", case24.ids, got)
+	}
+	case25 := oracle.forCase(closureCases[25])
+	shared, err := world.lib.Search(t.Context(), closureSharedAlias, 50)
+	if err != nil {
+		t.Fatalf("Library.Search shared: %v", err)
+	}
+	if !slices.Equal(case25.ids, shared) || len(shared) != 3 {
+		t.Fatalf("oracle shared ids = %v, Library.Search = %v", case25.ids, shared)
+	}
+	// The expected ids come from the base tables too: the unique term names one
+	// alias owner and the shared term names every title, ascending.
+	var owner int64
+	if err := world.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT title_id FROM title_alias WHERE alias = ? LIMIT 1`,
+			closureUniqueAlias(2)).Scan(&owner)
+	}); err != nil {
+		t.Fatalf("alias owner: %v", err)
+	}
+	if !slices.Equal(case24.ids, []library.TitleID{library.TitleID(owner)}) {
+		t.Fatalf("oracle alias ids = %v, want the alias owner %d", case24.ids, owner)
+	}
+	var everyTitle []library.TitleID
+	if err := world.db.Read(t.Context(), func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(t.Context(), `SELECT id FROM title ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id library.TitleID
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			everyTitle = append(everyTitle, id)
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatalf("title ids: %v", err)
+	}
+	if !slices.Equal(case25.ids, everyTitle) {
+		t.Fatalf("oracle shared ids = %v, want every title %v", case25.ids, everyTitle)
+	}
+	// The term lives only in an alias, so a name-only derivation cannot produce it.
+	var named int64
+	if err := world.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM title WHERE instr(lower(name), lower(?)) > 0`,
+			closureUniqueAlias(2)).Scan(&named)
+	}); err != nil {
+		t.Fatalf("name scan: %v", err)
+	}
+	if named != 0 {
+		t.Fatalf("%d title names contain the alias term", named)
+	}
+	// The oracle answers the same without the index under test: the case the
+	// replacement must keep green needs no index row to predict.
+	replaced := newClosureWorld(t)
+	before, err := closureReadOracle(t.Context(), replaced.db)
+	if err != nil {
+		t.Fatalf("read oracle before replacement: %v", err)
+	}
+	dropClosureFTS(t, replaced.db)
+	after, err := closureReadOracle(t.Context(), replaced.db)
+	if err != nil {
+		t.Fatalf("read oracle without the index: %v", err)
+	}
+	if !reflect.DeepEqual(before.cases, after.cases) {
+		t.Fatalf("oracle changed with the index: %v vs %v", before.cases, after.cases)
+	}
+	if _, err := replaced.lib.Search(t.Context(), closureUniqueAlias(2), 50); err == nil {
+		t.Fatal("Library.Search still answered after every FTS table was dropped")
+	}
+}
+
+// dropClosureFTS removes every FTS5 table the applied schema holds, whatever
+// its name: the index is the object under test, not a fixed table name.
+func dropClosureFTS(t *testing.T, db *store.DB) {
+	t.Helper()
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(t.Context(),
+			`SELECT name FROM sqlite_schema WHERE type = 'table' AND sql LIKE '%USING fts5%' ORDER BY name`)
+		if err != nil {
+			return err
+		}
+		var names []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			names = append(names, name)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, name := range names {
+			if _, err := tx.ExecContext(t.Context(), `DROP TABLE "`+strings.ReplaceAll(name, `"`, `""`)+`"`); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("drop FTS tables: %v", err)
+	}
+	var remaining int
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(),
+			`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND sql LIKE '%USING fts5%'`).Scan(&remaining)
+	}); err != nil {
+		t.Fatalf("count remaining FTS tables: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("%d FTS tables remain after the drop", remaining)
+	}
+}
+
+// TestClosureOracleNameSearch covers the oracle's name branch and the union
+// it shares with the alias branch: a title reached by both paths is one id.
+func TestClosureOracleNameSearch(t *testing.T) {
+	world := newClosureWorld(t)
+	const term = "Closure title 1"
+	var id library.TitleID
+	if err := world.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT id FROM title WHERE name = ?`, term).Scan(&id)
+	}); err != nil {
+		t.Fatalf("title id: %v", err)
+	}
+	var aliases int
+	if err := world.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(),
+			`SELECT count(*) FROM title_alias WHERE instr(lower(alias), lower(?)) > 0`, term).Scan(&aliases)
+	}); err != nil {
+		t.Fatalf("alias scan: %v", err)
+	}
+	if aliases != 0 {
+		t.Fatalf("%d aliases contain the name term", aliases)
+	}
+	check := func(step string) {
+		t.Helper()
+		ids, err := closureSearchOracle(t.Context(), world.db, term, 50)
+		if err != nil {
+			t.Fatalf("%s oracle: %v", step, err)
+		}
+		if !slices.Equal(ids, []library.TitleID{id}) {
+			t.Fatalf("%s oracle ids = %v, want [%d]", step, ids, id)
+		}
+		got, err := world.lib.Search(t.Context(), term, 50)
+		if err != nil {
+			t.Fatalf("%s Library.Search: %v", step, err)
+		}
+		if !slices.Equal(got, ids) {
+			t.Fatalf("%s Library.Search = %v, oracle = %v", step, got, ids)
+		}
+	}
+	check("name-only")
+	// The same title now matches by name and by alias; the union returns it once.
+	if err := world.lib.SetAliases(t.Context(), id, nil, []string{term}); err != nil {
+		t.Fatalf("SetAliases: %v", err)
+	}
+	var matches int
+	if err := world.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT
+			(SELECT count(*) FROM title WHERE instr(lower(name), lower(?)) > 0) +
+			(SELECT count(*) FROM title_alias WHERE instr(lower(alias), lower(?)) > 0)`, term, term).Scan(&matches)
+	}); err != nil {
+		t.Fatalf("base match count: %v", err)
+	}
+	if matches < 2 {
+		t.Fatalf("base tables hold %d matches, want name and alias", matches)
+	}
+	check("name+alias union")
+}
+
+func TestClosureStoreLoadRequiresProbe(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "store.db"), store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ops, commits, err := closureStoreLoad(t.Context(), db, func(int64, int64) {})
+	if reason := closureReason(err); reason != "load_witness" || ops != 0 || commits != 0 {
+		t.Fatalf("load without a probe = (%d,%d,%v), want the fixed witness refusal", ops, commits, err)
+	}
+	if !strings.Contains(err.Error(), "store_write:") {
+		t.Fatalf("load without a probe = %v, want the write error named", err)
+	}
+	if err := closureEnsureProbe(t.Context(), db); err != nil {
+		t.Fatalf("create probe: %v", err)
+	}
+	if err := closureEnsureProbe(t.Context(), db); err != nil {
+		t.Fatalf("existing probe: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	type result struct {
+		ops, commits int64
+		err          error
+	}
+	done := make(chan result, 1)
+	base := db.Commits()
+	go func() {
+		ops, commits, err := closureStoreLoad(ctx, db, func(int64, int64) {})
+		done <- result{ops: ops, commits: commits, err: err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for db.Commits() <= base {
+		if time.Now().After(deadline) {
+			t.Fatal("store load committed nothing")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if got := <-done; got.err != nil || got.ops < 1 || got.commits < 1 {
+		t.Fatalf("positive load = (%d,%d,%v)", got.ops, got.commits, got.err)
+	}
+}
+
+func TestClosureStartLoadWaitsForLiveWitness(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "store.db"), store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	serving := &server.Serving{Effects: &server.Effects{DB: db, Jobs: closureImmediateRuntime(t, db, nil)}}
+	t.Run("a held first write delays the start", func(t *testing.T) {
+		held, released := make(chan struct{}), make(chan struct{})
+		hold := func(ctx context.Context, publish func(int64, int64)) (int64, int64, error) {
+			close(held)
+			<-released
+			publish(1, 1)
+			<-ctx.Done()
+			return 1, 1, nil
+		}
+		live := func(ctx context.Context, publish func(int64, int64)) (int64, int64, error) {
+			publish(1, 0)
+			<-ctx.Done()
+			return 1, 0, nil
+		}
+		type result struct {
+			load *closureLoad
+			stop func()
+			err  error
+		}
+		started := make(chan result, 1)
+		go func() {
+			load, stop, err := closureStartLoadWith(t.Context(), serving, 5*time.Second, [2]closureSlotLoad{hold, live})
+			started <- result{load: load, stop: stop, err: err}
+		}()
+		<-held
+		select {
+		case got := <-started:
+			t.Fatalf("start returned before the held first write: %v", got.err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(released)
+		var got result
+		select {
+		case got = <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("start did not return after the first write landed")
+		}
+		if got.err != nil {
+			t.Fatalf("start = %v", got.err)
+		}
+		if got.load.live.ops[0].Load() < 1 || got.load.live.ops[1].Load() < 1 {
+			t.Fatalf("start opened on a load with ops=%d,%d", got.load.live.ops[0].Load(), got.load.live.ops[1].Load())
+		}
+		got.stop()
+		if !slices.Equal(got.load.Operations, []int64{1, 1}) {
+			t.Fatalf("drained operations = %v", got.load.Operations)
+		}
+	})
+	t.Run("a slot that never writes returns load_start", func(t *testing.T) {
+		silent := func(ctx context.Context, _ func(int64, int64)) (int64, int64, error) {
+			<-ctx.Done()
+			return 0, 0, nil
+		}
+		live := func(ctx context.Context, publish func(int64, int64)) (int64, int64, error) {
+			publish(1, 0)
+			<-ctx.Done()
+			return 1, 0, nil
+		}
+		begin := time.Now()
+		load, stop, err := closureStartLoadWith(t.Context(), serving, 50*time.Millisecond, [2]closureSlotLoad{silent, live})
+		elapsed := time.Since(begin)
+		if load != nil || stop != nil {
+			t.Fatalf("failed start returned load=%v stop=%v", load, stop != nil)
+		}
+		if err == nil || err.Error() != "load_start: slot 0" {
+			t.Fatalf("start = %v, want load_start: slot 0", err)
+		}
+		if elapsed < 50*time.Millisecond || elapsed > 5*time.Second {
+			t.Fatalf("start returned after %v, want the bound", elapsed)
+		}
+	})
+}
+
+func TestClosureLoadWitness(t *testing.T) {
+	positive := closureLoad{
+		Slots: 2, AcquiredNS: []int64{0, 0}, ReleasedNS: []int64{1, 1},
+		Operations: []int64{1, 1}, Commits: []int64{1, 0},
+	}
+	if err := validateClosureLoad(&positive); err != nil {
+		t.Fatalf("positive witness: %v", err)
+	}
+	for _, tc := range []struct {
+		name       string
+		operations []int64
+		commits    []int64
+	}{
+		{"zero operations", []int64{0, 1}, []int64{1, 0}},
+		{"zero commits", []int64{1, 1}, []int64{0, 0}},
+	} {
+		load := closureLoad{
+			Slots: 2, AcquiredNS: []int64{0, 0}, ReleasedNS: []int64{1, 1},
+			Operations: tc.operations, Commits: tc.commits,
+		}
+		if reason := closureReason(validateClosureLoad(&load)); reason != "load_witness" {
+			t.Fatalf("%s: reason = %q", tc.name, reason)
+		}
+	}
+	set := testSet("aa", false)
+	if err := closureLoadWitness(set); err != nil {
+		t.Fatalf("record set witness: %v", err)
+	}
+	set.Executions[0].Workers[0].Load.Operations[0] = 0
+	if reason := closureReason(closureLoadWitness(set)); reason != "load_witness" {
+		t.Fatalf("record set zero witness: reason = %q", reason)
+	}
+	verdict := closureJudge(set)
+	if verdict.Status != 2 || verdict.Marker != "CLOSURE-BENCH-INVALID" ||
+		!slices.Equal(verdict.Reasons, []string{"load_witness"}) {
+		t.Fatalf("judge verdict = %+v", verdict)
+	}
+	if _, err := encodeClosureRecordSet(set); closureReason(err) != "load_witness" {
+		t.Fatalf("wire accepted a zero store-load witness: %v", err)
+	}
+}
+
+func TestClosureLoadStopsBySlotIndex(t *testing.T) {
+	fresh := func() *closureLoad {
+		return &closureLoad{
+			Slots: 2, AcquiredNS: make([]int64, 2), ReleasedNS: make([]int64, 2),
+			Operations: make([]int64, 2), Commits: make([]int64, 2),
+		}
+	}
+	t.Run("values and error follow the index", func(t *testing.T) {
+		load := fresh()
+		broken := errors.New("slot 0 writer refused")
+		done := make(chan closureSlotState, 2)
+		done <- closureSlotState{index: 1, acquired: 20, released: 40, operations: 7044}
+		done <- closureSlotState{index: 0, acquired: 10, released: 30, err: broken}
+		closureStopLoad(t.Context(), load, done)
+		if !slices.Equal(load.AcquiredNS, []int64{10, 20}) ||
+			!slices.Equal(load.ReleasedNS, []int64{30, 40}) ||
+			!slices.Equal(load.Operations, []int64{0, 7044}) ||
+			!slices.Equal(load.Commits, []int64{0, 0}) {
+			t.Fatalf("slots by arrival order = acquired %v released %v operations %v commits %v",
+				load.AcquiredNS, load.ReleasedNS, load.Operations, load.Commits)
+		}
+		if !errors.Is(load.failure, broken) {
+			t.Fatalf("failure = %v, want the slot 0 error", load.failure)
+		}
+	})
+	t.Run("the first failed slot is preserved", func(t *testing.T) {
+		load := fresh()
+		first := errors.New("slot 0 writer refused")
+		second := errors.New("slot 1 writer refused")
+		done := make(chan closureSlotState, 2)
+		done <- closureSlotState{index: 1, err: second}
+		done <- closureSlotState{index: 0, err: first}
+		closureStopLoad(t.Context(), load, done)
+		if !errors.Is(load.failure, first) {
+			t.Fatalf("failure = %v, want the slot 0 error", load.failure)
+		}
+	})
+	t.Run("a silent zero names its own facts", func(t *testing.T) {
+		load := fresh()
+		done := make(chan closureSlotState, 2)
+		done <- closureSlotState{index: 1, acquired: 20, released: 40, operations: 7044}
+		done <- closureSlotState{index: 0, acquired: 10, released: 30}
+		closureStopLoad(t.Context(), load, done)
+		if load.failure == nil {
+			t.Fatal("zero slot recorded no failure")
+		}
+		message := load.failure.Error()
+		if !strings.Contains(message, "slot 0: acquired=1 released=20 ctx=<nil>: ") ||
+			!strings.HasSuffix(message, "load_witness") {
+			t.Fatalf("zero slot failure = %q, want the slot, its lease and the load_witness token", message)
+		}
+		if reason := closureReason(load.failure); reason != "load_witness" {
+			t.Fatalf("zero slot reason = %q, want load_witness", reason)
+		}
+	})
+}
+
+func TestClosureLoadDiagnosticSilentUnlessFailed(t *testing.T) {
+	clean := closureLoad{
+		Slots: 2, AcquiredNS: []int64{10, 20}, ReleasedNS: []int64{30, 40},
+		Operations: []int64{7044, 9001}, Commits: []int64{7044, 0},
+	}
+	var out bytes.Buffer
+	if err := closureLoadDiagnostic(&out, 7, &clean); err != nil || out.Len() != 0 {
+		t.Fatalf("clean load diagnostic = (%q, %v), want no output and no error", out.String(), err)
+	}
+	broken := errors.New("slot 1 writer refused")
+	clean.failure = broken
+	if err := closureLoadDiagnostic(&out, 7, &clean); !errors.Is(err, broken) {
+		t.Fatalf("failed load diagnostic = %v, want the load failure", err)
+	}
+	line := out.String()
+	if !strings.HasPrefix(line, "bencheffects: worker load id=7 ops=7044,9001 commits=7044,0 ") ||
+		!strings.HasSuffix(line, "failure=slot 1 writer refused\n") {
+		t.Fatalf("failed load diagnostic = %q, want the worker's facts and its failure", line)
+	}
+}
+
+func TestClosureEncodeNamesWorkerLoad(t *testing.T) {
+	set := testSet("aa", false)
+	worker := &set.Executions[0].Workers[0]
+	worker.Load.Operations[0] = 0
+	_, err := encodeClosureRecordSet(set)
+	if err == nil {
+		t.Fatal("wire accepted a zero store-load witness")
+	}
+	message := err.Error()
+	if !strings.Contains(message, fmt.Sprintf("worker %d %s", worker.ID, worker.Kind)) ||
+		!strings.HasSuffix(message, "load_witness") {
+		t.Fatalf("encode error = %q, want the worker and the load_witness token", err)
+	}
+	if reason := closureReason(err); reason != "load_witness" {
+		t.Fatalf("encode reason = %q, want load_witness", reason)
+	}
+}
+
+func TestClosureJobRequiresRunningObservation(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "store.db"), store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now().Unix()
+	var id int64
+	err = db.Write(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		id, _, err = store.EnqueueJob(t.Context(), tx, store.JobIntent{
+			Kind: "closure-test", Class: store.JobRequired, Lane: store.JobBackground,
+			DedupeKey: "closure-test", ConcurrencyKey: "closure-test",
+			MaxAttempts: 1, DueAt: now - 1,
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("EnqueueJob: %v", err)
+	}
+	if _, ok, err := db.ClaimJob(t.Context(), store.JobBackground, "test", now); err != nil || !ok {
+		t.Fatalf("ClaimJob = %v, %v", ok, err)
+	}
+	if ok, err := db.FinishJob(t.Context(), id, store.JobSucceeded, "", nil, now); err != nil || !ok {
+		t.Fatalf("FinishJob = %v, %v", ok, err)
+	}
+	running, succeeded, err := closureAwaitJob(t.Context(), id, newClosureJobFrames(time.Now()), 0, func(ctx context.Context) (store.Job, error) {
+		return db.ReadJob(ctx, id)
+	})
+	if reason := closureReason(err); reason != "job_running" || running != 0 || succeeded != 0 {
+		t.Fatalf("succeeded without running = (%d,%d,%v), want the fixed refusal", running, succeeded, err)
+	}
+}
+
+// closureImmediateRuntime starts the real jobs runtime with a prune handler that
+// returns at once, publishing every transition through publish when it is set.
+func closureImmediateRuntime(t *testing.T, db *store.DB, publish func(jobs.Event)) *jobs.Runtime {
+	t.Helper()
+	rt, err := jobs.New(db, jobs.Config{Log: func(string, ...any) {}, Publish: publish}, []jobs.Handler{{
+		Kind: jobs.KindJobsPrune, Class: jobs.ClassOptional, Lane: jobs.LaneBackground,
+		RunNow: true, MaxAttempts: 1, Deadline: time.Second,
+		Run: func(context.Context, *jobs.Attempt) jobs.Outcome {
+			return jobs.Outcome{Result: jobs.Succeeded, Reason: "closure_test"}
+		},
+	}})
+	if err != nil {
+		t.Fatalf("jobs.New: %v", err)
+	}
+	if err := rt.Start(t.Context()); err != nil {
+		t.Fatalf("jobs.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = rt.Stop(stop)
+	})
+	return rt
+}
+
+func TestClosureJobStartsOnPublishedFrame(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "store.db"), store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	admin, err := auth.CreateUser(t.Context(), db, auth.NewHasher(), "closure-admin", closureSeedPassword, auth.RoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	epoch := time.Now()
+	frames := newClosureJobFrames(epoch)
+	serving := &server.Serving{Effects: &server.Effects{DB: db, Jobs: closureImmediateRuntime(t, db, frames.publish)}}
+	job, _, _, err := closureJourney(t.Context(), serving, closureWorkerConfig{}, admin.ID, epoch, frames, 1)
+	if err != nil {
+		t.Fatalf("journey: %v", err)
+	}
+	start, ok := frames.start(job.JobID)
+	if !ok {
+		t.Fatalf("job %d published no running frame", job.JobID)
+	}
+	if start < job.AcceptEndNS {
+		start = job.AcceptEndNS
+	}
+	finish, ok := frames.finish(job.JobID)
+	if !ok {
+		t.Fatalf("job %d published no finish frame", job.JobID)
+	}
+	if finish < start {
+		finish = start
+	}
+	if job.RunningNS != start || job.SucceededNS != finish {
+		t.Fatalf("job sample = (%d,%d), published frames = (%d,%d)", job.RunningNS, job.SucceededNS, start, finish)
+	}
+	if job.StartNS != job.RunningNS-job.AcceptStartNS ||
+		job.PostAcceptNS != job.RunningNS-job.AcceptEndNS ||
+		job.WriterWaitNS != job.AcceptEndNS-job.AcceptStartNS ||
+		job.StartNS < 0 || job.PostAcceptNS < 0 {
+		t.Fatalf("job arithmetic = %+v", job)
+	}
+}
+
+func TestClosureJobWithoutPublishStaysUnstarted(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "store.db"), store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	admin, err := auth.CreateUser(t.Context(), db, auth.NewHasher(), "closure-admin", closureSeedPassword, auth.RoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	epoch := time.Now()
+	frames := newClosureJobFrames(epoch)
+	serving := &server.Serving{Effects: &server.Effects{DB: db, Jobs: closureImmediateRuntime(t, db, nil)}}
+	if _, _, _, err := closureJourney(t.Context(), serving, closureWorkerConfig{}, admin.ID, epoch, frames, 1); closureReason(err) != "job_running" {
+		t.Fatalf("journey without a published frame = %v, want job_running", err)
+	}
+}
+
+// TestClosureJobStartClamp pins the pre-Accept rule: a claim can publish before
+// Accept returns, so the start clamps to the accept end and a finish that
+// precedes the start clamps to the same value.
+func TestClosureJobStartClamp(t *testing.T) {
+	const id int64 = 7
+	read := func(context.Context) (store.Job, error) { return store.Job{State: store.JobSucceeded}, nil }
+	for _, tc := range []struct {
+		name                                                 string
+		start, finish, acceptEnd, wantRunning, wantSucceeded int64
+	}{
+		{"normal", 100, 150, 50, 100, 150},
+		{"past accept", 80, 90, 50, 80, 90},
+		{"pre-accept start crosses accept end", 10, 80, 50, 50, 80},
+		{"pre-accept finish precedes start", 10, 5, 50, 50, 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frames := newClosureJobFrames(time.Now())
+			frames.starts[id] = tc.start
+			frames.finishes[id] = tc.finish
+			running, succeeded, err := closureAwaitJob(t.Context(), id, frames, tc.acceptEnd, read)
+			if err != nil {
+				t.Fatalf("await: %v", err)
+			}
+			if running != tc.wantRunning || succeeded != tc.wantSucceeded {
+				t.Fatalf("sample = (%d,%d), want (%d,%d)", running, succeeded, tc.wantRunning, tc.wantSucceeded)
+			}
+		})
+	}
+}
+
+// TestClosureStartServingPublishesRunningFrame proves the caller's hook reaches
+// the production composition: one accepted job publishes a running frame the
+// same way the measured journey reads it.
+func TestClosureStartServingPublishesRunningFrame(t *testing.T) {
+	ctx := t.Context()
+	port, err := freePort()
+	if err != nil {
+		t.Fatalf("freePort: %v", err)
+	}
+	epoch := time.Now()
+	frames := newClosureJobFrames(epoch)
+	serving, err := startServing(ctx, t.TempDir(), outbound.Config{}, port, frames.publish)
+	if err != nil {
+		t.Fatalf("startServing: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := stopServing(serving); err != nil {
+			t.Errorf("stopServing: %v", err)
+		}
+	})
+	if serving.State != server.Ready {
+		t.Fatalf("State = %q, want ready", serving.State)
+	}
+	admin, err := auth.CreateUser(ctx, serving.Effects.DB, auth.NewHasher(), "closure-admin", closureSeedPassword, auth.RoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	job, err := serving.Effects.Jobs.Accept(ctx, jobs.Caller{UserID: admin.ID}, jobs.KindJobsPrune)
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if at, ok := frames.start(job.ID); ok {
+			if at <= 0 {
+				t.Fatalf("job %d's running frame = %d", job.ID, at)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job %d published no running frame", job.ID)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestClosureWorkerReportCanonicalArrays(t *testing.T) {
+	report := closureWorkerReport{
+		Worker: closureWorker{
+			Kind:    "cold",
+			Queries: []closureQuery{{Cache: "cold"}},
+			Load:    closureLoad{IntervalOperations: [][]int64{nil}},
+		},
+	}
+	uncanonical, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal uncanonicalized report: %v", err)
+	}
+	var decoded closureWorkerReport
+	if err := closureDecodeJSON(uncanonical, &decoded, reflect.TypeFor[closureWorkerReport](), 4<<20, "worker_report"); closureReason(err) != "worker_report_malformed" {
+		t.Fatalf("uncanonicalized report = %v, want the strict null refusal", err)
+	}
+	canonicalizeWorkerReport(&report)
+	canonical, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal canonical report: %v", err)
+	}
+	if bytes.Contains(canonical, []byte("null")) {
+		t.Fatalf("canonical report encodes null: %s", canonical)
+	}
+	if err := closureDecodeJSON(canonical, &decoded, reflect.TypeFor[closureWorkerReport](), 4<<20, "worker_report"); err != nil {
+		t.Fatalf("decode canonical report: %v", err)
+	}
+	if decoded.Jobs == nil || decoded.Worker.Queries[0].Samples == nil ||
+		decoded.Worker.Load.IntervalOperations[0] == nil || decoded.Worker.Store.Probes == nil {
+		t.Fatalf("decoded report kept a nil array: %+v", decoded)
+	}
+}

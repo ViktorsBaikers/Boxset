@@ -175,7 +175,8 @@ type closureLoad struct {
 	Commits            []int64   `json:"commits"`
 	IntervalOperations [][]int64 `json:"interval_operations"`
 
-	live *closureLiveState
+	live    *closureLiveState
+	failure error
 }
 
 type closureLiveState struct {
@@ -777,7 +778,7 @@ func validateClosureWorker(h *closureHeader, arm *closureArm, e *closureExecutio
 		return err
 	}
 	if err := validateClosureLoad(&w.Load); err != nil {
-		return err
+		return fmt.Errorf("worker %d %s: %w", w.ID, w.Kind, err)
 	}
 	if err := validateClosureStore(&w.Store, w.Resources); err != nil {
 		return err
@@ -887,6 +888,9 @@ func validateClosureLoad(l *closureLoad) error {
 			return bad
 		}
 	}
+	if l.Operations[0] < 1 || l.Commits[0] < 1 {
+		return benchprofile.Invalid("load_witness")
+	}
 	for _, pair := range l.IntervalOperations {
 		if len(pair) != 2 || pair[0] < 0 || pair[1] < pair[0] {
 			return bad
@@ -995,8 +999,25 @@ type closureVerdict struct {
 	Reasons []string
 }
 
+// closureLoadWitness requires every worker's store slot to prove at least one
+// committed write: a zero window measured no load.
+func closureLoadWitness(set *closureRecordSet) error {
+	for i := range set.Executions {
+		for j := range set.Executions[i].Workers {
+			l := &set.Executions[i].Workers[j].Load
+			if len(l.Operations) != 2 || len(l.Commits) != 2 || l.Operations[0] < 1 || l.Commits[0] < 1 {
+				return benchprofile.Invalid("load_witness")
+			}
+		}
+	}
+	return nil
+}
+
 // closureJudge decides one decoded series against the frozen budgets.
 func closureJudge(set *closureRecordSet) closureVerdict {
+	if err := closureLoadWitness(set); err != nil {
+		return closureVerdict{Status: 2, Marker: "CLOSURE-BENCH-INVALID", Reasons: []string{closureReason(err)}}
+	}
 	h := &set.Header
 	if h.Mode == "aa" {
 		return closureJudgeAA(set)
@@ -1069,6 +1090,9 @@ func closureJudgeArms(set *closureRecordSet) closureVerdict {
 
 func closureJudgeControl(set *closureRecordSet, kind string) closureVerdict {
 	v := closureVerdict{Status: 0, Marker: "CLOSURE-CONTROL-PASS kind=" + kind}
+	if err := closureLoadWitness(set); err != nil {
+		return closureVerdict{Status: 2, Marker: "CLOSURE-BENCH-INVALID", Reasons: []string{closureReason(err)}}
+	}
 	if set.Header.Mode != kind {
 		return closureVerdict{Status: 2, Marker: "CLOSURE-BENCH-INVALID", Reasons: []string{"control_mode"}}
 	}
@@ -1326,11 +1350,16 @@ type closureJudgeInput struct {
 
 // closureImageFor resolves the immutable image the judge reads. Tests and the
 // development image name their own root and manifest through the environment;
-// production defaults to the image's /src and its manifest.
+// production defaults to the image's /src and its manifest. The immutable image
+// is root-owned because its build wrote the captured records, and the judge is
+// a uid 1000 child: owner equality is against the image's uid 0, not the
+// process. An explicit staging root is caller-owned and keeps the caller's uid.
 func closureImageFor(root string) (*benchprofile.Image, error) {
 	imageRoot := os.Getenv("BOXSET_CLOSURE_IMAGE_ROOT")
+	staged := imageRoot != ""
 	if imageRoot == "" {
 		if root != "" && root != "." {
+			staged = true
 			abs, err := filepath.Abs(root)
 			if err != nil {
 				return nil, benchprofile.Invalid("image_root")
@@ -1353,7 +1382,10 @@ func closureImageFor(root string) (*benchprofile.Image, error) {
 	if err != nil {
 		return nil, benchprofile.Invalid("image_manifest")
 	}
-	uid := uint32(os.Getuid())
+	uid := uint32(0)
+	if staged {
+		uid = uint32(os.Getuid())
+	}
 	if raw := os.Getenv("BOXSET_CLOSURE_IMAGE_UID"); raw != "" {
 		n, err := strconv.ParseUint(raw, 10, 32)
 		if err != nil {

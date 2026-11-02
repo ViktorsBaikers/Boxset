@@ -41,10 +41,11 @@ import (
 )
 
 const (
-	closureSeedPassword = "closure-synthetic-admin-password"
-	closureWorkerBound  = 120 * time.Second
-	closureJobPoll      = 250 * time.Microsecond
-	closureJobWait      = 2 * time.Second
+	closureSeedPassword  = "closure-synthetic-admin-password"
+	closureWorkerBound   = 120 * time.Second
+	closureJobPoll       = 250 * time.Microsecond
+	closureJobWait       = 2 * time.Second
+	closureLoadStartWait = 5 * time.Second
 )
 
 // closureWorkerReport is the private child-to-parent envelope; only Worker is
@@ -525,6 +526,7 @@ func runClosureWorker(ctx context.Context, cfg closureWorkerConfig, stdout io.Wr
 		say(os.Stderr, "bencheffects: worker %v\n", err)
 		return exitFail
 	}
+	canonicalizeWorkerReport(report)
 	data, err := json.Marshal(report)
 	if err != nil {
 		say(os.Stderr, "bencheffects: worker encode\n")
@@ -536,8 +538,38 @@ func runClosureWorker(ctx context.Context, cfg closureWorkerConfig, stdout io.Wr
 	return exitPass
 }
 
+// canonicalizeWorkerReport fills every nil array in the report graph so the
+// strict no-null decoder accepts an arm that observed no jobs.
+func canonicalizeWorkerReport(report *closureWorkerReport) {
+	worker := &report.Worker
+	report.Jobs = canonicalArray(report.Jobs)
+	worker.Queries = canonicalArray(worker.Queries)
+	for i := range worker.Queries {
+		worker.Queries[i].Samples = canonicalArray(worker.Queries[i].Samples)
+	}
+	load := &worker.Load
+	load.AcquiredNS = nonNil(load.AcquiredNS)
+	load.ReleasedNS = nonNil(load.ReleasedNS)
+	load.Operations = nonNil(load.Operations)
+	load.Commits = nonNil(load.Commits)
+	load.IntervalOperations = canonicalArray(load.IntervalOperations)
+	for i := range load.IntervalOperations {
+		load.IntervalOperations[i] = nonNil(load.IntervalOperations[i])
+	}
+	worker.Store.Probes = canonicalArray(worker.Store.Probes)
+}
+
+// canonicalArray is nonNil for any array shape: encoded arrays are never null.
+func canonicalArray[T any](values []T) []T {
+	if values == nil {
+		return []T{}
+	}
+	return values
+}
+
 func closureWorkerRun(ctx context.Context, cfg closureWorkerConfig, arm closureArm) (*closureWorkerReport, error) {
 	epoch := time.Now()
+	frames := newClosureJobFrames(epoch)
 	id := closureBuildIdentity()
 	if id.digest == "" {
 		return nil, errors.New("build")
@@ -554,7 +586,7 @@ func closureWorkerRun(ctx context.Context, cfg closureWorkerConfig, arm closureA
 	if err != nil {
 		return nil, errors.New("worker_port")
 	}
-	serving, err := startServing(ctx, cfg.dir, outbound.Config{}, port)
+	serving, err := startServing(ctx, cfg.dir, outbound.Config{}, port, frames.publish)
 	if err != nil {
 		return nil, errors.New("worker_start")
 	}
@@ -567,6 +599,10 @@ func closureWorkerRun(ctx context.Context, cfg closureWorkerConfig, arm closureA
 			_ = stopServing(serving)
 			return nil, err
 		}
+	}
+	if err := closureEnsureProbe(ctx, serving.Effects.DB); err != nil {
+		_ = stopServing(serving)
+		return nil, err
 	}
 	commitsStart := serving.Effects.DB.Commits()
 	load, stopLoad, err := closureStartLoad(ctx, serving)
@@ -599,7 +635,7 @@ func closureWorkerRun(ctx context.Context, cfg closureWorkerConfig, arm closureA
 	}
 	var jobList []closureJob
 	if cfg.id == 131 {
-		jobList, err = closureJobs(ctx, serving, cfg, epoch, load)
+		jobList, err = closureJobs(ctx, serving, cfg, epoch, frames, load)
 		if err != nil {
 			stopLoad()
 			_ = stopServing(serving)
@@ -607,6 +643,10 @@ func closureWorkerRun(ctx context.Context, cfg closureWorkerConfig, arm closureA
 		}
 	}
 	stopLoad()
+	if err := closureLoadDiagnostic(os.Stderr, cfg.id, load); err != nil {
+		_ = stopServing(serving)
+		return nil, err
+	}
 	storeWindow, err := closureStoreWindow(ctx, serving.Effects.DB, cfg.dir, cfg.id == 131, commitsStart)
 	if err != nil {
 		_ = stopServing(serving)
@@ -767,30 +807,123 @@ func closureReadOracle(ctx context.Context, db *store.DB) (*closureOracle, error
 		}
 		o.cases = append(o.cases, closureOracleCase{ids: out, total: total})
 	}
-	for _, term := range []string{closureUniqueAlias(2), closureSharedAlias} {
-		var found []library.TitleID
-		err := db.Read(ctx, func(tx *sql.Tx) error {
-			rows, err := tx.QueryContext(ctx, `SELECT -rowid FROM title_search WHERE title_search MATCH ? AND rowid < 0 ORDER BY 1 LIMIT 50`,
-				`"`+strings.ReplaceAll(term, `"`, `""`)+`"`)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = rows.Close() }()
-			for rows.Next() {
-				var id int64
-				if err := rows.Scan(&id); err != nil {
-					return err
-				}
-				found = append(found, library.TitleID(id))
-			}
-			return rows.Err()
-		})
-		if err != nil {
-			return nil, errors.New("oracle_search")
+	for _, c := range closureCases {
+		if c.Search == "none" {
+			continue
 		}
-		o.cases = append(o.cases, closureOracleCase{ids: found, total: int64(len(found))})
+		term := closureUniqueAlias(2)
+		if c.Search == "common-title" {
+			term = closureSharedAlias
+		}
+		ids, err := closureSearchOracle(ctx, db, term, c.Limit)
+		if err != nil {
+			return nil, err
+		}
+		o.cases = append(o.cases, closureOracleCase{ids: ids, total: int64(len(ids))})
 	}
 	return o, nil
+}
+
+// closureSearchOracle derives one search expectation from the base tables: a
+// title matches when its name or one of its visible aliases contains the term,
+// the substring rule the trigram index implements. It never reads the index
+// under test, so it answers the same before and after a replacement.
+func closureSearchOracle(ctx context.Context, db *store.DB, term string, limit int64) ([]library.TitleID, error) {
+	type named struct {
+		id   int64
+		name string
+	}
+	type aliased struct {
+		title      int64
+		alias      string
+		generation sql.NullInt64
+	}
+	var names []named
+	var aliases []aliased
+	states := map[int64]string{}
+	err := db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id, name FROM title`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var n named
+			if err := rows.Scan(&n.id, &n.name); err != nil {
+				return err
+			}
+			names = append(names, n)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, errors.New("oracle_search")
+	}
+	err = db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id, state FROM alias_generation`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id int64
+			var state string
+			if err := rows.Scan(&id, &state); err != nil {
+				return err
+			}
+			states[id] = state
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, errors.New("oracle_search")
+	}
+	err = db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT title_id, alias, generation_id FROM title_alias`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var a aliased
+			if err := rows.Scan(&a.title, &a.alias, &a.generation); err != nil {
+				return err
+			}
+			aliases = append(aliases, a)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, errors.New("oracle_search")
+	}
+	want := strings.ToLower(term)
+	matched := map[int64]bool{}
+	for _, n := range names {
+		if strings.Contains(strings.ToLower(n.name), want) {
+			matched[n.id] = true
+		}
+	}
+	for _, a := range aliases {
+		if a.generation.Valid && states[a.generation.Int64] != "active" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(a.alias), want) {
+			matched[a.title] = true
+		}
+	}
+	ids := make([]int64, 0, len(matched))
+	for id := range matched {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if int64(len(ids)) > limit {
+		ids = ids[:limit]
+	}
+	out := make([]library.TitleID, len(ids))
+	for i := range ids {
+		out[i] = library.TitleID(ids[i])
+	}
+	return out, nil
 }
 
 func (o *closureOracle) forCase(c closureCase) closureOracleCase {
@@ -928,7 +1061,52 @@ func closureResultWitness(total int64, ids []library.TitleID) string {
 
 // ---- jobs ----------------------------------------------------------------
 
-func closureJobs(ctx context.Context, serving *server.Serving, cfg closureWorkerConfig, epoch time.Time, load *closureLoad) ([]closureJob, error) {
+// closureJobFrames records the committed transitions the job journeys measure:
+// the first running frame and the finishing frame, per job id, on the epoch the
+// other samples use. The composition publishes both, so a job that finishes
+// between two reads still has a start to sample.
+type closureJobFrames struct {
+	epoch    time.Time
+	mu       sync.Mutex
+	starts   map[int64]int64
+	finishes map[int64]int64
+}
+
+func newClosureJobFrames(epoch time.Time) *closureJobFrames {
+	return &closureJobFrames{epoch: epoch, starts: map[int64]int64{}, finishes: map[int64]int64{}}
+}
+
+func (f *closureJobFrames) publish(ev jobs.Event) {
+	at := time.Since(f.epoch).Nanoseconds()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch ev.State {
+	case store.JobRunning:
+		if _, ok := f.starts[ev.JobID]; !ok {
+			f.starts[ev.JobID] = at
+		}
+	case store.JobSucceeded:
+		if _, ok := f.finishes[ev.JobID]; !ok {
+			f.finishes[ev.JobID] = at
+		}
+	}
+}
+
+func (f *closureJobFrames) start(id int64) (int64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	at, ok := f.starts[id]
+	return at, ok
+}
+
+func (f *closureJobFrames) finish(id int64) (int64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	at, ok := f.finishes[id]
+	return at, ok
+}
+
+func closureJobs(ctx context.Context, serving *server.Serving, cfg closureWorkerConfig, epoch time.Time, frames *closureJobFrames, load *closureLoad) ([]closureJob, error) {
 	var adminID int64
 	err := serving.Effects.DB.Read(ctx, func(tx *sql.Tx) error {
 		return tx.QueryRowContext(ctx, `SELECT id FROM user WHERE username = 'closure-admin'`).Scan(&adminID)
@@ -939,7 +1117,7 @@ func closureJobs(ctx context.Context, serving *server.Serving, cfg closureWorker
 	var out []closureJob
 	for i := int64(1); i <= 50; i++ {
 		beforeOps := closureLoadOperations(load)
-		job, hold, commits, err := closureJourney(ctx, serving, cfg, adminID, epoch, i)
+		job, hold, commits, err := closureJourney(ctx, serving, cfg, adminID, epoch, frames, i)
 		if err != nil {
 			return nil, err
 		}
@@ -952,7 +1130,7 @@ func closureJobs(ctx context.Context, serving *server.Serving, cfg closureWorker
 	return out, nil
 }
 
-func closureJourney(ctx context.Context, serving *server.Serving, cfg closureWorkerConfig, adminID int64, epoch time.Time, ordinal int64) (closureJob, int64, int64, error) {
+func closureJourney(ctx context.Context, serving *server.Serving, cfg closureWorkerConfig, adminID int64, epoch time.Time, frames *closureJobFrames, ordinal int64) (closureJob, int64, int64, error) {
 	var hold int64
 	var blockerErr error
 	release := func() {}
@@ -996,31 +1174,14 @@ func closureJourney(ctx context.Context, serving *server.Serving, cfg closureWor
 	if blockerErr != nil {
 		return closureJob{}, 0, 0, benchprofile.Invalid("control_writer")
 	}
-	running := acceptEnd
-	succeeded := acceptEnd
-	deadline := time.Now().Add(closureJobWait)
-	for {
-		row, err := serving.Effects.DB.ReadJob(ctx, job.ID)
-		if err != nil {
-			return closureJob{}, 0, 0, err
-		}
-		if row.State == "running" && running == acceptEnd {
-			running = time.Since(epoch).Nanoseconds()
-		}
-		if row.State == "succeeded" {
-			succeeded = time.Since(epoch).Nanoseconds()
-			if running == acceptEnd {
-				running = succeeded
-			}
-			if row.ID <= 0 {
-				return closureJob{}, 0, 0, benchprofile.Invalid("job_identity")
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			return closureJob{}, 0, 0, benchprofile.Invalid("job_terminal")
-		}
-		time.Sleep(closureJobPoll)
+	running, succeeded, err := closureAwaitJob(ctx, job.ID, frames, acceptEnd, func(ctx context.Context) (store.Job, error) {
+		return serving.Effects.DB.ReadJob(ctx, job.ID)
+	})
+	if err != nil {
+		return closureJob{}, 0, 0, err
+	}
+	if job.ID <= 0 {
+		return closureJob{}, 0, 0, benchprofile.Invalid("job_identity")
 	}
 	commits := int64(0)
 	if cfg.control {
@@ -1034,83 +1195,219 @@ func closureJourney(ctx context.Context, serving *server.Serving, cfg closureWor
 	}, atomic.LoadInt64(&hold), commits, nil
 }
 
+// closureAwaitJob waits for one job's published start and finish frames. The row
+// read only detects a job that failed or never appeared, so a job that finished
+// between two reads keeps the start its claim published.
+func closureAwaitJob(ctx context.Context, id int64, frames *closureJobFrames, acceptEnd int64, read func(context.Context) (store.Job, error)) (running, succeeded int64, err error) {
+	deadline := time.Now().Add(closureJobWait)
+	for {
+		row, err := read(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		running, started := frames.start(id)
+		finished, done := frames.finish(id)
+		switch row.State {
+		case store.JobSucceeded:
+			if !started {
+				return 0, 0, benchprofile.Invalid("job_running")
+			}
+			if done {
+				// The claim can publish before Accept returns: a start the
+				// accept end precedes is a zero post-accept sample, and the
+				// finish cannot precede the start it follows.
+				if running < acceptEnd {
+					running = acceptEnd
+					if finished < running {
+						finished = running
+					}
+				}
+				return running, finished, nil
+			}
+		case store.JobFailed, store.JobReview, store.JobExpired:
+			return 0, 0, benchprofile.Invalid("job_terminal")
+		}
+		if time.Now().After(deadline) {
+			return 0, 0, benchprofile.Invalid("job_terminal")
+		}
+		time.Sleep(closureJobPoll)
+	}
+}
+
 // ---- load ----------------------------------------------------------------
 
+// closureSlotLoad is one background load; publish carries each operation as it
+// lands and the totals come back when the context ends.
+type closureSlotLoad func(ctx context.Context, publish func(operations, commits int64)) (operations, commits int64, err error)
+
+// closureStartLoad opens both background leases and returns only once each has
+// written its first operation: a slot can hold its lease and still be starved
+// before its first write, and a window opened on that slot measures nothing.
 func closureStartLoad(ctx context.Context, serving *server.Serving) (*closureLoad, func(), error) {
+	return closureStartLoadWith(ctx, serving, closureLoadStartWait, [2]closureSlotLoad{
+		func(ctx context.Context, publish func(int64, int64)) (int64, int64, error) {
+			return closureStoreLoad(ctx, serving.Effects.DB, publish)
+		},
+		func(ctx context.Context, publish func(int64, int64)) (int64, int64, error) {
+			return closureIngestLoad(ctx, publish), 0, nil
+		},
+	})
+}
+
+func closureStartLoadWith(ctx context.Context, serving *server.Serving, wait time.Duration, slots [2]closureSlotLoad) (*closureLoad, func(), error) {
 	load := &closureLoad{
 		Slots: 2, AcquiredNS: make([]int64, 2), ReleasedNS: make([]int64, 2),
 		Operations: make([]int64, 2), Commits: make([]int64, 2), live: &closureLiveState{},
 	}
 	epoch := time.Now()
 	ctx, cancel := context.WithCancel(ctx)
-	type slotState struct {
-		acquired, released int64
-	}
 	ready := make(chan int, 2)
-	done := make(chan slotState, 2)
-	for i := range 2 {
+	done := make(chan closureSlotState, 2)
+	for i := range slots {
 		go func() {
 			release, err := serving.Effects.Jobs.Slot(ctx)
 			if err != nil {
-				done <- slotState{}
+				done <- closureSlotState{index: i, err: err}
 				return
 			}
 			defer release()
-			acquired := time.Since(epoch).Nanoseconds()
+			state := closureSlotState{index: i, acquired: time.Since(epoch).Nanoseconds()}
 			ready <- i
-			var ops, commits int64
-			switch i {
-			case 0:
-				ops, commits = closureStoreLoad(ctx, serving)
-			default:
-				ops = closureIngestLoad(ctx)
-			}
-			load.live.ops[i].Store(ops)
-			load.live.commits[i].Store(commits)
-			done <- slotState{acquired: acquired, released: time.Since(epoch).Nanoseconds()}
+			state.operations, state.commits, state.err = slots[i](ctx, func(operations, commits int64) {
+				load.live.ops[i].Store(operations)
+				load.live.commits[i].Store(commits)
+			})
+			state.released = time.Since(epoch).Nanoseconds()
+			done <- state
 		}()
 	}
-	for range 2 {
+	for range slots {
 		select {
 		case <-ready:
 		case <-ctx.Done():
 		}
 	}
+	deadline := time.Now().Add(wait)
+	for {
+		dead := closureLoadDeadSlot(load)
+		if dead < 0 {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			cancel()
+			closureStopLoad(ctx, load, done)
+			return nil, nil, err
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			closureStopLoad(ctx, load, done)
+			return nil, nil, fmt.Errorf("load_start: slot %d", dead)
+		}
+		time.Sleep(closureJobPoll)
+	}
 	var once sync.Once
 	stop := func() {
 		once.Do(func() {
 			cancel()
-			for i := range 2 {
-				state := <-done
-				load.AcquiredNS[i] = state.acquired
-				load.ReleasedNS[i] = state.released
-				load.Operations[i] = load.live.ops[i].Load()
-				load.Commits[i] = load.live.commits[i].Load()
-			}
+			closureStopLoad(ctx, load, done)
 		})
 	}
 	return load, stop, nil
 }
 
-// closureStoreLoad keeps one bounded writer busy through the measured window.
-func closureStoreLoad(ctx context.Context, serving *server.Serving) (operations, commits int64) {
+// closureLoadDeadSlot is the first slot without a live operation, or -1 when
+// every slot has written one.
+func closureLoadDeadSlot(load *closureLoad) int {
+	for i := range load.live.ops {
+		if load.live.ops[i].Load() < 1 {
+			return i
+		}
+	}
+	return -1
+}
+
+// closureSlotState is one background lease's own final record; the slot index
+// travels with it so arrival order never decides attribution.
+type closureSlotState struct {
+	index               int
+	acquired, released  int64
+	operations, commits int64
+	err                 error
+}
+
+// closureStopLoad drains both leases and records each at its own index. A slot
+// that ended with no operation and no error measured no load, so the failure
+// names the slot and what its lease observed. The first failure by slot index
+// is kept; a later slot never replaces it.
+func closureStopLoad(ctx context.Context, load *closureLoad, done <-chan closureSlotState) {
+	var states [2]closureSlotState
+	for range states {
+		state := <-done
+		states[state.index] = state
+	}
+	for i, state := range states {
+		load.AcquiredNS[i] = state.acquired
+		load.ReleasedNS[i] = state.released
+		load.Operations[i] = state.operations
+		load.Commits[i] = state.commits
+		if load.failure != nil {
+			continue
+		}
+		switch {
+		case state.err != nil:
+			load.failure = state.err
+		case state.operations < 1:
+			load.failure = fmt.Errorf("slot %d: acquired=%d released=%d ctx=%v: %w", i,
+				boolIndex(state.acquired > 0), state.released-state.acquired, ctx.Err(), benchprofile.Invalid("load_witness"))
+		}
+	}
+}
+
+// closureLoadDiagnostic is the per-worker load line: it prints only for a load
+// that failed, so a clean series stays inside the runner's child-output cap.
+func closureLoadDiagnostic(w io.Writer, id int64, load *closureLoad) error {
+	if load.failure == nil {
+		return nil
+	}
+	say(w, "bencheffects: worker load id=%d ops=%d,%d commits=%d,%d acquired_ns=%d,%d released_ns=%d,%d failure=%v\n",
+		id, load.Operations[0], load.Operations[1], load.Commits[0], load.Commits[1],
+		load.AcquiredNS[0], load.AcquiredNS[1], load.ReleasedNS[0], load.ReleasedNS[1], load.failure)
+	return load.failure
+}
+
+// closureStoreLoad keeps one bounded writer busy through the measured window,
+// publishing each committed write so the window never opens on a starved slot.
+func closureStoreLoad(ctx context.Context, db *store.DB, publish func(operations, commits int64)) (operations, commits int64, err error) {
+	var writeErr error
 	for ctx.Err() == nil {
-		err := serving.Effects.DB.Write(ctx, func(tx *sql.Tx) error {
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `UPDATE bench_probe SET n = n + 1 WHERE id = 1`)
 			return err
-		})
-		if err != nil {
-			return operations, commits
+		}); err != nil {
+			if ctx.Err() == nil { // our own cancel ends the window; it names no cause
+				writeErr = err
+			}
+			break
 		}
 		operations++
 		commits++
+		publish(operations, commits)
 	}
-	return operations, commits
+	if operations < 1 || commits < 1 {
+		if writeErr != nil {
+			return 0, 0, fmt.Errorf("%w: store_write: %w", benchprofile.Invalid("load_witness"), writeErr)
+		}
+		return 0, 0, benchprofile.Invalid("load_witness")
+	}
+	if writeErr != nil {
+		return operations, commits, fmt.Errorf("store_write: %w", writeErr)
+	}
+	return operations, commits, nil
 }
 
 // closureIngestLoad exercises the parse/encode path the ingest load stands in
 // for; it makes no store write and claims no commit.
-func closureIngestLoad(ctx context.Context) (operations int64) {
+func closureIngestLoad(ctx context.Context, publish func(operations, commits int64)) (operations int64) {
 	for ctx.Err() == nil {
 		record := map[string]any{"kind": "closure-load", "n": operations}
 		data, err := json.Marshal(record)
@@ -1118,6 +1415,7 @@ func closureIngestLoad(ctx context.Context) (operations int64) {
 			var back map[string]any
 			if json.Unmarshal(data, &back) == nil {
 				operations++
+				publish(operations, 0)
 			}
 		}
 	}
@@ -1147,7 +1445,22 @@ func closureSeedWorkerAdmin(ctx context.Context, serving *server.Serving) error 
 	}); err != nil {
 		return errors.New("worker_admin_revision")
 	}
-	if err := storebench.CreateProbe(ctx, serving.Effects.DB); err != nil {
+	return nil
+}
+
+// closureEnsureProbe creates the row a store load writes, tolerating a store
+// that already carries it.
+func closureEnsureProbe(ctx context.Context, db *store.DB) error {
+	var present int64
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'bench_probe'`).Scan(&present)
+	}); err != nil {
+		return errors.New("worker_probe")
+	}
+	if present > 0 {
+		return nil
+	}
+	if err := storebench.CreateProbe(ctx, db); err != nil {
 		return errors.New("worker_probe")
 	}
 	return nil

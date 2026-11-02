@@ -34,6 +34,7 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/bench/internal/benchprofile"
 	"github.com/ViktorsBaikers/Boxset/internal/child"
+	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/redact"
 	"github.com/ViktorsBaikers/Boxset/internal/server"
@@ -451,8 +452,15 @@ func deviceOf(path string) (uint64, error) {
 
 // startServing starts one installation through the production composition on
 // dir. The harness never opens a store, a runtime or an outbound client of its
-// own: everything it measures is reached through the returned Serving.
-func startServing(ctx context.Context, dir string, env outbound.Config, port int) (*server.Serving, error) {
+// own: everything it measures is reached through the returned Serving. publish
+// is the caller's committed-transition hook, passed through to the composition;
+// with no hook the default hub publish is kept, so the steps that read frames
+// still see them.
+func startServing(ctx context.Context, dir string, env outbound.Config, port int, publish ...func(jobs.Event)) (*server.Serving, error) {
+	var hook func(jobs.Event)
+	if len(publish) > 0 {
+		hook = publish[0]
+	}
 	return server.Start(ctx, server.ServeConfig{
 		DataDir:      dir,
 		Port:         strconv.Itoa(port),
@@ -461,6 +469,7 @@ func startServing(ctx context.Context, dir string, env outbound.Config, port int
 		Log:          benchLog,
 		CrashMonitor: noCrashMonitor,
 		Outbound:     env,
+		Publish:      hook,
 	})
 }
 

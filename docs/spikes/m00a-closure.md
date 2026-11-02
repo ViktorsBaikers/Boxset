@@ -152,6 +152,17 @@ A status is one of `implemented`, `measured-historical`, `measured-synthetic`,
 | dev.commands | implemented | M00a | Makefile | the public targets and their concrete equivalents |
 | user.examples | implemented | M00a | docs/user/first-access-recovery.md | the exact copied commands run in `TestClosureUserExamples` |
 
+## Closure limitation: pending measurement gates
+
+This closure is not a full pass. 14 of 18 ledger rows are met on this candidate.
+Owner decision q-2026-11-02-001 (DEC-036) re-opens the four measurement outcomes
+as pending `-R2` gates: AC-004-R2 (the five-target command consumer with a
+prepared bundle), AC-038-R2 (P7M healthy measurement series), AC-039-R2
+(query-slow control) and AC-039-BULK-R2 (write-block control). Their historical
+ABANDON rows stay in the archived ledger as records, not passes. The fresh
+owner-authorized series is not run on this host, and
+`CLOSURE-COMMANDS-PASS` has not been produced on this candidate.
+
 ## What is deliberately not claimed
 
 - No fresh parser, access, store or closure timing is published here. The parser

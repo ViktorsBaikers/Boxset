@@ -63,7 +63,8 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 
 # capture_source DIR ARCHIVE builds one bounded, deterministic plain tar of the
 # admitted source set: go.mod, go.sum and files below cmd, internal, bench and
-# web, excluding generated and private leaves.
+# web, excluding generated and private leaves. The built internal/server/dist is
+# admitted because the arm embeds it.
 validate_source_list() {
 	list=$1
 	src=$2
@@ -95,9 +96,7 @@ capture_source() {
 		-v "$(CDPATH= cd -- "$src" && pwd):/src:ro" "$BOXSET_CLOSURE_IMAGE" sh -c '
 			cd /src || exit 1
 			find go.mod go.sum cmd internal bench web -type f 2>/dev/null |
-				grep -v -E "(^|/)(node_modules|\.vite|\.cache)(/|$)" |
-				grep -v -E "(^|/)dist/" >/tmp/list || exit 1
-			[ -f internal/server/dist/.keep ] && printf "internal/server/dist/.keep\n" >>/tmp/list
+				grep -v -E "(^|/)(node_modules|\.vite|\.cache)(/|$)" >/tmp/list || exit 1
 			LC_ALL=C sort -u -o /tmp/list /tmp/list || exit 1
 			[ -s /tmp/list ] || exit 1
 			tar --create --file /tmp/source.tar --format=ustar --mtime=@0 --owner=0 --group=0 \
@@ -136,8 +135,7 @@ canonical_files_json() {
 		else
 			find go.mod go.sum cmd internal bench web -type f 2>/dev/null
 		fi
-	) | grep -v -E '(^|/)(node_modules|\.vite|\.cache)(/|$)' | grep -v -E '(^|/)dist/' | LC_ALL=C sort -u >"$list"
-	[ -f "$dir/internal/server/dist/.keep" ] && printf 'internal/server/dist/.keep\n' >>"$list"
+	) | grep -v -E '(^|/)(node_modules|\.vite|\.cache)(/|$)' | LC_ALL=C sort -u >"$list"
 	LC_ALL=C sort -u -o "$list" "$list"
 	first=1
 	printf '['
@@ -249,6 +247,12 @@ prepare() {
 	if [ -n "${BOXSET_CLOSURE_DIST:-}" ] && [ "${BOXSET_CLOSURE_SELFCHECK:-0}" != 1 ]; then
 		die 2 "prepare_dist_override"
 	fi
+	dist_dir=${BOXSET_CLOSURE_DIST:-internal/server/dist}
+	if [ -d "$dist_dir" ] && [ -n "$(find "$dist_dir" -type f ! -name .keep -print -quit)" ]; then
+		shell_sha=$(find "$dist_dir" -type f -print0 | LC_ALL=C sort -z | xargs -0 cat | sha256sum | cut -d' ' -f1)
+	else
+		die 2 "prepare_shell_unavailable"
+	fi
 	[ -n "${BOXSET_CLOSURE_IMAGE:-}" ] || die 2 "prepare_image_unavailable"
 	image=$BOXSET_CLOSURE_IMAGE
 	command -v docker >/dev/null || die 2 "prepare_docker_unavailable"
@@ -277,6 +281,10 @@ prepare() {
 	esac
 	command -v git >/dev/null || die 2 "prepare_git_unavailable"
 	command -v jq >/dev/null || die 2 "prepare_jq_unavailable"
+	# The toolchain hash is only written from a real reading: an absent or
+	# failing `go version` is refused here, never hashed as an empty string.
+	toolchain_version=$(go version 2>/dev/null) || die 2 "prepare_toolchain_unavailable"
+	[ -n "$toolchain_version" ] || die 2 "prepare_toolchain_unavailable"
 	mkdir -p "$out/samples"
 	staging=$(mktemp -d "$out/.prepare.XXXXXX")
 	cleanup() { rm -rf "$staging"; }
@@ -329,6 +337,8 @@ prepare() {
 			base_identity=$oid
 			mkdir -p "$staging/base"
 			git archive --format=tar "$oid" go.mod go.sum cmd internal bench web | tar -xf - -C "$staging/base"
+			# The git archive has only the tracked .keep; shell identity is embedded_shell_sha256, not a measured path.
+			cp -R "$dist_dir/." "$staging/base/internal/server/dist/"
 			capture_source "$staging/base" "$out/base.src.tar"
 			mkdir -p "$staging/base.check"
 			tar -xf "$out/base.src.tar" -C "$staging/base.check"
@@ -363,7 +373,7 @@ prepare() {
 	protocol=$(sha bench/effects/closure_protocol.go)
 	fixture_recipe=$(sha bench/effects/closure_fixture.go)
 	schema=$(cat internal/store/migrations/*.sql | sha256sum | cut -d' ' -f1)
-	toolchain=$(go version | sha256sum | cut -d' ' -f1)
+	toolchain=$(printf '%s\n' "$toolchain_version" | sha256sum | cut -d' ' -f1)
 	benchstat=$(command -v benchstat 2>/dev/null || true)
 	if [ -n "$benchstat" ] && [ -x "$benchstat" ]; then
 		benchstat_sha=$(sha "$benchstat")
@@ -371,12 +381,6 @@ prepare() {
 		die 2 "prepare_benchstat_unavailable"
 	fi
 	profile=$(cat bench/internal/benchprofile/*.go | sha256sum | cut -d' ' -f1)
-	dist_dir=${BOXSET_CLOSURE_DIST:-internal/server/dist}
-	if [ -d "$dist_dir" ] && [ -n "$(find "$dist_dir" -type f ! -name .keep -print -quit)" ]; then
-		shell_sha=$(find "$dist_dir" -type f -print0 | LC_ALL=C sort -z | xargs -0 cat | sha256sum | cut -d' ' -f1)
-	else
-		die 2 "prepare_shell_unavailable"
-	fi
 	head_artifact=$(jq -nc --arg leaf "samples/head.bin" --arg source "$head_source" --arg overlay "$overlay" \
 		--arg binary "$(sha "$out/samples/head.bin")" --argjson build "$head_build" \
 		'{role:"head",leaf:$leaf,source_sha256:$source,overlay_sha256:$overlay,binary_sha256:$binary,build:$build}')
@@ -432,6 +436,9 @@ series() {
 	[ -s "$inputs/inputs.json" ] || die 2 "${kind}_inputs_unavailable"
 	[ -x "$inputs/samples/head.bin" ] || die 2 "${kind}_binary_unavailable"
 	[ ! -e "$run" ] || die 2 "${kind}_run_exists"
+	# jq reads this run's output after the child exits; checked before any
+	# Docker call so a missing tool names itself, not a wire refusal.
+	command -v jq >/dev/null || die 2 "run_jq_unavailable"
 	case $mode in
 	aa|compare|query-slow|write-block) ;;
 	*) die 2 "${kind}_mode_invalid" ;;
@@ -450,8 +457,15 @@ series() {
 	timeout=3600
 	extra=
 	[ "$kind" = rehearse ] && timeout=900 && extra="-closure-rehearse -arm $arm"
+	dev_run=scripts/dev-run.sh
+	# The self-check substitutes a recorder to assert the series' exact argv and
+	# inherited frozen image; production never reads the override.
+	if [ "${BOXSET_CLOSURE_SELFCHECK:-0}" = 1 ] && [ -n "${BOXSET_CLOSURE_DEV_RUN:-}" ]; then
+		dev_run=$BOXSET_CLOSURE_DEV_RUN
+	fi
 	# shellcheck disable=SC2086
-	scripts/dev-run.sh --bench "$cpuset" --write "$run/samples" --bench-data "$run/work" --timeout "$timeout" -- \
+	"$dev_run" --bench "$cpuset" --write "$run/samples" --bench-data "$run/work" \
+		--bench-input "$inputs" --timeout "$timeout" -- \
 		"$orchestrator" -closure "$mode" -arm-plan "$inputs/inputs.json" -out "$run/samples/samples.jsonl" $extra ||
 		status=$?
 	status=${status:-0}
@@ -758,11 +772,51 @@ self_check() {
 	sha256:????????????????????????????????????????????????????????????????) ;;
 	*) die 2 "selfcheck_image" ;;
 	esac
+	# The judge proves ownership against uid 0, so the real image must carry
+	# root-owned records and sticky root-owned parents, not a source-text claim.
+	image_owners=$(timeout 120 docker run --rm --network=none --user 0 \
+		--entrypoint /bin/sh "$BOXSET_CLOSURE_IMAGE" -euc '
+			for d in /src /src/docs /src/docs/spikes /src/docs/spikes/data; do
+				[ "$(stat -c "%u:%g:%a" "$d")" = "0:0:1777" ] || {
+					echo "$d $(stat -c "%u:%g:%a" "$d")"
+					exit 1
+				}
+			done
+			bad=$(find /src/docs/spikes/data -mindepth 1 \( ! -user 0 -o ! -group 0 \) -print -quit)
+			[ -z "$bad" ] || { echo "owner $bad"; exit 1; }
+			bad=$(find /src/docs/spikes/data -mindepth 1 -type d ! -perm 0555 -print -quit)
+			[ -z "$bad" ] || { echo "dir $bad"; exit 1; }
+			bad=$(find /src/docs/spikes/data -mindepth 1 -type f ! -perm 0444 ! -perm 0555 -print -quit)
+			[ -z "$bad" ] || { echo "file $bad"; exit 1; }
+			bad=$(find /src/docs/spikes/data -mindepth 3 -maxdepth 3 -type f -path "*/samples/*.bin" ! -perm 0555 -print -quit)
+			[ -z "$bad" ] || { echo "bin $bad"; exit 1; }
+		') || {
+		printf '%s\n' "$image_owners" >&2
+		die 2 "selfcheck_image_owners"
+	}
 	cases=0
 	mod_before=$(sha go.mod)
 	sum_before=$(sha go.sum)
 	host_judge_build "$T/judge-real" || die 2 "selfcheck_judge_build"
+	chmod 0755 "$T/judge-real" || die 2 "selfcheck_judge_chmod"
 	"$T/judge-real" -closure-build-info >/dev/null || die 2 "selfcheck_judge_exec"
+	# The judge is a uid 1000 child reading the image's root-owned synthetic
+	# record; its image-owner expectation is the build's uid 0, so the ownership
+	# check must pass and the record must reach its own later refusal.
+	image_run=bench-20000101T000000Z
+	cross_rc=0
+	cross_out=$(timeout 120 docker run --rm --network=none --user 1000 \
+		-v "$T/judge-real:/judge:ro" --entrypoint /judge "$BOXSET_CLOSURE_IMAGE" \
+		-closure-judge "docs/spikes/data/$image_run" 2>&1) || cross_rc=$?
+	[ "$cross_rc" = 2 ] || {
+		printf '%s\n' "$cross_out" >&2
+		die 2 "selfcheck_judge_crossing_status"
+	}
+	case $cross_out in
+	*"CLOSURE-BENCH-INVALID reason=record_incomplete"*) ;;
+	*) printf '%s\n' "$cross_out" >&2; die 2 "selfcheck_judge_crossing_reason" ;;
+	esac
+	cases=$((cases + 1))
 	env CGO_ENABLED=0 go test -count=1 -v ./bench/effects -run '^(TestClosureEstablishAndCandidateJoin|TestClosureShellEstablishStaged)$' >"$T/establish-real.out" 2>&1 || {
 		cat "$T/establish-real.out" >&2
 		die 2 "selfcheck_establish_real"
@@ -778,10 +832,15 @@ self_check() {
 	capture_source . "$T/repo.tar"
 	tar -xf "$T/repo.tar" -C "$T/src"
 	cases=$((cases + 1))
-	# A dirty production change must survive capture.
+	# A dirty production change and a built shell must survive capture.
 	printf '\n// self-check dirty production change\n' >>"$T/src/internal/library/search.go"
+	mkdir -p "$T/src/internal/server/dist/_app"
+	printf '<!doctype html>\n' >"$T/src/internal/server/dist/200.html"
+	printf '{"version":"selfcheck"}\n' >"$T/src/internal/server/dist/_app/version.json"
 	capture_source "$T/src" "$T/head.src.tar"
 	tar -tf "$T/head.src.tar" | grep -qx 'internal/server/dist/.keep' || die 2 "selfcheck_dist_keep"
+	tar -tf "$T/head.src.tar" | grep -qx 'internal/server/dist/200.html' || die 2 "selfcheck_dist_built"
+	tar -tf "$T/head.src.tar" | grep -qx 'internal/server/dist/_app/version.json' || die 2 "selfcheck_dist_built_asset"
 	tar -tf "$T/head.src.tar" | grep -qx 'internal/library/search.go' || die 2 "selfcheck_dirty_capture"
 	cases=$((cases + 1))
 	mkdir "$T/arm"
@@ -1347,6 +1406,36 @@ STUBCP
 		die 2 "selfcheck_dist_override"
 	fi
 	grep -q 'prepare_dist_override' "$T/distref.err" || die 2 "selfcheck_dist_override_diag"
+	mkdir -p "$T/keepdist"
+	: >"$T/keepdist/.keep"
+	if (BOXSET_CLOSURE_DIST=$T/keepdist; BOXSET_CLOSURE_SELFCHECK=1; \
+		prepare --first --out "$BENCH_ROOT/bench-20261029T145958Z") 2>"$T/nodist.err"; then
+		die 2 "selfcheck_shell_missing"
+	fi
+	grep -q 'prepare_shell_unavailable' "$T/nodist.err" || die 2 "selfcheck_shell_missing_diag"
+	cases=$((cases + 1))
+	# A host toolchain that cannot be read is refused, never hashed as empty.
+	mkdir "$T/nogo"
+	printf '#!/bin/sh\nexit 1\n' >"$T/nogo/go"
+	chmod +x "$T/nogo/go"
+	if (PATH="$T/nogo:$T/fakebin:$PATH"; BOXSET_CLOSURE_DIST=$T/dist; BOXSET_CLOSURE_SELFCHECK=1; \
+		prepare --first --out "$BENCH_ROOT/bench-20261029T145957Z") 2>"$T/nogo.err"; then
+		die 2 "selfcheck_toolchain_missing"
+	fi
+	grep -q 'prepare_toolchain_unavailable' "$T/nogo.err" || die 2 "selfcheck_toolchain_missing_diag"
+	[ ! -e "$BENCH_ROOT/bench-20261029T145957Z/inputs.json" ] || die 2 "selfcheck_toolchain_manifest"
+	cases=$((cases + 1))
+	# A toolchain command that exits zero but prints nothing is still unreadable.
+	mkdir "$T/emptygo"
+	printf '#!/bin/sh\nexit 0\n' >"$T/emptygo/go"
+	chmod +x "$T/emptygo/go"
+	if (PATH="$T/emptygo:$T/fakebin:$PATH"; BOXSET_CLOSURE_DIST=$T/dist; BOXSET_CLOSURE_SELFCHECK=1; \
+		prepare --first --out "$BENCH_ROOT/bench-20261029T145953Z") 2>"$T/emptygo.err"; then
+		die 2 "selfcheck_toolchain_empty"
+	fi
+	grep -q 'prepare_toolchain_unavailable' "$T/emptygo.err" || die 2 "selfcheck_toolchain_empty_diag"
+	[ ! -e "$BENCH_ROOT/bench-20261029T145953Z/inputs.json" ] || die 2 "selfcheck_toolchain_empty_manifest"
+	cases=$((cases + 1))
 	BOXSET_CLOSURE_DIST=$T/dist
 	BOXSET_CLOSURE_SELFCHECK=1
 	export BOXSET_CLOSURE_DIST BOXSET_CLOSURE_SELFCHECK
@@ -1355,6 +1444,54 @@ STUBCP
 		die 2 "selfcheck_prepare_first_shape"
 	"$T/head.bin" -closure-decode-inputs "$prep_first/inputs.json" >/dev/null ||
 		die 2 "selfcheck_prepare_first_decode"
+	# The series hands the runner the prepared bundle as --bench-input and the
+	# resolved frozen image through the environment, never a symbolic tag.
+	cat >"$T/argv-dev-run" <<'STUBDEVRUN'
+#!/bin/sh
+printf '%s\n' "$*" >"$ARGV_FILE"
+printf '%s\n' "$BOXSET_CLOSURE_IMAGE" >"$ARGV_IMAGE"
+write=
+while [ $# -gt 0 ]; do
+	if [ "$1" = "--write" ]; then shift; write=$1; fi
+	shift
+done
+mkdir -p "$write" || exit 1
+printf '%s\n' '{"type":"execution","workers":[{"kind":"cold","queries":[]},{"kind":"warm","queries":[]}],"jobs":[{}]}' >"$write/samples.jsonl"
+STUBDEVRUN
+	chmod +x "$T/argv-dev-run"
+	argv_run=$BENCH_ROOT/bench-20261029T145956Z
+	series_rc=0
+	(BOXSET_CLOSURE_SELFCHECK=1 BOXSET_CLOSURE_DEV_RUN=$T/argv-dev-run \
+		ARGV_FILE=$T/argv.args ARGV_IMAGE=$T/argv.image; \
+		export BOXSET_CLOSURE_SELFCHECK BOXSET_CLOSURE_DEV_RUN ARGV_FILE ARGV_IMAGE; \
+		series run --inputs "$prep_first" --mode aa --cpuset 0 --run "$argv_run") \
+		>"$T/series.out" 2>"$T/series.err" || series_rc=$?
+	if [ "$series_rc" != 0 ]; then cat "$T/series.err" >&2; die 2 "selfcheck_series_argv"; fi
+	grep -Fq -- "--bench-input $prep_first" "$T/argv.args" || die 2 "selfcheck_series_input"
+	grep -Fq -- "--write $argv_run/samples" "$T/argv.args" || die 2 "selfcheck_series_write"
+	grep -Fq -- "$prep_first/samples/head.bin" "$T/argv.args" || die 2 "selfcheck_series_orchestrator"
+	[ "$(cat "$T/argv.image")" = "$BOXSET_CLOSURE_IMAGE" ] || die 2 "selfcheck_series_image"
+	grep -q 'CLOSURE-RUN-COMPLETE mode=aa' "$T/series.out" || die 2 "selfcheck_series_marker"
+	rm -rf "$argv_run"
+	cases=$((cases + 1))
+	# A missing prepared bundle and a missing jq are named refusals before any
+	# Docker call, not a wire failure after a container ran.
+	if (series run --inputs "$T/no-bundle" --mode aa --cpuset 0 \
+		--run "$BENCH_ROOT/bench-20261029T145954Z") 2>"$T/nobundle.err"; then
+		die 2 "selfcheck_bundle_missing"
+	fi
+	grep -q 'run_inputs_unavailable' "$T/nobundle.err" || die 2 "selfcheck_bundle_missing_diag"
+	[ ! -e "$BENCH_ROOT/bench-20261029T145954Z" ] || die 2 "selfcheck_bundle_missing_created"
+	cases=$((cases + 1))
+	mkdir "$T/jqfree"
+	ln -s "$(command -v basename)" "$T/jqfree/basename"
+	if (PATH="$T/jqfree"; series run --inputs "$prep_first" --mode aa --cpuset 0 \
+		--run "$BENCH_ROOT/bench-20261029T145955Z") 2>"$T/nojq.err"; then
+		die 2 "selfcheck_run_jq"
+	fi
+	grep -q 'run_jq_unavailable' "$T/nojq.err" || die 2 "selfcheck_run_jq_diag"
+	[ ! -e "$BENCH_ROOT/bench-20261029T145955Z" ] || die 2 "selfcheck_run_jq_created"
+	cases=$((cases + 1))
 	head_source=$(jq -r '.head.source_sha256' "$prep_first/inputs.json")
 	computed_source=$(jq -cj '.head.files' "$prep_first/inputs.json" | sha256sum | cut -d' ' -f1)
 	[ "$head_source" = "$computed_source" ] || die 2 "selfcheck_prepare_first_source"
@@ -1362,6 +1499,25 @@ STUBCP
 	jq -n --arg run "$(basename "$prep_first")" --arg archive "$head_archive" --arg source "$head_source" \
 		'{schema:1,kind:"closure-baseline",baseline_source:{input_run:$run,archive_sha256:$archive,source_sha256:$source}}' \
 		>"$BASELINE_LEAF"
+	# The real judge refuses a runner image that is not the prepared capture
+	# image, before it loads a run or writes a candidate.
+	bind_dir=$BASELINE_DIR
+	BASELINE_DIR=$T/binding-baseline
+	BASELINE_LEAF=$BASELINE_DIR/foundation.json
+	bind_rc=0
+	(BOXSET_CLOSURE_IMAGE=sha256:1111111111111111111111111111111111111111111111111111111111111111; \
+		export BOXSET_CLOSURE_IMAGE; PATH="$T/fakedocker:$PATH"; \
+		establish --inputs "$prep_first" --healthy "$T/fake-healthy" \
+		--query "$T/fake-query" --block "$T/fake-block") 2>"$T/binding.err" || bind_rc=$?
+	[ "$bind_rc" = 2 ] || die 2 "selfcheck_image_binding_status"
+	grep -q 'reason=image_binding' "$T/binding.err" || die 2 "selfcheck_image_binding_diag"
+	[ -z "$(find "$BASELINE_DIR" -maxdepth 1 -name '.candidate*' -print -quit)" ] ||
+		die 2 "selfcheck_image_binding_candidate"
+	[ ! -e "$BASELINE_LEAF" ] || die 2 "selfcheck_image_binding_leaf"
+	rm -rf "$BASELINE_DIR"
+	BASELINE_DIR=$bind_dir
+	BASELINE_LEAF=$BASELINE_DIR/foundation.json
+	cases=$((cases + 1))
 	prep_second=$BENCH_ROOT/bench-20261029T150001Z
 	prepare --base baseline --out "$prep_second" >/dev/null || die 2 "selfcheck_prepare_base"
 	PATH=$saved_path
@@ -1372,6 +1528,24 @@ STUBCP
 		"$prep_second/inputs.json" >/dev/null || die 2 "selfcheck_prepare_base_source"
 	"$T/head.bin" -closure-decode-inputs "$prep_second/inputs.json" >/dev/null ||
 		die 2 "selfcheck_prepare_base_decode"
+	# A git base carries the built shell even though the tracked tree holds only
+	# the .keep placeholder; the archive is written before the source comparison.
+	mkdir "$T/gitdist"
+	printf '<!doctype html>\n' >"$T/gitdist/200.html"
+	gitbase=$BENCH_ROOT/bench-20261029T150002Z
+	gitbase_rc=0
+	(PATH="$T/fakebin:$PATH" BOXSET_CLOSURE_DIST=$T/gitdist; \
+		export PATH BOXSET_CLOSURE_DIST; \
+		prepare --base HEAD --out "$gitbase") >/dev/null 2>"$T/gitbase.err" || gitbase_rc=$?
+	case $gitbase_rc in
+	0) ;;
+	2) grep -q 'prepare_base_mismatch' "$T/gitbase.err" || die 2 "selfcheck_gitbase_status" ;;
+	*) die 2 "selfcheck_gitbase_status" ;;
+	esac
+	tar -tf "$gitbase/base.src.tar" | grep -qx 'internal/server/dist/200.html' || die 2 "selfcheck_gitbase_dist"
+	rm -rf "$gitbase"
+	PATH=$saved_path
+	cases=$((cases + 1))
 	BENCH_ROOT=$saved_bench_root
 	BASELINE_DIR=$saved_dir
 	BASELINE_LEAF=$saved_leaf
