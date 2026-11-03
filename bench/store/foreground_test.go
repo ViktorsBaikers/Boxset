@@ -81,7 +81,7 @@ const (
 	qRollupRow      = `SELECT r.episodes, r.monitored, r.on_disk, r.missing, r.size_bytes, r.next_air_utc, r.spine, r.spine_full, r.spine_omitted, t.kind, s.monitored, s.media_state FROM title_rollup r JOIN slot s ON s.id = r.slot_id JOIN title t ON t.id = r.title_id WHERE r.title_id = ? AND r.slot_id = ?`
 	qSlotEpisodeRow = `SELECT se.title_id, se.episode_id, se.monitored, se.state, se.size_bytes FROM slot s JOIN episode e ON e.title_id = s.title_id JOIN slot_episode se ON se.slot_id = s.id AND se.episode_id = e.id WHERE s.id = ? AND e.season = ? AND e.number = ?`
 	qSlotEpisodeSet = `UPDATE slot_episode SET monitored = ?, state = ?, size_bytes = ? WHERE slot_id = ? AND episode_id = ?`
-	qSearch         = `SELECT -rowid FROM title_search WHERE title_search MATCH ?1 AND rowid < 0 UNION SELECT a.title_id FROM title_search JOIN title_alias a ON a.id = title_search.rowid LEFT JOIN alias_generation g ON g.id = a.generation_id WHERE title_search MATCH ?1 AND title_search.rowid > 0 AND (a.generation_id IS NULL OR g.state = 'active') ORDER BY 1 LIMIT ?2`
+	qSearch         = `SELECT rowid FROM title_search_title WHERE title_search_title MATCH ?1 ORDER BY rowid LIMIT ?2`
 )
 
 type target struct {
@@ -644,6 +644,73 @@ func TestForegroundSeries(t *testing.T) {
 	execute := func(int) Run { return measureRun(t, KindExecution) }
 	if err := runSeries(os.Stdout, mode, path, execute, seriesFacts{swap: p.swapPages, memory: p.memory}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestForegroundSeriesSearchStatement(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	lib := library.New(db)
+	libr, err := lib.AddLibrary(ctx, library.LibrarySpec{
+		Name: "search plan", Defaults: library.LibraryDefaults{NamingLanguage: "en", SearchLanguage: "en", Profile: "hd"},
+		Template: []library.TemplateSlot{{Key: "hd", Primary: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	title, err := lib.AddMembership(ctx, library.MembershipRequest{
+		LibraryID: libr, MetadataID: "tvdb:search-plan", Kind: "series", Name: "Foreground Series",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.SetAliases(ctx, title.TitleID, nil, []string{"visible nickname"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, term := range []string{`"Foreground"`, `"visible nickname"`} {
+		var ids []library.TitleID
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			rows, err := tx.QueryContext(ctx, qSearch, term, 10)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var id library.TitleID
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				ids = append(ids, id)
+			}
+			return rows.Err()
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids, []library.TitleID{title.TitleID}) {
+			t.Fatalf("qSearch(%s) = %v, want [%d]", term, ids, title.TitleID)
+		}
+		lines, err := plan(ctx, db, qSearch, term, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all := strings.Join(lines, "\n")
+		t.Logf("qSearch(%s):\n%s", term, all)
+		if strings.Count(all, "VIRTUAL TABLE INDEX") != 1 || !strings.Contains(all, ":M") || strings.Contains(all, "TEMP B-TREE") {
+			t.Fatalf("search plan needs one FTS match and no sort:\n%s", all)
+		}
+		for _, line := range lines {
+			if f := strings.Fields(line); len(f) > 1 && (f[0] == "SCAN" || f[0] == "SEARCH") && f[1] != "title_search_title" {
+				t.Fatalf("search plan reads an old or base table: %s", line)
+			}
+		}
 	}
 }
 

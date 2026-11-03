@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,11 +14,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // firstMigration is the one embedded migration, read from the source tree rather
@@ -731,6 +734,30 @@ func TestPredecessorFileAdopted(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	closeIt(t, reopened)
+	var upgrade []Pending
+	closeIt(t, mustOpenSet(t, path, Options{BeforeMigrate: func(_ context.Context, p Pending) error {
+		upgrade = append(upgrade, p)
+		return nil
+	}}, mustSub(t)))
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 11 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 11", upgrade)
+	}
+	for query, want := range map[string]string{
+		"SELECT count(*) FROM title":        "1",
+		"SELECT count(*) FROM title_rollup": "1",
+		"SELECT rowid FROM title_search_title WHERE title_search_title MATCH 'alp' ORDER BY rowid LIMIT 10":   "1",
+		"SELECT rowid FROM title_search_title WHERE title_search_title MATCH 'bravo' ORDER BY rowid LIMIT 10": "1",
+		"SELECT alias_count FROM alias_generation WHERE id = 1":                                               "1",
+		"SELECT count(*) FROM pragma_foreign_key_check":                                                       "0",
+		"SELECT integrity_check FROM pragma_integrity_check":                                                  "ok",
+		"SELECT count(*) FROM slot WHERE owner = 'local' AND is_primary = 1":                                  "1",
+	} {
+		if got := rawRows(t, path, query); len(got) != 1 || got[0] != want {
+			t.Errorf("%s = %v, want %s", query, got, want)
+		}
+	}
 }
 
 // A predecessor file whose binary also embeds a later migration is adopted at
@@ -791,4 +818,265 @@ func TestForeignFileRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Embedding the full driver surface preserves database/sql cancellation and reuse.
+type backfillProbeDriverConn interface {
+	driver.Conn
+	driver.ConnPrepareContext
+	driver.ConnBeginTx
+	driver.ExecerContext
+	driver.QueryerContext
+	driver.Pinger
+	driver.SessionResetter
+	driver.Validator
+	sqlite.HookRegisterer
+}
+
+type backfillProbeConnector struct {
+	driver.Connector
+	hook           sqlite.PreUpdateHookFn
+	opened, closed atomic.Int64
+}
+
+func (c *backfillProbeConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	full, ok := conn.(backfillProbeDriverConn)
+	if !ok {
+		return nil, errors.Join(fmt.Errorf("fixture: sqlite connection %T lacks migration interfaces", conn), conn.Close())
+	}
+	full.RegisterPreUpdateHook(c.hook)
+	c.opened.Add(1)
+	return &backfillProbeConn{backfillProbeDriverConn: full, closed: &c.closed}, nil
+}
+
+type backfillProbeConn struct {
+	backfillProbeDriverConn
+	closed *atomic.Int64
+}
+
+func (c *backfillProbeConn) Close() error {
+	c.RegisterPreUpdateHook(nil)
+	c.closed.Add(1)
+	return c.backfillProbeDriverConn.Close()
+}
+
+func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
+	ctx := t.Context()
+	src := mustSub(t)
+	names, err := fs.Glob(src, "*.sql")
+	if err != nil || len(names) != 11 {
+		t.Fatalf("migration chain = %v, %v; want eleven files", names, err)
+	}
+	set, prior := fstest.MapFS{}, fstest.MapFS{}
+	for _, name := range names[:10] {
+		body, err := fs.ReadFile(src, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set[name] = &fstest.MapFile{Data: body}
+		prior[name] = set[name]
+	}
+	path := newPath(t)
+	closeIt(t, mustOpenSet(t, path, Options{}, prior))
+	populate(t, path)
+	rawExec(t, path,
+		`INSERT INTO title (id, metadata_id, kind, name) VALUES (2, 'tt2', 'movie', 'charlie two')`,
+		`INSERT INTO title_alias (id, title_id, alias) VALUES (2, 1, 'manual alias')`,
+		`INSERT INTO alias_generation (id, dataset, state) VALUES (2, 'd', 'staging'), (3, 'old', 'retired')`,
+		`INSERT INTO title_alias (id, title_id, generation_id, alias) VALUES (3, 2, 2, 'hidden delta'), (4, 2, 3, 'retired echo')`,
+	)
+	beforeCatalog := catalogOf(t, path)
+	beforeTables := tableNames(t, path)
+	before := map[string][]string{}
+	for _, name := range rawRows(t, path, `SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'`) {
+		rows := rawRows(t, path, `SELECT * FROM "`+name+`"`)
+		slices.Sort(rows)
+		before[name] = rows
+	}
+	unchanged := func() {
+		t.Helper()
+		if got := catalogOf(t, path); !slices.Equal(got, beforeCatalog) || tableNames(t, path) != beforeTables {
+			t.Fatal("interrupted backfill changed the previous catalog")
+		}
+		for name, want := range before {
+			got := rawRows(t, path, `SELECT * FROM "`+name+`"`)
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("interrupted backfill changed %s:\n got %v\nwant %v", name, got, want)
+			}
+		}
+		if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {
+			t.Fatalf("interrupted backfill stamp = %v, want [2]", got)
+		}
+		for term, want := range map[string]string{"alpha": "-1", "bravo": "1", "manual": "2"} {
+			if got := rawRows(t, path, `SELECT rowid FROM title_search WHERE title_search MATCH '`+term+`'`); !slices.Equal(got, []string{want}) {
+				t.Fatalf("previous index Search(%s) = %v, want [%s]", term, got, want)
+			}
+		}
+		rawExec(t, path, `INSERT INTO title_search (title_search, rank) VALUES ('integrity-check', 1)`)
+	}
+	body, err := fs.ReadFile(src, "00011_title_search_doc.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := strings.LastIndex(string(body), "\nINSERT INTO title_search_doc")
+	if at < 0 {
+		t.Fatal("backfill insertion not found")
+	}
+	const interrupt = `
+-- +goose StatementBegin
+CREATE TRIGGER doc_backfill_interrupt BEFORE INSERT ON title_search_doc WHEN NEW.title_id = 2
+BEGIN
+    SELECT CASE WHEN (SELECT count(*) FROM title_search_doc) = 1
+        AND (SELECT count(*) FROM title_search_title WHERE title_search_title MATCH 'alpha') = 1
+        THEN RAISE(ABORT, 'doc_backfill_partial')
+        ELSE RAISE(ABORT, 'doc_backfill_probe_invalid') END;
+END;
+-- +goose StatementEnd
+`
+	set["00011_title_search_doc.sql"] = &fstest.MapFile{Data: []byte(string(body[:at]) + interrupt + string(body[at:]))}
+	calls := 0
+	if db, err := openSet(t, path, Options{BeforeMigrate: anyBackup(&calls)}, set); db != nil || err == nil || !strings.Contains(err.Error(), "doc_backfill_partial") {
+		t.Fatalf("mid-backfill interruption = %v, %v; want partial doc and FTS insertion before abort", db, err)
+	}
+	if calls != 1 {
+		t.Fatalf("interrupted migration called backup %d times, want 1", calls)
+	}
+	unchanged()
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if db, err := open(canceled, path, Options{BeforeMigrate: func(context.Context, Pending) error {
+		cancel()
+		return nil
+	}}, src); db != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-apply cancellation = %v, %v; want no DB and context.Canceled", db, err)
+	}
+	unchanged()
+
+	const probeSQL = `
+CREATE TABLE doc_backfill_probe (docs INTEGER NOT NULL, matches INTEGER NOT NULL) STRICT;
+-- +goose StatementBegin
+CREATE TRIGGER doc_backfill_observe BEFORE INSERT ON title_search_doc WHEN NEW.title_id = 2
+BEGIN
+    INSERT INTO doc_backfill_probe SELECT
+        (SELECT count(*) FROM title_search_doc),
+        (SELECT count(*) FROM title_search_title WHERE title_search_title MATCH 'alpha');
+END;
+-- +goose StatementEnd
+`
+	set["00011_title_search_doc.sql"] = &fstest.MapFile{Data: []byte(string(body[:at]) + probeSQL + string(body[at:]))}
+	migrations, err := loadMigrations(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := sqlite.NewConnector(path + "?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inFlight, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	cause := errors.New("observed partial document and FTS backfill")
+	observations := 0
+	var values [2]any
+	var probeErr error
+	probe := &backfillProbeConnector{Connector: base, hook: func(data sqlite.SQLitePreUpdateData) {
+		if data.DatabaseName != "main" || data.TableName != "doc_backfill_probe" || data.Op != sqlite3.SQLITE_INSERT {
+			return
+		}
+		observations++
+		if data.Count() != 2 {
+			probeErr = fmt.Errorf("probe has %d columns, want 2", data.Count())
+			return
+		}
+		if probeErr = data.New(values[:]...); probeErr != nil {
+			return
+		}
+		if values[0] != int64(1) || values[1] != int64(1) {
+			probeErr = fmt.Errorf("partial work = %v, want doc=1 FTS=1", values)
+			return
+		}
+		stop(cause)
+	}}
+	internal := mustOpenSet(t, path, Options{}, prior)
+	calls = 0
+	err = internal.migrate(inFlight, probe, migrations, false, Options{BeforeMigrate: anyBackup(&calls)})
+	probe.hook = nil
+	closeIt(t, internal)
+	if probeErr != nil || observations != 1 || values != [2]any{int64(1), int64(1)} {
+		t.Fatalf("fixture: in-flight signal observations=%d values=%v error=%v; want one doc=1 FTS=1 observation", observations, values, probeErr)
+	}
+	if !errors.Is(err, context.Canceled) || context.Cause(inFlight) != cause {
+		t.Fatalf("in-flight migration after doc=1 FTS=1 = %v, cause %v; want context.Canceled from partial work", err, context.Cause(inFlight))
+	}
+	if calls != 1 || probe.opened.Load() == 0 || probe.opened.Load() != probe.closed.Load() {
+		t.Fatalf("migration lifecycle: backup=%d opened=%d closed=%d", calls, probe.opened.Load(), probe.closed.Load())
+	}
+	unchanged()
+
+	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
+	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
+		if p.From != 10 || p.To != 11 {
+			t.Fatalf("retry pending = %+v, want 10 to 11", p)
+		}
+		return p.SnapshotInto(c, snapshot)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, db)
+	if got := catalogOf(t, snapshot); !slices.Equal(got, beforeCatalog) {
+		t.Fatal("retry snapshot did not preserve the previous schema")
+	}
+	for name, want := range before {
+		got := rawRows(t, snapshot, `SELECT * FROM "`+name+`"`)
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("retry snapshot changed %s: %v, want %v", name, got, want)
+		}
+		if name == "boxset_schema_hash" || name == "goose_db_version" {
+			continue
+		}
+		got = rawRows(t, path, `SELECT * FROM "`+name+`"`)
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("retry changed base table %s: %v, want %v", name, got, want)
+		}
+	}
+	if got := rawRows(t, path, `SELECT title_id, term FROM title_search_doc ORDER BY title_id`); !slices.Equal(got, []string{"1|alpha one\x01bravo two\x01manual alias", "2|charlie two"}) {
+		t.Fatalf("retry documents = %q, want only title names and visible aliases", got)
+	}
+	for term, want := range map[string][]string{"alpha": {"1"}, "bravo": {"1"}, "manual": {"1"}, "charlie": {"2"}, "hidden": nil, "retired": nil} {
+		got := rawRows(t, path, `SELECT rowid FROM title_search_title WHERE title_search_title MATCH '`+term+`' ORDER BY rowid LIMIT 10`)
+		if !slices.Equal(got, want) {
+			t.Fatalf("retry Search(%s) = %v, want %v", term, got, want)
+		}
+	}
+	rawExec(t, path, `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`)
+	if got := storedHashes(t, path); len(got) != 11 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
+		t.Fatalf("retry migration hashes = %v", got)
+	}
+	if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {
+		t.Fatalf("retry stamp = %v, want [2]", got)
+	}
+	if strings.Contains(tableNames(t, path), "doc_backfill_probe") || strings.Contains(tableNames(t, path), "doc_backfill_observe") {
+		t.Fatal("retry retained test probe objects")
+	}
+	if older, err := openSet(t, path, Options{}, fstest.MapFS{"00001_library.sql": set["00001_library.sql"]}); older != nil || !errors.Is(err, ErrSchemaNewer) {
+		t.Fatalf("older binary over the retry = %v, %v; want ErrSchemaNewer", older, err)
+	}
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, reopened)
+	for _, query := range []string{"SELECT count(*) FROM boxset_schema_hash WHERE version = 11", "SELECT count(*) FROM goose_db_version WHERE version_id = 11 AND is_applied = 1"} {
+		if got := rawRows(t, path, query); !slices.Equal(got, []string{"1"}) {
+			t.Fatalf("duplicate-free reopen %s = %v, want [1]", query, got)
+		}
+	}
+	t.Logf("SQL abort and in-flight cancellation after doc=1 FTS=1; rollback tables=%d; migration connections=%d/%d closed; retry version=11 user_version=2", len(before), probe.opened.Load(), probe.closed.Load())
 }

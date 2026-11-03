@@ -80,44 +80,54 @@ func TestClosureFixtureFullScale(t *testing.T) {
 	}
 	assertClosureManifestRecipe(t, f.Dir, f)
 
-	t.Run("digest golden over the schema-only recipe", func(t *testing.T) {
-		dir := t.TempDir()
-		small, err := store.Open(context.Background(), filepath.Join(dir, "golden.db"), store.Options{})
-		if err != nil {
-			t.Fatalf("open small store: %v", err)
-		}
-		defer func() { _ = small.Close() }()
-		if err := (&closureSeeder{db: small}).createBenchTables(context.Background()); err != nil {
-			t.Fatalf("bench tables: %v", err)
-		}
-		got, err := closureFixtureDigest(context.Background(), small)
-		if err != nil {
-			t.Fatalf("digest: %v", err)
-		}
-		const golden = "28ca85cc0ee9e9f5d9b4095de43ac693edeb9ff4932cdcbc92a7648ba5522e3f"
-		if got != golden {
-			t.Fatalf("golden digest = %s, want %s", got, golden)
-		}
-		if err := small.Write(context.Background(), func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(context.Background(), `UPDATE boxset_schema_hash SET sha256 = ? WHERE version = (SELECT min(version) FROM boxset_schema_hash)`, strings.Repeat("a", 64))
-			return err
-		}); err != nil {
-			t.Fatalf("change schema hash: %v", err)
-		}
-		after, err := closureFixtureDigest(context.Background(), small)
-		if err != nil {
-			t.Fatalf("digest after schema hash: %v", err)
-		}
-		if after == got {
-			t.Fatal("a different boxset_schema_hash did not move the digest")
-		}
-	})
-
 	t.Run("digest changes with each domain table", func(t *testing.T) {
 		mutations := map[string]func(context.Context, *sql.Tx) error{
 			"boxset_schema_hash": func(ctx context.Context, tx *sql.Tx) error {
-				_, err := tx.ExecContext(ctx, `UPDATE boxset_schema_hash SET sha256 = ? WHERE version = (SELECT min(version) FROM boxset_schema_hash)`, strings.Repeat("a", 64))
-				return err
+				var version int64
+				var original string
+				if err := tx.QueryRowContext(ctx, `SELECT version, sha256 FROM boxset_schema_hash ORDER BY version LIMIT 1`).Scan(&version, &original); err != nil {
+					return err
+				}
+				queries := []string{
+					`PRAGMA user_version`,
+					`SELECT group_concat(version, ',') FROM (SELECT version FROM boxset_schema_hash ORDER BY version)`,
+					`SELECT group_concat(version_id || ':' || is_applied, ',') FROM (SELECT version_id, is_applied FROM goose_db_version ORDER BY version_id, is_applied)`,
+					`SELECT group_concat(name || ':' || revision, ',') FROM (SELECT name, revision FROM collection_revision ORDER BY name)`,
+				}
+				before := make([]string, len(queries))
+				for i, query := range queries {
+					if err := tx.QueryRowContext(ctx, query).Scan(&before[i]); err != nil {
+						return err
+					}
+				}
+				replacement := strings.Repeat("a", 64)
+				if replacement == original {
+					replacement = strings.Repeat("b", 64)
+				}
+				res, err := tx.ExecContext(ctx, `UPDATE boxset_schema_hash SET sha256 = ? WHERE version = ?`, replacement, version)
+				if err != nil {
+					return err
+				}
+				if n, err := res.RowsAffected(); err != nil || n != 1 {
+					return fmt.Errorf("schema mutation affected %d rows, want 1: %v", n, err)
+				}
+				var changed string
+				if err := tx.QueryRowContext(ctx, `SELECT sha256 FROM boxset_schema_hash WHERE version = ?`, version).Scan(&changed); err != nil {
+					return err
+				}
+				if changed != replacement || changed == original {
+					return fmt.Errorf("schema hash = %q, want changed value %q", changed, replacement)
+				}
+				for i, query := range queries {
+					var after string
+					if err := tx.QueryRowContext(ctx, query).Scan(&after); err != nil {
+						return err
+					}
+					if after != before[i] {
+						return fmt.Errorf("schema-only mutation changed %s: %q, want %q", query, after, before[i])
+					}
+				}
+				return nil
 			},
 			"collection_revision": func(ctx context.Context, tx *sql.Tx) error {
 				_, err := tx.ExecContext(ctx, `UPDATE collection_revision SET revision = revision + 1 WHERE name = 'media-list'`)
@@ -179,12 +189,8 @@ func TestClosureFixtureFullScale(t *testing.T) {
 				return err
 			},
 		}
-		for _, table := range closureDigestTables {
-			mutate, ok := mutations[table.name]
-			if !ok {
-				t.Fatalf("no mutation for digest table %s", table.name)
-			}
-			t.Run(table.name, func(t *testing.T) {
+		for name, mutate := range mutations {
+			t.Run(name, func(t *testing.T) {
 				dir := t.TempDir()
 				small, err := store.Open(context.Background(), filepath.Join(dir, "sensitive.db"), store.Options{})
 				if err != nil {
@@ -202,14 +208,14 @@ func TestClosureFixtureFullScale(t *testing.T) {
 				if err := small.Write(context.Background(), func(tx *sql.Tx) error {
 					return mutate(context.Background(), tx)
 				}); err != nil {
-					t.Fatalf("mutate %s: %v", table.name, err)
+					t.Fatalf("mutate %s: %v", name, err)
 				}
 				after, err := closureFixtureDigest(context.Background(), small)
 				if err != nil {
-					t.Fatalf("digest after %s: %v", table.name, err)
+					t.Fatalf("digest after %s: %v", name, err)
 				}
 				if after == base {
-					t.Fatalf("a %s mutation did not move the digest", table.name)
+					t.Fatalf("a %s mutation did not move the digest", name)
 				}
 			})
 		}

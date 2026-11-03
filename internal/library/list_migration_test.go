@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pressly/goose/v3"
+
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -30,6 +32,8 @@ var mergedMigrationHashes = []string{
 	"6c6812f2657b0343ada32a6e43961b4eaee8a2724314a214a8a2b366787ec6f4",
 	"b4542352f27da04b5e114fbcfccc1194df65ef89be99330fa01b2105ec1ab8c4",
 }
+
+const mediaListMigrationHash = "5b136554a90f058f706e0b7fa7fb65c6c88ab497193ad33896d4027a1a1c8e05"
 
 // mediaListTriggerNames is the exact set of triggers that advance the list
 // revision: three on the title row a page returns and three on its membership.
@@ -146,26 +150,29 @@ func TestMediaListMigrationState(t *testing.T) {
 	if got := queryInt(t, db, "PRAGMA user_version"); got != store.SchemaVersion {
 		t.Errorf("user_version = %d, want the managed %d", got, store.SchemaVersion)
 	}
-	if got, want := queryInt(t, db, "SELECT max(version_id) FROM goose_db_version"), len(mergedMigrationHashes)+1; got != want {
+	if got, want := queryInt(t, db, "SELECT max(version_id) FROM goose_db_version"), len(mergedMigrationHashes)+2; got != want {
 		t.Errorf("the applied chain ends at %d, want %d", got, want)
 	}
 	// The sealed chain's bytes are unchanged; the new migration is recorded too.
 	hashes := storedHashes(t, db)
-	if len(hashes) != len(mergedMigrationHashes)+1 {
-		t.Fatalf("stored hashes = %v, want the merged chain and 00010", hashes)
+	if len(hashes) != len(mergedMigrationHashes)+2 {
+		t.Fatalf("stored hashes = %v, want the merged chain and 00011", hashes)
 	}
 	for i, hash := range mergedMigrationHashes {
 		if want := hash; !strings.HasSuffix(hashes[i], "|"+want) {
 			t.Errorf("migration %d hash = %s, want %s", i+1, hashes[i], want)
 		}
 	}
-	body, err := os.ReadFile(filepath.Join("..", "store", "migrations", "00010_media_list.sql"))
+	if want := "10|" + mediaListMigrationHash; hashes[9] != want {
+		t.Errorf("merged migration 10 = %s, want %s", hashes[9], want)
+	}
+	body, err := os.ReadFile(filepath.Join("..", "store", "migrations", "00011_title_search_doc.sql"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(body)
-	if want := "10|" + hex.EncodeToString(sum[:]); hashes[9] != want {
-		t.Errorf("migration 10 = %s, want %s", hashes[9], want)
+	if want := "11|" + hex.EncodeToString(sum[:]); hashes[10] != want {
+		t.Errorf("migration 11 = %s, want %s", hashes[10], want)
 	}
 
 	var ddl string
@@ -298,50 +305,42 @@ func TestMediaListRevisionTriggers(t *testing.T) {
 	})
 }
 
-// TestMediaListMigrationRefusalAndRecovery takes a disposable store back to the
-// file an installation holds before 00010, refuses the pending migration, then
-// applies it. The refused attempt leaves no object of it behind.
+// A real version-nine fixture keeps the old search index until both pending
+// migrations commit; recovery never down-migrates a current store.
 func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "store.db")
-	db, err := store.Open(ctx, path, store.Options{})
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	lib := New(db)
-	libr, err := lib.AddLibrary(ctx, LibrarySpec{Name: "Movies",
-		Defaults: LibraryDefaults{NamingLanguage: "en", SearchLanguage: "en", Profile: "p"},
-		Template: []TemplateSlot{{Key: "hd", Primary: true}}})
-	if err != nil {
-		t.Fatalf("AddLibrary: %v", err)
-	}
-	if _, err := lib.AddMembership(ctx, MembershipRequest{LibraryID: libr, MetadataID: "tmdb:603", Kind: kindMovie, Name: "Kept Movie"}); err != nil {
-		t.Fatalf("AddMembership: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Take the file back to version 9: drop the objects and the records 00010
-	// added, exactly as a binary that embeds up to 00009 left it.
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw.SetMaxOpenConns(1)
+	if _, err := raw.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL"); err != nil {
+		t.Fatal(err)
+	}
+	p, err := goose.NewProvider(goose.DialectSQLite3, raw, os.DirFS(filepath.Join("..", "store", "migrations")), goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.UpTo(ctx, 9); err != nil {
+		t.Fatal(err)
+	}
+	for i, hash := range mergedMigrationHashes {
+		if _, err := raw.ExecContext(ctx, `INSERT INTO boxset_schema_hash (version, sha256) VALUES (?, ?)`, i+1, hash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	libr := LibraryID(1)
 	for _, stmt := range []string{
-		"DROP INDEX title_kind_page",
-		"DROP TRIGGER title_media_list_insert", "DROP TRIGGER title_media_list_update", "DROP TRIGGER title_media_list_delete",
-		"DROP TRIGGER library_title_media_list_insert", "DROP TRIGGER library_title_media_list_update", "DROP TRIGGER library_title_media_list_delete",
-		"DELETE FROM collection_revision WHERE name = 'media-list'",
-		"DELETE FROM boxset_schema_hash WHERE version = 10",
-		"DELETE FROM goose_db_version WHERE version_id = 10",
+		`INSERT INTO library (id, name, default_monitored, default_naming_language, default_search_language, default_profile) VALUES (1, 'Movies', 0, 'en', 'en', 'p')`,
+		`INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:603', 'movie', 'Kept Movie')`,
+		`INSERT INTO library_title (library_id, title_id) VALUES (1, 1)`,
 	} {
 		if _, err := raw.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	if err := raw.Close(); err != nil {
+	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
 	before := schemaNames(t, path)
@@ -438,7 +437,7 @@ func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 	// The retried apply takes its pre-migration snapshot and then migrates.
 	var pending []store.Pending
 	snapshot := filepath.Join(t.TempDir(), "pre-00010.db")
-	db, err = store.Open(ctx, path, store.Options{BeforeMigrate: func(c context.Context, p store.Pending) error {
+	db, err := store.Open(ctx, path, store.Options{BeforeMigrate: func(c context.Context, p store.Pending) error {
 		pending = append(pending, p)
 		return p.SnapshotInto(c, snapshot)
 	}})
@@ -450,8 +449,8 @@ func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	if len(pending) != 1 || pending[0].From != int64(len(mergedMigrationHashes)) || pending[0].To != int64(len(mergedMigrationHashes)+1) {
-		t.Fatalf("BeforeMigrate calls = %+v, want one from 9 to 10", pending)
+	if len(pending) != 1 || pending[0].From != int64(len(mergedMigrationHashes)) || pending[0].To != int64(len(mergedMigrationHashes)+2) {
+		t.Fatalf("BeforeMigrate calls = %+v, want one from 9 to 11", pending)
 	}
 	if got := schemaNames(t, snapshot); slices.Contains(got, "index title_kind_page") {
 		t.Error("the pre-migration snapshot already holds the list index")
@@ -469,8 +468,8 @@ func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 	if got := rawStrings(t, snapshot, `SELECT lt.library_id || '|' || t.metadata_id FROM library_title lt JOIN title t ON t.id = lt.title_id`); !slices.Equal(got, []string{wantMember}) {
 		t.Errorf("the pre-migration snapshot memberships = %v, want %q", got, wantMember)
 	}
-	if got := rawStrings(t, path, "SELECT max(version_id) FROM goose_db_version"); !slices.Equal(got, []string{"10"}) {
-		t.Errorf("the recovered file records %v, want version 10", got)
+	if got := rawStrings(t, path, "SELECT max(version_id) FROM goose_db_version"); !slices.Equal(got, []string{"11"}) {
+		t.Errorf("the recovered file records %v, want version 11", got)
 	}
 	// The retried apply records 00010 exactly once.
 	if got := rawStrings(t, path, "SELECT count(*) FROM boxset_schema_hash WHERE version = 10"); !slices.Equal(got, []string{"1"}) {
@@ -478,6 +477,12 @@ func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 	}
 	if got := rawStrings(t, path, "SELECT count(*) FROM goose_db_version WHERE version_id = 10 AND is_applied = 1"); !slices.Equal(got, []string{"1"}) {
 		t.Errorf("the recovery recorded %v applied 00010 versions, want 1", got)
+	}
+	if got := rawStrings(t, path, "SELECT count(*) FROM boxset_schema_hash WHERE version = 11"); !slices.Equal(got, []string{"1"}) {
+		t.Errorf("the recovery recorded %v 00011 hash rows, want 1", got)
+	}
+	if got := rawStrings(t, path, "SELECT count(*) FROM goose_db_version WHERE version_id = 11 AND is_applied = 1"); !slices.Equal(got, []string{"1"}) {
+		t.Errorf("the recovery recorded %v applied 00011 versions, want 1", got)
 	}
 	if got := queryInt(t, db, "PRAGMA user_version"); got != store.SchemaVersion {
 		t.Errorf("user_version after the recovery = %d, want %d", got, store.SchemaVersion)
@@ -542,9 +547,21 @@ func TestMediaListQueryPlans(t *testing.T) {
 			}
 		}
 	}
-	for _, line := range planLines(t, w.db, qListTotal, int64(0), kindMovie) {
-		if strings.Contains(line, "TEMP B-TREE") {
-			t.Errorf("the total query builds a temp B-tree: %q", line)
+	for _, total := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"all titles total", qListTotal, []any{kindMovie}},
+		{"library total", qListTotalLibrary, []any{int64(w.libs["Even"]), kindSeries}},
+	} {
+		all := strings.Join(planLines(t, w.db, total.query, total.args...), "\n")
+		t.Logf("%s:\n%s", total.name, all)
+		if strings.Contains(all, "TEMP B-TREE") || strings.Contains(all, "CORRELATED") {
+			t.Errorf("%s sorts or correlates:\n%s", total.name, all)
+		}
+		if total.name == "library total" && !strings.Contains(all, "SEARCH lt USING COVERING INDEX sqlite_autoindex_library_title_1 (library_id=?)") {
+			t.Errorf("library total does not seek unique memberships:\n%s", all)
 		}
 	}
 	// A continuation is a keyset seek, not a scan: the id sort seeks the rowid

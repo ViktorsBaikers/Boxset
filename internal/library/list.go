@@ -44,8 +44,10 @@ const qListWhere = `
 // page reads in order from the start; a continuation binds the last key of the
 // previous page, so it seeks instead of scanning, never an offset.
 const (
-	qListTotal = `SELECT count(*)` + qListWhere
-	qListID    = `SELECT t.id, t.metadata_id, t.kind, t.name` + qListWhere + `
+	qListTotal        = `SELECT count(*) FROM title t WHERE (?1 = '' OR t.kind = ?1)`
+	qListTotalLibrary = `SELECT count(*) FROM library_title lt JOIN title t ON t.id = lt.title_id
+		WHERE lt.library_id = ?1 AND (?2 = '' OR t.kind = ?2)`
+	qListID = `SELECT t.id, t.metadata_id, t.kind, t.name` + qListWhere + `
 		ORDER BY t.id LIMIT ?3`
 	qListIDDesc = `SELECT t.id, t.metadata_id, t.kind, t.name` + qListWhere + `
 		ORDER BY t.id DESC LIMIT ?3`
@@ -122,13 +124,6 @@ func (l *Library) List(ctx context.Context, in ListQuery) (ListPage, error) {
 			return ListPage{}, errCursorInvalid
 		}
 	}
-	// The query control seam: a benchqueryslow build declares this method on
-	// *Library; an ordinary build declares none and pays one interface check.
-	if d, ok := any(l).(interface{ benchQueryDelay(context.Context) error }); ok {
-		if err := d.benchQueryDelay(ctx); err != nil {
-			return ListPage{}, err
-		}
-	}
 	var page ListPage
 	err = l.db.Read(ctx, func(tx *sql.Tx) error {
 		var installID string
@@ -151,7 +146,13 @@ func (l *Library) List(ctx context.Context, in ListQuery) (ListPage, error) {
 			return err
 		}
 		var total int64
-		if err := tx.QueryRowContext(ctx, qListTotal, int64(q.libraryID), q.kind).Scan(&total); err != nil {
+		var totalRow *sql.Row
+		if q.libraryID == 0 {
+			totalRow = tx.QueryRowContext(ctx, qListTotal, q.kind)
+		} else {
+			totalRow = tx.QueryRowContext(ctx, qListTotalLibrary, int64(q.libraryID), q.kind)
+		}
+		if err := totalRow.Scan(&total); err != nil {
 			return err
 		}
 		items, err := listRows(ctx, tx, q, after, in.After != nil)
@@ -179,6 +180,13 @@ func (l *Library) List(ctx context.Context, in ListQuery) (ListPage, error) {
 	})
 	if err != nil {
 		return ListPage{}, err
+	}
+	// The query control seam: a benchqueryslow build declares this method on
+	// *Library; an ordinary build declares none and pays one interface check.
+	if d, ok := any(l).(interface{ benchQueryDelay(context.Context) error }); ok {
+		if err := d.benchQueryDelay(ctx); err != nil {
+			return ListPage{}, err
+		}
 	}
 	return page, nil
 }

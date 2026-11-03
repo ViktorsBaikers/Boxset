@@ -15,6 +15,12 @@ func (l *Library) benchQueryDelay(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	time.Sleep(25 * time.Millisecond)
-	return ctx.Err()
+	timer := time.NewTimer(25 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
 }

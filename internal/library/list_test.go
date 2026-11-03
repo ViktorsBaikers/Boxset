@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/store"
@@ -514,34 +515,135 @@ func TestMediaListEmptyPageIsTerminal(t *testing.T) {
 }
 
 func TestMediaListFailedReadReturnsNoPage(t *testing.T) {
-	w := newListWorld(t, 0)
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
-	page, err := w.lib.List(canceled, ListQuery{})
-	if !errors.Is(err, context.Canceled) || page.Items != nil || page.Total != 0 || page.Next != nil || page.CollectionRevision != 0 {
-		t.Fatalf("a canceled List = %+v, %v; want context.Canceled and no page", page, err)
-	}
-	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
-	defer cancel()
-	page, err = w.lib.List(expired, ListQuery{})
-	if !errors.Is(err, context.DeadlineExceeded) || page.Items != nil || page.Total != 0 || page.Next != nil || page.CollectionRevision != 0 {
-		t.Fatalf("a List past its deadline = %+v, %v; want DeadlineExceeded and no page", page, err)
-	}
-	// A closed store fails the read itself, before any statement runs: List
-	// returns that error unchanged and no part of a page. This is not the scan
-	// or close path; the control is the same store read after the same Close.
-	if err := w.db.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	closed := w.db.Read(t.Context(), func(*sql.Tx) error { return nil })
-	if closed == nil {
-		t.Fatal("fixture: a store read after Close succeeded")
-	}
-	page, err = w.lib.List(t.Context(), ListQuery{})
-	if err != closed || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("List on a closed store = %v, want the store's read error %v", err, closed)
-	}
-	if page.Items != nil || page.Total != 0 || page.Next != nil || page.CollectionRevision != 0 || page.Changed {
-		t.Fatalf("a closed store returned a page: %+v", page)
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		w := newListWorld(t, 0)
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		page, err := w.lib.List(canceled, ListQuery{})
+		if !errors.Is(err, context.Canceled) || page.Items != nil || page.Total != 0 || page.Next != nil || page.CollectionRevision != 0 {
+			t.Fatalf("a canceled List = %+v, %v; want context.Canceled and no page", page, err)
+		}
+		expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		page, err = w.lib.List(expired, ListQuery{})
+		if !errors.Is(err, context.DeadlineExceeded) || page.Items != nil || page.Total != 0 || page.Next != nil || page.CollectionRevision != 0 {
+			t.Fatalf("a List past its deadline = %+v, %v; want DeadlineExceeded and no page", page, err)
+		}
+		// A closed store fails the read itself, before any statement runs: List
+		// returns that error unchanged and no part of a page. This is not the scan
+		// or close path; the control is the same store read after the same Close.
+		if err := w.db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		closed := w.db.Read(t.Context(), func(*sql.Tx) error { return nil })
+		if closed == nil {
+			t.Fatal("fixture: a store read after Close succeeded")
+		}
+		page, err = w.lib.List(t.Context(), ListQuery{})
+		if err != closed || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("List on a closed store = %v, want the store's read error %v", err, closed)
+		}
+		if page.Items != nil || page.Total != 0 || page.Next != nil || page.CollectionRevision != 0 || page.Changed {
+			t.Fatalf("a closed store returned a page: %+v", page)
+		}
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Fatalf("failed List reads paid %s of query delay, want none", elapsed)
+		}
+	})
+}
+
+func testMediaListBenchQueryControl(t *testing.T) {
+	t.Helper()
+	for _, terminal := range []bool{false, true} {
+		for _, event := range []string{"snapshot", "cancel", "deadline"} {
+			t.Run(fmt.Sprintf("List terminal=%t %s", terminal, event), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w := newListWorld(t, 0)
+					ctx, cancel := context.WithCancel(t.Context())
+					if event == "deadline" {
+						cancel()
+						ctx, cancel = context.WithTimeout(t.Context(), 10*time.Millisecond)
+					}
+					defer cancel()
+					q := ListQuery{Limit: 1, LibraryID: w.libs["All"]}
+					want := []ListItem{{ID: w.titles["tmdb:101"], MetadataID: "tmdb:101", Kind: kindMovie, Name: "Alpha"}}
+					if terminal {
+						q.Limit, q.Sort, q.Desc = 10, sortKind, true
+						want = []ListItem{
+							{ID: w.titles["tvdb:202"], MetadataID: "tvdb:202", Kind: kindSeries, Name: "Delta"},
+							{ID: w.titles["tvdb:201"], MetadataID: "tvdb:201", Kind: kindSeries, Name: "Alpha"},
+							{ID: w.titles["tmdb:102"], MetadataID: "tmdb:102", Kind: kindMovie, Name: "Beta"},
+							{ID: w.titles["tmdb:101"], MetadataID: "tmdb:101", Kind: kindMovie, Name: "Alpha"},
+						}
+					}
+					revision := mediaListRevision(t, w.db)
+					type answer struct {
+						page ListPage
+						err  error
+					}
+					done := make(chan answer, 1)
+					go func() {
+						page, err := w.lib.List(ctx, q)
+						done <- answer{page, err}
+					}()
+					synctest.Wait()
+					select {
+					case got := <-done:
+						t.Fatalf("List returned before its post-read wait: %+v", got)
+					default:
+					}
+					if stats := w.db.Stats(); stats.Reader.InUse != 0 || stats.Writer.InUse != 0 {
+						t.Fatalf("List delay holds store resources: reader=%d writer=%d", stats.Reader.InUse, stats.Writer.InUse)
+					}
+					if err := w.lib.RenameTitle(t.Context(), w.titles["tmdb:101"], "Changed"); err != nil {
+						t.Fatal(err)
+					}
+					w.add("tvdb:204", kindSeries, "New Series", "All")
+					if mediaListRevision(t, w.db) <= revision {
+						t.Fatal("fixture mutation did not commit while List waited")
+					}
+					var wantErr error
+					switch event {
+					case "snapshot":
+						time.Sleep(24 * time.Millisecond)
+						synctest.Wait()
+						select {
+						case got := <-done:
+							t.Fatalf("List returned before 25ms: %+v", got)
+						default:
+						}
+						time.Sleep(time.Millisecond)
+					case "cancel":
+						cancel()
+						wantErr = context.Canceled
+					case "deadline":
+						time.Sleep(10 * time.Millisecond)
+						wantErr = context.DeadlineExceeded
+					}
+					synctest.Wait()
+					select {
+					case got := <-done:
+						if wantErr != nil {
+							if got.err != wantErr || got.page.Items != nil || got.page.Total != 0 || got.page.Next != nil || got.page.CollectionRevision != 0 || got.page.Changed {
+								t.Fatalf("List during-wait %s = %+v, %v; want zero page, %v", event, got.page, got.err, wantErr)
+							}
+							return
+						}
+						if got.err != nil || !slices.Equal(got.page.Items, want) || got.page.Total != 4 || got.page.CollectionRevision != revision || got.page.Changed || (got.page.Next == nil) != terminal {
+							t.Fatalf("List captured page = %+v, %v; want items=%+v total=4 revision=%d changed=false terminal=%t", got.page, got.err, want, revision, terminal)
+						}
+						if !terminal {
+							cursor, err := got.page.Next.decode()
+							if err != nil || cursor.ID != int64(w.titles["tmdb:101"]) || cursor.CollectionRevision != revision || cursor.Key != "" {
+								t.Fatalf("List captured cursor = %+v, %v; want first title at revision %d", cursor, err, revision)
+							}
+						}
+					default:
+						t.Fatalf("List still waiting after %s event", event)
+					}
+				})
+			})
+		}
 	}
 }
