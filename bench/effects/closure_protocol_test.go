@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1645,4 +1646,562 @@ func TestClosureJudgeBuiltStatus(t *testing.T) {
 	if code != 1 || !strings.Contains(out, "CLOSURE-BENCH-FAIL") {
 		t.Fatalf("FAIL status=%d out=%q", code, out)
 	}
+}
+
+// ---- command proof -------------------------------------------------------
+
+type closureCommandWorld struct {
+	t        *testing.T
+	evidence string
+	runRoot  string
+	request  closureCommandProofRequest
+	proof    closureCommandProof
+	receipt  []byte
+}
+
+func newClosureCommandWorld(t *testing.T) *closureCommandWorld {
+	t.Helper()
+	base := t.TempDir()
+	w := &closureCommandWorld{
+		t:        t,
+		evidence: filepath.Join(base, "command-proof"),
+		runRoot:  filepath.Join(base, "command-run"),
+	}
+	for _, dir := range []string{w.evidence, filepath.Join(w.runRoot, "samples")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("BOXSET_CLOSURE_COMMAND_PROOF_ROOT", w.evidence)
+	t.Setenv("BOXSET_CLOSURE_COMMAND_RUN_ROOT", w.runRoot)
+
+	runName := "bench-20261111T120000Z"
+	inputRun := "bench-20261110T120000Z"
+	source, files := testSourceSHA(t)
+	inputs := testClosureInputs(t, inputRun, source, files)
+	inputsRaw, err := json.Marshal(&inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceInputs := closureDigestBytes(inputsRaw)
+	w.writeEvidence("inputs.json", inputsRaw)
+
+	set := testSet("aa", false)
+	set.Header.Run = runName
+	set.Header.SourceInputs = sourceInputs
+	set.Header.Inputs = inputs.CaptureInputsSHA256
+	samples := encodeTestSet(t, set)
+	w.writeRun("samples.jsonl", samples)
+	headerLine := samples[:bytes.IndexByte(samples, '\n')+1]
+	w.writeEvidence("header.json", headerLine)
+
+	commandInputs := []byte("{\"paths\":[]}\n")
+	w.writeEvidence("command-inputs.json", commandInputs)
+
+	w.request = closureCommandProofRequest{
+		Schema: 1, Operation: "publish", Run: runName, InputRun: inputRun,
+		Origin: strings.Repeat("a", 32), SourceInputs: sourceInputs,
+	}
+	w.proof = closureCommandProof{
+		Schema: 1, Kind: "closure-command-proof", Run: runName, InputRun: inputRun,
+		Origin: w.request.Origin, SourceInputs: sourceInputs,
+		CaptureImage: inputs.CaptureImage, CaptureInputsSHA256: inputs.CaptureInputsSHA256,
+		HeaderSHA256: closureDigestBytes(headerLine), SamplesSHA256: closureDigestBytes(samples),
+		CommandInputsSHA256: closureDigestBytes(commandInputs),
+		TargetCount:         5, HealthyActions: 1, InputsInitiallyUnexported: true, Status: "complete",
+	}
+	benchMarker := "CLOSURE-RUN-COMPLETE mode=aa executions=20 cold_workers=2600 warm_workers=20 query_calls=54600 jobs=1000 \n"
+	steps := []string{"test", "lint", "build", "selection-ordinary",
+		"selection-race", "fixtures-record", "replay", "bench"}
+	for i, id := range steps {
+		argv := []string{"make", id}
+		if id == "bench" {
+			argv = []string{"make", "bench", "CPUSET=0-31", "RUN=" + runName, "MODE=aa", "INPUT_RUN=" + inputRun}
+		}
+		log := []byte(id + " ok\n")
+		if id == "bench" {
+			log = append([]byte("starting\n"), benchMarker...)
+		}
+		w.writeEvidence(id+".log", log)
+		status, err := json.Marshal(closureCommandStatus{
+			Schema: 1, ID: id, Phase: "complete", ProducerExit: 0, SinkExit: 0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.writeEvidence(id+".status.json", append(status, '\n'))
+		step := closureCommandStep{
+			ID: id, Argv: argv, Cwd: ".", Exit: 0, ProducerExit: 0, SinkExit: 0,
+			OutputLeaf: id + ".log", OutputBytes: int64(len(log)),
+			OutputSHA256: closureDigestBytes(log),
+		}
+		switch i {
+		case 0:
+			step.RunnerInvocations, step.Packages, step.Tests = 3, 2, 10
+		case 1, 2:
+			step.RunnerInvocations, step.Packages, step.Tests = 1, 2, 10
+		case 3, 4, 5, 6:
+			step.RunnerInvocations, step.Packages, step.Tests = 1, 2, 5
+		case 7:
+			step.RunnerInvocations, step.Packages, step.Tests, step.Controls = 1, 1, 5, 1
+		}
+		w.proof.Steps = append(w.proof.Steps, step)
+	}
+	w.writeReceipt(w.proof)
+	return w
+}
+
+func (w *closureCommandWorld) writeEvidence(name string, data []byte) {
+	w.t.Helper()
+	w.writeAt(filepath.Join(w.evidence, name), data)
+}
+
+func (w *closureCommandWorld) writeRun(name string, data []byte) {
+	w.t.Helper()
+	w.writeAt(filepath.Join(w.runRoot, "samples", name), data)
+}
+
+func (w *closureCommandWorld) writeAt(path string, data []byte) {
+	w.t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *closureCommandWorld) writeReceipt(proof closureCommandProof) {
+	w.t.Helper()
+	data, err := json.Marshal(&proof)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.receipt = append(data, '\n')
+	w.writeEvidence(closureCommandProofStaged, w.receipt)
+}
+
+func (w *closureCommandWorld) mutateReceipt(mutate func(map[string]any)) {
+	w.t.Helper()
+	var object map[string]any
+	if err := json.Unmarshal(w.receipt, &object); err != nil {
+		w.t.Fatal(err)
+	}
+	mutate(object)
+	data, err := json.Marshal(object)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.receipt = append(data, '\n')
+	w.writeEvidence(closureCommandProofStaged, w.receipt)
+}
+
+func (w *closureCommandWorld) step(object map[string]any, index int) map[string]any {
+	w.t.Helper()
+	return object["steps"].([]any)[index].(map[string]any)
+}
+
+func runClosureCommandProofCLI(t *testing.T, args []string, input []byte) (int, string, string) {
+	t.Helper()
+	stdin, err := os.CreateTemp(t.TempDir(), "stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stdin.Close() }()
+	if _, err := stdin.Write(input); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stdin.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdin
+	os.Stdin = stdin
+	defer func() { os.Stdin = old }()
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	return code, stdout.String(), stderr.String()
+}
+
+func (w *closureCommandWorld) cli(operation string) (int, string, string) {
+	w.t.Helper()
+	request := w.request
+	request.Operation = operation
+	data, err := json.Marshal(&request)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return runClosureCommandProofCLI(w.t,
+		[]string{"-closure-command-proof", operation}, append(data, '\n'))
+}
+
+func (w *closureCommandWorld) publicPath() string {
+	return filepath.Join(w.runRoot, closureCommandProofPublic)
+}
+
+func (w *closureCommandWorld) partPath() string {
+	return filepath.Join(w.runRoot, closureCommandProofPart)
+}
+
+func (w *closureCommandWorld) stagedPath() string {
+	return filepath.Join(w.evidence, closureCommandProofStaged)
+}
+
+func closureCommandStat(t *testing.T, path string) (os.FileMode, uint64, []byte) {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("no stat_t for %s", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm(), uint64(st.Nlink), data
+}
+
+func TestClosureCommandProof(t *testing.T) {
+	requireAbsent := func(t *testing.T, path string) {
+		t.Helper()
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s exists or is unreadable: %v", path, err)
+		}
+	}
+	requireInvalid := func(t *testing.T, code int, stderr string) {
+		t.Helper()
+		if code != exitUsage {
+			t.Fatalf("exit = %d, want %d", code, exitUsage)
+		}
+		if !strings.Contains(stderr, "CLOSURE-COMMAND-PROOF-INVALID ") {
+			t.Fatalf("stderr = %q", stderr)
+		}
+	}
+
+	t.Run("publish and verify roundtrip", func(t *testing.T) {
+		w := newClosureCommandWorld(t)
+		digest := closureDigestBytes(w.receipt)
+		code, stdout, stderr := w.cli("publish")
+		if code != exitPass {
+			t.Fatalf("publish exit = %d, stderr = %q", code, stderr)
+		}
+		if want := "CLOSURE-COMMAND-PROOF-PUBLISHED sha256=" + digest + "\n"; stdout != want {
+			t.Fatalf("publish stdout = %q, want %q", stdout, want)
+		}
+		requireAbsent(t, w.partPath())
+		mode, links, public := closureCommandStat(t, w.publicPath())
+		if mode != 0o600 || links != 1 || !bytes.Equal(public, w.receipt) {
+			t.Fatalf("public mode=%v links=%d equal=%v", mode, links, bytes.Equal(public, w.receipt))
+		}
+		code, stdout, stderr = w.cli("verify")
+		if code != exitPass {
+			t.Fatalf("verify exit = %d, stderr = %q", code, stderr)
+		}
+		if want := "CLOSURE-COMMAND-PROOF-VERIFIED sha256=" + digest + "\n"; stdout != want {
+			t.Fatalf("verify stdout = %q, want %q", stdout, want)
+		}
+	})
+
+	t.Run("part is exclusive, complete and durable before link", func(t *testing.T) {
+		w := newClosureCommandWorld(t)
+		var capturedMode os.FileMode
+		var capturedLinks uint64
+		var captured []byte
+		hooks := &closureCommandProofHooks{partReady: func(path string) error {
+			capturedMode, capturedLinks, captured = closureCommandStat(t, path)
+			return nil
+		}}
+		digest, err := publishClosureCommandProof(w.evidence, w.runRoot, w.request, hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if digest != closureDigestBytes(w.receipt) || capturedMode != 0o600 || capturedLinks != 1 ||
+			!bytes.Equal(captured, w.receipt) {
+			t.Fatalf("digest=%s mode=%v links=%d equal=%v", digest, capturedMode, capturedLinks, bytes.Equal(captured, w.receipt))
+		}
+		requireAbsent(t, w.partPath())
+	})
+
+	t.Run("part failure preserves the staged receipt", func(t *testing.T) {
+		w := newClosureCommandWorld(t)
+		stop := errors.New("stop before link")
+		_, err := publishClosureCommandProof(w.evidence, w.runRoot, w.request, &closureCommandProofHooks{
+			partReady: func(string) error { return stop },
+		})
+		if !errors.Is(err, stop) {
+			t.Fatalf("err = %v", err)
+		}
+		mode, links, part := closureCommandStat(t, w.partPath())
+		if mode != 0o600 || links != 1 || !bytes.Equal(part, w.receipt) {
+			t.Fatalf("part mode=%v links=%d equal=%v", mode, links, bytes.Equal(part, w.receipt))
+		}
+		requireAbsent(t, w.publicPath())
+	})
+
+	t.Run("root and evidence identity", func(t *testing.T) {
+		w := newClosureCommandWorld(t)
+		if err := os.Chmod(w.evidence, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := w.cli("publish")
+		requireInvalid(t, code, stderr)
+		requireAbsent(t, w.publicPath())
+		requireAbsent(t, w.partPath())
+
+		other := newClosureCommandWorld(t)
+		if err := os.Chmod(other.stagedPath(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr = other.cli("publish")
+		requireInvalid(t, code, stderr)
+		requireAbsent(t, other.publicPath())
+		requireAbsent(t, other.partPath())
+	})
+
+	t.Run("request refusals", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*closureCommandProofRequest)
+		}{
+			{"schema", func(r *closureCommandProofRequest) { r.Schema = 2 }},
+			{"operation", func(r *closureCommandProofRequest) { r.Operation = "verify" }},
+			{"run", func(r *closureCommandProofRequest) { r.Run = "run" }},
+			{"input run", func(r *closureCommandProofRequest) { r.InputRun = "run" }},
+			{"same runs", func(r *closureCommandProofRequest) { r.InputRun = r.Run }},
+			{"origin", func(r *closureCommandProofRequest) { r.Origin = strings.Repeat("A", 32) }},
+			{"source inputs", func(r *closureCommandProofRequest) { r.SourceInputs = strings.Repeat("g", 64) }},
+			{"source digest", func(r *closureCommandProofRequest) { r.SourceInputs = strings.Repeat("0", 64) }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				w := newClosureCommandWorld(t)
+				tc.mutate(&w.request)
+				data, err := json.Marshal(&w.request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				code, _, stderr := runClosureCommandProofCLI(t,
+					[]string{"-closure-command-proof", "publish"}, append(data, '\n'))
+				requireInvalid(t, code, stderr)
+				requireAbsent(t, w.publicPath())
+				requireAbsent(t, w.partPath())
+			})
+		}
+		t.Run("oversize", func(t *testing.T) {
+			w := newClosureCommandWorld(t)
+			request := w.request
+			request.Origin = strings.Repeat("a", closureCommandProofRequestMax)
+			data, err := json.Marshal(&request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, _, stderr := runClosureCommandProofCLI(t,
+				[]string{"-closure-command-proof", "publish"}, data)
+			requireInvalid(t, code, stderr)
+			requireAbsent(t, w.publicPath())
+			requireAbsent(t, w.partPath())
+		})
+	})
+
+	t.Run("receipt refusals", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*closureCommandWorld)
+		}{
+			{"missing key", func(w *closureCommandWorld) {
+				w.mutateReceipt(func(m map[string]any) { delete(m, "status") })
+			}},
+			{"extra key", func(w *closureCommandWorld) {
+				w.mutateReceipt(func(m map[string]any) { m["extra"] = 1 })
+			}},
+			{"kind", func(w *closureCommandWorld) {
+				w.mutateReceipt(func(m map[string]any) { m["kind"] = "other" })
+			}},
+			{"target count", func(w *closureCommandWorld) {
+				w.mutateReceipt(func(m map[string]any) { m["target_count"] = 4 })
+			}},
+			{"step order", func(w *closureCommandWorld) {
+				w.mutateReceipt(func(m map[string]any) {
+					first, second := w.step(m, 0), w.step(m, 1)
+					first["id"], second["id"] = second["id"], first["id"]
+				})
+			}},
+			{"oversized log", func(w *closureCommandWorld) {
+				log := bytes.Repeat([]byte("x"), closureCommandProofLogMax+1)
+				w.writeEvidence("build.log", log)
+				w.mutateReceipt(func(m map[string]any) {
+					step := w.step(m, 2)
+					step["output_bytes"] = closureCommandProofLogMax + 1
+					step["output_sha256"] = closureDigestBytes(log)
+				})
+			}},
+			{"output mismatch", func(w *closureCommandWorld) {
+				w.writeEvidence("test.log", []byte("changed\n"))
+			}},
+			{"in flight status", func(w *closureCommandWorld) {
+				status, err := json.Marshal(closureCommandStatus{
+					Schema: 1, ID: "test", Phase: "in_flight", ProducerExit: 0, SinkExit: 0,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.writeEvidence("test.status.json", append(status, '\n'))
+			}},
+			{"status exit", func(w *closureCommandWorld) {
+				status, err := json.Marshal(closureCommandStatus{
+					Schema: 1, ID: "build", Phase: "complete", ProducerExit: 1, SinkExit: 0,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.writeEvidence("build.status.json", append(status, '\n'))
+			}},
+			{"step exit", func(w *closureCommandWorld) {
+				w.mutateReceipt(func(m map[string]any) { w.step(m, 0)["exit"] = 1 })
+			}},
+			{"unterminated", func(w *closureCommandWorld) {
+				w.writeAt(w.stagedPath(), bytes.TrimSuffix(w.receipt, []byte{'\n'}))
+			}},
+			{"capture image", func(w *closureCommandWorld) {
+				w.mutateReceipt(func(m map[string]any) { m["capture_image"] = "sha256:short" })
+			}},
+			{"header mismatch", func(w *closureCommandWorld) {
+				raw, err := os.ReadFile(filepath.Join(w.evidence, "header.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var header map[string]any
+				if err := json.Unmarshal(raw, &header); err != nil {
+					t.Fatal(err)
+				}
+				header["attempt"] = strings.Repeat("b", 32)
+				raw, err = json.Marshal(&header)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw = append(raw, '\n')
+				w.writeEvidence("header.json", raw)
+				w.mutateReceipt(func(m map[string]any) { m["header_sha256"] = closureDigestBytes(raw) })
+			}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				w := newClosureCommandWorld(t)
+				tc.mutate(w)
+				code, _, stderr := w.cli("publish")
+				requireInvalid(t, code, stderr)
+				requireAbsent(t, w.publicPath())
+				requireAbsent(t, w.partPath())
+			})
+		}
+	})
+
+	t.Run("existing destination is never replaced", func(t *testing.T) {
+		t.Run("public", func(t *testing.T) {
+			w := newClosureCommandWorld(t)
+			w.writeAt(w.publicPath(), []byte("retained\n"))
+			code, _, stderr := w.cli("publish")
+			requireInvalid(t, code, stderr)
+			_, _, public := closureCommandStat(t, w.publicPath())
+			if string(public) != "retained\n" {
+				t.Fatalf("public = %q", public)
+			}
+			requireAbsent(t, w.partPath())
+		})
+		t.Run("part", func(t *testing.T) {
+			w := newClosureCommandWorld(t)
+			w.writeAt(w.partPath(), []byte("retained part\n"))
+			code, _, stderr := w.cli("publish")
+			requireInvalid(t, code, stderr)
+			_, _, part := closureCommandStat(t, w.partPath())
+			if string(part) != "retained part\n" {
+				t.Fatalf("part = %q", part)
+			}
+			requireAbsent(t, w.publicPath())
+		})
+		t.Run("identical public", func(t *testing.T) {
+			w := newClosureCommandWorld(t)
+			if code, _, stderr := w.cli("publish"); code != exitPass {
+				t.Fatalf("publish exit = %d, stderr = %q", code, stderr)
+			}
+			_, _, retained := closureCommandStat(t, w.publicPath())
+			code, _, stderr := w.cli("publish")
+			requireInvalid(t, code, stderr)
+			if _, _, public := closureCommandStat(t, w.publicPath()); !bytes.Equal(public, retained) {
+				t.Fatal("second publish replaced the public receipt")
+			}
+		})
+		t.Run("identical part", func(t *testing.T) {
+			w := newClosureCommandWorld(t)
+			w.writeAt(w.partPath(), w.receipt)
+			code, _, stderr := w.cli("publish")
+			requireInvalid(t, code, stderr)
+			if _, _, part := closureCommandStat(t, w.partPath()); !bytes.Equal(part, w.receipt) {
+				t.Fatal("publish replaced the identical part")
+			}
+			requireAbsent(t, w.publicPath())
+		})
+	})
+
+	t.Run("verify is read-only and refuses tampering", func(t *testing.T) {
+		w := newClosureCommandWorld(t)
+		if code, _, stderr := w.cli("publish"); code != exitPass {
+			t.Fatalf("publish exit = %d, stderr = %q", code, stderr)
+		}
+		_, _, retained := closureCommandStat(t, w.publicPath())
+
+		if err := os.WriteFile(w.partPath(), []byte("leftover\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := w.cli("verify")
+		requireInvalid(t, code, stderr)
+		if _, _, part := closureCommandStat(t, w.partPath()); string(part) != "leftover\n" {
+			t.Fatalf("verify removed or changed the part: %q", part)
+		}
+		if _, _, public := closureCommandStat(t, w.publicPath()); !bytes.Equal(public, retained) {
+			t.Fatal("verify changed the public receipt")
+		}
+		if err := os.Remove(w.partPath()); err != nil {
+			t.Fatal(err)
+		}
+
+		w.writeAt(w.publicPath(), []byte("tampered\n"))
+		code, _, stderr = w.cli("verify")
+		requireInvalid(t, code, stderr)
+		if _, _, public := closureCommandStat(t, w.publicPath()); string(public) != "tampered\n" {
+			t.Fatalf("verify changed tampered public: %q", public)
+		}
+
+		fresh := newClosureCommandWorld(t)
+		if code, _, stderr := fresh.cli("publish"); code != exitPass {
+			t.Fatalf("publish exit = %d, stderr = %q", code, stderr)
+		}
+		published := append([]byte(nil), fresh.receipt...)
+		fresh.mutateReceipt(func(m map[string]any) { m["origin"] = strings.Repeat("b", 32) })
+		code, _, stderr = fresh.cli("verify")
+		requireInvalid(t, code, stderr)
+		if _, _, public := closureCommandStat(t, fresh.publicPath()); !bytes.Equal(public, published) {
+			t.Fatal("verify wrote the public receipt")
+		}
+	})
+
+	t.Run("exclusive flag", func(t *testing.T) {
+		w := newClosureCommandWorld(t)
+		code, _, _ := runClosureCommandProofCLI(t,
+			[]string{"-closure-command-proof", "publish", "-out", "x"}, nil)
+		if code != exitUsage {
+			t.Fatalf("exit = %d", code)
+		}
+		code, _, _ = runClosureCommandProofCLI(t,
+			[]string{"-closure-command-proof", "publish", "positional"}, nil)
+		if code != exitUsage {
+			t.Fatalf("positional exit = %d", code)
+		}
+		requireAbsent(t, w.publicPath())
+	})
 }

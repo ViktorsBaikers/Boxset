@@ -83,6 +83,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	closureWorker := fs.Bool("closure-worker", false, "internal: one closure worker process")
 	closureBuildInfo := fs.Bool("closure-build-info", false, "internal: print this binary's canonical benchprofile.Build as JSON")
 	closureDecodeInputs := fs.String("closure-decode-inputs", "", "internal: strictly decode one inputs.json through the canonical decoder")
+	closureCommandProof := fs.String("closure-command-proof", "", "closure command receipt: publish or verify the staged receipt")
 	workerPlan := fs.String("worker-plan", "", "internal: worker input bundle")
 	workerArm := fs.String("worker-arm", "", "internal: worker arm id")
 	workerID := fs.Int64("worker-id", 0, "internal: worker ordinal")
@@ -98,6 +99,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if closureFlagConflict(args, stdout, stderr) {
 		return exitUsage
+	}
+	if *closureCommandProof != "" {
+		if fs.NArg() != 0 || !closureCommandProofOnly(args) {
+			say(stderr, "usage: bencheffects -closure-command-proof publish|verify\n")
+			return exitUsage
+		}
+		return runClosureCommandProof(*closureCommandProof, os.Stdin, stdout, stderr)
 	}
 	if *closureDecodeInputs != "" {
 		data, err := readBounded(*closureDecodeInputs, 1<<20)
@@ -189,6 +197,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 // ---- measure -------------------------------------------------------------------
 
+// closureCommandProofOnly accepts exactly the receipt flag and its value: no
+// positionals and no acquisition or measurement flag may accompany it.
+func closureCommandProofOnly(args []string) bool {
+	for _, arg := range args {
+		if len(arg) < 2 || arg[0] != '-' {
+			continue
+		}
+		name := strings.TrimLeft(arg, "-")
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name = name[:i]
+		}
+		if name != "closure-command-proof" {
+			return false
+		}
+	}
+	return true
+}
+
 // closureFlagConflict refuses duplicate closure flags and mode combinations
 // before any dispatch. The flag package keeps the last duplicate, so Visit
 // cannot see it; the raw arguments are the recorded source of truth.
@@ -199,7 +225,7 @@ func closureFlagConflict(args []string, stdout, stderr io.Writer) bool {
 		"closure": true, "arm-plan": true, "closure-rehearse": true, "arm": true,
 		"closure-worker": true, "closure-build-info": true, "worker-plan": true,
 		"worker-arm": true, "worker-id": true, "worker-kind": true, "worker-dir": true,
-		"worker-mode": true, "worker-control": true,
+		"worker-mode": true, "worker-control": true, "closure-command-proof": true,
 	}
 	seen := map[string]bool{}
 	active := map[string]bool{}
@@ -223,6 +249,9 @@ func closureFlagConflict(args []string, stdout, stderr io.Writer) bool {
 	}
 	conflict := func(a, b string) bool { return active[a] && active[b] }
 	if active["closure-build-info"] && len(active) > 1 {
+		return true
+	}
+	if active["closure-command-proof"] && len(active) > 1 {
 		return true
 	}
 	if active["closure-worker"] {

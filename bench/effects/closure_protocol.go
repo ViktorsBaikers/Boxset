@@ -22,6 +22,10 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ViktorsBaikers/Boxset/bench/internal/benchprofile"
 )
@@ -1782,4 +1786,712 @@ func closureRunRef(in *closureJudgeInput, mode, verdict string) benchprofile.Run
 		HealthyBinarySHA256: head.BinarySHA256, ControlBinarySHA256: control.BinarySHA256,
 		Verdict: verdict,
 	}
+}
+
+// ---- command proof --------------------------------------------------------
+
+// The command receipt contract's private staging and public destination. The
+// publisher reads the staged receipt and copies it once under the held RUN
+// root; the verifier only reads both roots.
+const (
+	closureCommandProofRequestMax = 8192
+	closureCommandProofMax        = 65536
+	closureCommandProofLogMax     = 1 << 20
+	closureCommandProofInputsMax  = 1 << 20
+	closureCommandProofStatusMax  = 65536
+	closureCommandProofPart       = ".command-proof.part"
+	closureCommandProofPublic     = "command-proof.json"
+	closureCommandProofStaged     = "receipt.json"
+)
+
+var closureCommandProofSteps = []string{
+	"test", "lint", "build", "selection-ordinary",
+	"selection-race", "fixtures-record", "replay", "bench",
+}
+
+type closureCommandProofRequest struct {
+	Schema       int64  `json:"schema"`
+	Operation    string `json:"operation"`
+	Run          string `json:"run"`
+	InputRun     string `json:"input_run"`
+	Origin       string `json:"origin"`
+	SourceInputs string `json:"source_inputs"`
+}
+
+type closureCommandStep struct {
+	ID                string   `json:"id"`
+	Argv              []string `json:"argv"`
+	Cwd               string   `json:"cwd"`
+	Exit              int64    `json:"exit"`
+	ProducerExit      int64    `json:"producer_exit"`
+	SinkExit          int64    `json:"sink_exit"`
+	OutputLeaf        string   `json:"output_leaf"`
+	OutputBytes       int64    `json:"output_bytes"`
+	OutputSHA256      string   `json:"output_sha256"`
+	RunnerInvocations int64    `json:"runner_invocations"`
+	Packages          int64    `json:"packages"`
+	Tests             int64    `json:"tests"`
+	Controls          int64    `json:"controls"`
+}
+
+type closureCommandProof struct {
+	Schema                    int64                `json:"schema"`
+	Kind                      string               `json:"kind"`
+	Run                       string               `json:"run"`
+	InputRun                  string               `json:"input_run"`
+	Origin                    string               `json:"origin"`
+	SourceInputs              string               `json:"source_inputs"`
+	CaptureImage              string               `json:"capture_image"`
+	CaptureInputsSHA256       string               `json:"capture_inputs_sha256"`
+	HeaderSHA256              string               `json:"header_sha256"`
+	SamplesSHA256             string               `json:"samples_sha256"`
+	CommandInputsSHA256       string               `json:"command_inputs_sha256"`
+	TargetCount               int64                `json:"target_count"`
+	HealthyActions            int64                `json:"healthy_actions"`
+	InputsInitiallyUnexported bool                 `json:"inputs_initially_unexported"`
+	Status                    string               `json:"status"`
+	Steps                     []closureCommandStep `json:"steps"`
+}
+
+type closureCommandStatus struct {
+	Schema       int64  `json:"schema"`
+	ID           string `json:"id"`
+	Phase        string `json:"phase"`
+	ProducerExit int64  `json:"producer_exit"`
+	SinkExit     int64  `json:"sink_exit"`
+}
+
+// closureCommandProofHooks is the publisher's one test seam: partReady runs
+// after the staged part is durable and before the link.
+type closureCommandProofHooks struct {
+	partReady func(path string) error
+}
+
+func closureCommandProofInvalid(reason string) error { return benchprofile.Invalid(reason) }
+
+func validateClosureCommandProofRequest(req *closureCommandProofRequest, operation string) error {
+	if req.Schema != 1 {
+		return closureCommandProofInvalid("request_schema")
+	}
+	if req.Operation != operation || req.Operation != "publish" && req.Operation != "verify" {
+		return closureCommandProofInvalid("request_operation")
+	}
+	if !benchprofile.ValidRunName(req.Run) {
+		return closureCommandProofInvalid("request_run")
+	}
+	if !benchprofile.ValidRunName(req.InputRun) {
+		return closureCommandProofInvalid("request_input_run")
+	}
+	if req.Run == req.InputRun {
+		return closureCommandProofInvalid("request_runs")
+	}
+	if !benchprofile.IsLowerHex(req.Origin, 32) {
+		return closureCommandProofInvalid("request_origin")
+	}
+	if !closureDigest(req.SourceInputs) {
+		return closureCommandProofInvalid("request_source_inputs")
+	}
+	return nil
+}
+
+func validateClosureCommandProof(p *closureCommandProof, req *closureCommandProofRequest) error {
+	if p.Schema != 1 {
+		return closureCommandProofInvalid("receipt_schema")
+	}
+	if p.Kind != "closure-command-proof" {
+		return closureCommandProofInvalid("receipt_kind")
+	}
+	if p.Run != req.Run || p.InputRun != req.InputRun || p.Origin != req.Origin ||
+		p.SourceInputs != req.SourceInputs {
+		return closureCommandProofInvalid("receipt_request")
+	}
+	if !strings.HasPrefix(p.CaptureImage, "sha256:") ||
+		!closureDigest(strings.TrimPrefix(p.CaptureImage, "sha256:")) {
+		return closureCommandProofInvalid("receipt_capture_image")
+	}
+	for _, digest := range []string{p.CaptureInputsSHA256, p.HeaderSHA256, p.SamplesSHA256, p.CommandInputsSHA256} {
+		if !closureDigest(digest) {
+			return closureCommandProofInvalid("receipt_digest")
+		}
+	}
+	if p.TargetCount != 5 || p.HealthyActions != 1 || !p.InputsInitiallyUnexported || p.Status != "complete" {
+		return closureCommandProofInvalid("receipt_summary")
+	}
+	if len(p.Steps) != len(closureCommandProofSteps) {
+		return closureCommandProofInvalid("receipt_steps")
+	}
+	for i := range p.Steps {
+		step := &p.Steps[i]
+		if step.ID != closureCommandProofSteps[i] {
+			return closureCommandProofInvalid("receipt_step_order")
+		}
+		if len(step.Argv) < 1 || len(step.Argv) > 16 {
+			return closureCommandProofInvalid("receipt_argv")
+		}
+		for _, arg := range step.Argv {
+			if arg == "" || len(arg) > 4096 || !utf8.ValidString(arg) {
+				return closureCommandProofInvalid("receipt_argv")
+			}
+		}
+		if step.Cwd != "." || step.OutputLeaf != step.ID+".log" {
+			return closureCommandProofInvalid("receipt_step")
+		}
+		if step.OutputBytes < 0 || step.OutputBytes > closureCommandProofLogMax || !closureDigest(step.OutputSHA256) {
+			return closureCommandProofInvalid("receipt_output")
+		}
+		for _, exit := range []int64{step.Exit, step.ProducerExit, step.SinkExit} {
+			if exit != 0 {
+				return closureCommandProofInvalid("receipt_exit")
+			}
+		}
+		for _, count := range []int64{step.RunnerInvocations, step.Packages, step.Tests, step.Controls} {
+			if count < 0 || count > 10_000_000 {
+				return closureCommandProofInvalid("receipt_count")
+			}
+		}
+	}
+	test := p.Steps[0]
+	if test.RunnerInvocations != 3 || test.Packages == 0 || test.Tests == 0 {
+		return closureCommandProofInvalid("receipt_test")
+	}
+	for _, i := range []int{3, 4, 5, 6} {
+		if p.Steps[i].Tests == 0 {
+			return closureCommandProofInvalid("receipt_selection")
+		}
+	}
+	return nil
+}
+
+func decodeClosureCommandProof(data []byte, req *closureCommandProofRequest) (*closureCommandProof, error) {
+	if len(data) == 0 || len(data) > closureCommandProofMax || data[len(data)-1] != '\n' || !utf8.Valid(data) {
+		return nil, closureCommandProofInvalid("receipt_malformed")
+	}
+	var proof closureCommandProof
+	if err := closureDecodeJSON(data, &proof, reflect.TypeFor[closureCommandProof](), closureCommandProofMax, "receipt"); err != nil {
+		return nil, err
+	}
+	if err := validateClosureCommandProof(&proof, req); err != nil {
+		return nil, err
+	}
+	return &proof, nil
+}
+
+// closureCommandRoot is one held directory identity. Every child operation is
+// relative to this descriptor and every return revalidates the held identity.
+type closureCommandRoot struct {
+	path string
+	fd   int
+	dev  uint64
+	ino  uint64
+}
+
+func openClosureCommandRoot(path string) (*closureCommandRoot, error) {
+	if path == "" {
+		return nil, closureCommandProofInvalid("root_path")
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Mode&0o777 != 0o700 ||
+		int64(st.Uid) != int64(os.Geteuid()) {
+		_ = syscall.Close(fd)
+		return nil, closureCommandProofInvalid("root_identity")
+	}
+	return &closureCommandRoot{path: path, fd: fd, dev: uint64(st.Dev), ino: uint64(st.Ino)}, nil
+}
+
+func (r *closureCommandRoot) check() error {
+	fd, err := syscall.Open(r.path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Mode&0o777 != 0o700 ||
+		int64(st.Uid) != int64(os.Geteuid()) || uint64(st.Dev) != r.dev || uint64(st.Ino) != r.ino {
+		return closureCommandProofInvalid("root_identity")
+	}
+	return nil
+}
+
+func (r *closureCommandRoot) close() { _ = syscall.Close(r.fd) }
+
+func closureCommandMode(st syscall.Stat_t, evidence bool) bool {
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 ||
+		int64(st.Uid) != int64(os.Geteuid()) {
+		return false
+	}
+	return !evidence || st.Mode&0o777 == 0o600
+}
+
+// closureCommandReadAt reads one exact regular leaf, rejecting a symlink,
+// foreign owner, extra link, oversized file and a file that grew under it.
+func closureCommandReadAt(dirfd int, name string, max int64, evidence bool) ([]byte, error) {
+	fd, err := syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	if !closureCommandMode(st, evidence) || st.Size < 0 || st.Size > max {
+		_ = syscall.Close(fd)
+		return nil, closureCommandProofInvalid("evidence_" + name)
+	}
+	data := make([]byte, int(st.Size))
+	for off := 0; off < len(data); {
+		n, err := syscall.Pread(fd, data[off:], int64(off))
+		if n > 0 {
+			off += n
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
+		if n == 0 {
+			_ = syscall.Close(fd)
+			return nil, io.ErrUnexpectedEOF
+		}
+	}
+	var extra [1]byte
+	n, err := syscall.Pread(fd, extra[:], int64(len(data)))
+	if n != 0 || err != nil && !errors.Is(err, io.EOF) {
+		_ = syscall.Close(fd)
+		return nil, closureCommandProofInvalid("evidence_" + name)
+	}
+	if err := syscall.Close(fd); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func closureCommandLeafExists(dirfd int, name string) (bool, error) {
+	fd, err := syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err == nil {
+		_ = syscall.Close(fd)
+		return true, nil
+	}
+	if errors.Is(err, syscall.ENOENT) {
+		return false, nil
+	}
+	return true, err
+}
+
+func closureCommandSyncDir(r *closureCommandRoot) error {
+	return syscall.Fsync(r.fd)
+}
+
+func closureCommandWriteAll(fd int, data []byte) error {
+	for len(data) > 0 {
+		n, err := syscall.Write(fd, data)
+		if n > 0 {
+			data = data[n:]
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func closureCommandReadFD(fd int, size int64) ([]byte, error) {
+	data := make([]byte, int(size))
+	for off := 0; off < len(data); {
+		n, err := syscall.Pread(fd, data[off:], int64(off))
+		if n > 0 {
+			off += n
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+	}
+	var extra [1]byte
+	n, err := syscall.Pread(fd, extra[:], int64(len(data)))
+	if n != 0 || err != nil && !errors.Is(err, io.EOF) {
+		return nil, closureCommandProofInvalid("readback")
+	}
+	return data, nil
+}
+
+func (r *closureCommandRoot) readEvidence(name string, max int64) ([]byte, error) {
+	return closureCommandReadAt(r.fd, name, max, true)
+}
+
+func readClosureCommandSamples(run *closureCommandRoot) ([]byte, error) {
+	fd, err := syscall.Openat(run.fd, "samples", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return nil, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR || int64(st.Uid) != int64(os.Geteuid()) ||
+		uint64(st.Dev) != run.dev {
+		return nil, closureCommandProofInvalid("samples_dir")
+	}
+	return closureCommandReadAt(fd, "samples.jsonl", closureTotalMax, false)
+}
+
+func validateClosureCommandProofEvidence(req *closureCommandProofRequest, p *closureCommandProof,
+	evidence, run *closureCommandRoot) error {
+	inputsRaw, err := evidence.readEvidence("inputs.json", closureCommandProofInputsMax)
+	if err != nil {
+		return err
+	}
+	if closureDigestBytes(inputsRaw) != req.SourceInputs {
+		return closureCommandProofInvalid("inputs_digest")
+	}
+	inputs, err := benchprofile.DecodeClosureInputs(inputsRaw)
+	if err != nil {
+		return err
+	}
+	if inputs.Run != req.InputRun {
+		return closureCommandProofInvalid("inputs_run")
+	}
+	if inputs.CaptureImage != p.CaptureImage || inputs.CaptureInputsSHA256 != p.CaptureInputsSHA256 {
+		return closureCommandProofInvalid("inputs_capture")
+	}
+
+	headerRaw, err := evidence.readEvidence("header.json", closureHeaderMax)
+	if err != nil {
+		return err
+	}
+	if closureDigestBytes(headerRaw) != p.HeaderSHA256 {
+		return closureCommandProofInvalid("header_digest")
+	}
+	var header closureHeader
+	if err := closureDecodeJSON(headerRaw, &header, reflect.TypeFor[closureHeader](), closureHeaderMax, "header"); err != nil {
+		return err
+	}
+	if err := validateClosureHeader(&header); err != nil {
+		return err
+	}
+	if header.Run != req.Run || header.Mode != "aa" || header.SourceInputs != req.SourceInputs ||
+		header.Image != p.CaptureImage || header.Inputs != p.CaptureInputsSHA256 {
+		return closureCommandProofInvalid("header_identity")
+	}
+
+	commandInputs, err := evidence.readEvidence("command-inputs.json", closureCommandProofInputsMax)
+	if err != nil {
+		return err
+	}
+	if closureDigestBytes(commandInputs) != p.CommandInputsSHA256 {
+		return closureCommandProofInvalid("command_inputs_digest")
+	}
+
+	samples, err := readClosureCommandSamples(run)
+	if err != nil {
+		return err
+	}
+	if closureDigestBytes(samples) != p.SamplesSHA256 {
+		return closureCommandProofInvalid("samples_digest")
+	}
+	set, err := decodeClosureRecordSet(samples)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(header, set.Header) {
+		return closureCommandProofInvalid("header_samples")
+	}
+	if set.Header.Run != req.Run || set.Header.Mode != "aa" ||
+		set.Header.SourceInputs != req.SourceInputs || len(set.Executions) != 20 {
+		return closureCommandProofInvalid("samples_identity")
+	}
+	jobs := 0
+	for i := range set.Executions {
+		jobs += len(set.Executions[i].Jobs)
+	}
+	if jobs != 1000 {
+		return closureCommandProofInvalid("samples_jobs")
+	}
+
+	for i := range p.Steps {
+		step := &p.Steps[i]
+		log, err := evidence.readEvidence(step.OutputLeaf, closureCommandProofLogMax)
+		if err != nil {
+			return err
+		}
+		if int64(len(log)) != step.OutputBytes || closureDigestBytes(log) != step.OutputSHA256 {
+			return closureCommandProofInvalid("step_output")
+		}
+		if step.ID == "bench" && !closureCommandBenchComplete(log) {
+			return closureCommandProofInvalid("bench_marker")
+		}
+		statusRaw, err := evidence.readEvidence(step.ID+".status.json", closureCommandProofStatusMax)
+		if err != nil {
+			return err
+		}
+		var status closureCommandStatus
+		if err := closureDecodeJSON(statusRaw, &status, reflect.TypeFor[closureCommandStatus](), closureCommandProofStatusMax, "status"); err != nil {
+			return err
+		}
+		if status.Schema != 1 || status.ID != step.ID || status.Phase != "complete" ||
+			status.ProducerExit != step.ProducerExit || status.SinkExit != step.SinkExit {
+			return closureCommandProofInvalid("step_status")
+		}
+	}
+	return nil
+}
+
+func closureCommandBenchComplete(log []byte) bool {
+	marker := []byte("CLOSURE-RUN-COMPLETE mode=aa executions=20 cold_workers=2600 warm_workers=20 query_calls=54600 jobs=1000 ")
+	if bytes.Count(log, []byte("CLOSURE-RUN-COMPLETE ")) != 1 {
+		return false
+	}
+	return bytes.HasPrefix(log, marker) || bytes.Contains(log, append([]byte{'\n'}, marker...))
+}
+
+func publishClosureCommandProof(evidencePath, runPath string, req closureCommandProofRequest,
+	hooks *closureCommandProofHooks) (string, error) {
+	evidence, err := openClosureCommandRoot(evidencePath)
+	if err != nil {
+		return "", err
+	}
+	defer evidence.close()
+	run, err := openClosureCommandRoot(runPath)
+	if err != nil {
+		return "", err
+	}
+	defer run.close()
+
+	for _, name := range []string{closureCommandProofPublic, closureCommandProofPart} {
+		exists, err := closureCommandLeafExists(run.fd, name)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			return "", closureCommandProofInvalid("destination_present")
+		}
+	}
+	receipt, err := evidence.readEvidence(closureCommandProofStaged, closureCommandProofMax)
+	if err != nil {
+		return "", err
+	}
+	proof, err := decodeClosureCommandProof(receipt, &req)
+	if err != nil {
+		return "", err
+	}
+	if err := validateClosureCommandProofEvidence(&req, proof, evidence, run); err != nil {
+		return "", err
+	}
+
+	partFD, err := syscall.Openat(run.fd, closureCommandProofPart,
+		syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(partFD, &st); err != nil {
+		_ = syscall.Close(partFD)
+		return "", err
+	}
+	if !closureCommandMode(st, true) || uint64(st.Dev) != run.dev {
+		_ = syscall.Close(partFD)
+		return "", closureCommandProofInvalid("part_identity")
+	}
+	if err := syscall.Fchmod(partFD, 0o600); err != nil {
+		_ = syscall.Close(partFD)
+		return "", err
+	}
+	if err := closureCommandWriteAll(partFD, receipt); err != nil {
+		_ = syscall.Close(partFD)
+		return "", err
+	}
+	readback, err := closureCommandReadFD(partFD, int64(len(receipt)))
+	if err != nil {
+		_ = syscall.Close(partFD)
+		return "", err
+	}
+	if !bytes.Equal(readback, receipt) || closureDigestBytes(readback) != closureDigestBytes(receipt) {
+		_ = syscall.Close(partFD)
+		return "", closureCommandProofInvalid("readback")
+	}
+	var after syscall.Stat_t
+	if err := syscall.Fstat(partFD, &after); err != nil {
+		_ = syscall.Close(partFD)
+		return "", err
+	}
+	if uint64(after.Ino) != uint64(st.Ino) || uint64(after.Dev) != run.dev || !closureCommandMode(after, true) {
+		_ = syscall.Close(partFD)
+		return "", closureCommandProofInvalid("part_identity")
+	}
+	if err := syscall.Fsync(partFD); err != nil {
+		_ = syscall.Close(partFD)
+		return "", err
+	}
+	if err := syscall.Close(partFD); err != nil {
+		return "", err
+	}
+	if err := closureCommandSyncDir(run); err != nil {
+		return "", err
+	}
+	if hooks != nil && hooks.partReady != nil {
+		if err := hooks.partReady(filepath.Join(runPath, closureCommandProofPart)); err != nil {
+			return "", err
+		}
+	}
+	if err := unix.Linkat(run.fd, closureCommandProofPart, run.fd, closureCommandProofPublic, 0); err != nil {
+		return "", err
+	}
+	publicFD, err := syscall.Openat(run.fd, closureCommandProofPublic,
+		syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	var publicStat syscall.Stat_t
+	if err := syscall.Fstat(publicFD, &publicStat); err != nil {
+		_ = syscall.Close(publicFD)
+		return "", err
+	}
+	if uint64(publicStat.Ino) != uint64(st.Ino) || uint64(publicStat.Dev) != run.dev || publicStat.Nlink != 2 {
+		_ = syscall.Close(publicFD)
+		return "", closureCommandProofInvalid("link_identity")
+	}
+	if err := syscall.Close(publicFD); err != nil {
+		return "", err
+	}
+	if err := closureCommandSyncDir(run); err != nil {
+		return "", err
+	}
+	if err := unix.Unlinkat(run.fd, closureCommandProofPart, 0); err != nil {
+		return "", err
+	}
+	if err := closureCommandSyncDir(run); err != nil {
+		return "", err
+	}
+	final, err := closureCommandReadAt(run.fd, closureCommandProofPublic, closureCommandProofMax, true)
+	if err != nil {
+		return "", err
+	}
+	if !bytes.Equal(final, receipt) {
+		return "", closureCommandProofInvalid("public_digest")
+	}
+	if err := evidence.check(); err != nil {
+		return "", err
+	}
+	if err := run.check(); err != nil {
+		return "", err
+	}
+	return closureDigestBytes(receipt), nil
+}
+
+func verifyClosureCommandProof(evidencePath, runPath string, req closureCommandProofRequest) (string, error) {
+	evidence, err := openClosureCommandRoot(evidencePath)
+	if err != nil {
+		return "", err
+	}
+	defer evidence.close()
+	run, err := openClosureCommandRoot(runPath)
+	if err != nil {
+		return "", err
+	}
+	defer run.close()
+
+	if exists, err := closureCommandLeafExists(run.fd, closureCommandProofPart); err != nil || exists {
+		if err != nil {
+			return "", err
+		}
+		return "", closureCommandProofInvalid("part_present")
+	}
+	public, err := closureCommandReadAt(run.fd, closureCommandProofPublic, closureCommandProofMax, true)
+	if err != nil {
+		return "", err
+	}
+	proof, err := decodeClosureCommandProof(public, &req)
+	if err != nil {
+		return "", err
+	}
+	receipt, err := evidence.readEvidence(closureCommandProofStaged, closureCommandProofMax)
+	if err != nil {
+		return "", err
+	}
+	if !bytes.Equal(public, receipt) {
+		return "", closureCommandProofInvalid("receipt_mismatch")
+	}
+	if err := validateClosureCommandProofEvidence(&req, proof, evidence, run); err != nil {
+		return "", err
+	}
+	if err := evidence.check(); err != nil {
+		return "", err
+	}
+	if err := run.check(); err != nil {
+		return "", err
+	}
+	return closureDigestBytes(public), nil
+}
+
+func runClosureCommandProof(operation string, stdin io.Reader, stdout, stderr io.Writer) int {
+	invalid := func(reason string) int {
+		say(stderr, "CLOSURE-COMMAND-PROOF-INVALID %s\n", reason)
+		return exitUsage
+	}
+	if operation != "publish" && operation != "verify" {
+		return exitUsage
+	}
+	data, err := io.ReadAll(io.LimitReader(stdin, closureCommandProofRequestMax+1))
+	if err != nil {
+		return invalid("request_read")
+	}
+	if len(data) > closureCommandProofRequestMax {
+		return invalid("request_oversized")
+	}
+	var req closureCommandProofRequest
+	if err := closureDecodeJSON(data, &req, reflect.TypeFor[closureCommandProofRequest](),
+		closureCommandProofRequestMax, "request"); err != nil {
+		return invalid(closureReason(err))
+	}
+	if err := validateClosureCommandProofRequest(&req, operation); err != nil {
+		return invalid(closureReason(err))
+	}
+	evidencePath := os.Getenv("BOXSET_CLOSURE_COMMAND_PROOF_ROOT")
+	if evidencePath == "" {
+		evidencePath = "/command-proof"
+	}
+	runPath := os.Getenv("BOXSET_CLOSURE_COMMAND_RUN_ROOT")
+	if runPath == "" {
+		runPath = "/command-run"
+	}
+	var digest string
+	if operation == "publish" {
+		digest, err = publishClosureCommandProof(evidencePath, runPath, req, nil)
+	} else {
+		digest, err = verifyClosureCommandProof(evidencePath, runPath, req)
+	}
+	if err != nil {
+		return invalid(closureReason(err))
+	}
+	if operation == "publish" {
+		say(stdout, "CLOSURE-COMMAND-PROOF-PUBLISHED sha256=%s\n", digest)
+	} else {
+		say(stdout, "CLOSURE-COMMAND-PROOF-VERIFIED sha256=%s\n", digest)
+	}
+	return exitPass
 }
