@@ -3200,7 +3200,7 @@ exec /usr/bin/stat "$@"'
 			return
 		fi
 		_brd_sp=0 _brd_hs=0 _brd_cs=0 _brd_ds=0 _brd_rs=0 _brd_lst=one _brd_dd=
-		printf '%s\n' '{"schema":1,"attempt":"0123456789abcdef0123456789abcdef","run":"bench-20261031T120000Z","image":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","inputs":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","protocol":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","fixture":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","build":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"BC-START:execution:worker:launch:production_binary:status","reason":"observation_failed"}}' >"$T/envelope.json" || return 1
+		printf '%s\n' '{"schema":1,"attempt":"0123456789abcdef0123456789abcdef","run":"bench-20261031T120000Z","image":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","inputs":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","protocol":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","fixture":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","build":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"BC-START:execution:worker:launch:production_binary:status","stage":"execution","resource":"worker","emitter":"launch","predicate":"production_binary","check":"status","reason":"observation_failed"}}' >"$T/envelope.json" || return 1
 		case $_pred:$_chk in
 		transfer:read) _brd_sp= ;;
 		stream:status) _brd_ds=2 ;;
@@ -3223,7 +3223,7 @@ exec /usr/bin/stat "$@"'
 			printf '%s' "$_brd_cs" >"$T/cs"
 			printf '%s' "$_brd_ds" >"$T/ds"
 		}
-		list_one() { printf '%s' "$_brd_lst" >"$T/dlst"; }
+		list_one() { printf '%s' "$_brd_lst" >"$T/lst"; }
 		: >"$T/x/closure-diagnostic.json" || return 1
 		EXPORT_CMD=$_brd_cmd
 		export EXPORT_CMD
@@ -4008,6 +4008,84 @@ EOF
 	grep -Fq '"event_count":2' "$_jt" && grep -Fq '"last_stage":"after"' "$_jt" &&
 		grep -Fq '"boundary_id":"BD-STORAGE:before:config:df:backing:read"' "$_jt" ||
 		_br_bad "journal terminal" "$(cat "$_jt" 2>/dev/null)"
+	# An unavailable transport boundary is the earliest actionable primary; the
+	# later generic exit failure cannot replace it.
+	_d=$_lc/journal-unavailable
+	_lc_init "$_d" || _br_bad "journal unavailable primary" init
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN
+		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:read observation unavailable transport_unavailable || exit 1
+		bench_retain_event BD-CHILD:terminal:measured:exit:nonzero:status observation failed child_nonzero 1 || exit 1
+		CHILD=1
+		bench_retain_terminal failed private_retained false || exit 1
+	) || _br_bad "journal unavailable primary" write
+	_jt=$_d/docs/spikes/diagnostics/d/terminal.json
+	grep -Fq '"event_count":2' "$_jt" &&
+		grep -Fq '"boundary_id":"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:read"' "$_jt" &&
+		! grep -Fq '"boundary_id":"BD-CHILD:terminal:measured:exit:nonzero:status"' "$_jt" ||
+		_br_bad "journal unavailable primary" "$(cat "$_jt" 2>/dev/null)"
+	# The benign zero-exit transfer relation is retained but never a primary.
+	_d=$_lc/journal-benign
+	_lc_init "$_d" || _br_bad "journal benign transfer" init
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN
+		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status observation unavailable transfer_absent 0 || exit 1
+		bench_retain_event BD-CHILD:terminal:measured:exit:nonzero:status observation failed child_nonzero 1 || exit 1
+		CHILD=1
+		bench_retain_terminal failed private_retained false || exit 1
+	) || _br_bad "journal benign transfer" write
+	_jt=$_d/docs/spikes/diagnostics/d/terminal.json
+	grep -Fq '"event_count":2' "$_jt" &&
+		grep -Fq '"boundary_id":"BD-CHILD:terminal:measured:exit:nonzero:status"' "$_jt" &&
+		! grep -Fq '"boundary_id":"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status"' "$_jt" &&
+		grep -Fq '"boundary_id":"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status"' "$_d/docs/spikes/diagnostics/d/events.jsonl" ||
+		_br_bad "journal benign transfer" "$(cat "$_jt" 2>/dev/null)"
+	# A held writer refuses the sampler's publication with the sole-writer leaf;
+	# after the release the retried event appends, and the original primary and
+	# committed prefix stay intact.
+	_d=$_lc/contention
+	_lc_init "$_d" || _br_bad "writer contention" init
+	command -v flock >/dev/null 2>&1 || _br_bad "writer contention" "flock missing"
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN
+		bench_retain_event BD-STORAGE:before:config:df:backing:read observation failed first_reason 1 || exit 1
+		: >"$_d/release"
+		flock "$RET_DIR" sh -c 'touch "$1/held"; while [ -e "$1/release" ]; do sleep 0.02; done' sh "$_d" &
+		_hold=$!
+		_i=0
+		while [ ! -e "$_d/held" ] && [ "$_i" -lt 500 ]; do
+			sleep 0.02
+			_i=$((_i + 1))
+		done
+		[ -e "$_d/held" ] || exit 1
+		RET_FAILED=0 RET_REPORTED=0
+		bench_retain_event BD-STORAGE:after:config:df:backing:read observation failed sampler_reason 1 2>"$_d/sampler.err" || :
+		[ "$RET_FAILED" = 1 ] || exit 1
+		grep -Fq 'BD-RETAIN-WRITE:retention:diagnostics:lock:sole_writer:status' "$_d/sampler.err" || exit 1
+		rm -f -- "$_d/release"
+		wait "$_hold" || exit 1
+		RET_FAILED=0 RET_REPORTED=0
+		bench_retain_event BD-STORAGE:after:config:df:backing:read observation failed sampler_reason 1 || exit 1
+		CHILD=unavailable
+		bench_retain_terminal failed private_retained false || exit 1
+	) || _br_bad "writer contention" refused
+	_jt=$_d/docs/spikes/diagnostics/d/terminal.json
+	grep -Fq '"event_count":2' "$_jt" &&
+		grep -Fq '"boundary_id":"BD-STORAGE:before:config:df:backing:read"' "$_jt" &&
+		[ "$(grep -c 'sampler_reason' "$_d/docs/spikes/diagnostics/d/events.jsonl")" = 1 ] ||
+		_br_bad "writer contention" "$(cat "$_jt" 2>/dev/null)"
 	# The runner generates a fresh attempt and the fixed protocol/fixture/build
 	# identities, and a fresh artifact follows a failed one.
 	_lc_runner_init() { # DIR; prints attempt protocol fixture build
@@ -4325,7 +4403,7 @@ EOF
 	_cfix=$(sed -n 's/.*"fixture":"\([^"]*\)".*/\1/p' "$_ci")
 	_cbld=$(sed -n 's/.*"build":"\([^"]*\)".*/\1/p' "$_ci")
 	_bcleaf=BC-START:execution:worker:launch:production_binary:status
-	printf '{"schema":1,"attempt":"%s","run":"%s","image":"%s","inputs":"%s","protocol":"%s","fixture":"%s","build":"%s","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"%s","reason":"observation_failed"}}\n' \
+	printf '{"schema":1,"attempt":"%s","run":"%s","image":"%s","inputs":"%s","protocol":"%s","fixture":"%s","build":"%s","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"%s","stage":"execution","resource":"worker","emitter":"launch","predicate":"production_binary","check":"status","reason":"observation_failed"}}\n' \
 		"$_catt" "$_crun" "$_cimg" "$_cin" "$_cpro" "$_cfix" "$_cbld" "$_bcleaf" >"$_f3/envelope" || exit 125
 	_cout=$("$R" -bench-retain diagnostic -dir "$_f3/docs/spikes/diagnostics/$_f3run" -child-exit 1 \
 		<"$_f3/envelope" 2>"$_f3/err")
@@ -4358,7 +4436,7 @@ EOF
 	_br_missing=$(LC_ALL=C comm -23 "$_br/expected" "$_br/actual" | wc -l | tr -d ' ')
 	_br_extra=$(LC_ALL=C comm -13 "$_br/expected" "$_br/actual" | wc -l | tr -d ' ')
 	_br_dup=$(cut -f1 "$_br/actual" | uniq -d | wc -l | tr -d ' ')
-	[ "$_br_leaves" = 712 ] && [ "$_br_host" = 617 ] && [ "$_br_child" = 95 ] &&
+	[ "$_br_leaves" = 713 ] && [ "$_br_host" = 618 ] && [ "$_br_child" = 95 ] &&
 		[ "$_br_missing" = 0 ] && [ "$_br_extra" = 0 ] && [ "$_br_dup" = 0 ] ||
 		_br_bad "annex inventory" "leaves=$_br_leaves host=$_br_host child=$_br_child missing=$_br_missing extra=$_br_extra duplicates=$_br_dup"
 
@@ -4379,11 +4457,11 @@ EOF
 	_br_shell=$(wc -l <"$_br/shell-expected" | tr -d ' ')
 	_br_preboundary=$(awk -F"$(printf '\t')" '$1 ~ /^BD-INPUTS:/ {n++} END {print n + 0}' "$_br/expected")
 	# The host partition is exact: shell fixtures plus the four pre-boundary
-	# BD-INPUTS refusals plus the helper's 21 writer leaves are all 617 host leaves.
-	_br_helper=21
+	# BD-INPUTS refusals plus the helper's 22 writer leaves are all 618 host leaves.
+	_br_helper=22
 	[ "$_br_preboundary" = 4 ] ||
 		_br_bad "annex partition" "pre_boundary=$_br_preboundary"
-	[ "$((_br_shell + _br_preboundary + _br_helper))" = 617 ] ||
+	[ "$((_br_shell + _br_preboundary + _br_helper))" = 618 ] ||
 		_br_bad "annex partition" "shell=$_br_shell pre_boundary=$_br_preboundary helper=$_br_helper"
 	_br_reached=$(bench_retention_drivers "$_br/shell-expected") || {
 		printf 'BENCH-RETENTION-FAIL drivers\n' >&2
@@ -4882,15 +4960,15 @@ benchinput_self_check() {
 # machine's thread churn can leave one reading short of the bound with no task masked. The real bench_obs — and the real
 # bench_must that publishes through it — is extracted and driven with a fake date, a fake awk and a fake scan whose thread
 # count is short for the first OBS_SHORT readings, so the readings a shortfall buys are observed, not guessed. The bound is
-# a gross-failure check, not a measurement: the scan counts user threads against the kernel's all-task total (kernel threads
-# included), so a window that reads 85% of the total publishes, and a view that reads 70% at every reading spends all five
-# scans and reddens the bounds leaf.
+# a gross-failure check, not a measurement: the scan counts every readable thread status against the kernel's
+# all-task total (kernel threads included), so an exact 97% window publishes; one task below the floor at every
+# reading spends all five scans and reddens the bounds leaf.
 obs_fns() { # OUT RUNNER: the real bench_obs, bench_must and die in OUT from RUNNER, status 1 when one could not be extracted
 	cleanup_extract "$1" "$2" bench_obs die bench_leaf || return 1
 	sed -n '/^	bench_must() {$/,/^	}$/p' "$2" >>"$1" || return 1
 	grep -q 'die bench_evidence_failed' "$1"
 }
-obs_fixture() { # DIR SHORT [SCAN [FNS]]: `status:lines:proc-proofs:leaves:words:line` after the real bench_must bench_obs over a scan that reads 100 for its first SHORT readings and 1000 after, or SCAN at every reading; FNS defaults to $TMP/obs-fns.sh
+obs_fixture() { # DIR SHORT [SCAN [FNS [TOTAL [RECOVER [DIRTY]]]]]: real observation status and scan proofs
 	_ob=$1
 	_obfns=${4:-$TMP/obs-fns.sh}
 	rm -rf "$_ob"
@@ -4913,22 +4991,32 @@ esac
 AWK
 	cat >"$_ob/scan" <<'SCAN'
 #!/bin/sh
-if [ -n "$OBS_SCAN" ]; then printf '%s\n' "0-3 0 $OBS_SCAN 0"; exit 0; fi
+if [ -n "$OBS_SCAN" ]; then printf '%s\n' "0 0 $OBS_SCAN 0"; exit 0; fi
 _n=$(($(cat "$OBS_DIR/scans" 2>/dev/null || printf 0) + 1))
 printf '%s\n' "$_n" >"$OBS_DIR/scans" || exit 1
-if [ "$_n" -le "$OBS_SHORT" ]; then printf '%s\n' '0-3 0 100 0'; else printf '%s\n' '0-3 0 1000 0'; fi
+if [ "$_n" -le "${OBS_DIRTY:-0}" ]; then printf '%s\n' '1 1 100 0'; exit 0; fi
+if [ "$_n" -le "$OBS_SHORT" ]; then printf '%s\n' '0 0 100 0'; else printf '%s\n' "0 0 $OBS_RECOVER 0"; fi
 SCAN
 	chmod +x "$_ob/bin/date" "$_ob/bin/awk" "$_ob/scan" || return 1
 	(
 		PATH=$_ob/bin:$PATH
 		export PATH
-		OBS_DIR=$_ob OBS_SHORT=$2 OBS_SCAN=${3:-} OBS_TOTAL=1020
-		export OBS_DIR OBS_SHORT OBS_SCAN OBS_TOTAL
+		OBS_DIR=$_ob OBS_SHORT=$2 OBS_SCAN=${3:-} OBS_TOTAL=${5:-1020} OBS_RECOVER=${6:-1000} OBS_DIRTY=${7:-0}
+		export OBS_DIR OBS_SHORT OBS_SCAN OBS_TOTAL OBS_RECOVER OBS_DIRTY
 		. "$_obfns" || exit 200
 		# The leaf the bound reddens is recorded here: the real recorder needs a retained artifact.
 		bench_leaf() { printf '%s\n' "$1" >>"$OBS_DIR/leaf"; }
 		bench_proc_ok() { printf 'o\n' >>"$OBS_DIR/proc"; }
-		bench_overlap() { "$_ob/scan"; }
+		# The real overlap retains its ineligible leaf before returning the
+		# aggregate; the observation's sticky refusal is what must follow.
+		bench_overlap() {
+			_o=$("$_ob/scan") || return 1
+			set -- $_o
+			if [ "$1" -gt 0 ] || [ "$2" -gt 0 ] || [ "$4" -gt 0 ]; then
+				printf '%s\n' "BD-AFFINITY:$BENCH_OBS_STAGE:foreign_tasks:classify:reserved_overlap:bounds" >>"$OBS_DIR/leaf"
+			fi
+			printf '%s\n' "$_o"
+		}
 		# shellcheck disable=SC2034 # the extracted bench_obs reads these
 		bench_config() { CFG_FS=ext4; CFG_NVME=1; CFG_EMPTY=1; }
 		# shellcheck disable=SC2034 # the extracted bench_obs reads these
@@ -4949,10 +5037,64 @@ scanbound_self_check() {
 		fail "scanbound fixture setup" "extraction"
 		return 1
 	}
-	expect "scan task-count bound 1/4: a scan that read 96% of the kernel total is a legitimate window and publishes" "$(obs_fixture "$TMP/obs4" 0 980)" '0:1:2:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
-	expect "scan task-count bound 2/4: a scan that read 85% is still a legitimate window under the 80% floor and publishes" "$(obs_fixture "$TMP/obs6" 0 867)" '0:1:2:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
-	expect "scan task-count bound 3/4: a scan that read 70% is short at every reading, spends all five scans and reddens the bounds leaf with one bounded diagnostic" "$(obs_fixture "$TMP/obs7" 0 714)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=714 total=1020 scans=5|dev-run: bench_evidence_failed|:'
-	expect "scan task-count bound 4/4: a scan that read 50% is short at every reading, spends all five scans and reddens the bounds leaf with one bounded diagnostic" "$(obs_fixture "$TMP/obs5" 0 510)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=510 total=1020 scans=5|dev-run: bench_evidence_failed|:'
+	expect "scan task-count bound: exact 97% publishes initially" "$(obs_fixture "$TMP/obs4" 0 970 '' 1000)" '0:1:2:::1700000000 0 0 1200 8192 0 0 ext4 1 1 0'
+	expect "scan task-count bound: one below 97% exhausts five scans" "$(obs_fixture "$TMP/obs6" 0 969 '' 1000)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=969 total=1000 scans=5|dev-run: bench_evidence_failed|:'
+	expect "scan task-count bound: 96% refuses" "$(obs_fixture "$TMP/obs7" 0 980)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=980 total=1020 scans=5|dev-run: bench_evidence_failed|:'
+	expect "scan task-count bound: gross shortfall refuses" "$(obs_fixture "$TMP/obs5" 0 510)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=510 total=1020 scans=5|dev-run: bench_evidence_failed|:'
+	expect "scan task-count bound: exact floor on first rescan publishes" "$(obs_fixture "$TMP/obs8" 1 '' '' 1000 970)" '0:1:4:::1700000000 0 0 1200 8192 0 0 ext4 1 1 0'
+	expect "scan task-count bound: exact floor on fifth scan publishes" "$(obs_fixture "$TMP/obs9" 4 '' '' 1000 970)" '0:1:10:::1700000000 0 0 1200 8192 0 0 ext4 1 1 0'
+	expect "scan task-count bound: one-below rescan never publishes" "$(obs_fixture "$TMP/obs10" 1 '' '' 1000 969)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=969 total=1000 scans=5|dev-run: bench_evidence_failed|:'
+	_dirty=$(obs_fixture "$TMP/obs11" 0 '' '' 1000 1000 1)
+	expect "scan task-count bound: a dirty first scan is sticky" "$_dirty" '125:0:2:BD-AFFINITY:before:foreign_tasks:classify:reserved_overlap:bounds :dev-run: bench_evidence_failed|:'
+	expect "scan task-count bound: the clean recovery scan is never taken" "$(cat "$TMP/obs11/scans")" 1
+}
+
+publish_run_self_check() {
+	cleanup_extract "$TMP/publish-run.sh" "$SRC/scripts/dev-run.sh" bench_publish_run || {
+		fail "publication fixture setup" extraction
+		return 1
+	}
+	for _pub_case in empty work work-first other-first hidden-first hidden-last find-failed real-work real-sibling real-hidden; do
+		_pub=$TMP/publication-$_pub_case
+		mkdir -p "$_pub/run" || return 1
+		[ "$_pub_case" = empty ] || mkdir "$_pub/run/work" || return 1
+		case $_pub_case in
+		work-first | other-first | real-sibling) : >"$_pub/run/unexpected" ;;
+		hidden-first | hidden-last | real-hidden) : >"$_pub/run/.hidden" ;;
+		esac
+		_pub_got=$(
+			. "$TMP/publish-run.sh"
+			BENCHRUN=$_pub/run HAVE_BENCHDATA=1
+			RUN_DEVID=$(stat -c '%d:%i' -- "$BENCHRUN") || exit 1
+			bench_leaf() { printf '%s\n' "$1"; }
+			die() { exit 125; }
+			find() {
+				case $_pub_case in real-*) /usr/bin/find "$@"; return ;; esac
+				[ "$_pub_case" != find-failed ] || return 1
+				[ "$_pub_case" != empty ] || return 0
+				case $_pub_case in
+				work) _pub_entries=work ;;
+				work-first) _pub_entries='work unexpected' ;;
+				other-first) _pub_entries='unexpected work' ;;
+				hidden-first) _pub_entries='.hidden work' ;;
+				hidden-last) _pub_entries='work .hidden' ;;
+				esac
+				for _pub_entry in $_pub_entries; do
+					case " $* " in *' ! -name work '* | *' -not -name work '*) [ "$_pub_entry" != work ] || continue ;; esac
+					printf '%s/%s\n' "$BENCHRUN" "$_pub_entry"
+					return 0
+				done
+			}
+			timeout() { shift; "$@"; }
+			bench_publish_run
+		)
+		_pub_rc=$?
+		case $_pub_case in
+		empty | work | real-work) expect "publication $_pub_case succeeds" "$_pub_rc:$_pub_got" '0:' ;;
+		find-failed) expect "publication failed enumeration refuses" "$_pub_rc:$_pub_got" '125:BD-PUBLISH:publish:run:find:initially_empty:read' ;;
+		*) expect "publication $_pub_case refuses" "$_pub_rc:$_pub_got" '125:BD-PUBLISH:publish:run:find:initially_empty:bounds' ;;
+		esac
+	done
 }
 
 classifier_self_check() {
@@ -5008,6 +5150,7 @@ classifier_self_check() {
 	preflight_self_check
 	overlap_self_check
 	scanbound_self_check
+	publish_run_self_check
 	oracle_self_check
 	workimage_self_check
 	benchimage_self_check
@@ -5802,25 +5945,24 @@ if [ "$RS" = 125 ] && grep -Fq 'dev-run: host_tool_missing' "$TMP/xerr"; then pa
 expect "refusals created no capture directory" "$(find "$ISO/.devrites" -mindepth 3 | wc -l | tr -d ' ')" 0
 expect "refusals changed nothing else" "$(tree_hash)" "$before"
 
-# The observation's whole-machine bound is driven by the fixture the classifier self-check owns: a shortfall is re-read,
-# never assumed, and the pre-fix 95% rule reddens the 85% window the self-check asserts publishes.
-a_task_bound() { # RUNNER: an 85% window publishes under that runner's own task-count bound
+# The real observation must preserve the 97% floor, including bounded rescans.
+a_task_bound() { # RUNNER: exact 97% publishes under that runner's own task-count bound
 	obs_fns "$TMP/obs-bound-fns.sh" "$1" || {
 		OBS="extraction failed"
 		return 1
 	}
 	reached
-	[ "$(obs_fixture "$TMP/obsbound" 0 867 "$TMP/obs-bound-fns.sh")" = '0:1:2:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0' ]
+	[ "$(obs_fixture "$TMP/obsbound" 0 970 "$TMP/obs-bound-fns.sh" 1000)" = '0:1:2:::1700000000 0 0 1200 8192 0 0 ext4 1 1 0' ]
 }
 ctl_begin
 if ! obs_fns "$TMP/obs-fns.sh" "$SRC/scripts/dev-run.sh"; then
 	fail "observation view" "the real bench_obs, bench_must and die could not be extracted from scripts/dev-run.sh"
 else
-	expect "observation view shortfall is re-read, never assumed: a scan read short once publishes the re-read" "$(obs_fixture "$TMP/obs1" 1)" '0:1:4:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
-	expect "observation view shortfall is re-read, never assumed: a second re-read is the last reading, and it publishes" "$(obs_fixture "$TMP/obs2" 2)" '0:1:6:::1700000000 0-3 0 1200 8192 0 0 ext4 1 1 0'
+	expect "observation view shortfall is re-read, never assumed: a scan read short once publishes the re-read" "$(obs_fixture "$TMP/obs1" 1)" '0:1:4:::1700000000 0 0 1200 8192 0 0 ext4 1 1 0'
+	expect "observation view shortfall is re-read, never assumed: a second re-read is the last reading, and it publishes" "$(obs_fixture "$TMP/obs2" 2)" '0:1:6:::1700000000 0 0 1200 8192 0 0 ext4 1 1 0'
 	expect "observation view task-count bound: a shortfall at every reading still fails closed as bench_evidence_failed" "$(obs_fixture "$TMP/obs3" 5)" '125:0:10:BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds :dev-run: bench_scan stage=before tasks=100 total=1020 scans=5|dev-run: bench_evidence_failed|:'
-	variant mut-task-bound '-ge $((_tot * 80))' '-ge $((_tot * 95))'
-	redgreen "observation view task-count bound: the 85% window publishes only under the 80%/five-scan rule; the pre-fix 95% rule reddens it" a_task_bound "$MUT/mut-task-bound.sh" "$RUNNER"
+	variant mut-task-bound '-ge $((_tot * 97))' '-ge $((_tot * 98))'
+	redgreen "observation view task-count bound: exact 97% publishes; a stricter floor reddens it" a_task_bound "$MUT/mut-task-bound.sh" "$RUNNER"
 fi
 
 # ===== 9. capture provider: real pinned chrome-headless-shell, no Bun, no Playwright ==============================

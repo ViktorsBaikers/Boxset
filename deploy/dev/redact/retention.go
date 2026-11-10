@@ -12,16 +12,18 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
 	retainSchema         = 1
-	retainHostLeaves     = 617
+	retainHostLeaves     = 618
 	retainChildLeaves    = 95
-	retainTotalLeaves    = 712
+	retainTotalLeaves    = 713
 	retainMaxRecord      = 2048
 	retainMaxEvents      = 256
 	retainMaxEventsBytes = 262144
@@ -246,6 +248,10 @@ BC-SAMPLES	serialize	samples	validate	inventory	identity=arm/case/cache/position
 BC-SAMPLES	serialize	samples	encode	canonical	write=bounded sample serialization fails; bounds=raw sample cap exceeded	protocol
 BC-SAMPLES	serialize	checkpoint	replace	safe_diagnostic	write=checkpoint complete-write fails; sync=checkpoint durability fails	retain`
 
+// retentionPendingTSV is the one base/Wanted row beyond the original 712-leaf
+// map: the predecessor retirement of a successful pending successor.
+const retentionPendingTSV = `BD-RETAIN-FINAL	retention	terminal	unlink	pending_predecessor	status=exact proven pending predecessor unlink fails after successful exchange and successor directory-Sync	retain`
+
 func parseRetentionRows(text string) ([]retentionRow, error) {
 	var rows []retentionRow
 	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
@@ -302,7 +308,7 @@ var (
 )
 
 func mustRetentionRows() []retentionRow {
-	rows, err := parseRetentionRows(retentionMapTSV)
+	rows, err := parseRetentionRows(retentionMapTSV + "\n" + retentionPendingTSV)
 	if err != nil {
 		panic(err)
 	}
@@ -721,6 +727,8 @@ type retainOps struct {
 	write    func(*os.File, []byte) (int, error)
 	sync     func(*os.File) error
 	renameAt func(int, string, int, string) error
+	exchange func(int, string, int, string) error
+	unlinkAt func(int, string) error
 	verify   func(string, syscall.Stat_t, os.FileMode) error
 }
 
@@ -738,7 +746,39 @@ func realRetainOps() retainOps {
 		write:    func(f *os.File, p []byte) (int, error) { return f.Write(p) },
 		sync:     func(f *os.File) error { return f.Sync() },
 		renameAt: func(od int, op string, nd int, np string) error { return syscall.Renameat(od, op, nd, np) },
+		exchange: func(od int, op string, nd int, np string) error { return renameExchangeAt(od, op, nd, np) },
+		unlinkAt: func(dirfd int, name string) error { return syscall.Unlinkat(dirfd, name) },
 	}
+}
+
+// The host-redact stage builds this helper with no go.sum and only the standard
+// library, so the atomic exchange is issued directly. The dev image builds the
+// helper for linux/amd64 only (deploy/dev/Dockerfile); these are its
+// SYS_renameat2 trap and RENAME_EXCHANGE flag. Any other architecture fails
+// closed before the protected effect rather than issuing a foreign trap.
+const (
+	sysRenameat2   = 316
+	renameExchange = 2
+)
+
+func renameExchangeAt(od int, op string, nd int, np string) error {
+	if runtime.GOARCH != "amd64" {
+		return syscall.ENOSYS
+	}
+	oldPath, err := syscall.BytePtrFromString(op)
+	if err != nil {
+		return err
+	}
+	newPath, err := syscall.BytePtrFromString(np)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall6(sysRenameat2, uintptr(od), uintptr(unsafe.Pointer(oldPath)),
+		uintptr(nd), uintptr(unsafe.Pointer(newPath)), renameExchange, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 // retainLeaves names the create, write, identity, sync, rename and directory-sync
@@ -751,6 +791,7 @@ type retainLeaves struct {
 	identity string
 	sync     string
 	rename   string
+	unlink   string
 	dirSync  string
 }
 
@@ -947,6 +988,61 @@ func (s *retainStore) replace(name string, data []byte, l retainLeaves) error {
 	return nil
 }
 
+// exchangeTerminal stages the successor in the absent part, exchanges it with
+// the held terminal, and directory-Syncs the result. The held terminal is then
+// re-read: only the exact staged successor may survive the exchange. A pending
+// successor proves the predecessor left in part is byte-identical to the
+// pre-exchange terminal, unlinks it and Syncs the retirement; a final successor
+// keeps that predecessor in part. Every failure after the exchange preserves
+// both surviving bodies.
+func (s *retainStore) exchangeTerminal(name string, data []byte, pending bool, oldRaw []byte, l retainLeaves) error {
+	if len(data) > retainMaxTerminal {
+		bounds := l.bounds
+		if bounds == "" {
+			bounds = l.write
+		}
+		return retainLeaf(bounds, errRetainCap)
+	}
+	part := name + ".part"
+	if err := s.create(part, data, retainLeaves{create: l.create, write: l.write,
+		identity: l.identity, sync: l.sync}); err != nil {
+		return err
+	}
+	if err := s.ops.exchange(int(s.f.Fd()), part, int(s.f.Fd()), name); err != nil {
+		return retainLeaf(l.rename, err)
+	}
+	if err := s.checkFile(name, 0600); err != nil {
+		return retainLeaf(l.rename, err)
+	}
+	if err := s.ops.sync(s.f); err != nil {
+		return retainLeaf(l.dirSync, err)
+	}
+	current, err := s.read(name, retainMaxTerminal)
+	if err != nil {
+		return retainLeaf(l.rename, err)
+	}
+	if !bytes.Equal(current, data) {
+		return retainLeaf(l.rename, errors.New("successor"))
+	}
+	if !pending {
+		return nil
+	}
+	predecessor, err := s.read(part, retainMaxTerminal)
+	if err != nil {
+		return retainLeaf(l.unlink, err)
+	}
+	if !bytes.Equal(predecessor, oldRaw) {
+		return retainLeaf(l.unlink, errors.New("predecessor"))
+	}
+	if err := s.ops.unlinkAt(int(s.f.Fd()), part); err != nil {
+		return retainLeaf(l.unlink, err)
+	}
+	if err := s.ops.sync(s.f); err != nil {
+		return retainLeaf(l.dirSync, err)
+	}
+	return nil
+}
+
 func (s *retainStore) identity() (retainIdentity, error) {
 	data, err := s.read("identity.json", retainMaxIdentity)
 	if err != nil {
@@ -1118,9 +1214,19 @@ func appendRetention(dir string, e retainEvent, environ []string, ops retainOps)
 		return retainLeaf(retainOpenLeaf(err), err)
 	}
 	defer s.close()
+	return appendRetained(s, e, environ, "")
+}
+
+// appendRetained appends through the already validated held root. A checked
+// attempt pins the identity the caller validated: an identity swapped under
+// the held root is refused, never adopted as the event's acquisition.
+func appendRetained(s *retainStore, e retainEvent, environ []string, checkedAttempt string) error {
 	id, err := s.identity()
 	if err != nil {
 		return retainLeaf(retainRootLeaf(err), err)
+	}
+	if checkedAttempt != "" && id.Attempt != checkedAttempt {
+		return retainLeaf(retainRootLeaf(errRetainIdentity), errRetainIdentity)
 	}
 	if _, _, err := s.terminal(); err != nil {
 		return retainLeaf(retainRootLeaf(err), err)
@@ -1137,6 +1243,7 @@ func finalizeRetention(dir string, t retainTerminal, ops retainOps) error {
 	const finalBounds = "BD-RETAIN-FINAL:retention:terminal:write:complete_snapshot:bounds"
 	const finalSync = "BD-RETAIN-SYNC:retention:terminal:sync:staged_file:sync"
 	const finalRename = "BD-RETAIN-FINAL:retention:terminal:rename:snapshot:status"
+	const finalUnlink = "BD-RETAIN-FINAL:retention:terminal:unlink:pending_predecessor:status"
 	const finalDirSync = "BD-RETAIN-SYNC:retention:diagnostics:sync:directory:sync"
 	const finalRelation = "BD-RETAIN-FINAL:retention:terminal:validate:final_relation:identity"
 	s, err := openRetainStore(dir, ops)
@@ -1148,7 +1255,7 @@ func finalizeRetention(dir string, t retainTerminal, ops retainOps) error {
 	if err != nil {
 		return retainLeaf(retainRootLeaf(err), err)
 	}
-	old, _, err := s.terminal()
+	old, oldRaw, err := s.terminal()
 	if err != nil {
 		return retainLeaf(retainRootLeaf(err), err)
 	}
@@ -1198,7 +1305,7 @@ func finalizeRetention(dir string, t retainTerminal, ops retainOps) error {
 		return retainLeaf(finalRelation, err)
 	}
 	t.Primary = primary
-	if string(t.Primary) != `"none"` && string(old.Primary) != `"none"` && !bytes.Equal(old.Primary, t.Primary) {
+	if string(old.Primary) != `"none"` && !bytes.Equal(old.Primary, t.Primary) {
 		return retainLeaf(finalRelation, errors.New("primary immutable"))
 	}
 	for i, raw := range t.Cleanup {
@@ -1208,12 +1315,23 @@ func finalizeRetention(dir string, t retainTerminal, ops retainOps) error {
 		}
 		t.Cleanup[i] = resolved
 	}
+	if t.State == "in_flight" {
+		held := make(map[string]bool, len(t.Cleanup))
+		for _, raw := range t.Cleanup {
+			held[string(raw)] = true
+		}
+		for _, raw := range old.Cleanup {
+			if !held[string(raw)] {
+				return retainLeaf(finalRelation, errors.New("cleanup immutable"))
+			}
+		}
+	}
 	if err := t.valid(); err != nil {
 		return retainLeaf(finalRelation, err)
 	}
-	return s.replace("terminal.json", encodeJSON(t), retainLeaves{
+	return s.exchangeTerminal("terminal.json", encodeJSON(t), t.State == "in_flight", oldRaw, retainLeaves{
 		create: finalCreate, write: finalWrite, bounds: finalBounds, identity: finalIdentity, sync: finalSync,
-		rename: finalRename, dirSync: finalDirSync})
+		rename: finalRename, unlink: finalUnlink, dirSync: finalDirSync})
 }
 
 func encodeJSON(v any) []byte {
@@ -1273,8 +1391,8 @@ func acceptDiagnostic(dir string, data []byte, childExit int64, environ []string
 	if err != nil {
 		return "", retainOpenLeaf(err)
 	}
+	defer s.close()
 	id, err := s.identity()
-	s.close()
 	if err != nil {
 		return "", "identity"
 	}
@@ -1287,9 +1405,15 @@ func acceptDiagnostic(dir string, data []byte, childExit int64, environ []string
 	}
 	var f struct {
 		BoundaryID string `json:"boundary_id"`
+		Stage      string `json:"stage"`
+		Resource   string `json:"resource"`
+		Emitter    string `json:"emitter"`
+		Predicate  string `json:"predicate"`
+		Check      string `json:"check"`
 		Reason     string `json:"reason"`
 	}
-	if _, err := decodeStrictObject(d.Failure, []string{"boundary_id", "reason"}); err != nil {
+	if _, err := decodeStrictObject(d.Failure, []string{"boundary_id", "stage", "resource", "emitter",
+		"predicate", "check", "reason"}); err != nil {
 		return "", "shape"
 	}
 	if err := json.Unmarshal(d.Failure, &f); err != nil {
@@ -1299,10 +1423,15 @@ func acceptDiagnostic(dir string, data []byte, childExit int64, environ []string
 	if !ok || !strings.HasPrefix(f.BoundaryID, "BC-") || !validRetainReason(f.Reason) {
 		return "", "shape"
 	}
+	if f.Stage != leaf.Stage || f.Resource != leaf.Resource || f.Emitter != leaf.Emitter ||
+		f.Predicate != leaf.Predicate || f.Check != leaf.Check {
+		return "", "identity"
+	}
 	e := retainEvent{Schema: retainSchema, BoundaryID: leaf.ID(), Stage: leaf.Stage, Resource: leaf.Resource,
 		Emitter: leaf.Emitter, Predicate: leaf.Predicate, Check: leaf.Check, Family: "child",
-		Outcome: "failed", OriginalExit: childExit, Reason: f.Reason}
-	if err := appendRetention(dir, e, environ, ops); err != nil {
+		Outcome: "failed", OriginalExit: childExit, ProducerExit: exitValue{Unavailable: true},
+		SinkExit: exitValue{Unavailable: true}, Operation: d.Operation, Completed: d.Completed, Reason: f.Reason}
+	if err := appendRetained(s, e, environ, id.Attempt); err != nil {
 		if reached := retainReachedLeaf(err); reached != "" {
 			return "", reached
 		}

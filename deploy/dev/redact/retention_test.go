@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -39,8 +40,26 @@ func readTerminalBytes(t *testing.T, dir string) []byte {
 }
 
 func TestBenchRetentionProtocol(t *testing.T) {
-	// The annex expands by explicit enumeration, not a wildcard grammar. These
-	// counts are the annex's declared 617 host / 95 child / 712 total leaves.
+	// The annex expands by explicit enumeration, not a wildcard grammar. The
+	// original 617 host / 95 child / 712 map stays literal; the pending
+	// predecessor retirement adds exactly one host leaf.
+	original, err := parseRetentionRows(retentionMapTSV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalLeaves, err := expandRetention(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(originalLeaves) != 712 || countPrefix(originalLeaves, "BD-") != 617 || countPrefix(originalLeaves, "BC-") != 95 {
+		t.Fatalf("original map = %d/%d/%d, want 712/617/95", len(originalLeaves),
+			countPrefix(originalLeaves, "BD-"), countPrefix(originalLeaves, "BC-"))
+	}
+	for _, leaf := range originalLeaves {
+		if got, ok := lookupRetention(leaf.ID()); !ok || got != leaf {
+			t.Fatalf("original leaf lost or changed: %+v", leaf)
+		}
+	}
 	if got := countPrefix(retentionTable, "BD-"); got != retainHostLeaves {
 		t.Fatalf("host leaves = %d, want %d", got, retainHostLeaves)
 	}
@@ -49,6 +68,9 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	}
 	if len(retentionTable) != retainTotalLeaves || len(retentionByID) != retainTotalLeaves {
 		t.Fatalf("total/index = %d/%d, want %d", len(retentionTable), len(retentionByID), retainTotalLeaves)
+	}
+	if leaf, ok := lookupRetention("BD-RETAIN-FINAL:retention:terminal:unlink:pending_predecessor:status"); !ok || leaf.Decision != "retain" {
+		t.Fatalf("pending predecessor unlink = %+v, %v", leaf, ok)
 	}
 	for _, l := range retentionTable {
 		id := l.ID()
@@ -193,11 +215,88 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	if status, _ := retentionRun(t, nil, retentionIdentityArgs(completeDir, attempt)...); status != 0 {
 		t.Fatalf("complete init = %d", status)
 	}
+	completeBefore := readTerminalBytes(t, completeDir)
 	if status, _ := retentionRun(t, nil, "-bench-retain", "terminal", "-dir", completeDir,
 		"-state", "complete", "-generation", "1", "-primary", "none",
 		"-last-stage", "publish", "-child-exit", "0", "-artifact-state", "durable",
 		"-work-state", "removed_after_success", "-published=true", "-event-count", "0"); status != 0 {
 		t.Fatalf("complete terminal status = %d", status)
+	}
+	// The final successor keeps its predecessor in part byte-identical to the
+	// terminal it replaced, and a second finalize refuses without touching
+	// either surviving body.
+	const completeRelation = "BD-RETAIN-FINAL:retention:terminal:validate:final_relation:identity"
+	finalPart, err := os.ReadFile(filepath.Join(completeDir, "terminal.json.part"))
+	if err != nil {
+		t.Fatalf("final predecessor part: %v", err)
+	}
+	if !bytes.Equal(finalPart, completeBefore) {
+		t.Fatal("final successor part is not the exact predecessor")
+	}
+	finalPredecessor, err := decodeTerminal(finalPart)
+	if err != nil || finalPredecessor.Generation != 0 || finalPredecessor.State != "in_flight" ||
+		finalPredecessor.Attempt != attempt || string(finalPredecessor.Primary) != `"none"` ||
+		len(finalPredecessor.Cleanup) != 0 || !finalPredecessor.ChildExit.Unavailable {
+		t.Fatalf("final predecessor = %+v, %v", finalPredecessor, err)
+	}
+	completeAfter := readTerminalBytes(t, completeDir)
+	refuseErr := finalizeRetention(completeDir, retainTerminal{Schema: retainSchema, Attempt: attempt,
+		Generation: 2, State: "failed", Primary: json.RawMessage(`"none"`), Cleanup: []json.RawMessage{},
+		LastStage: "publish", ChildExit: exitValue{Unavailable: true}, ArtifactState: "durable",
+		WorkState: "private_retained", EventCount: 0}, realRetainOps())
+	if refuseErr == nil || retainReachedLeaf(refuseErr) != completeRelation {
+		t.Fatalf("second finalize reached %q (%v), want %q", retainReachedLeaf(refuseErr), refuseErr, completeRelation)
+	}
+	if !bytes.Equal(completeAfter, readTerminalBytes(t, completeDir)) {
+		t.Fatal("second finalize mutated the final terminal")
+	}
+	if again, err := os.ReadFile(filepath.Join(completeDir, "terminal.json.part")); err != nil || !bytes.Equal(again, finalPart) {
+		t.Fatal("second finalize mutated the final predecessor")
+	}
+	// The failed and interrupted final states keep the same exact predecessor
+	// part and refuse a second finalize without touching either surviving body.
+	for _, state := range []string{"failed", "interrupted"} {
+		siblingDir := filepath.Join(t.TempDir(), "diag")
+		if err := os.Mkdir(siblingDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := retentionRun(t, nil, retentionIdentityArgs(siblingDir, attempt)...); status != 0 {
+			t.Fatalf("%s init = %d", state, status)
+		}
+		siblingBefore := readTerminalBytes(t, siblingDir)
+		if status, _ := retentionRun(t, nil, "-bench-retain", "terminal", "-dir", siblingDir,
+			"-state", state, "-generation", "1", "-primary", "none",
+			"-last-stage", "publish", "-artifact-state", "durable",
+			"-work-state", "private_retained", "-published=false", "-event-count", "0"); status != 0 {
+			t.Fatalf("%s terminal status = %d", state, status)
+		}
+		siblingPart, err := os.ReadFile(filepath.Join(siblingDir, "terminal.json.part"))
+		if err != nil {
+			t.Fatalf("%s predecessor part: %v", state, err)
+		}
+		if !bytes.Equal(siblingPart, siblingBefore) {
+			t.Fatalf("%s successor part is not the exact predecessor", state)
+		}
+		siblingPredecessor, err := decodeTerminal(siblingPart)
+		if err != nil || siblingPredecessor.Generation != 0 || siblingPredecessor.State != "in_flight" ||
+			siblingPredecessor.Attempt != attempt || string(siblingPredecessor.Primary) != `"none"` ||
+			len(siblingPredecessor.Cleanup) != 0 || !siblingPredecessor.ChildExit.Unavailable {
+			t.Fatalf("%s predecessor = %+v, %v", state, siblingPredecessor, err)
+		}
+		siblingAfter := readTerminalBytes(t, siblingDir)
+		siblingErr := finalizeRetention(siblingDir, retainTerminal{Schema: retainSchema, Attempt: attempt,
+			Generation: 2, State: "failed", Primary: json.RawMessage(`"none"`), Cleanup: []json.RawMessage{},
+			LastStage: "publish", ChildExit: exitValue{Unavailable: true}, ArtifactState: "durable",
+			WorkState: "private_retained", EventCount: 0}, realRetainOps())
+		if siblingErr == nil || retainReachedLeaf(siblingErr) != completeRelation {
+			t.Fatalf("%s second finalize reached %q (%v), want %q", state, retainReachedLeaf(siblingErr), siblingErr, completeRelation)
+		}
+		if !bytes.Equal(siblingAfter, readTerminalBytes(t, siblingDir)) {
+			t.Fatalf("%s second finalize mutated the final terminal", state)
+		}
+		if again, err := os.ReadFile(filepath.Join(siblingDir, "terminal.json.part")); err != nil || !bytes.Equal(again, siblingPart) {
+			t.Fatalf("%s second finalize mutated the final predecessor", state)
+		}
 	}
 
 	// Strict artifact decoding refuses an undeclared tuple, duplicate key, null,
@@ -410,7 +509,7 @@ func TestBenchRetentionDiagnosticRun(t *testing.T) {
 		Protocol: strings.Repeat("c", 64), Fixture: strings.Repeat("d", 64),
 		Build: strings.Repeat("e", 64), State: "failed", Stage: "before",
 		Operation: 1, Completed: 1, ChildExit: exitValue{Value: 1},
-		Failure: json.RawMessage(`{"boundary_id":"BC-START:execution:worker:launch:production_binary:status","reason":"observation_failed"}`)}
+		Failure: json.RawMessage(`{"boundary_id":"BC-START:execution:worker:launch:production_binary:status","stage":"execution","resource":"worker","emitter":"launch","predicate":"production_binary","check":"status","reason":"observation_failed"}`)}
 	data, err := json.Marshal(d)
 	if err != nil {
 		t.Fatal(err)
@@ -433,12 +532,15 @@ func TestBenchRetentionDiagnosticRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ev.Family != "child" || ev.OriginalExit != 1 || ev.BoundaryID != want {
+	if ev.Family != "child" || ev.OriginalExit != 1 || ev.BoundaryID != want ||
+		ev.Stage != "execution" || ev.Resource != "worker" || ev.Emitter != "launch" ||
+		ev.Predicate != "production_binary" || ev.Check != "status" || ev.Reason != "observation_failed" ||
+		ev.Operation != 1 || ev.Completed != 1 || !ev.ProducerExit.Unavailable || !ev.SinkExit.Unavailable {
 		t.Fatalf("diagnostic event = %+v", ev)
 	}
 	// A child-controlled envelope can never name a host seam.
 	hostile := d
-	hostile.Failure = json.RawMessage(`{"boundary_id":"BD-STORAGE:before:work:df:backing:read","reason":"df_read_failed"}`)
+	hostile.Failure = json.RawMessage(`{"boundary_id":"BD-STORAGE:before:work:df:backing:read","stage":"before","resource":"work","emitter":"df","predicate":"backing","check":"read","reason":"df_read_failed"}`)
 	hostileData, err := json.Marshal(hostile)
 	if err != nil {
 		t.Fatal(err)
@@ -452,6 +554,242 @@ func TestBenchRetentionDiagnosticRun(t *testing.T) {
 		bytes.NewReader([]byte("{}")), &out); status == 0 {
 		t.Fatal("a malformed diagnostic was accepted")
 	}
+	// A legal child token equal to a selected secret never reaches the journal.
+	secret := "supersecret"
+	secretInput := d
+	secretInput.Failure = json.RawMessage(strings.Replace(string(d.Failure),
+		`"reason":"observation_failed"`, `"reason":"`+secret+`"`, 1))
+	secretData, err := json.Marshal(secretInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secOut, secErr bytes.Buffer
+	if status := runRetain([]string{"diagnostic", "-dir", dir, "-child-exit", "1"},
+		[]string{"BOXSET_TEST_SECRET=" + secret}, bytes.NewReader(secretData), &secOut, &secErr); status != 0 ||
+		secOut.String() != want+"\n" || secErr.Len() != 0 {
+		t.Fatalf("selected-secret envelope = %d %q %q", status, secOut.String(), secErr.String())
+	}
+	secretJournal, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretLines := bytes.Split(bytes.TrimSuffix(secretJournal, []byte("\n")), []byte("\n"))
+	secretEvent, err := decodeEvent(secretLines[len(secretLines)-1])
+	if err != nil || secretEvent.Reason != "redacted" || secretEvent.BoundaryID != want {
+		t.Fatalf("selected-secret event = %+v, %v", secretEvent, err)
+	}
+	if bytes.Contains(secretJournal, []byte(secret)) {
+		t.Fatal("a selected secret was retained")
+	}
+}
+
+// TestBenchRetentionDiagnosticStrict proves the canonical decoder accepts only
+// a complete seven-key child failure and refuses every malformed or
+// component-disagreeing envelope without mutating the retained artifact.
+func TestBenchRetentionDiagnosticStrict(t *testing.T) {
+	const failure = `{"boundary_id":"BC-RESOURCES:execution:parent_proc:io_start:io_file:read","stage":"execution","resource":"parent_proc","emitter":"io_start","predicate":"io_file","check":"read","reason":"read_failed"}`
+	d := retainDiagnostic{Schema: retainSchema, Attempt: strings.Repeat("a", 32), Run: "bench-20261031T120000Z",
+		Image: "sha256:" + strings.Repeat("a", 64), Inputs: strings.Repeat("b", 64),
+		Protocol: strings.Repeat("c", 64), Fixture: strings.Repeat("d", 64), Build: strings.Repeat("e", 64),
+		State: "failed", Stage: "execution", Operation: 7, Completed: 3,
+		ChildExit: exitValue{Value: 7}, Failure: json.RawMessage(failure)}
+	cases := []struct{ name, failure, suffix, want string }{
+		{"full", failure, "", ""},
+		{"compact", `{"boundary_id":"BC-RESOURCES:execution:parent_proc:io_start:io_file:read","reason":"read_failed"}`, "", "shape"},
+		{"extra", strings.Replace(failure, `"reason":`, `"extra":"x","reason":`, 1), "", "shape"},
+		{"unknown_id", strings.ReplaceAll(failure, "io_file", "unknown"), "", "shape"},
+		{"duplicate", strings.Replace(failure, `"reason":`, `"reason":"x","reason":`, 1), "", "shape"},
+		{"trailing", failure, " {}", "shape"},
+		{"cap", failure, strings.Repeat(" ", 8193), "shape"},
+		{"foreign", failure, "", "identity"},
+	}
+	for _, field := range []string{"boundary_id", "stage", "resource", "emitter", "predicate", "check", "reason"} {
+		for _, variant := range []string{"missing", "null", "number", "disagreement"} {
+			var changed map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(failure), &changed); err != nil {
+				t.Fatal(err)
+			}
+			switch variant {
+			case "missing":
+				delete(changed, field)
+			case "null":
+				changed[field] = json.RawMessage("null")
+			case "number":
+				changed[field] = json.RawMessage("1")
+			case "disagreement":
+				changed[field] = json.RawMessage(`"wrong"`)
+				if field == "reason" {
+					changed[field] = json.RawMessage(`"Bad Reason"`)
+				}
+			}
+			raw, err := json.Marshal(changed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "shape"
+			if variant == "disagreement" && field != "boundary_id" && field != "reason" {
+				want = "identity"
+			}
+			cases = append(cases, struct{ name, failure, suffix, want string }{field + "/" + variant, string(raw), "", want})
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "diag")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if status, _ := retentionRun(t, nil, retentionIdentityArgs(dir, d.Attempt)...); status != 0 {
+				t.Fatalf("init = %d", status)
+			}
+			input := d
+			input.Failure = json.RawMessage(tc.failure)
+			if tc.name == "foreign" {
+				input.Attempt = strings.Repeat("b", 32)
+			}
+			data, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := readTerminalBytes(t, dir)
+			var out, errb bytes.Buffer
+			status := runRetain([]string{"diagnostic", "-dir", dir, "-child-exit", "7"}, nil,
+				strings.NewReader(string(data)+tc.suffix), &out, &errb)
+			if tc.want == "" {
+				if status != 0 || out.String() != "BC-RESOURCES:execution:parent_proc:io_start:io_file:read\n" {
+					t.Fatalf("full envelope = %d %q %q", status, out.String(), errb.String())
+				}
+				journal, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ev, err := decodeEvent(bytes.TrimSpace(journal))
+				if err != nil || ev.Stage != "execution" || ev.Resource != "parent_proc" || ev.Emitter != "io_start" ||
+					ev.Predicate != "io_file" || ev.Check != "read" || ev.Reason != "read_failed" || ev.OriginalExit != 7 ||
+					ev.Operation != 7 || ev.Completed != 3 || !ev.ProducerExit.Unavailable || !ev.SinkExit.Unavailable {
+					t.Fatalf("event = %+v, %v", ev, err)
+				}
+			} else {
+				if status != 1 || out.Len() != 0 || errb.String() != "retention: BD-CHILD-DIAG:diagnostic:child_envelope:validate:canonical:"+tc.want+"\n" {
+					t.Fatalf("refusal = %d %q %q", status, out.String(), errb.String())
+				}
+				journal, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+				if err != nil || len(journal) != 0 || !bytes.Equal(before, readTerminalBytes(t, dir)) {
+					t.Fatalf("refused envelope mutated artifact: %q %v", journal, err)
+				}
+			}
+		})
+	}
+	outer := []struct {
+		name   string
+		mutate func(*retainDiagnostic)
+		want   string
+	}{
+		{"outer/schema", func(x *retainDiagnostic) { x.Schema = retainSchema + 1 }, "shape"},
+		{"outer/attempt", func(x *retainDiagnostic) { x.Attempt = strings.Repeat("b", 32) }, "identity"},
+		{"outer/run", func(x *retainDiagnostic) { x.Run = "bench-20261031T120001Z" }, "identity"},
+		{"outer/image", func(x *retainDiagnostic) { x.Image = "sha256:" + strings.Repeat("b", 64) }, "identity"},
+		{"outer/inputs", func(x *retainDiagnostic) { x.Inputs = strings.Repeat("c", 64) }, "identity"},
+		{"outer/protocol", func(x *retainDiagnostic) { x.Protocol = strings.Repeat("d", 64) }, "identity"},
+		{"outer/fixture", func(x *retainDiagnostic) { x.Fixture = strings.Repeat("e", 64) }, "identity"},
+		{"outer/build", func(x *retainDiagnostic) { x.Build = strings.Repeat("f", 64) }, "identity"},
+		{"outer/stage", func(x *retainDiagnostic) { x.Stage = "unknown" }, "shape"},
+		{"outer/operation", func(x *retainDiagnostic) { x.Operation = retainMaxOperation + 1 }, "shape"},
+		{"outer/completed", func(x *retainDiagnostic) { x.Completed = -1 }, "shape"},
+		{"outer/state", func(x *retainDiagnostic) { x.State = "done" }, "shape"},
+	}
+	for _, tc := range outer {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "diag")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if status, _ := retentionRun(t, nil, retentionIdentityArgs(dir, d.Attempt)...); status != 0 {
+				t.Fatalf("init = %d", status)
+			}
+			input := d
+			tc.mutate(&input)
+			data, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := readTerminalBytes(t, dir)
+			var out, errb bytes.Buffer
+			status := runRetain([]string{"diagnostic", "-dir", dir, "-child-exit", "7"}, nil,
+				bytes.NewReader(data), &out, &errb)
+			if status != 1 || out.Len() != 0 || errb.String() != "retention: BD-CHILD-DIAG:diagnostic:child_envelope:validate:canonical:"+tc.want+"\n" {
+				t.Fatalf("outer refusal = %d %q %q", status, out.String(), errb.String())
+			}
+			journal, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+			if err != nil || len(journal) != 0 || !bytes.Equal(before, readTerminalBytes(t, dir)) {
+				t.Fatalf("outer refusal mutated artifact: %q %v", journal, err)
+			}
+		})
+	}
+	// The complete envelope at exactly the legal 8192-byte member is accepted;
+	// only the byte beyond it is the cap refusal above.
+	t.Run("cap_exact", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "diag")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := retentionRun(t, nil, retentionIdentityArgs(dir, d.Attempt)...); status != 0 {
+			t.Fatalf("init = %d", status)
+		}
+		data, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		padded := append(bytes.Repeat([]byte(" "), 8192-len(data)), data...)
+		if len(padded) != 8192 {
+			t.Fatalf("member = %d, want 8192", len(padded))
+		}
+		var out, errb bytes.Buffer
+		status := runRetain([]string{"diagnostic", "-dir", dir, "-child-exit", "7"}, nil,
+			bytes.NewReader(padded), &out, &errb)
+		if status != 0 || out.String() != "BC-RESOURCES:execution:parent_proc:io_start:io_file:read\n" {
+			t.Fatalf("8192-byte member = %d %q %q", status, out.String(), errb.String())
+		}
+		journal, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev, err := decodeEvent(bytes.TrimSpace(journal))
+		if err != nil || ev.BoundaryID != "BC-RESOURCES:execution:parent_proc:io_start:io_file:read" ||
+			ev.Reason != "read_failed" || ev.OriginalExit != 7 {
+			t.Fatalf("8192-byte event = %+v, %v", ev, err)
+		}
+	})
+	// One byte over the legal member is the shape refusal, at the exact size.
+	t.Run("cap_member", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "diag")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := retentionRun(t, nil, retentionIdentityArgs(dir, d.Attempt)...); status != 0 {
+			t.Fatalf("init = %d", status)
+		}
+		data, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		padded := append(bytes.Repeat([]byte(" "), 8193-len(data)), data...)
+		if len(padded) != 8193 {
+			t.Fatalf("member = %d, want 8193", len(padded))
+		}
+		before := readTerminalBytes(t, dir)
+		var out, errb bytes.Buffer
+		status := runRetain([]string{"diagnostic", "-dir", dir, "-child-exit", "7"}, nil,
+			bytes.NewReader(padded), &out, &errb)
+		if status != 1 || out.Len() != 0 ||
+			errb.String() != "retention: BD-CHILD-DIAG:diagnostic:child_envelope:validate:canonical:shape\n" {
+			t.Fatalf("8193-byte member = %d %q %q", status, out.String(), errb.String())
+		}
+		journal, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+		if err != nil || len(journal) != 0 || !bytes.Equal(before, readTerminalBytes(t, dir)) {
+			t.Fatalf("8193-byte refusal mutated artifact: %q %v", journal, err)
+		}
+	})
 }
 
 // TestBenchRetentionIdentityAndExit covers the value forms the shell writes.
@@ -565,15 +903,16 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 		terminalBounds        = "BD-RETAIN-FINAL:retention:terminal:write:complete_snapshot:bounds"
 		stagedSync            = "BD-RETAIN-SYNC:retention:terminal:sync:staged_file:sync"
 		renameLeaf            = "BD-RETAIN-FINAL:retention:terminal:rename:snapshot:status"
+		unlinkLeaf            = "BD-RETAIN-FINAL:retention:terminal:unlink:pending_predecessor:status"
 		dirSync               = "BD-RETAIN-SYNC:retention:diagnostics:sync:directory:sync"
 		finalRelation         = "BD-RETAIN-FINAL:retention:terminal:validate:final_relation:identity"
 	)
 	want := []string{artifactOpen, artifactIdentityWrite, identitySync, artifactTerminalWrite,
 		terminalSync, lockLeaf, openRead, openIdentity, eventShape, eventBounds, appendWrite,
 		appendStatus, eventsSync, partCreate, partIdentity, terminalWrite, terminalBounds,
-		stagedSync, renameLeaf, dirSync, finalRelation}
-	if len(want) != 21 {
-		t.Fatalf("helper leaf inventory = %d, want 21", len(want))
+		stagedSync, renameLeaf, unlinkLeaf, dirSync, finalRelation}
+	if len(want) != 22 {
+		t.Fatalf("helper leaf inventory = %d, want 22", len(want))
 	}
 	for _, leaf := range want {
 		if _, ok := lookupRetention(leaf); !ok {
@@ -602,29 +941,45 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 				}
 				return realOps.sync(f)
 			},
-			renameAt: realOps.renameAt,
+			renameAt: realOps.renameAt, exchange: realOps.exchange, unlinkAt: realOps.unlinkAt,
 		}
 	}
 	failingRename := retainOps{
 		write:    realOps.write,
 		sync:     realOps.sync,
 		renameAt: func(int, string, int, string) error { return errors.New("injected rename") },
+		exchange: func(int, string, int, string) error { return errors.New("injected exchange") },
+		unlinkAt: realOps.unlinkAt,
+	}
+	// replace() still renames the staged part with renameAt; this seam fails only
+	// that call, so the initialize terminal mapping stays reachable.
+	failingRenameAt := retainOps{
+		write: realOps.write, sync: realOps.sync,
+		renameAt: func(int, string, int, string) error { return errors.New("injected rename") },
+		exchange: realOps.exchange, unlinkAt: realOps.unlinkAt,
 	}
 	failingWrite := func(err error) retainOps {
 		return retainOps{
 			write: func(*os.File, []byte) (int, error) { return 0, err },
 			sync:  realOps.sync, renameAt: realOps.renameAt,
+			exchange: realOps.exchange, unlinkAt: realOps.unlinkAt,
 		}
 	}
 	failingPartVerify := retainOps{
 		write: realOps.write,
 		sync:  realOps.sync, renameAt: realOps.renameAt,
+		exchange: realOps.exchange, unlinkAt: realOps.unlinkAt,
 		verify: func(name string, _ syscall.Stat_t, _ os.FileMode) error {
 			if filepath.Base(name) == "terminal.json.part" {
 				return errors.New("injected part identity")
 			}
 			return nil
 		},
+	}
+	failingUnlink := retainOps{
+		write: realOps.write, sync: realOps.sync, renameAt: realOps.renameAt,
+		exchange: realOps.exchange,
+		unlinkAt: func(int, string) error { return errors.New("injected unlink") },
 	}
 	reached := make(map[string]bool, len(want))
 	check := func(target string, err error) {
@@ -779,6 +1134,16 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 	dir := newDir()
 	initReal(dir)
 	check(eventsSync, appendRetention(dir, event, nil, failingSync("events.jsonl")))
+	// A caller-validated attempt is pinned: an identity swapped under the held
+	// root is a same-root identity failure, never a silent re-adoption.
+	swapDir := newDir()
+	initReal(swapDir)
+	swapStore, err := openRetainStore(swapDir, realOps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(openIdentity, appendRetained(swapStore, event, nil, strings.Repeat("b", 32)))
+	swapStore.close()
 
 	// Terminal replacement: part create, part identity, write, bounds and the
 	// final relation.
@@ -794,6 +1159,8 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 	termDir := newDir()
 	initReal(termDir)
 	check(terminalWrite, finalizeRetention(termDir, terminal, failingWrite(errors.New("injected write"))))
+	renameInitDir := newDir()
+	check(artifactTerminalWrite, initRetention(renameInitDir, id, failingRenameAt))
 	boundsTerm := terminal
 	boundsTerm.EventCount = 1
 	for range 64 {
@@ -817,6 +1184,13 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 	dir = newDir()
 	initReal(dir)
 	check(renameLeaf, finalizeRetention(dir, terminal, failingRename))
+	// Only a pending successor retires its predecessor; this is the exact unlink
+	// leaf. TestBenchRetentionPendingPredecessor proves both surviving bodies.
+	pendingDir := newDir()
+	initReal(pendingDir)
+	pendingTerm := terminal
+	pendingTerm.State = "in_flight"
+	check(unlinkLeaf, finalizeRetention(pendingDir, pendingTerm, failingUnlink))
 
 	missing, extra := 0, 0
 	for _, leaf := range want {
@@ -838,5 +1212,398 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 	fmt.Printf("BENCH-RETENTION-DURABILITY-PASS reached=%d missing=%d extra=%d\n", len(reached), missing, extra)
 	if missing != 0 || extra != 0 || len(reached) != len(want) {
 		t.Fatalf("reached=%d missing=%d extra=%d want=%d", len(reached), missing, extra, len(want))
+	}
+}
+
+// TestBenchRetentionChildTransport drives every child-owned leaf through the
+// built -bench-retain validator and its durable journal, so the child census is
+// live acceptance by the shipped protocol, not only an annex count.
+func TestBenchRetentionChildTransport(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "redact")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build redact: %v\n%s", err, out)
+	}
+	run := func(stdin []byte, args ...string) (int, string, string) {
+		cmd := exec.Command(bin, append([]string{"-bench-retain"}, args...)...)
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				t.Fatalf("run %v: %v", args, err)
+			}
+			code = exit.ExitCode()
+		}
+		return code, stdout.String(), stderr.String()
+	}
+	var child []string
+	for _, leaf := range retentionTable {
+		if strings.HasPrefix(leaf.Family, "BC-") {
+			child = append(child, leaf.ID())
+		}
+	}
+	if len(child) == 0 {
+		t.Fatal("no child leaves")
+	}
+	dir := filepath.Join(t.TempDir(), "diag")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	attempt := strings.Repeat("a", 32)
+	runID := "bench-20261029T120000Z"
+	image := "sha256:" + strings.Repeat("c", 64)
+	digest := strings.Repeat("d", 64)
+	if code, _, stderr := run(nil, "init", "-dir", dir, "-run", runID, "-attempt", attempt,
+		"-image", image, "-inputs", digest, "-protocol", digest, "-fixture", digest, "-build", digest); code != 0 {
+		t.Fatalf("init: %d %s", code, stderr)
+	}
+	envelope := func(id string) []byte {
+		parts := strings.Split(id, ":")
+		if len(parts) != 6 {
+			t.Fatalf("malformed leaf %q", id)
+		}
+		data, err := json.Marshal(map[string]any{
+			"schema": 1, "attempt": attempt, "run": runID, "image": image,
+			"inputs": digest, "protocol": digest, "fixture": digest, "build": digest,
+			"state": "failed", "stage": parts[1], "operation": 1, "completed": 1,
+			"child_exit": 1,
+			"failure": map[string]any{"boundary_id": id, "stage": parts[1], "resource": parts[2],
+				"emitter": parts[3], "predicate": parts[4], "check": parts[5], "reason": "synthetic_fault"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	for _, id := range child {
+		code, got, stderr := run(envelope(id), "diagnostic", "-dir", dir, "-child-exit", "1")
+		if code != 0 || strings.TrimSpace(got) != id {
+			t.Fatalf("leaf %s: %d %q %s", id, code, got, stderr)
+		}
+	}
+	journal, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSuffix(journal, []byte("\n")), []byte("\n"))
+	if len(lines) != len(child) {
+		t.Fatalf("durable child events = %d, want %d", len(lines), len(child))
+	}
+	seen := make(map[string]bool, len(child))
+	for i, line := range lines {
+		ev, err := decodeEvent(line)
+		if err != nil || ev.Seq != int64(i+1) || ev.Family != "child" || ev.Attempt != attempt ||
+			ev.Operation != 1 || ev.Completed != 1 || !ev.ProducerExit.Unavailable || !ev.SinkExit.Unavailable {
+			t.Fatalf("event %d = %+v, %v", i+1, ev, err)
+		}
+		seen[ev.BoundaryID] = true
+	}
+	if len(seen) != len(child) {
+		t.Fatalf("durable child leaves = %d, want %d", len(seen), len(child))
+	}
+	for _, id := range child {
+		if !seen[id] {
+			t.Fatalf("durable child leaf %s missing", id)
+		}
+	}
+}
+
+// TestBenchRetentionPendingPredecessor drives the pending exchange through its
+// windows: a healthy retirement leaves no predecessor part, a fault after the
+// successor's directory Sync keeps the exact predecessor beside the durable
+// successor under the one unlink tuple, both pending directory-Sync failures
+// preserve the surviving bodies, and the immutable primary/cleanup relation
+// refuses without touching the predecessor.
+func TestBenchRetentionPendingPredecessor(t *testing.T) {
+	const unlinkLeaf = "BD-RETAIN-FINAL:retention:terminal:unlink:pending_predecessor:status"
+	const dirSyncLeaf = "BD-RETAIN-SYNC:retention:diagnostics:sync:directory:sync"
+	const renameLeaf = "BD-RETAIN-FINAL:retention:terminal:rename:snapshot:status"
+	const finalRelation = "BD-RETAIN-FINAL:retention:terminal:validate:final_relation:identity"
+	const workDF = "BD-STORAGE:before:work:df:backing:read"
+	const configDF = "BD-STORAGE:before:config:df:backing:read"
+	attempt := strings.Repeat("a", 32)
+	id := retainIdentity{Schema: retainSchema, Run: "bench-20261031T120000Z", Attempt: attempt,
+		Image: "sha256:" + strings.Repeat("b", 64), Inputs: strings.Repeat("c", 64),
+		Protocol: strings.Repeat("d", 64), Fixture: strings.Repeat("e", 64), Build: strings.Repeat("f", 64)}
+	event := func(boundary, resource string) retainEvent {
+		return retainEvent{Schema: retainSchema, BoundaryID: boundary, Stage: "before", Resource: resource,
+			Emitter: "df", Predicate: "backing", Check: "read", Family: "observation",
+			Outcome: "unavailable", Reason: "df_read_failed"}
+	}
+	prepare := func(t *testing.T) (string, retainTerminal) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "diag")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := initRetention(dir, id, realRetainOps()); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+		for _, e := range []retainEvent{event(workDF, "work"), event(configDF, "config")} {
+			if err := appendRetention(dir, e, nil, realRetainOps()); err != nil {
+				t.Fatalf("event: %v", err)
+			}
+		}
+		return dir, retainTerminal{Schema: retainSchema, Generation: 1, State: "in_flight",
+			Primary: mapPrimary(workDF), Cleanup: []json.RawMessage{mapPrimary(configDF)},
+			LastStage: "before", ChildExit: exitValue{Unavailable: true}, ArtifactState: "durable",
+			WorkState: "private_retained", EventCount: 2}
+	}
+	assertSuccessor := func(t *testing.T, dir string) {
+		t.Helper()
+		term, err := decodeTerminal(readTerminalBytes(t, dir))
+		if err != nil || term.Generation != 1 || term.State != "in_flight" ||
+			term.EventCount != 2 || string(term.Primary) == `"none"` || len(term.Cleanup) != 1 {
+			t.Fatalf("successor = %+v, %v", term, err)
+		}
+		primary, err := decodeEvent(term.Primary)
+		if err != nil || primary.BoundaryID != workDF {
+			t.Fatalf("successor primary = %+v, %v", primary, err)
+		}
+		cleanup, err := decodeEvent(term.Cleanup[0])
+		if err != nil || cleanup.BoundaryID != configDF {
+			t.Fatalf("successor cleanup = %+v, %v", cleanup, err)
+		}
+	}
+
+	healthyDir, pending := prepare(t)
+	if err := finalizeRetention(healthyDir, pending, realRetainOps()); err != nil {
+		t.Fatalf("healthy pending: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(healthyDir, "terminal.json.part")); !os.IsNotExist(err) {
+		t.Fatalf("healthy retirement left a predecessor part: %v", err)
+	}
+	assertSuccessor(t, healthyDir)
+
+	// A non-none predecessor primary and a non-empty cleanup are immutable: the
+	// superset is accepted, while a dropped cleanup and a differing primary are
+	// the exact final_relation refusal with the predecessor untouched.
+	supersetDir, pending := prepare(t)
+	if err := finalizeRetention(supersetDir, pending, realRetainOps()); err != nil {
+		t.Fatalf("pending predecessor: %v", err)
+	}
+	superset := pending
+	superset.Generation = 2
+	superset.Cleanup = []json.RawMessage{mapPrimary(configDF), mapPrimary(workDF)}
+	if err := finalizeRetention(supersetDir, superset, realRetainOps()); err != nil {
+		t.Fatalf("cleanup superset refused: %v", err)
+	}
+	supersetTerm, err := decodeTerminal(readTerminalBytes(t, supersetDir))
+	if err != nil || supersetTerm.Generation != 2 || len(supersetTerm.Cleanup) != 2 {
+		t.Fatalf("superset successor = %+v, %v", supersetTerm, err)
+	}
+	dropDir, pending := prepare(t)
+	if err := finalizeRetention(dropDir, pending, realRetainOps()); err != nil {
+		t.Fatalf("dropped-cleanup predecessor: %v", err)
+	}
+	dropped := pending
+	dropped.Generation = 2
+	dropped.Cleanup = []json.RawMessage{mapPrimary(workDF)}
+	dropBefore := readTerminalBytes(t, dropDir)
+	dropErr := finalizeRetention(dropDir, dropped, realRetainOps())
+	if dropErr == nil || retainReachedLeaf(dropErr) != finalRelation {
+		t.Fatalf("dropped cleanup reached %q (%v), want %q", retainReachedLeaf(dropErr), dropErr, finalRelation)
+	}
+	if !bytes.Equal(dropBefore, readTerminalBytes(t, dropDir)) {
+		t.Fatal("dropped-cleanup refusal changed the predecessor")
+	}
+	if _, err := os.Lstat(filepath.Join(dropDir, "terminal.json.part")); !os.IsNotExist(err) {
+		t.Fatalf("dropped-cleanup refusal staged a part: %v", err)
+	}
+	primaryDir, pending := prepare(t)
+	if err := finalizeRetention(primaryDir, pending, realRetainOps()); err != nil {
+		t.Fatalf("primary predecessor: %v", err)
+	}
+	differing := pending
+	differing.Generation = 2
+	differing.Primary = mapPrimary(configDF)
+	primaryBefore := readTerminalBytes(t, primaryDir)
+	primaryErr := finalizeRetention(primaryDir, differing, realRetainOps())
+	if primaryErr == nil || retainReachedLeaf(primaryErr) != finalRelation {
+		t.Fatalf("differing primary reached %q (%v), want %q", retainReachedLeaf(primaryErr), primaryErr, finalRelation)
+	}
+	if !bytes.Equal(primaryBefore, readTerminalBytes(t, primaryDir)) {
+		t.Fatal("primary-immutable refusal changed the predecessor")
+	}
+	clearedDir, pending := prepare(t)
+	if err := finalizeRetention(clearedDir, pending, realRetainOps()); err != nil {
+		t.Fatalf("primary-clear predecessor: %v", err)
+	}
+	cleared := pending
+	cleared.Generation = 2
+	cleared.Primary = json.RawMessage(`"none"`)
+	clearedBefore := readTerminalBytes(t, clearedDir)
+	clearedErr := finalizeRetention(clearedDir, cleared, realRetainOps())
+	if clearedErr == nil || retainReachedLeaf(clearedErr) != finalRelation {
+		t.Fatalf("cleared primary reached %q (%v), want %q", retainReachedLeaf(clearedErr), clearedErr, finalRelation)
+	}
+	if !bytes.Equal(clearedBefore, readTerminalBytes(t, clearedDir)) {
+		t.Fatal("primary-clear refusal changed the predecessor")
+	}
+	clearedPredecessor, err := decodeTerminal(clearedBefore)
+	if err != nil || string(clearedPredecessor.Primary) == `"none"` {
+		t.Fatalf("surviving predecessor = %+v, %v", clearedPredecessor, err)
+	}
+	if _, err := os.Lstat(filepath.Join(clearedDir, "terminal.json.part")); !os.IsNotExist(err) {
+		t.Fatalf("primary-clear refusal staged a part: %v", err)
+	}
+
+	// The first pending directory-Sync fails after the exchange: the successor
+	// terminal and the exact predecessor both survive.
+	realOps := realRetainOps()
+	syncDir, pending := prepare(t)
+	syncOps := realRetainOps()
+	syncOps.sync = func(f *os.File) error {
+		if f.Name() == syncDir {
+			return errors.New("injected directory sync")
+		}
+		return realOps.sync(f)
+	}
+	if err := finalizeRetention(syncDir, pending, syncOps); retainReachedLeaf(err) != dirSyncLeaf {
+		t.Fatalf("pending successor sync reached %q (%v), want %q", retainReachedLeaf(err), err, dirSyncLeaf)
+	}
+	assertSuccessor(t, syncDir)
+	syncPart, err := os.ReadFile(filepath.Join(syncDir, "terminal.json.part"))
+	if err != nil {
+		t.Fatalf("surviving predecessor part: %v", err)
+	}
+	syncPred, err := decodeTerminal(syncPart)
+	if err != nil || syncPred.Generation != 0 || syncPred.State != "in_flight" || string(syncPred.Primary) != `"none"` {
+		t.Fatalf("surviving predecessor = %+v, %v", syncPred, err)
+	}
+
+	// The retirement Sync after a successful unlink fails: the durable successor
+	// survives and the retired predecessor name is gone.
+	retireDir, pending := prepare(t)
+	dirCalls := 0
+	retireOps := realRetainOps()
+	retireOps.sync = func(f *os.File) error {
+		if f.Name() == retireDir {
+			dirCalls++
+			if dirCalls == 2 {
+				return errors.New("injected retirement sync")
+			}
+		}
+		return realOps.sync(f)
+	}
+	retireErr := finalizeRetention(retireDir, pending, retireOps)
+	if retireErr == nil || retainReachedLeaf(retireErr) != dirSyncLeaf || dirCalls != 2 {
+		t.Fatalf("pending retirement reached %q after %d dir syncs (%v), want %q",
+			retainReachedLeaf(retireErr), dirCalls, retireErr, dirSyncLeaf)
+	}
+	assertSuccessor(t, retireDir)
+	if _, err := os.Lstat(filepath.Join(retireDir, "terminal.json.part")); !os.IsNotExist(err) {
+		t.Fatalf("retired predecessor still present: %v", err)
+	}
+
+	faultDir, pending := prepare(t)
+	realOps = realRetainOps()
+	unlinkCalls := 0
+	err = finalizeRetention(faultDir, pending, retainOps{
+		write: realOps.write, sync: realOps.sync, renameAt: realOps.renameAt,
+		exchange: realOps.exchange,
+		unlinkAt: func(dirfd int, name string) error {
+			unlinkCalls++
+			return errors.New("injected unlink")
+		},
+	})
+	if got := retainReachedLeaf(err); got != unlinkLeaf {
+		t.Fatalf("unlink fault reached %q, want %q (%v)", got, unlinkLeaf, err)
+	}
+	if unlinkCalls != 1 {
+		t.Fatalf("injected unlink was attempted %d times, want 1", unlinkCalls)
+	}
+	leaf, ok := lookupRetention(unlinkLeaf)
+	if !ok || leaf.Decision != "retain" {
+		t.Fatalf("unlink leaf = %+v, %v, want retain", leaf, ok)
+	}
+	part := filepath.Join(faultDir, "terminal.json.part")
+	fi, err := os.Lstat(part)
+	if err != nil {
+		t.Fatalf("predecessor part: %v", err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || !fi.Mode().IsRegular() ||
+		fi.Mode().Perm() != 0600 || st.Nlink != 1 {
+		t.Fatalf("predecessor part = %v nlink %d", fi.Mode(), st.Nlink)
+	}
+	predecessor, err := os.ReadFile(part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pred, err := decodeTerminal(predecessor)
+	if err != nil || pred.Generation != 0 || pred.State != "in_flight" || string(pred.Primary) != `"none"` {
+		t.Fatalf("surviving predecessor = %+v, %v", pred, err)
+	}
+	assertSuccessor(t, faultDir)
+
+	// A predecessor substituted after the exchange with another legal terminal
+	// carrying the same generation and attempt is refused before any unlink.
+	mismatchDir, pending := prepare(t)
+	unlinkCalls = 0
+	mismatchOps := realRetainOps()
+	mismatchOps.exchange = func(od int, op string, nd int, np string) error {
+		if err := realOps.exchange(od, op, nd, np); err != nil {
+			return err
+		}
+		other := retainTerminal{Schema: retainSchema, Attempt: attempt, Generation: 0, State: "in_flight",
+			Primary: json.RawMessage(`"none"`), Cleanup: []json.RawMessage{}, LastStage: "before",
+			ChildExit: exitValue{Unavailable: true}, ArtifactState: "durable",
+			WorkState: "private_retained", EventCount: 0}
+		return os.WriteFile(filepath.Join(mismatchDir, "terminal.json.part"), encodeJSON(other), 0600)
+	}
+	mismatchOps.unlinkAt = func(dirfd int, name string) error {
+		unlinkCalls++
+		return realOps.unlinkAt(dirfd, name)
+	}
+	mismatchErr := finalizeRetention(mismatchDir, pending, mismatchOps)
+	if mismatchErr == nil || retainReachedLeaf(mismatchErr) != unlinkLeaf {
+		t.Fatalf("substituted predecessor reached %q (%v), want %q", retainReachedLeaf(mismatchErr), mismatchErr, unlinkLeaf)
+	}
+	if unlinkCalls != 0 {
+		t.Fatalf("substituted predecessor was unlinked %d times", unlinkCalls)
+	}
+	if _, err := os.Lstat(filepath.Join(mismatchDir, "terminal.json.part")); err != nil {
+		t.Fatalf("substituted predecessor was removed: %v", err)
+	}
+	assertSuccessor(t, mismatchDir)
+
+	// A successor substituted after its directory Sync is refused as a failed
+	// replacement, and the proven predecessor is not retired.
+	successorDir, pending := prepare(t)
+	unlinkCalls = 0
+	substituted := retainTerminal{Schema: retainSchema, Attempt: attempt, Generation: 1, State: "in_flight",
+		Primary: json.RawMessage(`"none"`), Cleanup: []json.RawMessage{}, LastStage: "before",
+		ChildExit: exitValue{Unavailable: true}, ArtifactState: "durable",
+		WorkState: "private_retained", EventCount: 2}
+	successorOps := realRetainOps()
+	successorOps.sync = func(f *os.File) error {
+		if f.Name() != successorDir {
+			return realOps.sync(f)
+		}
+		if err := realOps.sync(f); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(successorDir, "terminal.json"), encodeJSON(substituted), 0600)
+	}
+	successorOps.unlinkAt = func(dirfd int, name string) error {
+		unlinkCalls++
+		return realOps.unlinkAt(dirfd, name)
+	}
+	successorErr := finalizeRetention(successorDir, pending, successorOps)
+	if successorErr == nil || retainReachedLeaf(successorErr) != renameLeaf {
+		t.Fatalf("substituted successor reached %q (%v), want %q", retainReachedLeaf(successorErr), successorErr, renameLeaf)
+	}
+	if unlinkCalls != 0 {
+		t.Fatalf("substituted successor retired its predecessor %d times", unlinkCalls)
+	}
+	if _, err := os.Lstat(filepath.Join(successorDir, "terminal.json.part")); err != nil {
+		t.Fatalf("successor substitution removed the predecessor: %v", err)
 	}
 }

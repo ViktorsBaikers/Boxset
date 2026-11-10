@@ -532,7 +532,18 @@ bench_journal() {
 		_js=$(printf '%s\n' "$_jl" | sed -n 's/.*"stage":"\([^"]*\)".*/\1/p')
 		[ -z "$_js" ] || RET_JSTAGE=$_js
 		[ -z "$_jid" ] || [ "$RET_JPRIMARY" != none ] || {
-			case $_jo in failed | interrupted) RET_JPRIMARY=$_jid ;; esac
+			case $_jo in
+			failed | interrupted) RET_JPRIMARY=$_jid ;;
+			unavailable)
+				# A zero-exit child with no checkpoint is the one benign
+				# unavailable relation: it is retained but never becomes the
+				# primary failure.
+				case $_jid in
+				BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status) ;;
+				*) RET_JPRIMARY=$_jid ;;
+				esac
+				;;
+			esac
 		}
 	done <"$_je"
 }
@@ -2304,13 +2315,18 @@ bench_obs() {
 		bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:overlap_result:parse:aggregate:shape"
 		return 1
 	}
+	# The overlap already retained an ineligible leaf for a foreign, runnable or
+	# sibling observation: it is sticky, so no later scan can clear it.
+	if [ "$1" -gt 0 ] || [ "$2" -gt 0 ] || [ "$4" -gt 0 ]; then
+		return 1
+	fi
 	# The view must be the whole machine's, and the kernel's own total is read after the scan, so on a machine
 	# whose threads churn — this run's own workers included — the snapshot and the scan can land on either side
 	# of a burst and read short with no task masked; a shortfall is therefore re-read after a bounded settle,
 	# never assumed. A masked view reads far short at every reading, so the comparison stays a gross-failure
-	# bound: the scan counts user threads against the kernel's all-task total (kernel threads included), so a
-	# legitimate window sits near the floor and a scan passes at 80% of the total; one observation takes at
-	# most five scans (the scan and total above, then four more of both).
+	# bound: the scan counts every readable thread status against the kernel's all-task total (kernel threads
+	# included), so a legitimate window sits near the floor and a scan passes at 97% of the total; one
+	# observation takes at most five scans (the scan and total above, then four more of both).
 	_try=0
 	while :; do
 		_tot=$(awk '{ split($4, a, "/"); print a[2] }' "$PROCROOT/loadavg" 2>/dev/null) || {
@@ -2322,7 +2338,7 @@ bench_obs() {
 			return 1
 			;;
 		esac
-		[ $(($3 * 100)) -ge $((_tot * 80)) ] && break
+		[ $(($3 * 100)) -ge $((_tot * 97)) ] && break
 		[ "$_try" -lt 4 ] || {
 			printf 'dev-run: bench_scan stage=%s tasks=%s total=%s scans=%s\n' \
 				"$BENCH_OBS_STAGE" "$3" "$_tot" "$((_try + 1))" >&2
@@ -2339,6 +2355,9 @@ bench_obs() {
 			bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:overlap_result:parse:aggregate:shape"
 			return 1
 		}
+		if [ "$1" -gt 0 ] || [ "$2" -gt 0 ] || [ "$4" -gt 0 ]; then
+			return 1
+		fi
 	done
 	# A counter that moved (or went backwards) invalidates the sample: recorded as
 	# an ineligible observation, not a hard read failure.
@@ -2877,7 +2896,7 @@ bench_child_diag() {
 		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status"
 		return 1
 	}
-	rm -f -- "$T/dwhy" "$T/dseen" "$T/dts" "$T/drs" "$T/dlst" "$T/derr" "$T/diag/envelope"
+	rm -f -- "$T/dwhy" "$T/dseen" "$T/dts" "$T/drs" "$T/derr" "$T/diag/envelope"
 	cp_out "/bench-data/closure-diagnostic.json" | head -c 8193 |
 		{ env DR_NAME=closure-diagnostic.json DR_CAP=8192 DR_R="$R" DR_WHY="$T/dwhy" DR_SEEN="$T/dseen" DR_RS="$T/drs" DR_OUT="$T/diag/envelope" \
 			tar -C "$T/diag" -x -f - -v --to-command="$EXPORT_CMD" 2>/dev/null; printf '%s' "$?" >"$T/dts"; } |
@@ -2922,7 +2941,7 @@ bench_child_diag() {
 		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:tar:single_regular:shape"
 		return 1
 	}
-	[ "$(cat "$T/dlst" 2>/dev/null)" = one ] || {
+	[ "$(cat "$T/lst" 2>/dev/null)" = one ] || {
 		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:tar:single_regular:shape"
 		return 1
 	}
@@ -3152,11 +3171,11 @@ bench_publish_run() {
 			bench_ineligible "BD-PUBLISH:publish:run:stat:owned_identity:identity"
 			die 'bench_invalid side=samples'
 		fi
-		_dir=$(timeout 30 find "$BENCHRUN" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || {
+		_dir=$(timeout 30 find "$BENCHRUN" -mindepth 1 -maxdepth 1 ! -name work -print -quit 2>/dev/null) || {
 			bench_leaf "BD-PUBLISH:publish:run:find:initially_empty:read"
 			die 'bench_invalid side=samples'
 		}
-		{ [ -z "$_dir" ] || [ "$_dir" = "$BENCHRUN/work" ]; } || {
+		[ -z "$_dir" ] || {
 			bench_leaf "BD-PUBLISH:publish:run:find:initially_empty:bounds"
 			die 'bench_invalid side=samples'
 		}
