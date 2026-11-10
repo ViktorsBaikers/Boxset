@@ -60,7 +60,7 @@ make lint
 ```
 
 ```sh
-scripts/dev-run.sh -- sh -euc 'env CGO_ENABLED=0 go vet ./...; env CGO_ENABLED=0 golangci-lint run; exec bun --cwd=web run check'
+scripts/dev-run.sh -- sh -euc 'env CGO_ENABLED=0 go vet ./...; env CGO_ENABLED=0 golangci-lint run; bun --cwd=web run check; exec bun --cwd=web run check:api'
 ```
 
 ```sh

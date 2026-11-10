@@ -167,7 +167,7 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, mux *http.ServeMux
 	identity, authenticated := auth.SessionFrom(r.Context())
 	keyAuthorized := authenticated && identity.Credential == "key" && (route.Right == "" || p.Has(route.Right))
 	if unsafeMethod(r.Method) {
-		if keyAuthorized && r.Method == "DELETE" && route.Pattern == "DELETE /api/v1/session" {
+		if keyAuthorized && r.Method == http.MethodDelete && route.Pattern == "DELETE /api/v1/session" {
 			api.WriteProblem(w, api.NewProblem(403, "cookie_required"), nil)
 			return
 		}

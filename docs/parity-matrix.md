@@ -75,6 +75,43 @@ Paraglide catalogue and the SSE client. It does not silently claim React-era
 screens, locale coverage, library state management or the compatibility API; those
 belong to the owners above.
 
+## Full-inventory reconciliation: planning checkpoint
+
+The foundation rows above are not an exhaustive disposition of either inventory.
+Physical registration is complete for the backend source, but exact native
+member, version, owner, redesign and behavioral-proof qualification remains
+partial. Registration counts are not feature counts or delivered parity.
+No additional provider, behavior, source opening or reasoned non-goal is
+authorized by this checkpoint.
+
+| Population | Finite source/account | Current qualification |
+| --- | --- | --- |
+| Backend, all 6,649 source lines | 4,797 substantive/pointer records plus 1,852 structural lines; ten disjoint registers `backend-leaves-01-20261103.yaml` through `backend-leaves-10-20261103.yaml` | Root independently checked bounds, duplicates, overlap and complete line accounting in `backend-registration-accounting-20261103.json`. This is not semantic parity or runtime proof. |
+| Backend owner/member bindings | `backend-owner-binding-low-01.full.return.yaml`; `backend-owner-binding-high-01.normalized.yaml` | Actual accepted-owner and proposed-member/proof associations remain leaf-specific. Every original unresolved constituent, implementation observation and cross-reference remains attached. Raw high return and exact duplicate-key normalization remain preserved. |
+| Frontend explicit inventory | `parity-frontend-audit-01.partial.yaml`: 61 subsections, 20 recorded bugs, 13 differences and 52 screen mappings | Existing explicit row/leaf identities remain finite; overlapping provider-field occurrences do not establish a unique field denominator. Unnamed fields, options and token variants are not fabricated. |
+| Frontend owner/member bindings | `frontend-owner-binding-low-01.normalized.yaml`; `frontend-owner-binding-high-01.normalized.yaml` | Unmatched explicit leaves remain individually unresolved, not covered by a family name or generic schema. Exact raw returns and transport normalization records remain preserved. |
+
+All filenames in this section resolve beneath
+`.devrites/work/boxset-m16-parity/references/`. Proposed declarations and planned
+asserting tests are not current exports, admitted provider support, executed
+proof or an approved replacement. Existing fields and behaviors must receive
+their exact accepted native equivalent, actual source/version/proof binding,
+or an already-authorized reasoned non-goal before dependent approval. Historic
+bugs and implementation mechanisms are not automatically new native options.
+Original owners retain their producer boundaries; a later consumer cannot
+supply missing producer semantics by projection alone.
+
+Current residual member repairs are inert. M16's complete retained seven-family
+sequence and first usable C02 Deluge contour are recorded in
+`.devrites/work/boxset-m16-parity/strategy.md` §2;55 delivery identities plus
+U01/S01–S04 accounting are not60 implementations. Current reader/writer seams,
+source coverage and absent provider/tag implementations are distinguished in
+`references/resume861-parity-map.original.return.yaml` under that workspace.
+Exact versions,upstream declarations/checkpoints,seven core planning artifacts,
+new continuation admissions and full behavioral proof remain separately gated.
+No delivery,opening,source or execution approval follows from this planning map.
+
+
 # Parser fixture inventory
 
 Local records for the native series and movie release-name parsers. The inventory covers the quality entry point and the

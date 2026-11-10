@@ -109,7 +109,7 @@ scripts/dev-run.sh -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=1 g
 scripts/dev-run.sh -- bun --cwd=web run test
 EOF
 cat >"$TMP/want-lint" <<'EOF'
-scripts/dev-run.sh -- sh -euc 'env CGO_ENABLED=0 go vet ./...; env CGO_ENABLED=0 golangci-lint run; exec bun --cwd=web run check'
+scripts/dev-run.sh -- sh -euc 'env CGO_ENABLED=0 go vet ./...; env CGO_ENABLED=0 golangci-lint run; bun --cwd=web run check; exec bun --cwd=web run check:api'
 EOF
 cat >"$TMP/want-build" <<'EOF'
 docker build -f deploy/dev/Dockerfile --target binary --output type=local,dest=bin .

@@ -24,7 +24,7 @@ Eleven research dossiers (about 1,520 cited sources in total) and two source-cod
 
 **Current-authority index ([ADR 0006 G01](0006-boundaries-hot-paths-and-plan-hygiene.md)).** Before implementing a row, read every clause listed for it; where they disagree, the later clause wins. Rows not listed (D-07 to D-10, D-12, D-22 to D-24) are unchanged. [ADR 0007](0007-slot-state-migration-and-runtime-limits.md) H01–H13 extends the index below.
 
-The explicit owner correction of 2026-10-17, recorded in current `AGENTS.md` and foundation INV-001, governs neutral names, source headers and REF-FREE study/fixture provenance over historical origin-header directions. GPL obligations remain. [ADR 0012](0012-admission-probe-child-and-retention-boundaries.md) adds only the named admission, probe, child-lifetime, retention and bootstrap corrections below; planning acceptance is not runtime proof.
+The explicit owner correction of 2026-10-17, recorded in current `AGENTS.md` and foundation INV-001, governs neutral names, source headers and REF-FREE study/fixture provenance over historical origin-header directions. [ADR 0015 W01–W02](0015-required-legacy-wire-names.md) adds the owner-approved 2026-11-06 exception only for canonical required legacy-wire constants, compatibility fixtures and necessary wire-contract documentation; all other names remain neutral. GPL and REF-FREE obligations remain. [ADR 0012](0012-admission-probe-child-and-retention-boundaries.md) adds only the named admission, probe, child-lifetime, retention and bootstrap corrections below; planning acceptance is not runtime proof.
 
 | Row | Also read |
 |---|---|
@@ -38,12 +38,12 @@ The explicit owner correction of 2026-10-17, recorded in current `AGENTS.md` and
 | D-13 | 0004 §2 (canonical titles, memberships, slots); 0007 H01 (per-slot episode monitoring, `slot_episode`), H02 (slot naming/search language) |
 | D-14 | 0004 §7; 0005 T10; 0007 H11 (project-key injection, OAuth apps) |
 | D-15 | 0008 I01 (feed XML cleaning), I02 (magnet redirects, NZB/torrent artifacts), I04 (pinned LAN certificates) |
-| D-16 | 0007 H01 (personas read/write their slot's episodes); 0004 §2 (personas map to slot keys); 0005 T05; 0006 G07 (compat spool) |
+| D-16 | 0007 H01 (personas read/write their slot's episodes); 0004 §2 (personas map to slot keys); 0005 T05; 0006 G07 (compat spool); 0015 W01–W02 (required persona wire naming exception only, not implementation or capture proof) |
 | D-17 | 0002 §9; 0004 §1/§2; 0007 H03 (two-phase import) |
 | D-18 | 0004 §13 (setup token); 0009 J04 (setup-route throttling); 0008 I05 (exec instructions, optional user-chosen env token); 0005 T05; 0006 G02 (CSP, cookie names), G06 (credential hashing); 0012 K01 (login/setup/hash-waiter population) |
 | D-19 | 0005 T04/T09; 0012 K02/K03 (packaged probe/child boundaries) |
 | D-20 | 0008 I06 (metric labels); 0007 H05 (byte-capped ring buffer), H13 (crash file, rotating logs) |
-| D-21 | 0007 H09 (child environment), H10 (template allowlist); 0012 K02/K03 (probe authority and managed descendants) |
+| D-21 | 0007 H09 (child environment), H10 (template allowlist); 0012 K02/K03 (probe authority and managed descendants); 0015 W01–W02 (required script-event wire naming exception only, no execution grant) |
 | D-25 | 0010 (development on the dev server, loopback-only ports); 0005 T09; 0006 G09 (dev volumes), G12 (race job scope); 0011 (development-image Debian OS library/font/data maintenance evidence) |
 | D-26 | 0009 J01 (data-derived colours and ink); 0002 §4 (private, variant URLs); 0004 §6/§9; 0005 T06; 0007 H08 (JPEG where wazero lacks its compiler); 0012 K03 (artwork-attempt restart fencing before effects) |
 | D-27 | 0009 J03 (counts, anchors, A–Z and scrollbar jumps); 0002 §1/§5/§10; 0004 §9/§11; 0005 T02/T07; 0006 G12 (preload `crossorigin`) |

@@ -103,7 +103,7 @@ audit normalizes only the source's underscore separators.
 | closure.memberships | 22500 | rows | M00a | bench/effects/closure_fixture.go |
 | closure.seed_seconds | 480 | seconds | M00a | bench/effects/closure_fixture.go |
 | closure.seed_memory_bytes | 2147483648 | bytes | M00a | bench/effects/closure_fixture.go |
-| principles.sha256 | 8c68c7455dd86ec3972dd4fe92310e728bf09e4f9db6a4db5d37b61f9450c564 | - | M00a | docs/devrites/principles.md |
+| principles.sha256 | f9be518fdf3b98dc3fe073384ad25b2e8c0974446c9ab7b964f7fafde903c2a3 | - | M00a | docs/devrites/principles.md |
 
 ## What each family means
 
