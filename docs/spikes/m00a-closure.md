@@ -163,6 +163,31 @@ ABANDON rows stay in the archived ledger as records, not passes. The fresh
 owner-authorized series is not run on this host, and
 `CLOSURE-COMMANDS-PASS` has not been produced on this candidate.
 
+## Host observation diagnostics
+
+Failed host observations print `dev-run: bench_obs stage=... branch=...` at
+each reached failure leaf; healthy observations print no failure line. Branches
+use fixed map components, never paths, CPU lists, task names or environment
+values. Overlap branches add the same validated, once-read `allowed`, `runnable`,
+`seen` and `sibling` counts used by the predicate.
+Live sampler diagnostics reach the acquisition log on a separate descriptor;
+raw helper stderr stays suppressed. The runner keeps its original failure status,
+and `emit_identities` forwards each available diagnostic once.
+
+Overlap precedence is `foreign_runnable`, then `foreign_allowed`, then
+`sibling_runnable`. The retained event keeps the existing combined
+`BD-AFFINITY` row and carries that branch as its reason. An unparseable mounted
+device tuple prints `mounted_identity_shape` and retains that reason on the
+existing `BD-MOUNTS:<stage>:work:proc_stat:mounted_identity:identity` row;
+`identity` remains the event check.
+
+Offline branch fixtures and alias/missing-line mutants run under
+`sh scripts/dev-run-test.sh --classifier-self-check`. Real helper validation of
+the overlap reasons and malformed mount tuple runs under
+`sh scripts/dev-run-test.sh --bench-retention-self-check`. These diagnostics
+change neither eligibility nor budgets and establish no measurement result.
+
+
 ## What is deliberately not claimed
 
 - No fresh parser, access, store or closure timing is published here. The parser

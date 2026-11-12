@@ -206,6 +206,7 @@ DATARES=
 DMNT=
 MOUNT_RW=
 SAMPLER=
+BENCH_OBS_FD=2
 CID=
 CHILD=
 BOUND=
@@ -455,7 +456,24 @@ bench_retain_failed() {
 # and every other reached fault is failed; the helper validates the tuple. Before
 # the durable artifact exists the reached leaf is held for its pre-boundary
 # crediting row instead of being invented as a persisted event.
+bench_obs_line() { # BOUNDARY_ID|STAGE [BRANCH [COUNTS]]
+	[ "${BENCH_OBS_ACTIVE:-0}" = 1 ] || return 0
+	case $1 in
+	before | during_live | during_final | after) _ol_stage=$1 _ol_branch=$2 ;;
+	*)
+		_ol_parts=${1#*:}
+		_ol_stage=${_ol_parts%%:*}
+		case $_ol_stage in before | during_live | during_final | after) ;; *) return 0 ;; esac
+		case ${2:-} in
+		foreign_allowed | foreign_runnable | sibling_runnable | mounted_identity_shape) _ol_branch=$2 ;;
+		*) _ol_branch=$(printf '%s' "${_ol_parts#*:}" | tr : _) ;;
+		esac
+		;;
+	esac
+	printf 'dev-run: bench_obs stage=%s branch=%s%s\n' "$_ol_stage" "$_ol_branch" "${3:+ $3}" >&"${BENCH_OBS_FD:-2}"
+}
 bench_leaf() {
+	[ "${BENCH_OBS_ACTIVE:-0}" != 1 ] || bench_obs_line "$1" "${2:-}"
 	if [ "${RET_PROTECT:-0}" != 1 ]; then
 		# shellcheck disable=SC2034 # exported for the pre-boundary crediting fixture
 		PRE_LEAF=$1
@@ -466,6 +484,7 @@ bench_leaf() {
 	bench_retain_event "$1" observation "$_bl" "${2:-observation_failed}"
 }
 bench_ineligible() {
+	[ "${BENCH_OBS_ACTIVE:-0}" != 1 ] || bench_obs_line "$1" "${2:-}" "${3:-}"
 	[ "${RET_PROTECT:-0}" = 1 ] || return 0
 	bench_retain_event "$1" observation ineligible "${2:-ineligible_observation}"
 }
@@ -986,11 +1005,11 @@ bench_proc_ok() {
 	case $_pc in
 	0) return 0 ;;
 	2)
-		[ "${RET_PROTECT:-0}" = 1 ] && [ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
+		[ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
 			bench_retain_fault "BD-PROC-VIEW:$BENCH_OBS_STAGE:mountinfo:scan_$_pv:whole_proc:read"
 		;;
 	*)
-		[ "${RET_PROTECT:-0}" = 1 ] && [ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
+		[ "${BENCH_OBS_ACTIVE:-0}" = 1 ] &&
 			bench_ineligible "BD-PROC-VIEW:$BENCH_OBS_STAGE:mountinfo:scan_$_pv:whole_proc:identity"
 		;;
 	esac
@@ -1222,7 +1241,11 @@ EOF
 							return 1
 						}
 						_hm=$(printf '%s\n' "$_hm" | awk 'NR == 1 { gsub(/[ \t]/, ""); print }')
-						case $_hm in '' | *[!0-9:]*) return 1 ;; esac
+						case $_hm in '' | *[!0-9:]*)
+							bench_leaf "BD-MOUNTS:$_bm_stage:work:proc_stat:mounted_identity:identity" mounted_identity_shape
+							return 1
+							;;
+						esac
 						set -- $_mm
 						{ [ $# = 2 ] && [ "$1" = "$_hm" ]; } ||
 							{ DMNT=0; bench_ineligible "BD-MOUNTS:$_bm_stage:work:proc_stat:mounted_identity:identity"; }
@@ -1792,7 +1815,10 @@ bench_diag_ok() {
 # a caller string; the helper refuses anything outside the finite map.
 bench_overlap_emit() {
 	[ -s "$T/f/oleaf" ] || return 0
-	LC_ALL=C sort -u "$T/f/oleaf" >"$T/f/oleaf.u" || return 1
+	{ LC_ALL=C sort -u "$T/f/oleaf" >"$T/f/oleaf.u"; } 2>/dev/null || {
+		bench_obs_line "$BENCH_OBS_STAGE" overlap_leaf_sort
+		return 1
+	}
 	while IFS= read -r _tl; do
 		[ -n "$_tl" ] || continue
 		_tf=${_tl%%:*}
@@ -1804,8 +1830,11 @@ bench_overlap_emit() {
 	done <"$T/f/oleaf.u"
 }
 bench_overlap() {
-	: >"$T/f/oleaf"
-	timeout 30 find "$PROCROOT" -mindepth 4 -maxdepth 4 -path "$PROCROOT/[0-9]*/task/[0-9]*/status" -print >"$T/f/tasks" 2>"$T/f/terr"
+	{ printf '%s' '' >"$T/f/oleaf"; } 2>/dev/null || {
+		bench_obs_line "$BENCH_OBS_STAGE" overlap_leaf_write
+		return 1
+	}
+	{ timeout 30 find "$PROCROOT" -mindepth 4 -maxdepth 4 -path "$PROCROOT/[0-9]*/task/[0-9]*/status" -print >"$T/f/tasks" 2>"$T/f/terr"; } 2>/dev/null
 	_frc=$?
 	case $_frc in
 	0 | 1) ;;
@@ -2078,10 +2107,14 @@ END {
 	}
 	if (bad) exit 2
 	print a + 0, r + 0, seen + 0, sb + 0
-}' "$T/f/tasks")
+}' "$T/f/tasks" 2>/dev/null)
 	_orc=$?
-	bench_overlap_emit
-	[ "$_orc" = 0 ] || return 1
+	bench_overlap_emit || return 1
+	if [ "$_orc" != 0 ]; then
+		[ -s "$T/f/oleaf" ] ||
+			bench_obs_line "$BENCH_OBS_STAGE" overlap_scan_status
+		return 1
+	fi
 	set -- $(printf '%s\n' "$_ovo")
 	if [ $# != 4 ]; then
 		bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:overlap_result:parse:aggregate:shape"
@@ -2099,7 +2132,15 @@ END {
 		return 1
 	}
 	if [ "$1" -gt 0 ] || [ "$4" -gt 0 ]; then
-		bench_ineligible "BD-AFFINITY:$BENCH_OBS_STAGE:foreign_tasks:classify:reserved_overlap:bounds"
+		if [ "$2" -gt 0 ]; then
+			_ov_reason=foreign_runnable
+		elif [ "$1" -gt 0 ]; then
+			_ov_reason=foreign_allowed
+		else
+			_ov_reason=sibling_runnable
+		fi
+		bench_ineligible "BD-AFFINITY:$BENCH_OBS_STAGE:foreign_tasks:classify:reserved_overlap:bounds" "$_ov_reason" \
+			"allowed=$1 runnable=$2 seen=$3 sibling=$4"
 	fi
 	printf '%s\n' "$_ovo"
 }
@@ -2341,7 +2382,7 @@ bench_obs() {
 		[ $(($3 * 100)) -ge $((_tot * 97)) ] && break
 		[ "$_try" -lt 4 ] || {
 			printf 'dev-run: bench_scan stage=%s tasks=%s total=%s scans=%s\n' \
-				"$BENCH_OBS_STAGE" "$3" "$_tot" "$((_try + 1))" >&2
+				"$BENCH_OBS_STAGE" "$3" "$_tot" "$((_try + 1))" >&"${BENCH_OBS_FD:-2}"
 			bench_leaf "BD-TASK-SCAN:$BENCH_OBS_STAGE:kernel_tasks:loadavg:total:bounds"
 			return 1
 		}
@@ -2375,7 +2416,7 @@ bench_obs() {
 		bench_data_obs "$_oeq" || return 1
 		_line="$_line $DFS $DNV $DWR $DBND $DMNT"
 	fi
-	printf '%s\n' "$_line" >>"$_of" || {
+	{ printf '%s\n' "$_line" >>"$_of"; } 2>/dev/null || {
 		bench_leaf "BD-ENCODE:$BENCH_OBS_STAGE:observation:append:complete_line:write"
 		return 1
 	}
@@ -2724,7 +2765,8 @@ bench_child_identity_copy() {
 bench_run_child() {
 	if [ "$HAVE_BENCH" = 1 ]; then
 		RET_SAMPLER_BASE=${RET_EVENTS:-0}
-		bench_sampler >/dev/null 2>&1 </dev/null &
+		# Only fixed observation diagnostics bypass the sampler's raw-stderr sink.
+		BENCH_OBS_FD=3 bench_sampler >/dev/null 3>&2 2>/dev/null </dev/null &
 		SAMPLER=$!
 	fi
 	if [ "$HAVE_BENCHDATA" = 1 ]; then

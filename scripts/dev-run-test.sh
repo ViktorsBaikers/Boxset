@@ -2507,7 +2507,7 @@ _br_shim() { # DIR NAME BODY
 	# would keep bypassing the shim it just wrote.
 	hash -r 2>/dev/null || :
 }
-_br_sandbox() { # DIR: healthy sysfs, fake df, and a real initialized artifact
+_br_storage_tree() { # DIR: healthy sysfs and fake df, without a retained artifact
 	mkdir -p "$1/bin" "$1/f" "$1/cfg" "$1/run/work" "$1/docs/spikes/diagnostics" || return 1
 	mkdir -m 0700 "$1/docs/spikes/diagnostics/d" || return 1
 	_bd=$1/sys/block/nvme0n1
@@ -2516,6 +2516,9 @@ _br_sandbox() { # DIR: healthy sysfs, fake df, and a real initialized artifact
 	ln -s ../../pci0000:00/0000:00:01.0/nvme/nvme0 "$_bd/device" || return 1
 	printf 'NVMe\n' >"$1/sys/pci0000:00/0000:00:01.0/nvme/nvme0/vendor" || return 1
 	_br_shim "$1" df 'printf "FILESYSTEM TYPE\n/dev/nvme0n1 ext4\n"' || return 1
+}
+_br_sandbox() { # DIR: healthy sysfs, fake df, and a real initialized artifact
+	_br_storage_tree "$1" || return 1
 	(
 		cd "$1" || exit 1
 		"$R" -bench-retain init -dir docs/spikes/diagnostics/d -run bench-20261031T120000Z \
@@ -3350,7 +3353,7 @@ exec /usr/bin/awk "$@"' ;;
 				TOPO_SIBLIST='4'
 				export TOPO_SIBLIST
 				_brd_task 7001 R 4 '0::/other' ok
-				_brd_expect ineligible ineligible_observation ;;
+				_brd_expect ineligible foreign_allowed ;;
 			task_stat:read:sibling_running:read) TOPO_SIBLIST='2'
 				export TOPO_SIBLIST
 				_brd_task 7001 R 0 - read ;;
@@ -4231,7 +4234,7 @@ bench_retention_self_check() {
 	printf 'BENCH-RETENTION-HELPER target=host-redact sha256=%s\n' "$(sha256sum "$R" | cut -d' ' -f1)"
 	cleanup_extract "$_br/functions.sh" "$SRC/scripts/dev-run.sh" \
 		die full_id bind_container container_absent remove_container cleanup bench_sampler_settle \
-		bench_leaf bench_ineligible bench_retain_failed bench_retain_event bench_journal bench_retain_terminal bench_retain_storage bench_retain_fault bench_retain_init bench_child_identity \
+		bench_leaf bench_ineligible bench_obs_line bench_retain_failed bench_retain_event bench_journal bench_retain_terminal bench_retain_storage bench_retain_fault bench_retain_init bench_child_identity \
 		bench_cleanup_allowed bench_success_cleanup bench_backing bench_config bench_data_obs backing_nvme bench_mount_devfs bench_mounts \
 		bench_root bench_data_root bench_ids bench_topology bench_obs bench_emit bench_proc_ok bench_diag_ok bench_overlap_emit bench_overlap \
 		bench_static bench_prove bench_sampler bench_terminal_status bench_output_status bench_sampler_stop bench_sampler_join bench_child_identity_copy bench_run_child \
@@ -4580,6 +4583,16 @@ bench_data_obs')
 		exit 0
 	) || _br_bad "cleanup survival" complete-terminal
 
+	_ob_event_start=$_br_fail
+	for _ob_event_case in foreign_allowed foreign_runnable sibling_runnable mounted_identity_shape; do
+		rg_reset
+		obs_branch_assert "$_br/functions.sh" "$_ob_event_case" "$R" ||
+			_br_bad "observation retained $_ob_event_case" "$OBS"
+	done
+	if [ "$_br_fail" = "$_ob_event_start" ]; then
+		printf 'BENCH-OBS-EVENT-PASS reasons=3 aliases=0 mounted_identity_shape=accepted runner=%s driver=%s\n' \
+			"$(sha256sum <"$SRC/scripts/dev-run.sh" | cut -d' ' -f1)" "$(sha256sum <"$SELF" | cut -d' ' -f1)"
+	fi
 	[ "$_br_reached" = "$_br_shell" ] || _br_bad "shell seam inventory" "reached=$_br_reached want=$_br_shell"
 	if [ "$_br_fail" != 0 ]; then
 		printf 'BENCH-RETENTION-FAIL failed=%s leaves=%s shell=%s host=%s child=%s missing=%s extra=%s duplicates=%s\n' \
@@ -4630,7 +4643,7 @@ overlap_self_check() {
 		return 1
 	}
 	cleanup_extract "$TMP/overlap-functions.sh" "$SRC/scripts/dev-run.sh" \
-		bench_overlap bench_overlap_emit bench_diag_ok || {
+		bench_overlap bench_overlap_emit bench_diag_ok bench_obs_line || {
 		fail "overlap fixture setup" "extraction"
 		return 1
 	}
@@ -4646,21 +4659,27 @@ overlap_self_check() {
 		(
 			# The scan owns _ov/_ovo/_orc: the fixture keeps its own underscore names.
 			T=$_ovs PROCROOT=$_ovs/proc SYSROOT=$_ovs/sys BENCHLIST=0 TOPO_SIBLIST= CID=
-			BENCH_OBS_STAGE=before
+			BENCH_OBS_STAGE=before BENCH_OBS_ACTIVE=1
 			export T PROCROOT SYSROOT BENCHLIST TOPO_SIBLIST CID BENCH_OBS_STAGE
 			. "$TMP/overlap-functions.sh"
-			bench_leaf() { printf '%s\n' "$1" >>"$_ovs/leaves"; }
-			bench_ineligible() { printf '%s\n' "$1" >>"$_ovs/leaves"; }
+			bench_leaf() { bench_obs_line "$1"; printf '%s\n' "$1" >>"$_ovs/leaves"; }
+			bench_ineligible() { bench_obs_line "$1"; printf '%s\n' "$1" >>"$_ovs/leaves"; }
 			_ov_out=$(bench_overlap) && _ov_rc=0 || _ov_rc=$?
 			printf '%s|%s|%s\n' "$_ov_rc" "$_ov_out" \
 				"$(grep 'shape$' "$_ovs/leaves" | LC_ALL=C sort | tr '\n' ' ')"
-		)
+		) 2>"$_ovs/stderr"
 	}
 	expect "overlap self-check: a real cgroup v2 path counts the thread its cpuset contains" \
 		"$(_ov_run '0::/system.slice/docker-abc.scope')" "0|1 0 2 0|"
 	expect "overlap self-check: malformed cpuset content still reddens shape" \
 		"$(_ov_run '0::/system.slice/bad.scope')" \
 		"1||BD-CGROUP:before:effective_cpuset:read:ancestor_value:shape BD-CGROUP:before:thread_cgroup:read:cpuset_membership:shape "
+	expect "overlap self-check: both distinct failure lines appear once" \
+		"$(cat "$_ovs/stderr")" "$(printf '%s\n' \
+			'dev-run: bench_obs stage=before branch=effective_cpuset_read_ancestor_value_shape' \
+			'dev-run: bench_obs stage=before branch=thread_cgroup_read_cpuset_membership_shape')"
+	expect "overlap self-check: no duplicate or raw diagnostic lines" \
+		"$(wc -l <"$_ovs/stderr" | tr -d ' ')" 2
 }
 
 # workimage_exec_rule FILE: 1 when FILE's data-tree hardening sets the depth-three samples/*.bin files to 0555
@@ -5049,6 +5068,338 @@ scanbound_self_check() {
 	expect "scan task-count bound: the clean recovery scan is never taken" "$(cat "$TMP/obs11/scans")" 1
 }
 
+obs_branch_extract() {
+	cleanup_extract "$1" "$2" bench_obs_line bench_leaf bench_ineligible bench_retain_fault bench_retain_storage \
+		bench_obs bench_overlap bench_overlap_emit bench_diag_ok bench_proc_ok bench_config bench_backing backing_nvme \
+		bench_data_obs bench_mounts bench_mount_devfs
+}
+obs_branch_fixture() { # DIR FUNCTIONS CASE [HELPER]
+	_ob_dir=$1 _ob_functions=$2 _ob_case=$3 _ob_helper=${4:-}
+	mkdir -p "$_ob_dir" || return 125
+	_br_storage_tree "$_ob_dir" || return 125
+	cleanup_extract "$_ob_dir/forwarder.sh" "$SRC/scripts/closure-commands-test.sh" emit_identities || return 125
+	(
+		cd "$_ob_dir" || exit 125
+		set +u
+		PATH=$PWD/bin:$PATH T=$PWD
+		export PATH T
+		. "$_ob_functions" || exit 125
+		_brd_obs_env before || exit 125
+		CFG_ID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHCFG") || exit 125
+		TOPO_SIBLIST= RET_PROTECT=1 RET_EVENTS=0
+		export CFG_ID TOPO_SIBLIST RET_PROTECT RET_EVENTS
+		_br_shim "$PWD" date 'printf "1700000000\n"' || exit 125
+		_br_shim "$PWD" sleep ':' || exit 125
+		if [ -n "$_ob_helper" ]; then
+			R=$_ob_helper RET_DIR=docs/spikes/diagnostics/d
+			export R RET_DIR
+			"$R" -bench-retain init -dir "$RET_DIR" -run bench-20261031T120000Z \
+				-attempt 0123456789abcdef0123456789abcdef -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+				-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+				-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+				-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
+				-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee || exit 125
+		else
+			bench_retain_event() { printf '%s|%s|%s|%s\n' "$@" >>"$PWD/events"; }
+		fi
+		_ob_live=0
+		if [ "$_ob_case" = live_foreign_runnable ]; then
+			bench_obs "$PWD/before.obs" 1 || exit 125
+			_ob_live=1 _ob_case=foreign_runnable
+		fi
+		case $_ob_case in
+		healthy) ;;
+		read) rm "$PROCROOT/meminfo" || exit 125 ;;
+		shape) printf 'MemAvailable: unsafe-host-value\n' >"$PROCROOT/meminfo" ;;
+		foreign_allowed | foreign_runnable)
+			mkdir -p "$SYSROOT/fs/cgroup/fixture" || exit 125
+			printf '0\n' >"$SYSROOT/fs/cgroup/fixture/cpuset.cpus.effective"
+			_ob_state=S
+			[ "$_ob_case" != foreign_runnable ] || _ob_state=R
+			_brd_task 7000 "$_ob_state" 0 '0::/fixture' ok || exit 125
+			;;
+		sibling_runnable)
+			TOPO_SIBLIST=4
+			export TOPO_SIBLIST
+			_brd_task 7000 R 4 '0::/fixture' ok || exit 125
+			;;
+		overlap_leaf_write) mkdir "$T/f/oleaf" || exit 125 ;;
+		overlap_leaf_sort)
+			mkdir -p "$SYSROOT/fs/cgroup/fixture" || exit 125
+			printf 'unsafe-host-value\n' >"$SYSROOT/fs/cgroup/fixture/cpuset.cpus.effective"
+			_brd_task 7000 S 0 '0::/fixture' ok || exit 125
+			_br_shim "$PWD" sort 'printf fired >"$T/fallback-fired"
+printf "unsafe-helper-stderr\n" >&2
+exit 7' || exit 125
+			;;
+		overlap_scan_status)
+			_br_shim "$PWD" awk 'case $* in *leafout=*)
+printf fired >"$T/fallback-fired"
+printf "unsafe-host-value\n"
+printf "unsafe-helper-stderr\n" >&2
+exit 7 ;;
+esac
+exec /usr/bin/awk "$@"' || exit 125
+			;;
+		bound) printf '0.00 0.00 0.00 1/1000 1\n' >"$PROCROOT/loadavg" ;;
+		work | mounted_identity_shape)
+			HAVE_BENCHDATA=1
+			export HAVE_BENCHDATA
+			printf 'bind %s /config false\nbind %s /bench-data true\n' "$BENCHCFG" "$WORKSRC" >"$FD/mounts"
+			if [ "$_ob_case" = work ]; then
+				_br_shim "$PWD" df 'case $* in */work) exit 1 ;; esac
+exec /usr/bin/printf "FILESYSTEM TYPE\n/dev/nvme0n1 ext4\n"' || exit 125
+			else
+				printf '123 true\n' >"$FD/pid"
+				printf 'true\n' >"$FD/running"
+				mkdir -p "$PROCROOT/123" || exit 125
+				printf '1 0 8:1 / /bench-data rw - ext4 /dev/fixture rw\n' >"$PROCROOT/123/mountinfo"
+				_br_shim "$PWD" stat 'case $* in
+*root/bench-data*) exit 1 ;;
+*"%u %a %d:%i"*) printf "1000 700 %s\n" "$WORK_DEVID"; exit 0 ;;
+esac
+exec /usr/bin/stat "$@"' || exit 125
+				_br_shim "$PWD" findmnt 'printf "8x:1\n"' || exit 125
+			fi
+			;;
+		append) mkdir "$PWD/before.obs" || exit 125 ;;
+		*) exit 125 ;;
+		esac
+		: >"$PWD/reached" || exit 125
+		if [ "$_ob_live" = 1 ]; then
+			mkfifo "$T/live-ready" || exit 125
+			_br_shim "$PWD" docker 'read -r ready <"$T/live-ready"' || exit 125
+			_br_shim "$PWD" redact 'cat' || exit 125
+			R=$PWD/bin/redact TIMEOUT=5 CAP=262144
+			bench_prove() { printf 'unsafe-helper-stderr\n' >&2; }
+			bench_retain_event() {
+				printf '%s|%s|%s|%s\n' "$@" >>"$T/events"
+				printf 'ready\n' >"$T/live-ready"
+			}
+			bench_journal() { RET_JCOUNT=1; }
+			bench_terminal_status() { CHILD=0; }
+			trap 'printf "%s\n" "${_sst:-none}" >"$T/sampler-status"' EXIT
+			bench_run_child
+			exit 125
+		fi
+		case $_ob_case in overlap_*)
+			printf 'previous-observation\n' >"$PWD/before.obs" || exit 125 ;;
+		esac
+		bench_obs "$PWD/before.obs" 1
+	) >"$_ob_dir/stdout" 2>"$_ob_dir/stderr"
+	_ob_status=$?
+	printf '%s\n' "$_ob_status" >"$_ob_dir/status" || return 125
+	[ -f "$_ob_dir/reached" ] && { [ "$_ob_status" != 125 ] || [ "$3" = live_foreign_runnable ]; }
+}
+obs_branch_want() { # CASE: independently fixed branch, event and reason
+	OB_COUNTS= OB_REASON=observation_failed OB_OUTCOME=failed
+	case $1 in
+	healthy) OB_BRANCH= OB_ID= OB_REASON= OB_OUTCOME= ;;
+	read) OB_BRANCH=host_memory_awk_available_kib_read OB_ID=BD-MEMINFO:before:host_memory:awk:available_kib:read OB_OUTCOME=unavailable ;;
+	shape) OB_BRANCH=host_memory_awk_available_kib_shape OB_ID=BD-MEMINFO:before:host_memory:awk:available_kib:shape ;;
+	foreign_allowed | foreign_runnable | sibling_runnable)
+		OB_BRANCH=$1 OB_ID=BD-AFFINITY:before:foreign_tasks:classify:reserved_overlap:bounds OB_REASON=$1 OB_OUTCOME=ineligible
+		case $1 in
+		foreign_allowed) OB_COUNTS='allowed=1 runnable=0 seen=2 sibling=0' ;;
+		foreign_runnable) OB_COUNTS='allowed=1 runnable=1 seen=2 sibling=0' ;;
+		sibling_runnable) OB_COUNTS='allowed=0 runnable=0 seen=2 sibling=1' ;;
+		esac
+		;;
+	bound) OB_BRANCH=kernel_tasks_loadavg_total_bounds OB_ID=BD-TASK-SCAN:before:kernel_tasks:loadavg:total:bounds ;;
+	work) OB_BRANCH=work_df_backing_read OB_ID=BD-STORAGE:before:work:df:backing:read OB_REASON=storage_unavailable OB_OUTCOME=unavailable ;;
+	append) OB_BRANCH=observation_append_complete_line_write OB_ID=BD-ENCODE:before:observation:append:complete_line:write ;;
+	mounted_identity_shape) OB_BRANCH=mounted_identity_shape OB_ID=BD-MOUNTS:before:work:proc_stat:mounted_identity:identity OB_REASON=mounted_identity_shape ;;
+	*) return 1 ;;
+	esac
+}
+obs_branch_assert() { # FUNCTIONS CASE [HELPER]
+	_oba_dir=$(mktemp -d "$TMP/obs-branch.XXXXXX") || { SETUP=1; return 1; }
+	obs_branch_fixture "$_oba_dir" "$1" "$2" "${3:-}" || { SETUP=1; return 1; }
+	obs_branch_want "$2" || { SETUP=1; return 1; }
+	. "$_oba_dir/forwarder.sh" || { SETUP=1; return 1; }
+	OBS="observation case=$2"
+	[ ! -s "$_oba_dir/stdout" ] || return 1
+	if [ "$2" = healthy ]; then
+		[ "$(cat "$_oba_dir/status")" = 0 ] && [ -f "$_oba_dir/before.obs" ] ||
+			{ SETUP=1; return 1; }
+		reached
+		[ "$(cat "$_oba_dir/status")" = 0 ] &&
+			[ ! -s "$_oba_dir/stderr" ] && [ ! -s "$_oba_dir/events" ] &&
+			[ "$(wc -l <"$_oba_dir/before.obs" | tr -d ' ')" = 1 ] &&
+			[ "$(cat "$_oba_dir/before.obs")" = '1700000000 0 0 0 1024 1 2 ext4 1 1 0' ]
+		return
+	fi
+	[ "$(cat "$_oba_dir/status")" = 1 ] || { SETUP=1; return 1; }
+	# The event boundary proves the target independently of its diagnostic and reason.
+	if [ -n "${3:-}" ]; then
+		_ob_event=$_oba_dir/docs/spikes/diagnostics/d/events.jsonl
+		grep -F "\"boundary_id\":\"$OB_ID\"" "$_ob_event" |
+			grep -Fq "\"outcome\":\"$OB_OUTCOME\"" || { SETUP=1; return 1; }
+	else
+		awk -F'|' -v id="$OB_ID" -v outcome="$OB_OUTCOME" \
+			'$1 == id && $2 == "observation" && $3 == outcome { found = 1 } END { exit !found }' \
+			"$_oba_dir/events" || { SETUP=1; return 1; }
+	fi
+	reached
+	_ob_want="dev-run: bench_obs stage=before branch=$OB_BRANCH${OB_COUNTS:+ $OB_COUNTS}"
+	[ "$(grep '^dev-run: bench_obs ' "$_oba_dir/stderr")" = "$_ob_want" ] || return 1
+	if [ -n "${3:-}" ]; then
+		_ob_event=$_oba_dir/docs/spikes/diagnostics/d/events.jsonl
+		[ "$(wc -l <"$_ob_event" | tr -d ' ')" = 1 ] &&
+			grep -Fq "\"boundary_id\":\"$OB_ID\"" "$_ob_event" &&
+			grep -Fq "\"outcome\":\"$OB_OUTCOME\"" "$_ob_event" &&
+			grep -Fq "\"reason\":\"$OB_REASON\"" "$_ob_event" || return 1
+	else
+		[ "$(cat "$_oba_dir/events")" = "$OB_ID|observation|$OB_OUTCOME|$OB_REASON" ] || return 1
+	fi
+	emit_identities make-bench "$_oba_dir/stderr" >"$_oba_dir/forwarded" || return 1
+	case $2 in
+	bound) _ob_forwarded=$(printf 'evidence: make-bench dev-run: bench_scan stage=before tasks=1 total=1000 scans=5\nevidence: make-bench %s' "$_ob_want") ;;
+	*) _ob_forwarded="evidence: make-bench $_ob_want" ;;
+	esac
+	[ "$(cat "$_oba_dir/forwarded")" = "$_ob_forwarded" ] || return 1
+	case $2 in
+	bound) _ob_stderr=$(printf 'dev-run: bench_scan stage=before tasks=1 total=1000 scans=5\n%s' "$_ob_want") ;;
+	*) _ob_stderr=$_ob_want ;;
+	esac
+	[ "$(cat "$_oba_dir/stderr")" = "$_ob_stderr" ] || return 1
+	[ -d "$_oba_dir/before.obs" ] || [ ! -s "$_oba_dir/before.obs" ]
+}
+obs_map_check() { # EXPANDED_ROWS EXPLICIT_TOKENS
+	awk -F: '
+	$2 ~ /^(before|during_live|during_final|after)$/ {
+		key = $2 ":" $3 ":" $4 ":" $5 ":" $6
+		token = $3 "_" $4 "_" $5 "_" $6
+		tk = $2 ":" token
+		if (keys[key]++ || ((tk in tokens) && tokens[tk] != key)) bad = 1
+		tokens[tk] = key; names[token] = 1; n++
+	}
+	END { if (!n || bad) exit 1; for (t in names) print t }
+	' "$1" >"$TMP/obs-map-tokens" || return 1
+	cat "$TMP/obs-map-tokens" "$2" | LC_ALL=C sort | uniq -d >"$TMP/obs-map-collisions" || return 1
+	[ ! -s "$TMP/obs-map-collisions" ]
+}
+obs_branch_mutant_assert() { obs_branch_assert "$1" "$OB_MUT_CASE"; }
+obs_fallback_assert() { # FUNCTIONS CASE
+	_oba_dir=$(mktemp -d "$TMP/obs-fallback.XXXXXX") || { SETUP=1; return 1; }
+	obs_branch_fixture "$_oba_dir" "$1" "$2" || { SETUP=1; return 1; }
+	[ "$(cat "$_oba_dir/status")" = 1 ] || { SETUP=1; return 1; }
+	case $2 in
+	overlap_leaf_write) [ -d "$_oba_dir/f/oleaf" ] || { SETUP=1; return 1; } ;;
+	overlap_leaf_sort | overlap_scan_status)
+		[ "$(cat "$_oba_dir/fallback-fired")" = fired ] || { SETUP=1; return 1; } ;;
+	*) SETUP=1; return 1 ;;
+	esac
+	reached
+	OBS="observation fallback=$2"
+	[ "$(cat "$_oba_dir/stderr")" = "dev-run: bench_obs stage=before branch=$2" ] &&
+		[ "$(wc -l <"$_oba_dir/stderr" | tr -d ' ')" = 1 ] &&
+		[ ! -s "$_oba_dir/events" ] && [ ! -s "$_oba_dir/stdout" ] &&
+		[ "$(cat "$_oba_dir/before.obs")" = previous-observation ]
+}
+obs_live_assert() { # FUNCTIONS
+	_oba_dir=$(mktemp -d "$TMP/obs-live.XXXXXX") || { SETUP=1; return 1; }
+	obs_branch_fixture "$_oba_dir" "$1" live_foreign_runnable || { SETUP=1; return 1; }
+	[ "$(cat "$_oba_dir/status")" = 125 ] &&
+		[ "$(cat "$_oba_dir/sampler-status")" = 1 ] &&
+		[ "$(cat "$_oba_dir/events")" = 'BD-AFFINITY:during_live:foreign_tasks:classify:reserved_overlap:bounds|observation|ineligible|foreign_runnable' ] ||
+		{ SETUP=1; return 1; }
+	reached
+	OBS='live sampler acquisition diagnostic'
+	_ob_want='dev-run: bench_obs stage=during_live branch=foreign_runnable allowed=1 runnable=1 seen=2 sibling=0'
+	[ "$(cat "$_oba_dir/stderr")" = "$(printf '%s\ndev-run: bench_evidence_failed' "$_ob_want")" ] &&
+		[ "$(wc -l <"$_oba_dir/stderr" | tr -d ' ')" = 2 ] &&
+		[ ! -s "$_oba_dir/stdout" ] &&
+		[ "$(cat "$_oba_dir/before.obs")" = '1700000000 0 0 0 1024 1 2 ext4 1 1 0' ] &&
+		[ ! -s "$_oba_dir/f/during.obs" ] && [ ! -e "$_oba_dir/f/after.obs" ] &&
+		[ -f "$_oba_dir/f/stop" ] || return 1
+	. "$_oba_dir/forwarder.sh" || { SETUP=1; return 1; }
+	emit_identities make-bench "$_oba_dir/stderr" >"$_oba_dir/forwarded" || return 1
+	[ "$(cat "$_oba_dir/forwarded")" = "$(printf 'evidence: make-bench %s\nevidence: make-bench dev-run: bench_evidence_failed' "$_ob_want")" ] &&
+		[ "$(wc -l <"$_oba_dir/forwarded" | tr -d ' ')" = 2 ]
+}
+obs_unrelated_assert() { # FUNCTIONS: actual mutant callback must earn no credit
+	rg_reset
+	_ob_unrelated_status=0
+	obs_branch_mutant_assert "$1" || _ob_unrelated_status=$?
+	[ "$_ob_unrelated_status" != 0 ] && [ "$REACHED" = 0 ] && [ "$SETUP" = 1 ] || return 1
+	if rg_verdict red "$_ob_unrelated_status"; then return 1; fi
+	if rg_verdict green "$_ob_unrelated_status"; then return 1; fi
+}
+obs_branch_self_check() {
+	_ob_start=$FAILS
+	_ob_original=$TMP/obs-branches.sh
+	obs_branch_extract "$_ob_original" "$SRC/scripts/dev-run.sh" || return 1
+	cleanup_extract "$TMP/obs-live-runner.sh" "$SRC/scripts/dev-run.sh" \
+		die bench_sampler bench_run_child bench_output_status bench_sampler_stop bench_sampler_join || return 1
+	cat "$_ob_original" "$TMP/obs-live-runner.sh" >"$TMP/obs-live.sh" || return 1
+	holds "live observation reaches acquisition forwarder once" obs_live_assert "$TMP/obs-live.sh"
+	for _ob_fallback in overlap_leaf_write overlap_leaf_sort overlap_scan_status; do
+		holds "observation fallback $_ob_fallback" obs_fallback_assert "$_ob_original" "$_ob_fallback"
+	done
+	: >"$TMP/obs-branches.seen" || return 1
+	for _ob_control in healthy read shape foreign_allowed foreign_runnable sibling_runnable bound work append mounted_identity_shape; do
+		holds "observation branch $_ob_control" obs_branch_assert "$_ob_original" "$_ob_control"
+		grep '^dev-run: bench_obs ' "$_oba_dir/stderr" >>"$TMP/obs-branches.seen"
+	done
+	expect "observation failures have nine distinct branch tokens" \
+		"$(wc -l <"$TMP/obs-branches.seen" | tr -d ' '):$(sed 's/.* branch=//; s/ .*//' "$TMP/obs-branches.seen" | LC_ALL=C sort -u | wc -l | tr -d ' ')" 9:9
+	awk -F'|' '
+	/^\| *BD-/ {
+		for (i = 2; i <= 7; i++) gsub(/^ +| +$/, "", $i)
+		ns = split($3, st, ","); nr = split($4, rs, ","); nc = split($7, ch, ";")
+		for (s = 1; s <= ns; s++) for (r = 1; r <= nr; r++) for (c = 1; c <= nc; c++) {
+			split(ch[c], kv, "="); gsub(/^ +| +$/, "", kv[1])
+			print $2 ":" st[s] ":" rs[r] ":" $5 ":" $6 ":" kv[1]
+		}
+	}' "$SRC/.devrites/work/boxset-m00a-closure/references/closure-contracts.md" >"$TMP/obs-map" || return 1
+	printf '%s\n' foreign_allowed foreign_runnable sibling_runnable mounted_identity_shape \
+		overlap_leaf_write overlap_leaf_sort overlap_scan_status >"$TMP/obs-explicit"
+	expect "observation map tokens injective" "$(obs_map_check "$TMP/obs-map" "$TMP/obs-explicit"; printf '%s' "$?")" 0
+	cp "$TMP/obs-map" "$TMP/obs-map-duplicate" || return 1
+	grep ':before:' "$TMP/obs-map" | head -n 1 >>"$TMP/obs-map-duplicate"
+	expect "observation duplicate map row refused" "$(obs_map_check "$TMP/obs-map-duplicate" "$TMP/obs-explicit"; printf '%s' "$?")" 1
+	cp "$TMP/obs-explicit" "$TMP/obs-explicit-collision" || return 1
+	cleanup_mutate "$TMP/obs-explicit-collision" mounted_identity_shape work_proc_stat_mounted_identity_identity || return 1
+	expect "observation leaf-less token collision refused" "$(obs_map_check "$TMP/obs-map" "$TMP/obs-explicit-collision"; printf '%s' "$?")" 1
+	cp "$_ob_original" "$TMP/obs-alias.sh" || return 1
+	cleanup_mutate "$TMP/obs-alias.sh" '_ov_reason=foreign_runnable' '_ov_reason=foreign_allowed' || return 1
+	OB_MUT_CASE=foreign_runnable
+	redgreen "observation branch alias" obs_branch_mutant_assert "$TMP/obs-alias.sh" "$_ob_original"
+	cp "$_ob_original" "$TMP/obs-missing-line.sh" || return 1
+	cleanup_mutate "$TMP/obs-missing-line.sh" \
+		'[ "${BENCH_OBS_ACTIVE:-0}" != 1 ] || bench_obs_line "$1" "${2:-}"
+	if [ "${RET_PROTECT:-0}" != 1 ]; then' \
+		'[ "${BENCH_OBS_ACTIVE:-0}" != 1 ] || [ "${2:-}" = mounted_identity_shape ] || bench_obs_line "$1" "${2:-}"
+	if [ "${RET_PROTECT:-0}" != 1 ]; then' || return 1
+	OB_MUT_CASE=mounted_identity_shape
+	redgreen "observation leaf-less missing line" obs_branch_mutant_assert "$TMP/obs-missing-line.sh" "$_ob_original"
+	for _ob_mutant in alias missing-line; do
+		case $_ob_mutant in
+		alias) OB_MUT_CASE=foreign_runnable ;;
+		missing-line) OB_MUT_CASE=mounted_identity_shape ;;
+		esac
+		for _ob_fault in setup proc observation; do
+			_ob_fault_copy=$TMP/obs-$_ob_mutant-$_ob_fault.sh
+			cp "$TMP/obs-$_ob_mutant.sh" "$_ob_fault_copy" || return 1
+			case $_ob_fault in
+			setup) printf '\nreturn 125\n' >>"$_ob_fault_copy" ;;
+			proc) cleanup_mutate "$_ob_fault_copy" 'bench_proc_ok() {' 'bench_proc_ok() { return 4;' || return 1 ;;
+			observation) cleanup_mutate "$_ob_fault_copy" 'bench_obs() {' \
+				'bench_obs() { bench_leaf "BD-ENCODE:before:clock:date:unix_seconds:read"; return 1;' || return 1 ;;
+			esac
+			if obs_unrelated_assert "$_ob_fault_copy"; then
+				pass "observation $_ob_mutant unrelated $_ob_fault earns no RED or GREEN"
+			else
+				fail "observation $_ob_mutant unrelated $_ob_fault" "callback credited unrelated failure"
+			fi
+		done
+	done
+	[ "$FAILS" = "$_ob_start" ] || return 1
+	printf 'BENCH-OBS-BRANCH-PASS cases=10 failures=9 distinct=9 aliases=0 runner=%s driver=%s\n' \
+		"$(sha256sum <"$SRC/scripts/dev-run.sh" | cut -d' ' -f1)" "$(sha256sum <"$SELF" | cut -d' ' -f1)"
+}
+
 publish_run_self_check() {
 	cleanup_extract "$TMP/publish-run.sh" "$SRC/scripts/dev-run.sh" bench_publish_run || {
 		fail "publication fixture setup" extraction
@@ -5150,6 +5501,7 @@ classifier_self_check() {
 	preflight_self_check
 	overlap_self_check
 	scanbound_self_check
+	obs_branch_self_check || fail "observation branch fixture" "controls did not complete"
 	publish_run_self_check
 	oracle_self_check
 	workimage_self_check
