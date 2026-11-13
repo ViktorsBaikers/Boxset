@@ -63,6 +63,50 @@ type Result struct {
 	Output          string
 	Completion      Completion
 	cleanupDeadline time.Time
+	exitKnown       bool
+	timeoutKnown    bool
+	boundary        string
+}
+
+// DiagnosticResult reads the original value's scalars and observation knowledge.
+func (r Result) DiagnosticResult() (exit int, exitKnown bool, timedOut bool, timeoutKnown bool) {
+	return r.Exit, r.exitKnown, r.TimedOut, r.timeoutKnown
+}
+
+// DiagnosticBoundary reads the preserved source origin, or none when absent.
+func (r Result) DiagnosticBoundary() string {
+	if r.boundary == "" {
+		return "none"
+	}
+	return r.boundary
+}
+
+type sourceError struct {
+	cause  error
+	result Result
+}
+
+func (e *sourceError) Error() string              { return e.cause.Error() }
+func (e *sourceError) Unwrap() error              { return e.cause }
+func (e *sourceError) DiagnosticBoundary() string { return e.result.DiagnosticBoundary() }
+func (e *sourceError) DiagnosticResult() (exit int, exitKnown bool, timedOut bool, timeoutKnown bool) {
+	return e.result.DiagnosticResult()
+}
+
+func sourceFailure(err error, boundary string) error {
+	var source *sourceError
+	if errors.As(err, &source) && source.DiagnosticBoundary() != "none" {
+		return err
+	}
+	return &sourceError{cause: err, result: Result{boundary: boundary}}
+}
+
+func sourceBoundary(err error) string {
+	var source *sourceError
+	if errors.As(err, &source) {
+		return source.DiagnosticBoundary()
+	}
+	return "none"
 }
 
 // Spec is one child to run.
@@ -101,22 +145,22 @@ func Start(ctx context.Context, spec Spec, in io.Reader) (*Proc, error) {
 		var ok bool
 		input, ok = in.(*os.File)
 		if !ok || input == nil {
-			return nil, ErrJobUnavailable
+			return nil, sourceFailure(ErrJobUnavailable, "BC-ART-SRC:execution:child:start:input_file:identity")
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, sourceFailure(err, "BC-ART-SRC:execution:child:start:context:status")
 	}
 	return startManaged(ctx, spec, input)
 }
 
 func validateSpec(spec Spec) error {
 	if spec.AttemptID == (AttemptID{}) || spec.Timeout <= 0 || spec.Path == "" || len(spec.Path) > 4096 || len(spec.Dir) > 4096 || len(spec.Args) > 128 {
-		return ErrJobUnavailable
+		return sourceFailure(ErrJobUnavailable, "BC-ART-SRC:execution:child:spec:shape:shape")
 	}
 	for _, value := range append([]string{spec.Path, spec.Dir}, spec.Args...) {
 		if len(value) > 4096 || strings.ContainsRune(value, 0) {
-			return ErrJobUnavailable
+			return sourceFailure(ErrJobUnavailable, "BC-ART-SRC:execution:child:spec:argument:shape")
 		}
 	}
 	return nil
@@ -143,6 +187,12 @@ func (p *Proc) Stop() {
 
 func (p *Proc) finish(result Result, err error) {
 	result.Output = p.out.String()
+	if err != nil {
+		if result.boundary == "" || result.boundary == "none" {
+			result.boundary = sourceBoundary(err)
+		}
+		err = &sourceError{cause: err, result: result}
+	}
 	p.result, p.err = result, err
 	p.cancel()
 	close(p.done)
@@ -154,7 +204,7 @@ func (p *Proc) finish(result Result, err error) {
 func Run(ctx context.Context, spec Spec) (Result, error) {
 	proc, err := Start(ctx, spec, nil)
 	if err != nil {
-		return Result{}, err
+		return Result{boundary: sourceBoundary(err)}, err
 	}
 	return proc.Wait()
 }

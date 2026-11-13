@@ -109,6 +109,20 @@ func (e *Error) Error() string {
 // Unwrap returns the decoder or validator error behind a refusal, if any.
 func (e *Error) Unwrap() error { return e.cause }
 
+type sourceError struct {
+	cause     error
+	boundary  string
+	readGuard bool // Consumed inside Image; returned carriers cannot speak for another read.
+}
+
+func (e *sourceError) Error() string              { return e.cause.Error() }
+func (e *sourceError) Unwrap() error              { return e.cause }
+func (e *sourceError) DiagnosticBoundary() string { return e.boundary }
+
+func sourceFailure(err error, boundary string) error {
+	return &sourceError{cause: err, boundary: boundary}
+}
+
 // count renders a count as a parameter value.
 func count(n int64) string { return strconv.FormatInt(n, 10) }
 
@@ -133,10 +147,14 @@ func readLimited(r io.Reader, max int64, reason string) ([]byte, error) {
 		n, err := r.Read(buffer[len(buffer):cap(buffer)])
 		buffer = buffer[:len(buffer)+n]
 		if int64(len(buffer)) > max {
-			return nil, &Error{Reason: reason, Params: map[string]string{
+			refused := &Error{Reason: reason, Params: map[string]string{
 				"limit_bytes":    count(max),
 				"observed_bytes": count(int64(len(buffer))),
 			}}
+			if reason == reasonImageTooLarge {
+				return nil, &sourceError{cause: refused, boundary: "BC-ART-SRC:execution:ingest:read:encoded_cap:bounds", readGuard: true}
+			}
+			return nil, refused
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -147,6 +165,9 @@ func readLimited(r io.Reader, max int64, reason string) ([]byte, error) {
 		if n == 0 {
 			empty++
 			if empty >= maxEmptyReads {
+				if reason == reasonImageTooLarge {
+					return nil, &sourceError{cause: io.ErrNoProgress, boundary: "BC-ART-SRC:execution:ingest:read:no_progress:status", readGuard: true}
+				}
 				return nil, io.ErrNoProgress
 			}
 			continue

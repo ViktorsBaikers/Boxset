@@ -31,6 +31,16 @@ func TestHelperProcess(t *testing.T) {
 		t.Skip("not the child")
 	}
 	switch mode {
+	case "exit7":
+		os.Exit(7)
+	case "signal":
+		process, err := os.FindProcess(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := process.Kill(); err != nil {
+			t.Fatal(err)
+		}
 	case "env":
 		for _, entry := range os.Environ() {
 			_, _ = os.Stdout.WriteString(entry + "\n")
