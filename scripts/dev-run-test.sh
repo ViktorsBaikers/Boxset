@@ -3428,6 +3428,8 @@ exec /usr/bin/awk "$@"' ;;
 		_brd_obs_emit "$_st"
 		;;
 	BD-CLEAN-RMDIR)
+		# Retired compatibility evidence: the rmdir-failure leaves still
+		# persist their exact historical tuples; never reached-fault credit.
 		CLEANFAIL=0
 		if [ "$_res" = run ]; then
 			mkdir -p "$BENCHRUN/left" || :
@@ -3608,7 +3610,7 @@ bench_retention_lifecycle_check() {
 	mkdir -p "$_lc" || return 1
 	cleanup_extract "$_lc/functions.sh" "$SRC/scripts/dev-run.sh" \
 		cleanup bench_sampler_settle bench_child_identity bench_retain_init bench_retain_terminal bench_journal bench_retain_event bench_retain_failed bench_leaf \
-		bench_ineligible bench_cleanup_allowed bench_success_cleanup bench_retain_storage \
+		bench_ineligible bench_cleanup_allowed bench_success_cleanup bench_retain_storage bench_terminal_status \
 		bench_data_cleanup full_id bind_container container_absent remove_container || return 1
 	_lc_trap=$(sed -n '/^trap .*HUP INT TERM$/p' "$SRC/scripts/dev-run.sh")
 	[ -n "$_lc_trap" ] || return 1
@@ -3632,12 +3634,29 @@ bench_retention_lifecycle_check() {
 	_lc_terminal_state() { # DIR
 		sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$1/docs/spikes/diagnostics/d/terminal.json"
 	}
+	_lc_inventory() { # DIR: full names/type/mode/ownership/identity/byte inventory
+		(
+			cd "$1" || exit 1
+			find . -mindepth 1 | LC_ALL=C sort | while IFS= read -r _p; do
+				_m=$(stat -c '%F %a %u:%g %d:%i %s' -- "$_p") || exit 1
+				case $_m in
+				'regular file '*) _h=$(sha256sum -- "$_p" | cut -d' ' -f1) ;;
+				*) _h=- ;;
+				esac
+				printf '%s %s %s\n' "$_p" "$_m" "$_h"
+			done
+		)
+	}
+	_lc_no_erase() { # DIR: this acquisition never reached a retired erasing seam
+		! grep -Fq '"boundary_id":"BD-CLEAN-' "$1/docs/spikes/diagnostics/d/events.jsonl" 2>/dev/null
+	}
 	# A protected acquisition interrupted by a catchable signal keeps its work and
 	# records exactly one interrupted terminal.
 	for _sig in TERM HUP; do
 		_d=$_lc/sig-$_sig
 		_lc_init "$_d" || { _br_bad "signal $_sig" init; continue; }
 		mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+		_lc_inventory "$_d/run" >"$_d/inv.before"
 		(
 			cd "$_d" || exit 1
 			set +u
@@ -3662,9 +3681,11 @@ bench_retention_lifecycle_check() {
 		_rc=$?
 		_nint=$(grep -c 'dev-run: interrupted' "$_d/err" 2>/dev/null)
 		_nsig=$(grep -c 'BD-SIGNAL:terminal:runner:signal:catchable:status' "$_d/docs/spikes/diagnostics/d/events.jsonl" 2>/dev/null)
+		_lc_inventory "$_d/run" >"$_d/inv.after"
 		[ "$_rc" = 125 ] && [ "$_nint" = 1 ] && [ "$_nsig" = 1 ] &&
 			[ "$(_lc_terminal_state "$_d")" = interrupted ] &&
-			[ -f "$_d/run/work/sentinel" ] ||
+			[ -f "$_d/run/work/sentinel" ] &&
+			cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
 			_br_bad "signal $_sig" "rc=$_rc interrupted=$_nint signal=$_nsig state=$(_lc_terminal_state "$_d") work=$([ -f "$_d/run/work/sentinel" ] && echo kept || echo gone)"
 	done
 	# A live sampler is stopped and joined before the terminal is written: its
@@ -3672,6 +3693,7 @@ bench_retention_lifecycle_check() {
 	_d=$_lc/sampler
 	_lc_init "$_d" || _br_bad "sampler join" init
 	mkdir -p "$_d/run/work" "$_d/f" && : >"$_d/run/work/sentinel" || :
+	_lc_inventory "$_d/run" >"$_d/inv.before"
 	(
 		cd "$_d" || exit 1
 		set +u
@@ -3690,16 +3712,19 @@ bench_retention_lifecycle_check() {
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
 	_nt=$(grep -c 'private_work_retained' "$_d/err" 2>/dev/null)
+	_lc_inventory "$_d/run" >"$_d/inv.after"
 	[ "$_rc" = 1 ] && [ "$_nt" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
 		grep -Fq '"event_count":1' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
-		grep -Fq '"boundary_id":"BD-STORAGE:before:config:df:backing:read"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		grep -Fq '"boundary_id":"BD-STORAGE:before:config:df:backing:read"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
 		_br_bad "sampler join" "rc=$_rc retained=$_nt state=$(_lc_terminal_state "$_d")"
 	# A sampler killed with a wait status the runner does not list is not a join:
 	# the terminal stays in flight and the run never claims completion.
 	_d=$_lc/sampler-status
 	_lc_init "$_d" || _br_bad "sampler status" init
 	mkdir -p "$_d/run/work" "$_d/f" && : >"$_d/run/work/sentinel" || :
+	_lc_inventory "$_d/run" >"$_d/inv.before"
 	(
 		cd "$_d" || exit 1
 		set +u
@@ -3716,9 +3741,11 @@ bench_retention_lifecycle_check() {
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
 	_ne=$(grep -c 'dev-run: bench_evidence_failed' "$_d/err" 2>/dev/null)
+	_lc_inventory "$_d/run" >"$_d/inv.after"
 	[ "$_rc" = 1 ] && [ "$_ne" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
 		[ "$(_lc_terminal_state "$_d")" = in_flight ] &&
-		grep -Fq '"event_count":0' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		grep -Fq '"event_count":0' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
 		_br_bad "sampler status" "rc=$_rc failed=$_ne state=$(_lc_terminal_state "$_d")"
 	# A real post-boundary seam fault (no test-set failure flag) keeps diagnostics
 	# and private work: the positive success flag is never set, so cleanup cannot
@@ -3726,6 +3753,7 @@ bench_retention_lifecycle_check() {
 	_d=$_lc/failed
 	_lc_init "$_d" || _br_bad "failed acquisition" init
 	mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	_lc_inventory "$_d/run" >"$_d/inv.before"
 	(
 		cd "$_d" || exit 1
 		set +u
@@ -3740,12 +3768,16 @@ bench_retention_lifecycle_check() {
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
 	_nt=$(grep -c 'private_work_retained' "$_d/err" 2>/dev/null)
+	_lc_inventory "$_d/run" >"$_d/inv.after"
 	[ "$_nt" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
-		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
 		_br_bad "failed acquisition" "rc=$_rc retained=$_nt work=$([ -f "$_d/run/work/sentinel" ] && echo kept || echo gone)"
-	# The positive success flag is the only erasing authorization, and the
-	# complete terminal is written after that cleanup.
+	# The positive success flag is the only cleanup authorization, and the
+	# complete terminal is written after that cleanup. The removed_after_success
+	# relation below is a historical decode vector: no work exists here and no
+	# erasing seam runs; current success keeps its work (private_retained).
 	_lc_init "$_lc/success" || _br_bad "success relation" init
 	(
 		cd "$_lc/success" || exit 1
@@ -3768,6 +3800,7 @@ bench_retention_lifecycle_check() {
 		_d=$_lc/order-$_mode
 		_lc_init "$_d" || { _br_bad "success ordering $_mode" init; continue; }
 		mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+		_lc_inventory "$_d/run" >"$_d/inv.before"
 		(
 			cd "$_d" || exit 1
 			set +u
@@ -3786,25 +3819,30 @@ bench_retention_lifecycle_check() {
 			[ "$(sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$RET_DIR/terminal.json")" = complete ]
 		)
 		_rc=$?
+		_lc_inventory "$_d/run" >"$_d/inv.after"
 		if [ "$_mode" = ok ]; then
 			[ "$_rc" = 0 ] && [ "$(_lc_terminal_state "$_d")" = complete ] &&
 				grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
-				[ -f "$_d/run/work/sentinel" ] ||
+				[ -f "$_d/run/work/sentinel" ] &&
+				cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
 				_br_bad "success ordering $_mode" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -f "$_d/run/work/sentinel" ] && echo kept || echo gone)"
 		else
 			[ "$_rc" = 1 ] && [ "$(_lc_terminal_state "$_d")" = failed ] &&
 				grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
 				grep -Fq '"published":true' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
-				[ -f "$_d/run/work/sentinel" ] ||
+				[ -f "$_d/run/work/sentinel" ] &&
+				cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
 				_br_bad "success ordering $_mode" "rc=$_rc state=$(_lc_terminal_state "$_d")"
 		fi
 	done
-	# A successful erase followed by a failed later inspect still records the work
-	# as removed: the marker is set at the irreversible point, not after every
-	# later step.
+	# Historical removed_after_success decode/reopen vector: the fake daemon's
+	# start erases the sentinel, never a current production branch. A successful
+	# erase followed by a failed later inspect still records the work as removed:
+	# the marker is set at the irreversible point, not after every later step.
 	_d=$_lc/erase-then-inspect-fail
-	_lc_init "$_d" || _br_bad "erase then inspect failure" init
+	_lc_init "$_d" || _br_bad "historical erase then inspect failure" init
 	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	/usr/bin/stat -c '%d:%i' -- "$_d/run" >"$_d/run.id"
 	cat >"$_d/bin/docker" <<'EOF'
 #!/bin/sh
 _op=$1
@@ -3853,13 +3891,20 @@ EOF
 		grep -Fq '"boundary_id":"BD-CLEAN-HELPER:cleanup:helper:inspect:successful_exit:read"' "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
 		grep -Fq '"work_state":"removed_after_success"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
-		_br_bad "erase then inspect failure" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
-	# A destructive start that emptied the work and then failed still erased it:
-	# the identity-checked empty directory records the irreversible point, so the
-	# terminal never claims retained work that no longer exists.
+		_br_bad "historical erase then inspect failure" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+	cp "$_d/docs/spikes/diagnostics/d/events.jsonl" "$_d/events.before"
+	[ "$(_br_recount "$_d/docs/spikes/diagnostics/d")" = "1 1 cleanup" ] &&
+		cmp -s "$_d/events.before" "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
+		[ "$(cat "$_d/run.id")" = "$(/usr/bin/stat -c '%d:%i' -- "$_d/run")" ] ||
+		_br_bad "historical erase then inspect failure" reopen
+	# Historical removed_after_success decode/reopen vector: a destructive start
+	# that emptied the work and then failed still erased it; the identity-checked
+	# empty directory records the irreversible point, so the terminal never claims
+	# retained work that no longer exists.
 	_d=$_lc/erase-then-start-fail
-	_lc_init "$_d" || _br_bad "erase then start failure" init
+	_lc_init "$_d" || _br_bad "historical erase then start failure" init
 	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	/usr/bin/stat -c '%d:%i' -- "$_d/run" >"$_d/run.id"
 	cat >"$_d/bin/docker" <<'EOF'
 #!/bin/sh
 _op=$1
@@ -3907,13 +3952,19 @@ EOF
 		grep -Fq '"boundary_id":"BD-CLEAN-HELPER:cleanup:helper:start:erase_after_success:status"' "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
 		grep -Fq '"work_state":"removed_after_success"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
-		_br_bad "erase then start failure" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+		_br_bad "historical erase then start failure" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+	cp "$_d/docs/spikes/diagnostics/d/events.jsonl" "$_d/events.before"
+	[ "$(_br_recount "$_d/docs/spikes/diagnostics/d")" = "1 1 cleanup" ] &&
+		cmp -s "$_d/events.before" "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
+		[ "$(cat "$_d/run.id")" = "$(/usr/bin/stat -c '%d:%i' -- "$_d/run")" ] ||
+		_br_bad "historical erase then start failure" reopen
 	# A destructive start that failed before emptying the work leaves it populated:
 	# the identity-checked emptiness probe keeps the work unremoved, so the terminal
 	# reports it retained and no erase is claimed.
 	_d=$_lc/start-fail-kept
 	_lc_init "$_d" || _br_bad "start failure keeps work" init
 	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	_lc_inventory "$_d/run" >"$_d/inv.before"
 	cat >"$_d/bin/docker" <<'EOF'
 #!/bin/sh
 _op=$1
@@ -3957,16 +4008,20 @@ EOF
 		bench_success_cleanup
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
+	_lc_inventory "$_d/run" >"$_d/inv.after"
 	[ "$_rc" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
 		grep -Fq '"boundary_id":"BD-CLEAN-HELPER:cleanup:helper:start:erase_after_success:status"' "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
-		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" ||
 		_br_bad "start failure keeps work" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
 	# A real helper that exits 0 without deleting work leaves the bytes: cleanup
-	# succeeds, the terminal is complete, and the work stays private_retained.
+	# succeeds, the terminal is complete, and the full work inventory (names,
+	# modes, ownership, identity, byte hashes) survives as private_retained.
 	_d=$_lc/success-bytes-kept
 	_lc_init "$_d" || _br_bad "success bytes kept" init
 	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	_lc_inventory "$_d/run" >"$_d/inv.before"
 	cat >"$_d/bin/docker" <<'EOF'
 #!/bin/sh
 _op=$1
@@ -4013,6 +4068,7 @@ EOF
 		cleanup
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
+	_lc_inventory "$_d/run" >"$_d/inv.after"
 	[ "$_rc" = 0 ] && [ -f "$_d/run/work/sentinel" ] &&
 		[ "$(_lc_terminal_state "$_d")" = complete ] &&
 		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
@@ -4020,9 +4076,11 @@ EOF
 		! grep -Fq 'private_work_retained' "$_d/err" &&
 		grep -Fq 'chmod -R u+rwX /bench-data' "$_d/create.argv" &&
 		! grep -Fq 'find' "$_d/create.argv" &&
-		! grep -Fq -- '-delete' "$_d/create.argv" ||
+		! grep -Fq -- '-delete' "$_d/create.argv" &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
 		_br_bad "success bytes kept" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
-	# DATADONE=1 on a successful cleanup is the removed_after_success arm.
+	# Historical removed_after_success decode vector: DATADONE=1 on a successful
+	# cleanup decodes the removed_after_success arm; the stub never erases bytes.
 	_d=$_lc/datadone-removed
 	_lc_init "$_d" || _br_bad "datadone removed" init
 	mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
@@ -4050,6 +4108,7 @@ EOF
 	_d=$_lc/post-publish
 	_lc_init "$_d" || _br_bad "post-publication cleanup" init
 	mkdir -p "$_d/run/work" "$_d/f" && : >"$_d/run/work/sentinel" || :
+	_lc_inventory "$_d/run" >"$_d/inv.before"
 	(
 		cd "$_d" || exit 1
 		set +u
@@ -4065,10 +4124,12 @@ EOF
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
 	_nt=$(grep -c 'private_work_retained' "$_d/err" 2>/dev/null)
+	_lc_inventory "$_d/run" >"$_d/inv.after"
 	[ "$_rc" = 125 ] && [ "$_nt" = 1 ] && [ ! -e "$_d/erased" ] && [ -f "$_d/run/work/sentinel" ] &&
 		[ "$(_lc_terminal_state "$_d")" = interrupted ] &&
 		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
-		grep -Fq '"published":true' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		grep -Fq '"published":true' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
 		_br_bad "post-publication cleanup" "rc=$_rc retained=$_nt erased=$([ -e "$_d/erased" ] && echo yes || echo no)"
 	# A failure before the data root exists records not_created: the terminal may
 	# not claim private work the runner never made.
@@ -4091,8 +4152,149 @@ EOF
 	_rc=$?
 	[ "$_rc" = 1 ] && [ ! -e "$_d/erased" ] &&
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
-		grep -Fq '"work_state":"not_created"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		grep -Fq '"work_state":"not_created"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		_lc_no_erase "$_d" ||
 		_br_bad "pre-work cleanup" "rc=$_rc state=$(_lc_terminal_state "$_d")"
+	# A fired host deadline records the timeout leaf and keeps the work: the
+	# terminal is failed with retained work and no erasing seam is reached.
+	_d=$_lc/timeout
+	_lc_init "$_d" || _br_bad "timeout terminal" init
+	mkdir -p "$_d/run/work" "$_d/bin" "$_d/f" && : >"$_d/run/work/sentinel" || :
+	printf '124\n' >"$_d/st"
+	cat >"$_d/bin/docker" <<'EOF'
+#!/bin/sh
+_op=$1
+shift
+case $_op in
+inspect)
+	case $2 in
+	*State.Status*) printf 'exited 124\n' ;;
+	*) exit 1 ;;
+	esac ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod 0755 "$_d/bin/docker" || :
+	_lc_inventory "$_d/run" >"$_d/inv.before"
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		PATH="$_d/bin:$PATH"
+		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		RET_CLEANUP_OK=0 RET_TERMINAL=0
+		BENCHRUN=$_d/run DATAMADE=1 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
+		CTR=boxset-dev-run-bench-20261031T120000Z
+		_br_export_pub || exit 1
+		export PATH R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_CLEANUP_OK RET_TERMINAL
+		export BENCHRUN DATAMADE HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL CTR
+		bench_terminal_status || exit 1
+		[ "$CHILD" = 124 ] || exit 1
+		bench_retain_terminal failed private_retained false || exit 1
+		trap cleanup EXIT
+		exit 124
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	_lc_inventory "$_d/run" >"$_d/inv.after"
+	_nt=$(grep -c 'private_work_retained' "$_d/err" 2>/dev/null)
+	[ "$_rc" = 124 ] && [ "$_nt" = 1 ] &&
+		[ "$(_lc_terminal_state "$_d")" = failed ] &&
+		grep -Fq '"boundary_id":"BD-TIMEOUT:terminal:measured:deadline:whole_invocation:status"' "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
+		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+		_br_bad "timeout terminal" "rc=$_rc retained=$_nt state=$(_lc_terminal_state "$_d")"
+	# A lost terminal finalizer fabricates no relation: the terminal write fails,
+	# the init in_flight terminal stays, and the work is retained untouched.
+	_d=$_lc/finalizer-lost
+	_lc_init "$_d" || _br_bad "finalizer lost" init
+	mkdir -p "$_d/run/work" "$_d/bin" && : >"$_d/run/work/sentinel" || :
+	printf '#!/bin/sh\nexit 1\n' >"$_d/bin/redact"
+	chmod 0755 "$_d/bin/redact" || :
+	_lc_inventory "$_d/run" >"$_d/inv.before"
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$_d/bin/redact T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		RET_CLEANUP_OK=0 RET_TERMINAL=0
+		BENCHRUN=$_d/run DATAMADE=1 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_CLEANUP_OK RET_TERMINAL
+		export BENCHRUN DATAMADE HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL
+		! bench_retain_terminal failed private_retained false
+		[ "$RET_FAILED" = 1 ] || exit 1
+		trap cleanup EXIT
+		exit 0
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	_lc_inventory "$_d/run" >"$_d/inv.after"
+	_nt=$(grep -c 'private_work_retained' "$_d/err" 2>/dev/null)
+	[ "$_rc" = 125 ] && [ "$_nt" = 1 ] &&
+		[ "$(_lc_terminal_state "$_d")" = in_flight ] &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+		_br_bad "finalizer lost" "rc=$_rc retained=$_nt state=$(_lc_terminal_state "$_d")"
+	# Ordinary owned-container cleanup through the real exit path: a confirmed
+	# removal succeeds quietly; a failed removal reports cleanup_failed against
+	# the sealed terminal and keeps the terminal and work. No erasing seam runs.
+	for _mode in ok fail; do
+		_d=$_lc/remove-$_mode
+		_lc_init "$_d" || { _br_bad "container removal $_mode" init; continue; }
+		mkdir -p "$_d/run/work" "$_d/bin" && : >"$_d/run/work/sentinel" || :
+		_cid=$(printf '%064d' 1)
+		cat >"$_d/bin/docker" <<EOF
+#!/bin/sh
+_op=\$1
+shift
+case \$_op in
+inspect)
+	case \$2 in
+	*State.Status*) printf 'exited 0\n' ;;
+	*) printf '%s /%s %s %s\n' "$_cid" "boxset-dev-run-bench-20261031T120000Z" "bench-20261031T120000Z" "$_br_image" ;;
+	esac ;;
+rm)
+	printf 'rm %s\n' "\$1" >>"$_d/ops"
+	[ "$_mode" = ok ] || exit 1 ;;
+ps) exit 0 ;;
+*) exit 1 ;;
+esac
+EOF
+		chmod 0755 "$_d/bin/docker" || :
+		_lc_inventory "$_d/run" >"$_d/inv.before"
+		(
+			cd "$_d" || exit 1
+			set +u
+			. "$_lc/functions.sh"
+			PATH="$_d/bin:$PATH"
+			R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+			RET_CLEANUP_OK=0 RET_TERMINAL=0
+			BENCHRUN=$_d/run DATAMADE=1 HAVE_BENCHDATA=0 SIGNALLED=0 OWN= PENDING= REMOVED= CAPMADE=0 CLEANFAIL=0
+			CID=$_cid CTR=boxset-dev-run-bench-20261031T120000Z RUNID=bench-20261031T120000Z IMG=$_br_image
+			BOUND="$_cid boxset-dev-run-bench-20261031T120000Z
+"
+			_br_export_pub || exit 1
+			export PATH R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_CLEANUP_OK RET_TERMINAL
+			export BENCHRUN DATAMADE HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL CID CTR RUNID IMG
+			bench_retain_terminal failed private_retained false || exit 1
+			cleanup
+		) >"$_d/out" 2>"$_d/err"
+		_rc=$?
+		_lc_inventory "$_d/run" >"$_d/inv.after"
+		if [ "$_mode" = ok ]; then
+			[ "$_rc" = 0 ] && [ "$(cat "$_d/ops" 2>/dev/null)" = "rm $_cid" ] &&
+				[ "$(_lc_terminal_state "$_d")" = failed ] &&
+				cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+				_br_bad "container removal $_mode" "rc=$_rc ops=$(cat "$_d/ops" 2>/dev/null)"
+		else
+			# The terminal is written before container removal (the runner's own
+			# order), so the removal fault reports cleanup_failed against the
+			# sealed terminal; its leaf tuple is proved at the driver seam.
+			[ "$_rc" = 125 ] && grep -Fq 'dev-run: cleanup_failed' "$_d/err" &&
+				[ "$(cat "$_d/ops" 2>/dev/null)" = "rm $_cid" ] &&
+				[ "$(_lc_terminal_state "$_d")" = failed ] &&
+				grep -Fq '"event_count":0' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+				cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+				_br_bad "container removal $_mode" "rc=$_rc ops=$(cat "$_d/ops" 2>/dev/null)"
+		fi
+	done
 	# The terminal journals what was committed, never the parent's counter or the
 	# last leaf a failed call left in the shell.
 	_d=$_lc/journal
@@ -4282,41 +4484,195 @@ EOF
 	fi
 }
 
-bench_retention_drivers() { # EXPECTED_FILE: one reached fixture per shell-family leaf
+_br_seam_ok() { # ID DECISION: drive one seam and verify its persisted record
+	_id=$1 _decision=$2
+	_rec=$(_br_drive "$_id")
+	_drv=$_br/drv/$(printf '%s' "$_id" | tr ':' '_')
+	_got_dec=$(awk -F"$(printf '\t')" -v id="$_id" '$1 == id { print $2 }' "$_br/actual")
+	_want_out=$(sed -n '1p' "$_drv/want" 2>/dev/null)
+	_want_rsn=$(sed -n '2p' "$_drv/want" 2>/dev/null)
+	_got_out=
+	_got_rsn=
+	_got_att=
+	case $_rec in
+	pre*) ;; # pre-boundary: the owned crediting row is the fixed leaf alone
+	'')
+		printf 'not ok - seam %s: no record\n' "$_id" >&2
+		return 1
+		;;
+	*)
+		_got_out=$(printf '%s' "$_rec" | sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p')
+		_got_rsn=$(printf '%s' "$_rec" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')
+		_got_att=$(printf '%s' "$_rec" | sed -n 's/.*"attempt":"\([^"]*\)".*/\1/p')
+		;;
+	esac
+	if [ -z "$_rec" ] || [ "$_got_dec" != "$_decision" ] ||
+		{ [ "${_rec#pre}" = "$_rec" ] && { [ "$_got_out" != "$_want_out" ] || [ "$_got_rsn" != "$_want_rsn" ] || [ "$_got_att" != "$_br_attempt" ]; }; }; then
+		printf 'not ok - seam %s: record=%s decision=%s want=%s outcome=%s/%s reason=%s/%s attempt=%s/%s\n' \
+			"$_id" "${_rec:-none}" "${_got_dec:-none}" "$_decision" "$_got_out" "$_want_out" "$_got_rsn" "$_want_rsn" "$_got_att" "$_br_attempt" >&2
+		return 1
+	fi
+	return 0
+}
+
+_br_recount() { # DIR: one fresh helper reopen of the committed prefix (read-only)
+	BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500 \
+		BOXSET_BENCH_ORIGINAL_CONTEXT7=$(_br_publication bench-20261031T120000Z "$_br_attempt" \
+			"$_br_image" "$_br_inputs" "$_br_protocol" "$_br_fixdig" "$_br_build") \
+		"$R" -bench-retain recount -dir "$1" 2>/dev/null
+}
+
+bench_retention_drivers() { # EXPECTED_FILE: one reached fault fixture per current shell leaf
 	_brd_n=0 _brd_miss=0
+	: >"$_br/reached-current"
 	while IFS="$(printf '\t')" read -r _id _decision; do
-		_rec=$(_br_drive "$_id")
-		_drv=$_br/drv/$(printf '%s' "$_id" | tr ':' '_')
-		_got_dec=$(awk -F"$(printf '\t')" -v id="$_id" '$1 == id { print $2 }' "$_br/actual")
-		_want_out=$(sed -n '1p' "$_drv/want" 2>/dev/null)
-		_want_rsn=$(sed -n '2p' "$_drv/want" 2>/dev/null)
-		_got_out=
-		_got_rsn=
-		_got_att=
-		case $_rec in
-		pre*) ;; # pre-boundary: the owned crediting row is the fixed leaf alone
-		'')
-			printf 'not ok - seam %s: no record\n' "$_id" >&2
+		if _br_seam_ok "$_id" "$_decision"; then
+			printf '%s\n' "$_id" >>"$_br/reached-current"
+			_brd_n=$((_brd_n + 1))
+		else
 			_brd_miss=$((_brd_miss + 1))
-			continue
-			;;
-		*)
-			_got_out=$(printf '%s' "$_rec" | sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p')
-			_got_rsn=$(printf '%s' "$_rec" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')
-			_got_att=$(printf '%s' "$_rec" | sed -n 's/.*"attempt":"\([^"]*\)".*/\1/p')
-			;;
-		esac
-		if [ -z "$_rec" ] || [ "$_got_dec" != "$_decision" ] ||
-			{ [ "${_rec#pre}" = "$_rec" ] && { [ "$_got_out" != "$_want_out" ] || [ "$_got_rsn" != "$_want_rsn" ] || [ "$_got_att" != "$_br_attempt" ]; }; }; then
-			printf 'not ok - seam %s: record=%s decision=%s want=%s outcome=%s/%s reason=%s/%s attempt=%s/%s\n' \
-				"$_id" "${_rec:-none}" "${_got_dec:-none}" "$_decision" "$_got_out" "$_want_out" "$_got_rsn" "$_want_rsn" "$_got_att" "$_br_attempt" >&2
-			_brd_miss=$((_brd_miss + 1))
-			continue
 		fi
-		_brd_n=$((_brd_n + 1))
 	done <"$1"
 	[ "$_brd_miss" = 0 ] || return 1
 	printf '%s' "$_brd_n"
+}
+
+# The retired erasing leaves keep one compatibility+unreachability case each:
+# the decoder still admits the historical tuple, the historical seam still
+# persists it when driven directly, and a fresh helper reopen recounts the
+# committed prefix byte-identical. None of this is reached acquisition fault
+# credit; the current lifecycle fixtures prove zero erasing reach separately.
+bench_retention_retired_check() { # RETIRED_FILE
+	_brr_n=0 _brr_bad=0
+	while IFS="$(printf '\t')" read -r _id _decision; do
+		if ! "$R" -bench-retain check -boundary "$_id" >/dev/null 2>&1; then
+			printf 'not ok - retired %s: decoder refused the historical tuple\n' "$_id" >&2
+			_brr_bad=$((_brr_bad + 1))
+			continue
+		fi
+		if ! _br_seam_ok "$_id" "$_decision"; then
+			_brr_bad=$((_brr_bad + 1))
+			continue
+		fi
+		_brr_dir=$_br/drv/$(printf '%s' "$_id" | tr ':' '_')
+		_brr_ev=$_brr_dir/docs/spikes/diagnostics/d/events.jsonl
+		cp "$_brr_ev" "$_brr_dir/events.before" || { _brr_bad=$((_brr_bad + 1)); continue; }
+		_brr_primary=1
+		[ "$(sed -n '1p' "$_brr_dir/want" 2>/dev/null)" = ineligible ] && _brr_primary=none
+		_brr_out=$(_br_recount "$_brr_dir/docs/spikes/diagnostics/d")
+		if [ "$_brr_out" != "1 $_brr_primary cleanup" ] || ! cmp -s "$_brr_dir/events.before" "$_brr_ev"; then
+			printf 'not ok - retired %s: reopen recount=%s\n' "$_id" "$_brr_out" >&2
+			_brr_bad=$((_brr_bad + 1))
+			continue
+		fi
+		_brr_n=$((_brr_n + 1))
+	done <"$1"
+	[ "$_brr_bad" = 0 ] || return 1
+	printf '%s' "$_brr_n"
+}
+
+# The separately registered actual new emitters, enumerated from the annex's
+# explicit registrations only: the owner-ingress failure map (with its explicit
+# declared-object expansion), the finite wait-observation terminals, the Work5
+# relay seams, the canonical purge table and the mount/running-container
+# registration. Every registered ID is cross-checked against the shipped
+# helper's decoder; reach is what this command's fault fixtures actually drove,
+# never a projected census. Helper-owned registrations are proved by the typed
+# provider, so their shell reach must be zero; the shell-owned mount registration
+# must be fully reached by the current fault corpus.
+bench_retention_new_emitters() {
+	_brn=$_br/new-emitters
+	rm -rf "$_brn"
+	mkdir -p "$_brn" || return 1
+	_brn_owner=$(grep '^Owner-ingress failure map registers' "$_br_annex") || return 1
+	printf '%s\n' "$_brn_owner" | grep -oE '(BD|BC)-[A-Z0-9-]+(:[a-z_0-9]+){5}→[a-z]+' | sed 's/→.*//' >"$_brn/owner_ingress"
+	_brn_objs=$(printf '%s\n' "$_brn_owner" | sed -n 's/.*expand ONLY over \([a-z0-9,]*\):.*/\1/p')
+	[ -n "$_brn_objs" ] || return 1
+	_brn_ifs=$IFS
+	IFS=,
+	for _brn_o in $_brn_objs; do
+		printf 'BD-AUTHORITY:prepare:%s:open:declared_object:status\nBD-AUTHORITY:prepare:%s:close:held_object:status\n' \
+			"$_brn_o" "$_brn_o" >>"$_brn/owner_ingress"
+	done
+	IFS=$_brn_ifs
+	grep '^Finite new wait-observation terminals' "$_br_annex" |
+		grep -oE '(BD|BC)-[A-Z0-9-]+(:[a-z_0-9]+){5}→[a-z]+' | sed 's/→.*//' >"$_brn/wait_observation"
+	grep '^Exactly TWO causal planned emit seams' "$_br_annex" |
+		grep -oE '(BD|BC)-[A-Z0-9-]+(:[a-z_0-9]+){5} ?->[a-z]+' | sed 's/ *->.*//' >"$_brn/relay"
+	grep -oE '^\|BD-PURGE:[a-z_0-9:]+' "$_br_annex" | sed 's/^|//' >"$_brn/purge"
+	awk '/^### SLICE-003 mount and running-container leaves/{f=1;next} /^### /{f=0} f' "$_br_annex" | awk -F'|' '
+	/^\| *(BD|BC)-/ {
+		for (i = 2; i <= 8; i++) gsub(/^ +| +$/, "", $i)
+		ns = split($3, st, ","); nr = split($4, rs, ","); nc = split($7, ch, ";")
+		for (s = 1; s <= ns; s++) for (r = 1; r <= nr; r++) for (c = 1; c <= nc; c++) {
+			split(ch[c], kv, "=")
+			gsub(/^ +| +$/, "", kv[1])
+			print $2 ":" st[s] ":" rs[r] ":" $5 ":" $6 ":" kv[1]
+		}
+	}' >"$_brn/mounts"
+	_brn_treg=0 _brn_tlegal=0 _brn_tplanned=0 _brn_treached=0
+	_brn_missing=0 _brn_extra=0 _brn_bad=0
+	for _brn_set in owner_ingress wait_observation relay purge mounts; do
+		LC_ALL=C sort -u "$_brn/$_brn_set" >"$_brn/sorted"
+		mv "$_brn/sorted" "$_brn/$_brn_set"
+		_brn_reg=$(wc -l <"$_brn/$_brn_set" | tr -d ' ')
+		case $_brn_set in
+		owner_ingress) _brn_want=80 ;;
+		wait_observation) _brn_want=6 ;;
+		relay) _brn_want=2 ;;
+		purge) _brn_want=20 ;;
+		mounts) _brn_want=47 ;;
+		esac
+		if [ "$_brn_reg" != "$_brn_want" ]; then
+			_br_bad "new emitter $_brn_set" "registered=$_brn_reg want=$_brn_want"
+			_brn_bad=1
+			continue
+		fi
+		_brn_legal=0
+		: >"$_brn/legal"
+		while IFS= read -r _brn_id; do
+			if "$R" -bench-retain check -boundary "$_brn_id" >/dev/null 2>&1; then
+				_brn_legal=$((_brn_legal + 1))
+				printf '%s\n' "$_brn_id" >>"$_brn/legal"
+			fi
+		done <"$_brn/$_brn_set"
+		_brn_planned=$((_brn_reg - _brn_legal))
+		_brn_reached=$(LC_ALL=C comm -12 "$_brn/$_brn_set" "$_br/reached-sorted" | wc -l | tr -d ' ')
+		if [ "$_brn_set" = mounts ]; then
+			_brn_owner=shell
+			_brn_hist=$(LC_ALL=C comm -12 "$_brn/$_brn_set" "$_br/actual-ids" | wc -l | tr -d ' ')
+			if [ "$_brn_hist" != "$_brn_reg" ] || [ "$_brn_legal" != "$_brn_reg" ]; then
+				_br_bad "new emitter mounts" "historical=$_brn_hist legal=$_brn_legal want=$_brn_reg"
+				_brn_bad=1
+			fi
+			_brn_missing=$((_brn_missing + _brn_reg - _brn_reached))
+			if [ "$_brn_reached" != "$_brn_reg" ]; then
+				_br_bad "new emitter mounts" "reached=$_brn_reached want=$_brn_reg"
+				_brn_bad=1
+			fi
+		else
+			_brn_owner=helper
+			_brn_extra=$((_brn_extra + _brn_reached))
+			if [ "$_brn_reached" != 0 ]; then
+				_br_bad "new emitter $_brn_set" "shell reach of helper-owned registration=$_brn_reached"
+				_brn_bad=1
+			fi
+			_brn_hist=$(LC_ALL=C comm -12 "$_brn/legal" "$_br/actual-ids" | wc -l | tr -d ' ')
+			if [ "$_brn_hist" != 0 ]; then
+				_br_bad "new emitter $_brn_set" "historical overlap=$_brn_hist"
+				_brn_bad=1
+			fi
+		fi
+		printf 'BENCH-RETENTION-NEW-EMITTER set=%s registered=%s legal=%s planned=%s reached=%s owner=%s\n' \
+			"$_brn_set" "$_brn_reg" "$_brn_legal" "$_brn_planned" "$_brn_reached" "$_brn_owner"
+		_brn_treg=$((_brn_treg + _brn_reg))
+		_brn_tlegal=$((_brn_tlegal + _brn_legal))
+		_brn_tplanned=$((_brn_tplanned + _brn_planned))
+		_brn_treached=$((_brn_treached + _brn_reached))
+	done
+	[ "$_brn_missing" = 0 ] && [ "$_brn_extra" = 0 ] && [ "$_brn_bad" = 0 ] || return 1
+	printf 'BENCH-RETENTION-NEW-EMITTERS-PASS sets=5 registered=%s legal=%s planned=%s reached=%s missing=0 extra=0\n' \
+		"$_brn_treg" "$_brn_tlegal" "$_brn_tplanned" "$_brn_treached"
 }
 
 # shellcheck disable=SC2034 # the extracted producers read these globals.
@@ -4580,12 +4936,32 @@ EOF
 		_br_bad "annex partition" "pre_boundary=$_br_preboundary"
 	[ "$((_br_shell + _br_preboundary + _br_helper))" = 618 ] ||
 		_br_bad "annex partition" "shell=$_br_shell pre_boundary=$_br_preboundary helper=$_br_helper"
-	_br_reached=$(bench_retention_drivers "$_br/shell-expected") || {
+	# H/T/A: the retired set T is the annex expansion's own BD-CLEAN erasing
+	# leaves, never a hand-copied subset. They keep compatibility and
+	# unreachability cases and are never counted as reached acquisition faults;
+	# the remaining shell leaves are the inherited current fault corpus.
+	awk -F"$(printf '\t')" '$1 ~ /^BD-CLEAN-(IDENTITY|HELPER|RMDIR):cleanup:/' "$_br/expected" >"$_br/retired"
+	_br_retired_n=$(wc -l <"$_br/retired" | tr -d ' ')
+	[ "$_br_retired_n" = 18 ] || _br_bad "retired classification" "count=$_br_retired_n want=18"
+	for _brf in BD-CLEAN-IDENTITY:6 BD-CLEAN-HELPER:10 BD-CLEAN-RMDIR:2; do
+		_brf_n=$(awk -F"$(printf '\t')" -v f="${_brf%%:*}:" 'index($1, f) == 1 {n++} END {print n + 0}' "$_br/retired")
+		[ "$_brf_n" = "${_brf#*:}" ] || _br_bad "retired classification" "${_brf%%:*}=$_brf_n want=${_brf#*:}"
+	done
+	LC_ALL=C comm -23 "$_br/shell-expected" "$_br/retired" >"$_br/current-expected"
+	_br_current=$(wc -l <"$_br/current-expected" | tr -d ' ')
+	[ "$_br_current" = 574 ] || _br_bad "current classification" "count=$_br_current want=574"
+	cut -f1 "$_br/actual" >"$_br/actual-ids"
+	_br_reached=$(bench_retention_drivers "$_br/current-expected") || {
 		printf 'BENCH-RETENTION-FAIL drivers\n' >&2
 		exit 1
 	}
-	_br_missing_shell=$((_br_shell - _br_reached))
-	[ "$_br_missing_shell" = 0 ] || _br_bad "shell seam inventory" "missing=$_br_missing_shell"
+	LC_ALL=C sort -u "$_br/reached-current" >"$_br/reached-sorted"
+	_br_retired_ok=$(bench_retention_retired_check "$_br/retired") || {
+		printf 'BENCH-RETENTION-FAIL retired\n' >&2
+		exit 1
+	}
+	[ "$_br_retired_ok" = 18 ] || _br_bad "retired compatibility" "classified=$_br_retired_ok want=18"
+	bench_retention_new_emitters || _br_bad "new emitter inventory" failed
 	bench_retention_lifecycle_check || _br_bad "lifecycle" failed
 
 	# Actual storage producers: config and work are distinct df leaves; shape and
@@ -4670,6 +5046,8 @@ bench_data_obs')
 		[ "$RET_FAILED" = 1 ] || exit 1
 		exit 0
 	) || _br_bad "cleanup survival" failed-terminal
+	# Historical removed_after_success decode vector: the complete terminal
+	# relation still decodes; no work exists here and no erasing seam runs.
 	(
 		cd "$_br/prod" || exit 1
 		. "$_br/functions.sh"
@@ -4697,15 +5075,24 @@ bench_data_obs')
 		printf 'BENCH-OBS-EVENT-PASS reasons=3 aliases=0 mounted_identity_shape=accepted runner=%s driver=%s\n' \
 			"$(sha256sum <"$SRC/scripts/dev-run.sh" | cut -d' ' -f1)" "$(sha256sum <"$SELF" | cut -d' ' -f1)"
 	fi
-	[ "$_br_reached" = "$_br_shell" ] || _br_bad "shell seam inventory" "reached=$_br_reached want=$_br_shell"
+	cut -f1 "$_br/current-expected" >"$_br/current-ids"
+	_br_missing_cur=$(LC_ALL=C comm -23 "$_br/current-ids" "$_br/reached-sorted" | wc -l | tr -d ' ')
+	_br_extra_cur=$(LC_ALL=C comm -13 "$_br/current-ids" "$_br/reached-sorted" | wc -l | tr -d ' ')
+	[ "$_br_missing_cur" = 0 ] && [ "$_br_extra_cur" = 0 ] ||
+		_br_bad "current seam inventory" "missing=$_br_missing_cur extra=$_br_extra_cur"
+	[ "$_br_reached" = "$_br_current" ] || _br_bad "current seam inventory" "reached=$_br_reached want=$_br_current"
 	if [ "$_br_fail" != 0 ]; then
 		printf 'BENCH-RETENTION-FAIL failed=%s leaves=%s shell=%s host=%s child=%s missing=%s extra=%s duplicates=%s\n' \
 			"$_br_fail" "$_br_leaves" "$_br_shell" "$_br_host" "$_br_child" "$_br_missing" "$_br_extra" "$_br_dup" >&2
 		exit 1
 	fi
+	# The legacy line labels the declared historical corpus; faults is the honest
+	# reached current count, never the fabricated full-corpus reach.
 	printf 'BENCH-RETENTION-LEAVES-PASS leaves=%s faults=%s host=%s child=%s missing=0 extra=0 duplicates=%s collisions_rejected=%s pre_boundary=%s\n' \
 		"$_br_shell" "$_br_reached" "$_br_host" "$_br_child" "$_br_dup" "$_br_collisions" "$_br_preboundary"
-	printf 'BENCH-RETENTION-PASS producer-faults=%s shell=%s\n' "$_br_reached" "$_br_shell"
+	printf 'BENCH-RETENTION-CURRENT-PASS inherited_shell=%s inherited_host=%s child=%s retired_acquisition=%s missing=%s extra=%s\n' \
+		"$_br_reached" "$((_br_host - _br_retired_n))" "$_br_child" "$_br_retired_ok" "$_br_missing_cur" "$_br_extra_cur"
+	printf 'BENCH-RETENTION-PASS producer-faults=%s shell=%s\n' "$_br_reached" "$_br_reached"
 	exit 0
 }
 
