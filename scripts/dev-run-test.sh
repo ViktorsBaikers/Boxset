@@ -5160,6 +5160,287 @@ bench_data_obs')
 	[ "$_br_missing_cur" = 0 ] && [ "$_br_extra_cur" = 0 ] ||
 		_br_bad "current seam inventory" "missing=$_br_missing_cur extra=$_br_extra_cur"
 	[ "$_br_reached" = "$_br_current" ] || _br_bad "current seam inventory" "reached=$_br_reached want=$_br_current"
+
+	# ===== qualified native package in the work image =====================
+	# The work image carries the SAME qualified host-redact binary as the guarded
+	# native PID1 helper and an empty immutable root:root 0555 rendezvous
+	# mountpoint; host redaction and owner-value capture stay host-only.
+	_br_pkg_sha=$(sha256sum "$R" | cut -d' ' -f1)
+	_br_pkg_selected=0 _br_pkg_reached=0 _br_pkg_asserted=0 _br_cross_reached=0
+	_br_pkg_inspect='set -u
+r=/usr/local/libexec/boxset/redact
+e=/usr/local/libexec/boxset/exec-error
+if [ -f "$r" ]; then
+	printf "redact_stat %s\n" "$(stat -c "%u %g %a %F" "$r")"
+	printf "redact_sha %s\n" "$(sha256sum "$r" | cut -d" " -f1)"
+else
+	printf "redact_stat missing\nredact_sha missing\n"
+fi
+if [ -d "$e" ]; then
+	printf "exec_error_stat %s\n" "$(stat -c "%u %g %a %F" "$e")"
+	printf "exec_error_entries %s\n" "$(find "$e" -mindepth 1 | wc -l | tr -d " ")"
+else
+	printf "exec_error_stat missing\nexec_error_entries missing\n"
+fi
+printf "bin_redact %s\n" "$([ -e /usr/local/bin/redact ] && printf present || printf absent)"
+printf "src_redact %s\n" "$([ -e /src/redact ] && printf present || printf absent)"
+printf "capture_check %s\n" "$([ -x /usr/local/libexec/boxset/capture-check ] && printf present || printf absent)"'
+	_br_pkg_field() { sed -n "s/^$1 //p" "$2"; }
+	# The package gate is the precondition for native work: a missing or mismatched
+	# helper or mountpoint refuses before the crossing, never an RW fallback.
+	_br_pkg_gate() { # gate OBS: 0 only when the installed package matches exactly
+		[ "$(_br_pkg_field redact_stat "$1")" = "0 0 555 regular file" ] &&
+			[ "$(_br_pkg_field redact_sha "$1")" = "$_br_pkg_sha" ] &&
+			[ "$(_br_pkg_field exec_error_stat "$1")" = "0 0 555 directory" ] &&
+			[ "$(_br_pkg_field exec_error_entries "$1")" = "0" ] &&
+			[ "$(_br_pkg_field bin_redact "$1")" = absent ] &&
+			[ "$(_br_pkg_field src_redact "$1")" = absent ] &&
+			[ "$(_br_pkg_field capture_check "$1")" = present ]
+	}
+	_br_pkg_selected=$((_br_pkg_selected + 1))
+	if timeout --kill-after=30s 1500s docker build --file "$SRC/deploy/dev/Dockerfile" --target work \
+		--iidfile "$_br/work.iid" "$SRC" >"$_br/workbuild.log" 2>&1 && [ -s "$_br/work.iid" ]; then
+		_br_wimg=$(cat "$_br/work.iid")
+		_br_pkg_reached=$((_br_pkg_reached + 1))
+		if docker run --rm --entrypoint /bin/sh "$_br_wimg" -c "$_br_pkg_inspect" >"$_br/pkg.obs" 2>"$_br/pkg.err" &&
+			_br_pkg_gate "$_br/pkg.obs"; then
+			_br_pkg_asserted=$((_br_pkg_asserted + 1))
+		else
+			_br_bad "package identity" "$(tr '\n' ' ' <"$_br/pkg.obs") err=$(tr '\n' ' ' <"$_br/pkg.err")"
+		fi
+		_br_pkg_selected=$((_br_pkg_selected + 1))
+		_br_pkg_reached=$((_br_pkg_reached + 1))
+		if docker run --rm --entrypoint /bin/sh "$_br_wimg" -c 'cat /usr/local/libexec/boxset/redact' >"$_br/img-redact" 2>/dev/null &&
+			cmp -s "$_br/img-redact" "$R"; then
+			_br_pkg_asserted=$((_br_pkg_asserted + 1))
+		else
+			_br_bad "package bytes" "installed helper differs from the qualified host-redact export"
+		fi
+		_br_pkg_selected=$((_br_pkg_selected + 1))
+		if docker run --rm -v "$R:/tmp/host-redact:ro" --entrypoint /bin/sh "$_br_wimg" -c '
+			/usr/local/go/bin/go version -m /usr/local/libexec/boxset/redact | tail -n +2 >/tmp/i
+			/usr/local/go/bin/go version -m /tmp/host-redact | tail -n +2 >/tmp/h
+			cmp -s /tmp/i /tmp/h && printf identical || printf differs' >"$_br/pkg.info" 2>/dev/null &&
+			[ "$(cat "$_br/pkg.info")" = identical ] &&
+			docker run --rm --entrypoint /usr/local/go/bin/go "$_br_wimg" version -m /usr/local/libexec/boxset/redact >"$_br/pkg.buildinfo" 2>/dev/null &&
+			grep -Fq ': go1.27.2' "$_br/pkg.buildinfo" &&
+			grep -Fq '	build	CGO_ENABLED=0' "$_br/pkg.buildinfo" &&
+			grep -Fq '	build	GOOS=linux' "$_br/pkg.buildinfo" &&
+			grep -Fq '	build	GOARCH=amd64' "$_br/pkg.buildinfo" &&
+			grep -Fq '	build	-trimpath=true' "$_br/pkg.buildinfo" &&
+			grep -Fq '	mod	github.com/ViktorsBaikers/Boxset	' "$_br/pkg.buildinfo"; then
+			_br_pkg_reached=$((_br_pkg_reached + 1))
+			_br_pkg_asserted=$((_br_pkg_asserted + 1))
+		else
+			_br_bad "package build-info" "$(tr '\n' ' ' <"$_br/pkg.buildinfo" 2>/dev/null)"
+		fi
+	else
+		_br_bad "package work build" "$(tail -n 1 "$_br/workbuild.log" 2>/dev/null)"
+	fi
+	# Missing/mismatched refusal: each defective observation is the healthy one with
+	# a single field mutated; the gate must refuse it before any crossing runs.
+	if [ -s "$_br/pkg.obs" ]; then
+		for _br_defect in \
+			'redact_stat missing' \
+			'redact_stat 1000 1000 555 regular file' \
+			'redact_stat 0 0 755 regular file' \
+			'redact_sha 0000000000000000000000000000000000000000000000000000000000000000' \
+			'exec_error_stat missing' \
+			'exec_error_stat 1000 1000 555 directory' \
+			'exec_error_stat 0 0 755 directory' \
+			'exec_error_entries 1' \
+			'bin_redact present' \
+			'src_redact present' \
+			'capture_check absent'; do
+			_br_pkg_selected=$((_br_pkg_selected + 1))
+			_br_dfield=${_br_defect%% *}
+			_br_dval=${_br_defect#* }
+			awk -v f="$_br_dfield" -v v="$_br_dval" '{ if ($1 == f) print f, v; else print }' "$_br/pkg.obs" >"$_br/defect.obs"
+			_br_pkg_reached=$((_br_pkg_reached + 1))
+			if _br_pkg_gate "$_br/defect.obs"; then
+				_br_bad "package refusal $_br_dfield" "gate accepted a defective package"
+			else
+				_br_pkg_asserted=$((_br_pkg_asserted + 1))
+			fi
+		done
+		[ "$_br_cross_reached" = 0 ] || _br_bad "package refusal before work" "crossing reached despite refusal"
+	fi
+	[ "$_br_pkg_selected" -gt 0 ] && [ "$_br_pkg_selected" = "$_br_pkg_reached" ] && [ "$_br_pkg_reached" = "$_br_pkg_asserted" ] ||
+		_br_bad "package census" "selected=$_br_pkg_selected reached=$_br_pkg_reached asserted=$_br_pkg_asserted"
+
+	# ===== native crossing transport (fake external-resource observations) ====
+	# The guarded create->gate->release->settle chronology is proved against a fake
+	# docker daemon; this transport tier never certifies installed/native behavior.
+	# The real installed-binary RO FIFO crossing is the kernel-conditional tier below.
+	mkdir -p "$_br/native" || exit 125
+	cat >"$_br/native/cross-drive.sh" <<'EOF'
+#!/bin/sh
+set -u
+mkfifo "$FIFO"
+exec 4<>"$FIFO"
+printf 'reader-open\n' >>"$RD/seq"
+docker create --init=false -i -t=false --entrypoint /usr/local/libexec/boxset/redact "$IMG" \
+	-bench-retain native-bootstrap nb1 "$RUN" 0 0 0 0 0 0 0 0 0 0 1 -- /bin/true >/dev/null
+exec 5<>"$STDIN_PIPE"
+docker start --attach --interactive "$CID" <"$STDIN_PIPE" >"$OUT" 2>"$ERR" 5>&- &
+_nrsp=$!
+printf 'start\n' >>"$RD/seq"
+read -r _nrsig <"$SIGNAL"
+printf 'writer-ready %s\n' "$_nrsig" >>"$RD/seq"
+rm -f "$FIFO"
+printf 'unlink\n' >>"$RD/seq"
+printf 'release1:%s\n' "$RUN" >&5
+exec 5>&-
+printf 'release\n' >>"$RD/seq"
+wait "$_nrsp"
+_nrst=$(docker wait "$CID")
+printf '%s\n' "$_nrst" >"$RD/work-status"
+docker cp "$CID:/work" "$DEST"
+printf 'cp\n' >>"$RD/seq"
+docker rm "$CID"
+printf 'rm\n' >>"$RD/seq"
+printf 'settle\n' >>"$RD/seq"
+EOF
+	sed 's/docker start --attach --interactive/docker start --attach/' "$_br/native/cross-drive.sh" >"$_br/native/mut-missing-interactive.sh"
+	sed 's/docker start --attach --interactive/docker start/' "$_br/native/cross-drive.sh" >"$_br/native/mut-stdinonce-only.sh"
+	awk 'index($0, "rm -f \"$FIFO\"") && !moved { next } /^docker create/ && !moved { print "\trm -f \"$FIFO\""; moved=1 } { print }' \
+		"$_br/native/cross-drive.sh" >"$_br/native/mut-premature-removal.sh"
+	_br_native_run() { # run DRIVER DIR: 0 when the guarded crossing contract holds
+		_nr=$2
+		rm -rf "$_nr"
+		mkdir -p "$_nr/bin" || return 1
+		: >"$_nr/ops"
+		mkfifo "$_nr/signal" "$_nr/stdin" || return 1
+		cat >"$_nr/container.sh" <<'EOF'
+#!/bin/sh
+set -u
+if [ -p "$FIFO" ] && ( exec 3>"$FIFO" ) 2>/dev/null; then
+	printf 'writer-ready\n' >"$SIGNAL"
+else
+	printf 'wopen-failed\n' >"$SIGNAL"
+	head -c 26 >/dev/null
+	head -c 1 >/dev/null
+	exit 1
+fi
+rel=$(head -c 26)
+extra=$(head -c 1)
+if [ "$rel" != "release1:$RUN" ] || [ -n "$extra" ]; then
+	printf 'release-failed\n' >"$RD/release"
+	exit 1
+fi
+if [ -e "$FIFO" ]; then
+	printf 'nlinked\n' >"$RD/release"
+	exit 1
+fi
+printf 'exec1:%s\n' "$RUN"
+printf 'original-workload-output\n'
+exit 0
+EOF
+		cat >"$_nr/bin/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$RD/ops"
+case $1 in
+create)
+	shift; _init= _tty= _i= _att= _ep=
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--init=*) _init=${1#--init=} ;;
+		-i|--interactive) _i=1 ;;
+		-t|--tty) _tty=1 ;;
+		-a|--attach) _att=1 ;;
+		--entrypoint) shift; _ep=$1 ;;
+		esac
+		shift
+	done
+	_os=${_i:-0}; _as=${_i:-0}; _so=${_i:-0}
+	[ -n "$_att" ] && _as=1
+	_ttyw=false; [ -n "$_tty" ] && _ttyw=true
+	_asw=false; [ "$_as" = 1 ] && _asw=true
+	_osw=false; [ "$_os" = 1 ] && _osw=true
+	_sow=false; [ "$_so" = 1 ] && _sow=true
+	printf 'init=%s tty=%s attach_stdin=%s open_stdin=%s stdin_once=%s entrypoint=%s\n' \
+		"${_init:-true}" "$_ttyw" "$_asw" "$_osw" "$_sow" "$_ep" >"$RD/config"
+	printf created >"$RD/state"
+	printf '%s\n' "$CID"
+	;;
+start)
+	shift; _i= _att=
+	for _a in "$@"; do case $_a in -i|--interactive) _i=1 ;; -a|--attach) _att=1 ;; esac; done
+	printf 'start interactive=%s attach=%s\n' "${_i:-0}" "${_att:-0}" >>"$RD/ops"
+	if [ "${_i:-0}" = 1 ] && [ "${_att:-0}" = 1 ]; then
+		"$RD/container.sh" >"$RD/output" 2>"$RD/cerr"
+		_st=$?
+	else
+		"$RD/container.sh" </dev/null >"$RD/output" 2>"$RD/cerr"
+		_st=$?
+		cat >/dev/null
+	fi
+	printf '%s\n' "$_st" >"$RD/exit"
+	printf exited >"$RD/state"
+	;;
+wait) cat "$RD/exit" ;;
+cp) printf 'cp\n' >>"$RD/ops"; printf 'copied\n' >"$3" ;;
+rm) printf 'rm\n' >>"$RD/ops"; rm -f "$RD/state" ;;
+*) exit 1 ;;
+esac
+EOF
+		chmod 0755 "$_nr/container.sh" "$_nr/bin/docker" || return 1
+		(
+			cd "$_nr" || exit 1
+			PATH="$_nr/bin:$PATH"
+			RD="$_nr" FIFO="$_nr/fifo" SIGNAL="$_nr/signal" STDIN_PIPE="$_nr/stdin"
+			IMG=sha256:$(printf '%064d' 9) CID=$(printf '%064d' 7) RUN=0123456789abcdef
+			OUT="$_nr/out" ERR="$_nr/err" DEST="$_nr/dest"
+			export PATH RD FIFO SIGNAL STDIN_PIPE IMG CID RUN OUT ERR DEST
+			sh "$1"
+		) >"$_nr/driver.out" 2>"$_nr/driver.err"
+		[ "$(cat "$_nr/config" 2>/dev/null)" = "init=false tty=false attach_stdin=true open_stdin=true stdin_once=true entrypoint=/usr/local/libexec/boxset/redact" ] || return 1
+		grep -Fq 'start interactive=1 attach=1' "$_nr/ops" || return 1
+		[ "$(cat "$_nr/seq" 2>/dev/null)" = 'reader-open
+start
+writer-ready writer-ready
+unlink
+release
+cp
+rm
+settle' ] || return 1
+		[ "$(cat "$_nr/output" 2>/dev/null)" = 'exec1:0123456789abcdef
+original-workload-output' ] || return 1
+		[ "$(cat "$_nr/work-status" 2>/dev/null)" = 0 ] || return 1
+		[ "$(cat "$_nr/dest" 2>/dev/null)" = copied ] || return 1
+		return 0
+	}
+	_br_native_green=0 _br_native_red=0
+	_br_cross_reached=1
+	if _br_native_run "$_br/native/cross-drive.sh" "$_br/native/healthy"; then
+		_br_native_green=$((_br_native_green + 1))
+	else
+		_br_bad "native transport healthy" "seq=$(tr '\n' ' ' <"$_br/native/healthy/seq" 2>/dev/null) out=$(tr '\n' ' ' <"$_br/native/healthy/output" 2>/dev/null) err=$(tr '\n' ' ' <"$_br/native/healthy/driver.err" 2>/dev/null)"
+	fi
+	for _br_mut in missing-interactive stdinonce-only premature-removal; do
+		if _br_native_run "$_br/native/mut-$_br_mut.sh" "$_br/native/mut-$_br_mut"; then
+			_br_bad "native mutant $_br_mut" "the intended assertion held on the mutant"
+		else
+			_br_native_red=$((_br_native_red + 1))
+		fi
+	done
+	[ "$_br_native_green" = 1 ] && [ "$_br_native_red" = 3 ] ||
+		_br_bad "native transport census" "green=$_br_native_green red=$_br_native_red"
+
+	# Real native RO FIFO crossing is kernel-conditional (annex:921): the selected
+	# custom kernel needs may_open/inode_permission/do_dentry_open source/config/
+	# patch/build qualification before a read-only bind may carry a FIFO O_WRONLY
+	# open; release equality alone is insufficient. Without qualified correspondence
+	# the crossing refuses before workload: no RW fallback, no fabricated crossing.
+	printf 'BENCH-RETENTION-NATIVE-REAL-NOT-RUN kernel=%s selected=7.2.11-tkg-eevdf seam=ro-bind-fifo-wopen qualification=may_open/inode_permission/do_dentry_open-source/config/patch/build status=unqualified\n' \
+		"$(uname -r)"
+	if [ "$_br_pkg_selected" -gt 0 ] && [ "$_br_pkg_selected" = "$_br_pkg_asserted" ]; then
+		printf 'BENCH-RETENTION-PACKAGE-PASS selected=%s reached=%s asserted=%s skips=0 image=%s\n' \
+			"$_br_pkg_selected" "$_br_pkg_reached" "$_br_pkg_asserted" "${_br_wimg:-none}"
+	fi
+	if [ "$_br_native_green" = 1 ] && [ "$_br_native_red" = 3 ]; then
+		printf 'BENCH-RETENTION-NATIVE-TRANSPORT-PASS cases=4 green=%s red=%s\n' "$_br_native_green" "$_br_native_red"
+	fi
 	if [ "$_br_fail" != 0 ]; then
 		printf 'BENCH-RETENTION-FAIL failed=%s leaves=%s shell=%s host=%s child=%s missing=%s extra=%s duplicates=%s\n' \
 			"$_br_fail" "$_br_leaves" "$_br_shell" "$_br_host" "$_br_child" "$_br_missing" "$_br_extra" "$_br_dup" >&2
@@ -6602,8 +6883,8 @@ expect "nested web/.env, web/.env.local, web/src/.env.production, internal/x/.en
 rm -rf "$FISO" || exit 125
 rr -- sh -c 'test ! -e /var/run/docker.sock && ! command -v node >/dev/null && ! command -v docker >/dev/null && test ! -e /src/.env && test ! -e /src/reference && test ! -e /src/prototypes && test ! -e /src/design && test ! -e /src/.devrites && test ! -e /src/scripts/dev-run.sh && test ! -e /src/scripts/dev-run-test.sh && ! grep -rqs --exclude-dir=node_modules OWNER_SECRET_CANARY /src'
 expect "no Node, Docker socket, .env, reference, prototypes, workspaces or runner/driver in the image" "$RS" 0
-rr -- sh -c 'test -x /usr/local/libexec/boxset/capture-check && test ! -e /usr/local/bin/redact && test ! -e /usr/local/libexec/boxset/redact && test ! -e /src/redact'
-expect "capture validator present and the host redactor absent from the proof image" "$RS" 0
+rr -- sh -c 'test -x /usr/local/libexec/boxset/capture-check && test -x /usr/local/libexec/boxset/redact && test "$(stat -c "%u %g %a" /usr/local/libexec/boxset/redact)" = "0 0 555" && test -d /usr/local/libexec/boxset/exec-error && test "$(stat -c "%u %g %a" /usr/local/libexec/boxset/exec-error)" = "0 0 555" && test ! -e /usr/local/bin/redact && test ! -e /src/redact'
+expect "capture validator and installed native helper present root:root 0555 with empty exec-error mountpoint, host redactor absent from the proof image" "$RS" 0
 rr -- sh -c "test \"\$(ls /ms-playwright)\" = chromium_headless_shell-$REV && test ! -e /ms-playwright/chromium-$REV"
 expect "image holds only chromium_headless_shell and no full Chrome directory" "$RS" 0
 

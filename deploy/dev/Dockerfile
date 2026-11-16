@@ -191,10 +191,11 @@ COPY deploy/dev/capture-check/ /src/deploy/dev/capture-check/
 RUN GOCACHE=/var/cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=off GOENV=off \
     CGO_ENABLED=0 go build -trimpath -o /capture-check ./deploy/dev/capture-check
 
-# redact-build / host-redact: the stdlib-only output redactor. It is exported
-# to the runner's private temp directory (`--output type=local`) and runs on
-# the host, so owner values never enter Docker; it is never installed in a
-# proof image.
+# redact-build / host-redact: the stdlib-only output redactor and native
+# lifecycle helper. Host redaction and owner-value capture run on the host from
+# the runner's private temp export (`--output type=local`), so owner values
+# never enter Docker. The SAME qualified binary is also installed in the work
+# image below as the guarded native PID1 helper (root:root 0555).
 FROM dev AS redact-build
 WORKDIR /src
 COPY go.mod /src/
@@ -224,6 +225,12 @@ WORKDIR /src
 COPY --from=capture-check-build /capture-check /usr/local/libexec/boxset/capture-check
 RUN chown root:root /usr/local/libexec/boxset/capture-check \
     && chmod 0555 /usr/local/libexec/boxset/capture-check
+COPY --from=redact-build /redact /usr/local/libexec/boxset/redact
+RUN chown root:root /usr/local/libexec/boxset/redact \
+    && chmod 0555 /usr/local/libexec/boxset/redact \
+    && mkdir /usr/local/libexec/boxset/exec-error \
+    && chown root:root /usr/local/libexec/boxset/exec-error \
+    && chmod 0555 /usr/local/libexec/boxset/exec-error
 COPY web/package.json web/bun.lock /src/web/
 RUN cd /src/web && HOME=/home/boxset bun install --frozen-lockfile --ignore-scripts
 COPY go.mod go.sum* /src/
