@@ -481,12 +481,12 @@ bench_leaf() {
 	fi
 	case ${1##*:} in read | sync) _bl=unavailable ;; *) _bl=${3:-failed} ;; esac
 	[ "${3:-}" != ineligible ] || _bl=ineligible
-	bench_retain_event "$1" observation "$_bl" "${2:-observation_failed}"
+	bench_retain_event "$1" observation_auto "$_bl" "${2:-observation_failed}"
 }
 bench_ineligible() {
 	[ "${BENCH_OBS_ACTIVE:-0}" != 1 ] || bench_obs_line "$1" "${2:-}" "${3:-}"
 	[ "${RET_PROTECT:-0}" = 1 ] || return 0
-	bench_retain_event "$1" observation ineligible "${2:-ineligible_observation}"
+	bench_retain_event "$1" observation_auto ineligible "${2:-ineligible_observation}"
 }
 # bench_child_identity DEST: one enumerated read-only acquisition identity for
 # the measured child. The key set is fixed; the child echoes these values and
@@ -520,6 +520,13 @@ bench_retain_init() {
 	_rf=${_rf%% *}
 	_rb=$(printf '%s' "$IMG:$INPUTS" | sha256sum) || { bench_retain_failed; return 1; }
 	_rb=${_rb%% *}
+	# Acquire publication is the canonical [A,null] pair. A is the context object;
+	# null is the base projection. The same export feeds later recount, event, and terminal calls.
+	_rc='{"run":"'"${BENCHRUN##*/}"'","attempt":"'"$RET_ATTEMPT"'","image":"'"$IMG"'","inputs":"'"$INPUTS"'","protocol":"'"$_rp"'","fixture":"'"$_rf"'","build":"'"$_rb"'"}'
+	_rc=$(printf '%s' "$_rc" | sed 's/["\\]/\\&/g') || { bench_retain_failed; return 1; }
+	BOXSET_BENCH_ORIGINAL_CONTEXT7='["'"$_rc"'",null]'
+	BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500
+	export BOXSET_BENCH_ORIGINAL_CONTEXT7 BOXSET_BENCH_ORIGINAL_BUDGET_CS
 	timeout 5 "$R" -bench-retain init -dir "$RET_DIR" -run "${BENCHRUN##*/}" -attempt "$RET_ATTEMPT" \
 		-image "$IMG" -inputs "$INPUTS" -protocol "$_rp" -fixture "$_rf" -build "$_rb" ||
 		{ bench_retain_failed; return 1; }
@@ -535,36 +542,23 @@ RET_JCOUNT=0
 RET_JPRIMARY=none
 RET_JSTAGE=prepare
 bench_journal() {
-	RET_JCOUNT=0
-	RET_JPRIMARY=none
-	RET_JSTAGE=prepare
-	_je=${RET_DIR:-}/events.jsonl
-	[ -r "$_je" ] || return 0
-	if [ -n "$(tail -c 1 -- "$_je" 2>/dev/null)" ]; then
-		sed '$d' "$_je" >"$T/f/jevents" 2>/dev/null || return 0
-		_je=$T/f/jevents
-	fi
-	while IFS= read -r _jl; do
-		RET_JCOUNT=$((RET_JCOUNT + 1))
-		_jid=$(printf '%s\n' "$_jl" | sed -n 's/.*"boundary_id":"\([^"]*\)".*/\1/p')
-		_jo=$(printf '%s\n' "$_jl" | sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p')
-		_js=$(printf '%s\n' "$_jl" | sed -n 's/.*"stage":"\([^"]*\)".*/\1/p')
-		[ -z "$_js" ] || RET_JSTAGE=$_js
-		[ -z "$_jid" ] || [ "$RET_JPRIMARY" != none ] || {
-			case $_jo in
-			failed | interrupted) RET_JPRIMARY=$_jid ;;
-			unavailable)
-				# A zero-exit child with no checkpoint is the one benign
-				# unavailable relation: it is retained but never becomes the
-				# primary failure.
-				case $_jid in
-				BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status) ;;
-				*) RET_JPRIMARY=$_jid ;;
-				esac
-				;;
-			esac
-		}
-	done <"$_je"
+	_bj=$(timeout 5 "$R" -bench-retain recount -dir "${RET_DIR:-}") ||
+		{ bench_retain_failed; return 1; }
+	case $_bj in '' | *[!0-9a-z_\ ]*) bench_retain_failed; return 1 ;; esac
+	set -- $_bj
+	[ "$#" = 3 ] || { bench_retain_failed; return 1; }
+	case $1 in 0 | [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;; *) bench_retain_failed; return 1 ;; esac
+	[ "$1" -le 256 ] || { bench_retain_failed; return 1; }
+	case $2 in
+	none) ;;
+	[1-9] | [1-9][0-9] | [1-9][0-9][0-9])
+		[ "$2" -le "$1" ] || { bench_retain_failed; return 1; }
+		;;
+	*) bench_retain_failed; return 1 ;;
+	esac
+	RET_JCOUNT=$1
+	RET_JPRIMARY=$2
+	RET_JSTAGE=$3
 }
 # bench_retain_event BOUNDARY FAMILY OUTCOME REASON [ORIGINAL_EXIT]
 bench_retain_event() {
@@ -587,12 +581,11 @@ bench_retain_event() {
 bench_retain_terminal() {
 	[ "${RET_PROTECT:-0}" = 1 ] || return 0
 	[ "${RET_TERMINAL:-0}" = 1 ] && return 0
-	bench_journal
+	bench_journal || return 1
 	_bt_count=$RET_JCOUNT
 	_bt_primary=$RET_JPRIMARY
 	_bt_stage=$RET_JSTAGE
 	if [ "$_bt_primary" = none ]; then
-		_bt_primary=${RET_PRIMARY:-none}
 		_bt_stage=${RET_LAST_STAGE:-prepare}
 	fi
 	RET_GEN=$(( ${RET_GEN:-0} + 1 ))
@@ -2744,7 +2737,7 @@ bench_sampler_join() {
 		;;
 	esac
 	[ "$_sst" = 0 ] || {
-		bench_journal
+		bench_journal || die bench_evidence_failed
 		[ "$RET_JCOUNT" -gt "${RET_SAMPLER_BASE:-0}" ] ||
 			bench_leaf "BD-STATE:terminal:sampler:join:completed:identity"
 	}

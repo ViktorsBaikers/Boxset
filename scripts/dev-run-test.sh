@@ -2517,17 +2517,35 @@ _br_storage_tree() { # DIR: healthy sysfs and fake df, without a retained artifa
 	printf 'NVMe\n' >"$1/sys/pci0000:00/0000:00:01.0/nvme/nvme0/vendor" || return 1
 	_br_shim "$1" df 'printf "FILESYSTEM TYPE\n/dev/nvme0n1 ext4\n"' || return 1
 }
+# _br_publication RUN ATTEMPT IMAGE INPUTS PROTOCOL FIXTURE BUILD: canonical [A,null].
+_br_publication() {
+	_brp=$(printf '{"run":"%s","attempt":"%s","image":"%s","inputs":"%s","protocol":"%s","fixture":"%s","build":"%s"}' \
+		"$1" "$2" "$3" "$4" "$5" "$6" "$7")
+	_brp=$(printf '%s' "$_brp" | sed 's/["\\]/\\&/g') || return 1
+	printf '["%s",null]' "$_brp"
+}
+_br_image=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+_br_inputs=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+_br_protocol=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+_br_fixdig=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+_br_build=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+_br_retain() { # DIR: init one base artifact under the shared publication
+	BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500 \
+		BOXSET_BENCH_ORIGINAL_CONTEXT7=$(_br_publication bench-20261031T120000Z "$_br_attempt" \
+			"$_br_image" "$_br_inputs" "$_br_protocol" "$_br_fixdig" "$_br_build") \
+		"$R" -bench-retain init -dir "$1" -run bench-20261031T120000Z \
+		-attempt "$_br_attempt" -image "$_br_image" -inputs "$_br_inputs" \
+		-protocol "$_br_protocol" -fixture "$_br_fixdig" -build "$_br_build"
+}
+_br_export_pub() {
+	BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500
+	BOXSET_BENCH_ORIGINAL_CONTEXT7=$(_br_publication bench-20261031T120000Z "$_br_attempt" \
+		"$_br_image" "$_br_inputs" "$_br_protocol" "$_br_fixdig" "$_br_build") || return 1
+	export BOXSET_BENCH_ORIGINAL_BUDGET_CS BOXSET_BENCH_ORIGINAL_CONTEXT7
+}
 _br_sandbox() { # DIR: healthy sysfs, fake df, and a real initialized artifact
 	_br_storage_tree "$1" || return 1
-	(
-		cd "$1" || exit 1
-		"$R" -bench-retain init -dir docs/spikes/diagnostics/d -run bench-20261031T120000Z \
-			-attempt "$_br_attempt" -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-			-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-			-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
-			-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
-			-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
-	) || return 1
+	( cd "$1" || exit 1; _br_retain docs/spikes/diagnostics/d ) || return 1
 }
 _brd_storage() { # STAGE RESOURCE EMITTER PREDICATE CHECK
 	_st=$1 _res=$2 _emit=$3 _pred=$4 _chk=$5
@@ -3203,7 +3221,7 @@ exec /usr/bin/stat "$@"'
 			return
 		fi
 		_brd_sp=0 _brd_hs=0 _brd_cs=0 _brd_ds=0 _brd_rs=0 _brd_lst=one _brd_dd=
-		printf '%s\n' '{"schema":1,"attempt":"0123456789abcdef0123456789abcdef","run":"bench-20261031T120000Z","image":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","inputs":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","protocol":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","fixture":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","build":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"BC-START:execution:worker:launch:production_binary:status","stage":"execution","resource":"worker","emitter":"launch","predicate":"production_binary","check":"status","reason":"observation_failed"}}' >"$T/envelope.json" || return 1
+		printf '%s\n' '{"schema":1,"attempt":"0123456789abcdef0123456789abcdef","run":"bench-20261031T120000Z","image":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","inputs":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","protocol":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","fixture":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","build":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"BC-START:execution:worker:launch:production_binary:status","stage":"execution","resource":"worker","emitter":"launch","predicate":"production_binary","check":"status","reason":"observation_failed"},"original_sources":[{"source_order":1,"source":{"failure":{"boundary_id":"BC-START:execution:worker:launch:production_binary:status","stage":"execution","resource":"worker","emitter":"launch","predicate":"production_binary","check":"status","reason":"observation_failed"},"family":"child","outcome":"failed","status":"not_observed","observation":1,"operation":1,"completed":1,"original_exit":"unavailable","producer_exit":"unavailable","sink_exit":"unavailable"}}],"source_primary":1}' >"$T/envelope.json" || return 1
 		case $_pred:$_chk in
 		transfer:read) _brd_sp= ;;
 		stream:status) _brd_ds=2 ;;
@@ -3527,7 +3545,10 @@ _br_drive() { # ID: run the owning seam in a fresh sandbox and echo its persiste
 		set +u
 		. "$_br/functions.sh"
 		PATH="$_brd_dir/bin:$PATH" R=$R T=$_brd_dir RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0
-		export PATH R T RET_PROTECT RET_DIR RET_EVENTS
+		BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500
+		BOXSET_BENCH_ORIGINAL_CONTEXT7=$(_br_publication bench-20261031T120000Z "$_br_attempt" \
+			"$_br_image" "$_br_inputs" "$_br_protocol" "$_br_fixdig" "$_br_build") || exit 1
+		export PATH R T RET_PROTECT RET_DIR RET_EVENTS BOXSET_BENCH_ORIGINAL_BUDGET_CS BOXSET_BENCH_ORIGINAL_CONTEXT7
 		# The expected tuple is declared before the producer runs: a producer that
 		# ends the shell must not take the fixture's own statement with it.
 		_brd_expect() { printf '%s\n%s\n' "$1" "$2" >"$_brd_dir/want"; }
@@ -3603,12 +3624,7 @@ bench_retention_lifecycle_check() {
 	_lc_init() { # DIR
 		mkdir -p "$1/docs/spikes/diagnostics" || return 1
 		mkdir -m 0700 "$1/docs/spikes/diagnostics/d" || return 1
-		( cd "$1" && "$R" -bench-retain init -dir docs/spikes/diagnostics/d -run bench-20261031T120000Z \
-			-attempt "$_br_attempt" -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-			-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-			-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
-			-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
-			-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee )
+		( cd "$1" && _br_retain docs/spikes/diagnostics/d )
 	}
 	_lc_terminal_state() { # DIR
 		sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$1/docs/spikes/diagnostics/d/terminal.json"
@@ -3625,6 +3641,7 @@ bench_retention_lifecycle_check() {
 			. "$_lc/functions.sh"
 			R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1
 			BENCHRUN=$_d/run DATAMADE=1 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0
+			_br_export_pub || exit 1
 			export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY BENCHRUN HAVE_BENCHDATA DATAMADE SIGNALLED OWN CAPMADE PENDING BOUND REMOVED
 			trap cleanup EXIT
 			eval "$_lc_trap"
@@ -3658,6 +3675,7 @@ bench_retention_lifecycle_check() {
 		. "$_lc/functions.sh"
 		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1
 		BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
+		_br_export_pub || exit 1
 		export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL
 		(
 			while [ ! -e "$T/f/stop" ]; do sleep 0.05; done
@@ -3685,6 +3703,7 @@ bench_retention_lifecycle_check() {
 		. "$_lc/functions.sh"
 		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1
 		BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
+		_br_export_pub || exit 1
 		export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL
 		( while :; do sleep 0.05; done ) &
 		SAMPLER=$!
@@ -3977,6 +3996,7 @@ EOF
 		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_READY=1
 		RET_CLEANUP_OK=0 RET_PUBLISHED=0 RET_TERMINAL=0
 		BENCHRUN=$_d/run DATAMADE=0 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 SIGNALLED=0 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
+		_br_export_pub || exit 1
 		export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY RET_CLEANUP_OK RET_PUBLISHED RET_TERMINAL BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL
 		bench_data_cleanup() { : >"$T/erased"; return 0; }
 		false
@@ -4406,9 +4426,13 @@ EOF
 	_cfix=$(sed -n 's/.*"fixture":"\([^"]*\)".*/\1/p' "$_ci")
 	_cbld=$(sed -n 's/.*"build":"\([^"]*\)".*/\1/p' "$_ci")
 	_bcleaf=BC-START:execution:worker:launch:production_binary:status
-	printf '{"schema":1,"attempt":"%s","run":"%s","image":"%s","inputs":"%s","protocol":"%s","fixture":"%s","build":"%s","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"%s","stage":"execution","resource":"worker","emitter":"launch","predicate":"production_binary","check":"status","reason":"observation_failed"}}\n' \
-		"$_catt" "$_crun" "$_cimg" "$_cin" "$_cpro" "$_cfix" "$_cbld" "$_bcleaf" >"$_f3/envelope" || exit 125
-	_cout=$("$R" -bench-retain diagnostic -dir "$_f3/docs/spikes/diagnostics/$_f3run" -child-exit 1 \
+	# The helper admits one canonical source occurrence. The failure object is that source's failure.
+	_bsrc='{"failure":{"boundary_id":"'"$_bcleaf"'","stage":"execution","resource":"worker","emitter":"launch","predicate":"production_binary","check":"status","reason":"observation_failed"},"family":"child","outcome":"failed","status":"not_observed","observation":1,"operation":1,"completed":1,"original_exit":"unavailable","producer_exit":"unavailable","sink_exit":"unavailable"}'
+	printf '{"schema":1,"attempt":"%s","run":"%s","image":"%s","inputs":"%s","protocol":"%s","fixture":"%s","build":"%s","state":"failed","stage":"prepare","operation":1,"completed":1,"child_exit":"unavailable","failure":{"boundary_id":"%s","stage":"execution","resource":"worker","emitter":"launch","predicate":"production_binary","check":"status","reason":"observation_failed"},"original_sources":[{"source_order":1,"source":%s}],"source_primary":1}\n' \
+		"$_catt" "$_crun" "$_cimg" "$_cin" "$_cpro" "$_cfix" "$_cbld" "$_bcleaf" "$_bsrc" >"$_f3/envelope" || exit 125
+	_cout=$(BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500 \
+		BOXSET_BENCH_ORIGINAL_CONTEXT7=$(_br_publication "$_crun" "$_catt" "$_cimg" "$_cin" "$_cpro" "$_cfix" "$_cbld") \
+		"$R" -bench-retain diagnostic -dir "$_f3/docs/spikes/diagnostics/$_f3run" -child-exit 1 \
 		<"$_f3/envelope" 2>"$_f3/err")
 	_crc=$?
 	[ "$_crc" = 0 ] && [ "$_cout" = "$_bcleaf" ] ||
@@ -4448,6 +4472,7 @@ EOF
 	# the helper's retained-artifact writer/sync/final rows are driven by the
 	# typed provider, and the shell's own BD-ARTIFACT create row stays in.
 	_br_attempt=0123456789abcdef0123456789abcdef
+	_br_export_pub || exit 125
 	awk -F"$(printf '\t')" '
 	{
 		split($1, p, ":"); f = p[1]
@@ -4482,16 +4507,14 @@ EOF
 		printf '%s\n' "$2" >"$_brf/bin/df" || return 1
 		chmod 0755 "$_brf/bin/df" || return 1
 		mkdir -m 0700 -- "$_brf/docs/spikes/diagnostics/d" || return 1
-		"$R" -bench-retain init -dir "$_brf/docs/spikes/diagnostics/d" -run bench-20261031T120000Z \
-			-attempt "$_br_attempt" -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-			-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-			-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
-			-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
-			-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee || return 1
+		( cd "$_brf" && _br_retain docs/spikes/diagnostics/d ) || return 1
 		(
 			cd "$_brf" || exit 1
 			PATH="$_brf/bin:$PATH"
-			export PATH
+			BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500
+			BOXSET_BENCH_ORIGINAL_CONTEXT7=$(_br_publication bench-20261031T120000Z "$_br_attempt" \
+				"$_br_image" "$_br_inputs" "$_br_protocol" "$_br_fixdig" "$_br_build") || exit 1
+			export PATH BOXSET_BENCH_ORIGINAL_BUDGET_CS BOXSET_BENCH_ORIGINAL_CONTEXT7
 			. "$_br/functions.sh"
 			RET_PROTECT=1
 			RET_DIR=docs/spikes/diagnostics/d
@@ -4540,16 +4563,12 @@ bench_data_obs')
 	# traversed.
 	mkdir -p "$_br/prod/docs/spikes/diagnostics" || exit 125
 	mkdir -m 0700 -- "$_br/prod/docs/spikes/diagnostics/failed" || exit 125
-	"$R" -bench-retain init -dir "$_br/prod/docs/spikes/diagnostics/failed" -run bench-20261031T120000Z \
-		-attempt "$_br_attempt" -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-		-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-		-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
-		-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
-		-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee ||
+	( cd "$_br/prod" && _br_retain docs/spikes/diagnostics/failed ) ||
 		{ _br_bad "cleanup survival" init; }
 	(
 		cd "$_br/prod" || exit 1
 		. "$_br/functions.sh"
+		_br_export_pub || exit 1
 		RET_PROTECT=1
 		RET_DIR=docs/spikes/diagnostics/failed
 		RET_EVENTS=0
@@ -4568,12 +4587,8 @@ bench_data_obs')
 		RET_PROTECT=1
 		RET_DIR=docs/spikes/diagnostics/complete
 		mkdir -m 0700 -p "$RET_DIR" || exit 1
-		"$R" -bench-retain init -dir "$RET_DIR" -run bench-20261031T120000Z -attempt "$_br_attempt" \
-			-image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-			-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-			-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
-			-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
-			-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee || exit 1
+		_br_retain "$RET_DIR" || exit 1
+		_br_export_pub || exit 1
 		CHILD=0
 		RET_EVENTS=0
 		RET_CLEANUP_OK=1
@@ -5092,13 +5107,10 @@ obs_branch_fixture() { # DIR FUNCTIONS CASE [HELPER]
 		_br_shim "$PWD" sleep ':' || exit 125
 		if [ -n "$_ob_helper" ]; then
 			R=$_ob_helper RET_DIR=docs/spikes/diagnostics/d
+			_br_attempt=0123456789abcdef0123456789abcdef
+			_br_export_pub || exit 125
 			export R RET_DIR
-			"$R" -bench-retain init -dir "$RET_DIR" -run bench-20261031T120000Z \
-				-attempt 0123456789abcdef0123456789abcdef -image sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-				-inputs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-				-protocol cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
-				-fixture dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
-				-build eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee || exit 125
+			_br_retain "$RET_DIR" || exit 125
 		else
 			bench_retain_event() { printf '%s|%s|%s|%s\n' "$@" >>"$PWD/events"; }
 		fi
