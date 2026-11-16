@@ -4725,6 +4725,20 @@ var retainQSlots = [...]retainQSlot{
 	{2, "envelope", 8192},
 }
 
+// retainBaseWantedAccount is R + Wi + envelope + the shared-slot sum.
+// The slot sum is K_B. Q counts that sum and the envelope bound again.
+func retainBaseWantedAccount() (r, wi, envelope, slots, q, joint int64) {
+	for _, slot := range retainQSlots {
+		slots += slot.cap
+	}
+	envelope = retainQSlots[len(retainQSlots)-1].cap
+	r = int64(retainMaxIdentity + retainMaxEventsBytes + 2*retainMaxTerminal)
+	wi = int64(2 * retainMaxIdentity)
+	q = slots + envelope
+	joint = r + wi + envelope + slots
+	return r, wi, envelope, slots, q, joint
+}
+
 func retainQFailure(emitter, predicate, check string, err error) error {
 	return retainLeaf("BD-QCONTROL:diagnostic:control_slots:"+emitter+":"+predicate+":"+check, err)
 }

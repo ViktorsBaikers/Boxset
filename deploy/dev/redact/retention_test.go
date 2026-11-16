@@ -6703,6 +6703,210 @@ func TestBenchRetentionFinalOutputAdmission(t *testing.T) {
 	})
 }
 
+func TestBenchRetentionQBound(t *testing.T) {
+	r, wi, envelope, slots, q, joint := retainBaseWantedAccount()
+	if r != 303104 || wi != 16384 || envelope != 8192 || slots != 548903 || q != 557095 || joint != 876583 {
+		t.Fatalf("base/Wanted account = R%d Wi%d E%d K%d Q%d J%d", r, wi, envelope, slots, q, joint)
+	}
+	limit := func(h *retainHeldInput) int64 { return h.owner.expected.qSlotLimit(9) }
+	leaf := func(err error) string { return retainReachedLeaf(err) }
+	t.Run("positive slot", func(t *testing.T) {
+		h, budget, _ := retentionQFixture(t)
+		body := []byte("ab")
+		if err := h.writeQRecord(9, limit(h), body, budget); err != nil {
+			t.Fatal(err)
+		}
+		got, err := h.readQRecord(9, limit(h), budget)
+		if err != nil || string(got) != "ab" {
+			t.Fatalf("bounded slot = %q, %v", got, err)
+		}
+	})
+	faults := []struct {
+		name, want string
+		run        func(t *testing.T, h *retainHeldInput, budget *retainBudget)
+	}{
+		{"lock", "BD-QCONTROL:diagnostic:control_slots:lock:sole_writer:status",
+			func(t *testing.T, h *retainHeldInput, budget *retainBudget) {
+				held, err := os.OpenFile(filepath.Join(h.qPath, "dseen"), os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer held.Close()
+				if err := syscall.Flock(int(held.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+				_, err = h.openQWriter(9, limit(h), budget)
+				if leaf(err) != "BD-QCONTROL:diagnostic:control_slots:lock:sole_writer:status" {
+					t.Fatal(err)
+				}
+			}},
+		{"open", "BD-QCONTROL:diagnostic:control_slots:open:rooted_slot:read",
+			func(t *testing.T, h *retainHeldInput, budget *retainBudget) {
+				h.ops.openAt = func(int, string, int, os.FileMode) (*os.File, error) {
+					return nil, syscall.EACCES
+				}
+				_, err := h.openQWriter(9, limit(h), budget)
+				if leaf(err) != "BD-QCONTROL:diagnostic:control_slots:open:rooted_slot:read" || !errors.Is(err, syscall.EACCES) {
+					t.Fatal(err)
+				}
+			}},
+		{"identity", "BD-QCONTROL:diagnostic:control_slots:validate:fixed_inventory:identity",
+			func(t *testing.T, h *retainHeldInput, budget *retainBudget) {
+				h.ops.fstat = func(fd int, value *syscall.Stat_t) error {
+					if err := syscall.Fstat(fd, value); err != nil {
+						return err
+					}
+					value.Mode = syscall.S_IFREG | 0644
+					return nil
+				}
+				_, err := h.openQWriter(9, limit(h), budget)
+				if leaf(err) != "BD-QCONTROL:diagnostic:control_slots:validate:fixed_inventory:identity" {
+					t.Fatal(err)
+				}
+			}},
+		{"read", "BD-QCONTROL:diagnostic:control_slots:read:bounded_input:read",
+			func(t *testing.T, h *retainHeldInput, budget *retainBudget) {
+				if err := h.writeQRecord(9, limit(h), []byte("ab"), budget); err != nil {
+					t.Fatal(err)
+				}
+				h.ops.pread = func(int, []byte, int64) (int, error) { return 0, syscall.EIO }
+				_, err := h.readQRecord(9, limit(h), budget)
+				if leaf(err) != "BD-QCONTROL:diagnostic:control_slots:read:bounded_input:read" || !errors.Is(err, syscall.EIO) {
+					t.Fatal(err)
+				}
+			}},
+		{"bounds", "BD-QCONTROL:diagnostic:control_slots:validate:retained_bytes:bounds",
+			func(t *testing.T, h *retainHeldInput, budget *retainBudget) {
+				err := h.writeQRecord(9, limit(h), bytes.Repeat([]byte("a"), int(limit(h))+1), budget)
+				if leaf(err) != "BD-QCONTROL:diagnostic:control_slots:validate:retained_bytes:bounds" || !errors.Is(err, errRetainCap) {
+					t.Fatal(err)
+				}
+				h.ops = realRetainOps()
+				if err := h.writeQRecord(9, limit(h), []byte("ab"), budget); err != nil {
+					t.Fatalf("bounds refusal erased the slot: %v", err)
+				}
+			}},
+		{"write", "BD-QCONTROL:diagnostic:control_slots:write:complete_record:write",
+			func(t *testing.T, h *retainHeldInput, budget *retainBudget) {
+				h.ops.write = func(file *os.File, data []byte) (int, error) {
+					n, err := file.Write(data[:1])
+					if err != nil {
+						return n, err
+					}
+					return n, syscall.EIO
+				}
+				err := h.writeQRecord(9, limit(h), []byte("ab"), budget)
+				if leaf(err) != "BD-QCONTROL:diagnostic:control_slots:write:complete_record:write" || !errors.Is(err, syscall.EIO) {
+					t.Fatal(err)
+				}
+			}},
+		{"close", "BD-QCONTROL:diagnostic:control_slots:close:written_slot:status",
+			func(t *testing.T, h *retainHeldInput, budget *retainBudget) {
+				if _, err := h.openQWriter(9, limit(h), budget); err != nil {
+					t.Fatal(err)
+				}
+				h.ops.close = func(file *os.File) error { return errors.Join(file.Close(), syscall.EIO) }
+				err := h.closeQWriter(9)
+				if leaf(err) != "BD-QCONTROL:diagnostic:control_slots:close:written_slot:status" || !errors.Is(err, syscall.EIO) {
+					t.Fatal(err)
+				}
+			}},
+		{"reuse", "BD-QCONTROL:diagnostic:control_slots:reuse:joined_generation:status",
+			func(t *testing.T, h *retainHeldInput, budget *retainBudget) {
+				if _, err := h.openQWriter(9, limit(h), budget); err != nil {
+					t.Fatal(err)
+				}
+				_, err := h.openQWriter(9, limit(h), budget)
+				if leaf(err) != "BD-QCONTROL:diagnostic:control_slots:reuse:joined_generation:status" {
+					t.Fatal(err)
+				}
+			}},
+	}
+	if len(faults) != 8 {
+		t.Fatalf("control-slot faults = %d, want 8", len(faults))
+	}
+	for _, tc := range faults {
+		t.Run(tc.name, func(t *testing.T) {
+			h, budget, _ := retentionQFixture(t)
+			tc.run(t, h, budget)
+		})
+	}
+}
+
+func TestBenchRetentionRecount(t *testing.T) {
+	id := retentionIdentityFixture(strings.Repeat("1", 32))
+	expected := retentionExpectedFixture(t, id)
+	line := func(sequence int64) []byte {
+		return append(encodeJSON(retainEvent{Schema: 1, Attempt: id.Attempt, Seq: sequence,
+			BoundaryID: "BD-STORAGE:before:work:df:backing:read",
+			Stage: "before", Resource: "work", Emitter: "df", Predicate: "backing", Check: "read",
+			Family: "observation", Outcome: "unavailable", Reason: "df_read_failed",
+			OriginalExit: exitValue{Value: 1}, ProducerExit: exitValue{Unavailable: true},
+			SinkExit: exitValue{Unavailable: true}}), '\n')
+	}
+	prepare := func(t *testing.T, data []byte) (string, *retainHeldInput) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "retained")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		held := retentionActionFixture(t, realRetainOps(), expected)
+		if err := held.initRetention(dir, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return dir, held
+	}
+	t.Run("committed prefix stays in place", func(t *testing.T) {
+		body := append(append([]byte(nil), line(1)...), line(2)...)
+		dir, held := prepare(t, body)
+		before, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		count, primary, stage, err := held.recountRetention(dir)
+		after, readErr := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+		if err != nil || readErr != nil || count != 2 || primary != "1" || stage != "before" || !bytes.Equal(before, after) {
+			t.Fatalf("recount = %d %q %q %v, bytes changed=%v", count, primary, stage, err, !bytes.Equal(before, after))
+		}
+	})
+	for _, tc := range []struct {
+		name, leaf string
+		data       []byte
+		cause      error
+		read       bool
+	}{
+		{"read", "BD-QRECOUNT:retention:events:read:bounded_prefix:read", line(1), syscall.EIO, true},
+		{"shape", "BD-QRECOUNT:retention:events:validate:committed_prefix:shape", []byte("{}\n"), errRetainSourceShape, false},
+		{"bounds", "BD-QRECOUNT:retention:events:validate:committed_bytes:bounds",
+			bytes.Repeat([]byte("x"), retainMaxEventsBytes+1), errRetainCap, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, held := prepare(t, tc.data)
+			before, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.read {
+				held.ops.read = func(f *os.File, data []byte) (int, error) {
+					if f.Name() == "events.jsonl" {
+						return 0, syscall.EIO
+					}
+					return f.Read(data)
+				}
+			}
+			count, primary, stage, err := held.recountRetention(dir)
+			after, readErr := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+			if count != 0 || primary != "" || stage != "" || retainReachedLeaf(err) != tc.leaf ||
+				!errors.Is(err, tc.cause) || readErr != nil || !bytes.Equal(before, after) {
+				t.Fatalf("recount = %d %q %q %v, want %s", count, primary, stage, err, tc.leaf)
+			}
+		})
+	}
+}
+
 type retentionOutput struct {
 	bytes.Buffer
 	fault string
