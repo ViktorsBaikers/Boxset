@@ -6249,6 +6249,10 @@ func (h *retainHeldInput) finish(disposition retainActionDisposition, budget *re
 				disposition = retainHeldUntilExit
 			}
 		}
+	} else if result != nil && h.frozen.Load() && h.stderr != nil && !h.actions[retainReporting].started {
+		// Admission refuses every writer after the phase timer freezes the owner.
+		result = errors.Join(result, reportRetainFailure(h.stderr, result))
+		h.actions[retainReporting].started = true
 	}
 	if _, err := budget.remaining(h.clipped()); err != nil {
 		h.freeze()
@@ -7977,8 +7981,13 @@ func retainLaunchRunner(h *retainHeldInput, budget *retainBudget, d, r string, a
 	if started.err != nil {
 		for _, phase := range [...]retainActionPhase{retainCustodyRead, retainDiagnosticRead} {
 			if h.actions[phase].started {
-				if disposition, _ = h.await(phase, budget, true); disposition != retainSettled {
-					return disposition, errors.Join(started.err, copies.err, h.runnerFailures())
+				var awaited retainActionResult
+				disposition, awaited = h.await(phase, budget, true)
+				if disposition != retainSettled {
+					if err := h.actions[phase].result.err; err != nil && errors.Is(awaited.err, err) {
+						h.actions[phase].result.err = nil
+					}
+					return disposition, errors.Join(started.err, copies.err, awaited.err, h.runnerFailures())
 				}
 			}
 		}
@@ -8070,8 +8079,13 @@ func retainLaunchRunner(h *retainHeldInput, budget *retainBudget, d, r string, a
 	}
 	for _, phase := range [...]retainActionPhase{retainStdin, retainCustodyRead, retainDiagnosticRead} {
 		if h.actions[phase].started {
-			if disposition, _ = h.await(phase, budget, false); disposition != retainSettled {
-				return disposition, errors.Join(copies.err, signalErr, h.runnerFailures())
+			var awaited retainActionResult
+			disposition, awaited = h.await(phase, budget, false)
+			if disposition != retainSettled {
+				if err := h.actions[phase].result.err; err != nil && errors.Is(awaited.err, err) {
+					h.actions[phase].result.err = nil
+				}
+				return disposition, errors.Join(copies.err, signalErr, awaited.err, h.runnerFailures())
 			}
 		}
 	}

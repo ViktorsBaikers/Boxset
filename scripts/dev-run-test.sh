@@ -4016,6 +4016,7 @@ EOF
 		set +u
 		. "$_lc/functions.sh"
 		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		_br_export_pub || exit 1
 		export R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN
 		bench_retain_event BD-STORAGE:before:config:df:backing:read observation failed first_reason 1 || exit 1
 		bench_retain_event BD-STORAGE:after:config:df:backing:read observation failed second_reason 1 || exit 1
@@ -4040,6 +4041,7 @@ EOF
 		set +u
 		. "$_lc/functions.sh"
 		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		_br_export_pub || exit 1
 		export R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN
 		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:read observation unavailable transport_unavailable || exit 1
 		bench_retain_event BD-CHILD:terminal:measured:exit:nonzero:status observation failed child_nonzero 1 || exit 1
@@ -4059,6 +4061,7 @@ EOF
 		set +u
 		. "$_lc/functions.sh"
 		R=$R T=$_d RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		_br_export_pub || exit 1
 		export R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN
 		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status observation unavailable transfer_absent 0 || exit 1
 		bench_retain_event BD-CHILD:terminal:measured:exit:nonzero:status observation failed child_nonzero 1 || exit 1

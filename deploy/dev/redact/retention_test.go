@@ -6254,6 +6254,40 @@ func TestBenchRetentionQFixedEnd(t *testing.T) {
 	}
 }
 
+func TestBenchRetentionRecountLeaves(t *testing.T) {
+	id := retentionIdentityFixture(strings.Repeat("1", 32))
+	expected := retentionExpectedFixture(t, id)
+	for _, tc := range []struct {
+		name, leaf string
+		data       []byte
+		cause      error
+	}{
+		{"over-cap prefix", "BD-QRECOUNT:retention:events:validate:committed_bytes:bounds",
+			bytes.Repeat([]byte("x"), retainMaxEventsBytes+1), errRetainCap},
+		{"malformed committed", "BD-QRECOUNT:retention:events:validate:committed_prefix:shape",
+			[]byte("{}\n"), errRetainSourceShape},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "retained")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			held := retentionActionFixture(t, realRetainOps(), expected)
+			if err := held.initRetention(dir, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			count, primary, stage, err := held.recountRetention(dir)
+			if count != 0 || primary != "" || stage != "" ||
+				retainReachedLeaf(err) != tc.leaf || !errors.Is(err, tc.cause) {
+				t.Fatalf("recount = %d %q %q %v, want %s", count, primary, stage, err, tc.leaf)
+			}
+		})
+	}
+}
+
 func TestBenchRetentionJournalStream(t *testing.T) {
 	id := retentionIdentityFixture(strings.Repeat("1", 32))
 	expected := retentionExpectedFixture(t, id)
