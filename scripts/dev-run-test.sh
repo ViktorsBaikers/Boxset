@@ -5249,7 +5249,7 @@ obs_branch_assert() { # FUNCTIONS CASE [HELPER]
 			grep -Fq "\"outcome\":\"$OB_OUTCOME\"" || { SETUP=1; return 1; }
 	else
 		awk -F'|' -v id="$OB_ID" -v outcome="$OB_OUTCOME" \
-			'$1 == id && $2 == "observation" && $3 == outcome { found = 1 } END { exit !found }' \
+			'$1 == id && $2 == "observation_auto" && $3 == outcome { found = 1 } END { exit !found }' \
 			"$_oba_dir/events" || { SETUP=1; return 1; }
 	fi
 	reached
@@ -5262,7 +5262,7 @@ obs_branch_assert() { # FUNCTIONS CASE [HELPER]
 			grep -Fq "\"outcome\":\"$OB_OUTCOME\"" "$_ob_event" &&
 			grep -Fq "\"reason\":\"$OB_REASON\"" "$_ob_event" || return 1
 	else
-		[ "$(cat "$_oba_dir/events")" = "$OB_ID|observation|$OB_OUTCOME|$OB_REASON" ] || return 1
+		[ "$(cat "$_oba_dir/events")" = "$OB_ID|observation_auto|$OB_OUTCOME|$OB_REASON" ] || return 1
 	fi
 	emit_identities make-bench "$_oba_dir/stderr" >"$_oba_dir/forwarded" || return 1
 	case $2 in
@@ -5314,7 +5314,7 @@ obs_live_assert() { # FUNCTIONS
 	obs_branch_fixture "$_oba_dir" "$1" live_foreign_runnable || { SETUP=1; return 1; }
 	[ "$(cat "$_oba_dir/status")" = 125 ] &&
 		[ "$(cat "$_oba_dir/sampler-status")" = 1 ] &&
-		[ "$(cat "$_oba_dir/events")" = 'BD-AFFINITY:during_live:foreign_tasks:classify:reserved_overlap:bounds|observation|ineligible|foreign_runnable' ] ||
+		[ "$(cat "$_oba_dir/events")" = 'BD-AFFINITY:during_live:foreign_tasks:classify:reserved_overlap:bounds|observation_auto|ineligible|foreign_runnable' ] ||
 		{ SETUP=1; return 1; }
 	reached
 	OBS='live sampler acquisition diagnostic'
