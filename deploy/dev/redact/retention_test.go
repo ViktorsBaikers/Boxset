@@ -6401,23 +6401,106 @@ func TestBenchRetentionJournalStream(t *testing.T) {
 }
 
 func TestBenchRetentionLaunchWaitKeepsAwaitedError(t *testing.T) {
-	source, err := os.ReadFile("retention.go")
+	for _, failStart := range []bool{true, false} {
+		t.Run(strconv.FormatBool(failStart), func(t *testing.T) {
+			err := launchWaitAwaitError(t, failStart)
+			if !errors.Is(err, errRetainDeadline) {
+				t.Fatalf("launch wait = %v, want awaited deadline", err)
+			}
+		})
+	}
+}
+
+// launchWaitAwaitError reaches one retainLaunchRunner wait return while its await is still pending.
+func launchWaitAwaitError(t *testing.T, failStart bool) error {
+	t.Helper()
+	t.Cleanup(func() {
+		_, _, _ = syscall.Syscall6(syscall.SYS_PRCTL, 36, 0, 0, 0, 0, 0)
+	})
+	budget, err := newRetainBudget("5", "5", func() (int64, int64, error) { return 0, 0, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	waits := 0
-	for _, line := range bytes.Split(source, []byte("\n")) {
-		if !bytes.Contains(line, []byte("= h.await(phase, budget,")) {
-			continue
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	var diagnosticW *os.File
+	created := 0
+	writes := 0
+	ops := realRetainOps()
+	ops.pipe = func() (*os.File, *os.File, error) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			return nil, nil, err
 		}
-		waits++
-		if bytes.Contains(line, []byte("disposition, _")) || !bytes.Contains(line, []byte("awaited")) {
-			t.Fatalf("launch wait dropped awaited.err: %s", bytes.TrimSpace(line))
+		created++
+		if created == 3 {
+			diagnosticW = writer
+		}
+		return reader, writer, nil
+	}
+	ops.readDeadline = func(*os.File, time.Time) error { return nil }
+	ops.writeDeadline = func(*os.File, time.Time) error { return nil }
+	ops.close = func(f *os.File) error {
+		if failStart && diagnosticW != nil && f == diagnosticW {
+			return nil
+		}
+		return f.Close()
+	}
+	ops.write = func(f *os.File, p []byte) (int, error) {
+		writes++
+		if !failStart && writes > 1 {
+			<-block
+			return 0, errors.New("stdin held")
+		}
+		return f.Write(p)
+	}
+	if failStart {
+		ops.startClient = func(*exec.Cmd) (int, error) {
+			return 0, errors.New("spawn held")
 		}
 	}
-	if waits != 2 {
-		t.Fatalf("launch waits = %d, want 2", waits)
+	h := &retainHeldInput{ops: ops, owner: retainOwnerInput{launch: retainLaunch{
+		purpose: "prepare", raw: "launch-raw"}}}
+	if !failStart {
+		script, err := os.CreateTemp(t.TempDir(), "exit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := script.WriteString("exit 0\n"); err != nil {
+			t.Fatal(err)
+		}
+		h.files[12] = script
+		for i := range h.files[:12] {
+			f, err := os.Open("/dev/null")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.files[i] = f
+		}
+		checker, err := os.Open("/dev/null")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.checker = checker
 	}
+	t.Cleanup(func() {
+		if diagnosticW != nil {
+			_ = diagnosticW.Close()
+		}
+		for _, pipe := range h.pipes {
+			if pipe == nil {
+				continue
+			}
+			if pipe.read.file != nil {
+				_ = pipe.read.file.Close()
+			}
+			if pipe.write.file != nil {
+				_ = pipe.write.file.Close()
+			}
+		}
+	})
+	_, err = retainLaunchRunner(h, budget, "5", "5", []string{"exit"}, nil, io.Discard, io.Discard)
+	return err
 }
 
 func TestBenchRetentionStoreExpiryOwnership(t *testing.T) {
