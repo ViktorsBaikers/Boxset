@@ -3433,14 +3433,9 @@ exec /usr/bin/awk "$@"' ;;
 		CLEANFAIL=0
 		if [ "$_res" = run ]; then
 			mkdir -p "$BENCHRUN/left" || :
-			DATAMADE=1 DATADONE=0 DATACLEANFAIL=0
-			RET_PROTECT=1 RET_CLEANUP_OK=1
-			# The erase block continues an acquisition whose terminal is already
-			# written; a terminal cleanup writes itself never authorizes erasing.
-			# The helper is stubbed so only the host rmdir seam is driven.
-			bench_data_cleanup() { return 0; }
-			RET_TERMINAL=1
-			cleanup
+			# Historical host run-rmdir seam: a non-empty owned run refuses rmdir
+			# and persists the retired tuple; never reached-fault credit.
+			_hist_run_rmdir
 		else
 			rm -rf "$BENCHRUN/work"
 			mkdir -p "$BENCHRUN/work" || :
@@ -3449,7 +3444,7 @@ exec /usr/bin/awk "$@"' ;;
 			printf 'exited 0\n' >"$FD/state"
 			WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN/work")
 			RET_PROTECT=1 RET_CLEANUP_OK=1
-			bench_data_cleanup
+			_hist_data_cleanup
 		fi
 		;;
 	BD-STOP | BD-REMOVE)
@@ -3513,7 +3508,7 @@ exec /usr/bin/stat "$@"' ;;
 			esac
 			_brd_expect ineligible ineligible_observation ;;
 		esac
-		bench_data_cleanup
+		_hist_data_cleanup
 		;;
 	BD-CLEAN-HELPER)
 		CLEANFAIL=0 RET_PROTECT=1 RET_CLEANUP_OK=1
@@ -3532,7 +3527,7 @@ exec /usr/bin/cat "$@"' ;;
 		inspect:successful_exit:read) : >"$FD/state.fail" ;;
 		inspect:successful_exit:status) printf 'exited 2\n' >"$FD/state" ;;
 		esac
-		bench_data_cleanup
+		_hist_data_cleanup
 		;;
 	esac
 }
@@ -3604,6 +3599,139 @@ _br_drive() { # ID: run the owning seam in a fresh sandbox and echo its persiste
 	fi
 	printf '%s' "$_rec"
 }
+# --- historical-only retired erasing seam -------------------------------------
+# Preserved verbatim from the retired dev-run.sh bench_data_cleanup / EXIT
+# erasure so the 18 BD-CLEAN compatibility cases and the historical
+# removed_after_success decode/reopen vectors keep a real producer to drive.
+# Current production never defines or calls these; removed_after_success is
+# historical-only (annex L1588). Current unreachability is proved call-level.
+_hist_data_cleanup() {
+	bench_cleanup_allowed || return 1
+	[ "$CLEANFAIL" = 0 ] || return 1
+	if [ -n "$CID" ]; then
+		container_absent "$CID" || {
+			case $ABSENT_LEAF in
+			read) bench_leaf "BD-CLEAN-IDENTITY:cleanup:measured:list:absent_before_work:read" ;;
+			*) bench_ineligible "BD-CLEAN-IDENTITY:cleanup:measured:list:absent_before_work:identity" ;;
+			esac
+			return 1
+		}
+	fi
+	_rd=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-IDENTITY:cleanup:run:stat:retained_identity:read"
+		return 1
+	}
+	if [ ! -d "$BENCHRUN" ] || [ -L "$BENCHRUN" ] || [ "$_rd" != "$RUN_DEVID" ]; then
+		bench_ineligible "BD-CLEAN-IDENTITY:cleanup:run:stat:retained_identity:identity"
+		return 1
+	fi
+	_rdw=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-IDENTITY:cleanup:work:stat:retained_identity:read"
+		return 1
+	}
+	if [ ! -d "$BENCHRUN/work" ] || [ -L "$BENCHRUN/work" ] || [ "$_rdw" != "$WORK_DEVID" ]; then
+		bench_ineligible "BD-CLEAN-IDENTITY:cleanup:work:stat:retained_identity:identity"
+		return 1
+	fi
+	_hc=$CTR-v-bench-data
+	PENDING=$_hc
+	timeout 60 docker create --name "$_hc" --label "boxset.dev-run=$RUNID" --network none \
+		--cap-drop ALL --security-opt no-new-privileges --log-driver=none --user 1000:1000 \
+		--mount "type=bind,source=$WORKSRC,target=/bench-data" "$IMG" \
+		sh -euc 'chmod -R u+rwX /bench-data' >"$T/create.id" 2>/dev/null || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:create:container:status"
+		return 1
+	}
+	_hid=$(cat "$T/create.id" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:create:container:read"
+		return 1
+	}
+	case $_hid in
+	'' | *[!0-9a-f]*)
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:create:container:shape"
+		return 1
+		;;
+	esac
+	bind_container "$_hid" "$_hc" || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:bind:ownership:${BIND_LEAF:-identity}"
+		return 1
+	}
+	_ho=$(timeout 30 docker inspect --format '{{.HostConfig.LogConfig.Type}} {{.Config.User}} {{range .Mounts}}{{.Destination}} {{.RW}}{{end}}' "$_hc" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:inspect:effective_policy:read"
+		return 1
+	}
+	[ "$_ho" = 'none 1000:1000 /bench-data true' ] || {
+		bench_ineligible "BD-CLEAN-HELPER:cleanup:helper:inspect:effective_policy:identity"
+		return 1
+	}
+	timeout --foreground --kill-after=5s 120s docker start -a "$_hc" >/dev/null 2>&1 </dev/null || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:start:erase_after_success:status"
+		# A start that failed after the helper already emptied the work still
+		# erased it: an identity-checked empty work is the same irreversible point.
+		if _rdw=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) &&
+			[ -d "$BENCHRUN/work" ] && [ ! -L "$BENCHRUN/work" ] && [ "$_rdw" = "$WORK_DEVID" ] &&
+			_wf=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -print -quit 2>/dev/null) && [ -z "$_wf" ]; then
+			DATADONE=1
+		fi
+		return 1
+	}
+	# A successful start does not delete work bytes. Record removal only when the
+	# identity-checked work is already empty, so leftover bytes stay recoverable.
+	if _rdw=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) &&
+		[ -d "$BENCHRUN/work" ] && [ ! -L "$BENCHRUN/work" ] && [ "$_rdw" = "$WORK_DEVID" ] &&
+		_wf=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -print -quit 2>/dev/null) && [ -z "$_wf" ]; then
+		DATADONE=1
+	fi
+	_hs=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$_hc" 2>/dev/null) || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:inspect:successful_exit:read"
+		return 1
+	}
+	[ "$_hs" = 'exited 0' ] || {
+		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:inspect:successful_exit:status"
+		return 1
+	}
+	remove_container "$_hid" "$_hc" || return 1
+	# Bytes still in an identity-checked work stay. rmdir runs only when that
+	# work is already empty, and DATADONE is set before the directory goes.
+	if _rdw=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) &&
+		[ -d "$BENCHRUN/work" ] && [ ! -L "$BENCHRUN/work" ] && [ "$_rdw" = "$WORK_DEVID" ] &&
+		_wf=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -print -quit 2>/dev/null); then
+		if [ -n "$_wf" ]; then
+			return 0
+		fi
+		DATADONE=1
+		rmdir -- "$BENCHRUN/work" || {
+			bench_leaf "BD-CLEAN-RMDIR:cleanup:work:rmdir:empty_owned:status"
+			return 1
+		}
+		return 0
+	fi
+	bench_leaf "BD-CLEAN-RMDIR:cleanup:work:rmdir:empty_owned:status"
+	return 1
+}
+_hist_success_cleanup() {
+	if ! _hist_data_cleanup; then
+		_sc_work=private_retained
+		[ "${DATADONE:-0}" = 1 ] && _sc_work=removed_after_success
+		bench_retain_terminal failed "$_sc_work" true || :
+		DATACLEANFAIL=1
+		return 1
+	fi
+	_sc_work=private_retained
+	[ "${DATADONE:-0}" = 1 ] && _sc_work=removed_after_success
+	bench_retain_terminal complete "$_sc_work" true || {
+		DATACLEANFAIL=1
+		return 1
+	}
+	return 0
+}
+_hist_run_rmdir() {
+	DATARES=
+	if { [ "$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN" 2>/dev/null)" = "$RUN_DEVID" ] && rmdir -- "$BENCHRUN" 2>/dev/null; }; then :; else
+		bench_leaf "BD-CLEAN-RMDIR:cleanup:run:rmdir:empty_owned:status"
+		DATARES=$BENCHRUN
+	fi
+}
 bench_retention_lifecycle_check() {
 	_lc=$_br/lifecycle
 	rm -rf "$_lc"
@@ -3611,7 +3739,7 @@ bench_retention_lifecycle_check() {
 	cleanup_extract "$_lc/functions.sh" "$SRC/scripts/dev-run.sh" \
 		cleanup bench_sampler_settle bench_child_identity bench_retain_init bench_retain_terminal bench_journal bench_retain_event bench_retain_failed bench_leaf \
 		bench_ineligible bench_cleanup_allowed bench_success_cleanup bench_retain_storage bench_terminal_status \
-		bench_data_cleanup full_id bind_container container_absent remove_container || return 1
+		full_id bind_container container_absent remove_container || return 1
 	_lc_trap=$(sed -n '/^trap .*HUP INT TERM$/p' "$SRC/scripts/dev-run.sh")
 	[ -n "$_lc_trap" ] || return 1
 	_lc_published=$(sed -n '/^[[:blank:]]*RET_PUBLISHED=1$/p' "$SRC/scripts/dev-run.sh")
@@ -3647,8 +3775,14 @@ bench_retention_lifecycle_check() {
 			done
 		)
 	}
-	_lc_no_erase() { # DIR: this acquisition never reached a retired erasing seam
-		! grep -Fq '"boundary_id":"BD-CLEAN-' "$1/docs/spikes/diagnostics/d/events.jsonl" 2>/dev/null
+	_lc_no_clean_site() { # call-level: the current runner defines/calls no erasing helper and holds no BD-CLEAN emission site
+		! grep -Fq 'bench_data_cleanup' "$SRC/scripts/dev-run.sh" || return 1
+		! grep -Fq 'BD-CLEAN' "$SRC/scripts/dev-run.sh"
+	}
+	_lc_no_erase() { # DIR: call-level unreachability, non-vacuous on a committed journal
+		_lc_no_clean_site || return 1
+		[ -s "$1/docs/spikes/diagnostics/d/events.jsonl" ] || return 1
+		! grep -Fq '"boundary_id":"BD-CLEAN-' "$1/docs/spikes/diagnostics/d/events.jsonl"
 	}
 	# A protected acquisition interrupted by a catchable signal keeps its work and
 	# records exactly one interrupted terminal.
@@ -3745,7 +3879,7 @@ bench_retention_lifecycle_check() {
 	[ "$_rc" = 1 ] && [ "$_ne" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
 		[ "$(_lc_terminal_state "$_d")" = in_flight ] &&
 		grep -Fq '"event_count":0' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
-		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_clean_site ||
 		_br_bad "sampler status" "rc=$_rc failed=$_ne state=$(_lc_terminal_state "$_d")"
 	# A real post-boundary seam fault (no test-set failure flag) keeps diagnostics
 	# and private work: the positive success flag is never set, so cleanup cannot
@@ -3794,8 +3928,8 @@ bench_retention_lifecycle_check() {
 		exit 0
 	) || _br_bad "success relation" cleanup-gate
 	[ "$(_lc_terminal_state "$_lc/success")" = complete ] || _br_bad "success relation" terminal
-	# The actual success block: cleanup must succeed before the complete terminal,
-	# and a cleanup failure leaves a failed terminal with the work retained.
+	# The actual success block: the complete terminal is written only with the
+	# positive success flag; without it the acquisition stays failed, work retained.
 	for _mode in ok fail; do
 		_d=$_lc/order-$_mode
 		_lc_init "$_d" || { _br_bad "success ordering $_mode" init; continue; }
@@ -3806,14 +3940,13 @@ bench_retention_lifecycle_check() {
 			set +u
 			. "$_lc/functions.sh"
 			R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
-			BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 CHILD=0
-			export R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA CHILD
-			bench_data_cleanup() {
-				_os=$(sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$RET_DIR/terminal.json")
-				[ "$_os" = in_flight ] || exit 9
-				[ "$_mode" = ok ] || return 1
-				return 0
-			}
+			[ "$_mode" = ok ] || RET_CLEANUP_OK=0
+			BENCHRUN=$_d/run DATAMADE=1 DATACLEANFAIL=0 HAVE_BENCHDATA=1 CHILD=0
+			export R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN BENCHRUN DATAMADE DATACLEANFAIL HAVE_BENCHDATA CHILD
+			bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status observation unavailable transfer_absent 0 || exit 1
+			# Success cleanup writes the terminal; before it the acquisition is in
+			# flight, and only the positive success flag authorizes the complete one.
+			[ "$(sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$RET_DIR/terminal.json")" = in_flight ] || exit 9
 			bench_success_cleanup || exit 1
 			[ "$_mode" = ok ] || exit 1
 			[ "$(sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$RET_DIR/terminal.json")" = complete ]
@@ -3884,7 +4017,7 @@ EOF
 		export PATH R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
 		export BENCHRUN WORKSRC RUN_DEVID WORK_DEVID CID CTR RUNID IMG
 		export HAVE_BENCHDATA DATAMADE DATADONE DATACLEANED DATACLEANFAIL CLEANFAIL PENDING BOUND REMOVED
-		bench_success_cleanup
+		_hist_success_cleanup
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
 	[ "$_rc" = 1 ] && [ ! -e "$_d/run/work/sentinel" ] &&
@@ -3892,6 +4025,8 @@ EOF
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
 		grep -Fq '"work_state":"removed_after_success"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
 		_br_bad "historical erase then inspect failure" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+	"$R" -bench-retain check -boundary "BD-CLEAN-HELPER:cleanup:helper:inspect:successful_exit:read" >/dev/null 2>&1 ||
+		_br_bad "historical erase then inspect failure" decoder
 	cp "$_d/docs/spikes/diagnostics/d/events.jsonl" "$_d/events.before"
 	[ "$(_br_recount "$_d/docs/spikes/diagnostics/d")" = "1 1 cleanup" ] &&
 		cmp -s "$_d/events.before" "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
@@ -3945,7 +4080,7 @@ EOF
 		export PATH R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
 		export BENCHRUN WORKSRC RUN_DEVID WORK_DEVID CID CTR RUNID IMG
 		export HAVE_BENCHDATA DATAMADE DATADONE DATACLEANED DATACLEANFAIL CLEANFAIL PENDING BOUND REMOVED
-		bench_success_cleanup
+		_hist_success_cleanup
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
 	[ "$_rc" = 1 ] && [ ! -e "$_d/run/work/sentinel" ] &&
@@ -3953,105 +4088,50 @@ EOF
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
 		grep -Fq '"work_state":"removed_after_success"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
 		_br_bad "historical erase then start failure" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+	"$R" -bench-retain check -boundary "BD-CLEAN-HELPER:cleanup:helper:start:erase_after_success:status" >/dev/null 2>&1 ||
+		_br_bad "historical erase then start failure" decoder
 	cp "$_d/docs/spikes/diagnostics/d/events.jsonl" "$_d/events.before"
 	[ "$(_br_recount "$_d/docs/spikes/diagnostics/d")" = "1 1 cleanup" ] &&
 		cmp -s "$_d/events.before" "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
 		[ "$(cat "$_d/run.id")" = "$(/usr/bin/stat -c '%d:%i' -- "$_d/run")" ] ||
 		_br_bad "historical erase then start failure" reopen
-	# A destructive start that failed before emptying the work leaves it populated:
-	# the identity-checked emptiness probe keeps the work unremoved, so the terminal
-	# reports it retained and no erase is claimed.
+	# A failed acquisition never earns the positive success flag: success cleanup
+	# without it records failed / private_retained and keeps the work byte-for-byte,
+	# reaching no retired erasing seam.
 	_d=$_lc/start-fail-kept
 	_lc_init "$_d" || _br_bad "start failure keeps work" init
-	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
 	_lc_inventory "$_d/run" >"$_d/inv.before"
-	cat >"$_d/bin/docker" <<'EOF'
-#!/bin/sh
-_op=$1
-shift
-case $_op in
-create)
-	_prev=
-	for _a in "$@"; do
-		[ "$_prev" = --name ] && printf '%s\n' "$_a" >"$T/name"
-		_prev=$_a
-	done
-	printf '%064d\n' 7
-	;;
-inspect)
-	case $2 in
-	*HostConfig.LogConfig.Type*) printf 'none 1000:1000 /bench-data true\n' ;;
-	*) printf '%064d /%s %s %s\n' 7 "$(cat "$T/name")" "$RUNID" "$IMG" ;;
-	esac
-	;;
-start) exit 1 ;;
-esac
-EOF
-	chmod 0755 "$_d/bin/docker" || :
 	(
 		cd "$_d" || exit 1
 		set +u
 		. "$_lc/functions.sh"
-		PATH="$_d/bin:$PATH"
-		R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d
+		R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=0 RET_DIR=docs/spikes/diagnostics/d
 		RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
-		BENCHRUN=$_d/run WORKSRC=$_d/run/work
-		RUN_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN")
-		WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$WORKSRC")
-		CID= CTR=boxset-dev-run-bench-20261031T120000Z RUNID=bench-20261031T120000Z
-		IMG=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-		HAVE_BENCHDATA=1 DATAMADE=1 DATADONE=0 DATACLEANFAIL=0
+		BENCHRUN=$_d/run DATAMADE=1 DATACLEANFAIL=0 HAVE_BENCHDATA=1 CHILD=1
 		CLEANFAIL=0 PENDING= BOUND= REMOVED=
-		export PATH R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
-		export BENCHRUN WORKSRC RUN_DEVID WORK_DEVID CID CTR RUNID IMG
-		export HAVE_BENCHDATA DATAMADE DATADONE DATACLEANFAIL CLEANFAIL PENDING BOUND REMOVED
+		export R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
+		export BENCHRUN DATAMADE DATACLEANFAIL HAVE_BENCHDATA CHILD CLEANFAIL PENDING BOUND REMOVED
+		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status observation unavailable transfer_absent 0 || exit 1
 		bench_success_cleanup
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
 	_lc_inventory "$_d/run" >"$_d/inv.after"
 	[ "$_rc" = 1 ] && [ -f "$_d/run/work/sentinel" ] &&
-		grep -Fq '"boundary_id":"BD-CLEAN-HELPER:cleanup:helper:start:erase_after_success:status"' "$_d/docs/spikes/diagnostics/d/events.jsonl" &&
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
 		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
-		cmp -s "$_d/inv.before" "$_d/inv.after" ||
-		_br_bad "start failure keeps work" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
-	# A real helper that exits 0 without deleting work leaves the bytes: cleanup
-	# succeeds, the terminal is complete, and the full work inventory (names,
-	# modes, ownership, identity, byte hashes) survives as private_retained.
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+		_br_bad "start failure keeps work" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"	# Success keeps the work bytes: cleanup records the complete terminal and the
+	# full work inventory (names, modes, ownership, identity, byte hashes) survives
+	# as private_retained, owner-recoverable (INV-005).
 	_d=$_lc/success-bytes-kept
 	_lc_init "$_d" || _br_bad "success bytes kept" init
-	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
 	_lc_inventory "$_d/run" >"$_d/inv.before"
-	cat >"$_d/bin/docker" <<'EOF'
-#!/bin/sh
-_op=$1
-shift
-case $_op in
-create)
-	printf '%s\n' "$@" >"$T/create.argv"
-	_prev=
-	for _a in "$@"; do
-		[ "$_prev" = --name ] && printf '%s\n' "$_a" >"$T/name"
-		_prev=$_a
-	done
-	printf '%064d\n' 7
-	;;
-inspect)
-	case $2 in
-	*State.Status*) printf 'exited 0\n' ;;
-	*HostConfig.LogConfig.Type*) printf 'none 1000:1000 /bench-data true\n' ;;
-	*) printf '%064d /%s %s %s\n' 7 "$(cat "$T/name")" "$RUNID" "$IMG" ;;
-	esac
-	;;
-start) exit 0 ;;
-esac
-EOF
-	chmod 0755 "$_d/bin/docker" || :
 	(
 		cd "$_d" || exit 1
 		set +u
 		. "$_lc/functions.sh"
-		PATH="$_d/bin:$PATH"
 		R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d
 		RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
 		BENCHRUN=$_d/run WORKSRC=$_d/run/work
@@ -4059,11 +4139,12 @@ EOF
 		WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$WORKSRC")
 		CID= CTR=boxset-dev-run-bench-20261031T120000Z RUNID=bench-20261031T120000Z
 		IMG=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-		HAVE_BENCHDATA=1 DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 CHILD=0
+		HAVE_BENCHDATA=1 DATAMADE=1 DATACLEANFAIL=0 CHILD=0
 		CLEANFAIL=0 PENDING= BOUND= REMOVED= CAPMADE=0 CAPDONE=0 OWN=
-		export PATH R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
+		export R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
 		export BENCHRUN WORKSRC RUN_DEVID WORK_DEVID CID CTR RUNID IMG CHILD
-		export HAVE_BENCHDATA DATAMADE DATADONE DATACLEANED DATACLEANFAIL CLEANFAIL PENDING BOUND REMOVED CAPMADE CAPDONE OWN
+		export HAVE_BENCHDATA DATAMADE DATACLEANFAIL CLEANFAIL PENDING BOUND REMOVED CAPMADE CAPDONE OWN
+		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status observation unavailable transfer_absent 0 || exit 1
 		bench_success_cleanup
 		cleanup
 	) >"$_d/out" 2>"$_d/err"
@@ -4074,9 +4155,6 @@ EOF
 		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
 		! grep -Fq 'bench_data_residual' "$_d/err" &&
 		! grep -Fq 'private_work_retained' "$_d/err" &&
-		grep -Fq 'chmod -R u+rwX /bench-data' "$_d/create.argv" &&
-		! grep -Fq 'find' "$_d/create.argv" &&
-		! grep -Fq -- '-delete' "$_d/create.argv" &&
 		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
 		_br_bad "success bytes kept" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
 	# Historical removed_after_success decode vector: DATADONE=1 on a successful
@@ -4091,20 +4169,20 @@ EOF
 		R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
 		BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 CHILD=0
 		export R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA CHILD
-		bench_data_cleanup() {
+		_hist_data_cleanup() {
 			DATADONE=1
 			return 0
 		}
-		bench_success_cleanup
+		_hist_success_cleanup
 	) >"$_d/out" 2>"$_d/err"
 	_rc=$?
 	[ "$_rc" = 0 ] && [ "$(_lc_terminal_state "$_d")" = complete ] &&
 		grep -Fq '"work_state":"removed_after_success"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
 		_br_bad "datadone removed" "rc=$_rc state=$(_lc_terminal_state "$_d")"
-	# A signal between publication and the erase records the interrupted relation
-	# it can justify: the work is still on disk, so the terminal says retained with
-	# the published flag the runner knows, and the erasing helper is never invoked
-	# even though the positive success flag already authorizes it.
+	# A signal between publication and cleanup records the interrupted relation it
+	# can justify: the work is still on disk, so the terminal says retained with the
+	# published flag the runner knows, and no erasing helper is invoked even though
+	# the positive success flag already authorizes cleanup.
 	_d=$_lc/post-publish
 	_lc_init "$_d" || _br_bad "post-publication cleanup" init
 	mkdir -p "$_d/run/work" "$_d/f" && : >"$_d/run/work/sentinel" || :
@@ -4118,6 +4196,7 @@ EOF
 		eval "$_lc_published"
 		BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 SIGNALLED=1 OWN= PENDING= BOUND= REMOVED= CAPMADE=0 CLEANFAIL=0
 		export R T RET_PROTECT RET_DIR RET_EVENTS RET_READY RET_CLEANUP_OK RET_PUBLISHED RET_TERMINAL BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA SIGNALLED OWN PENDING BOUND REMOVED CAPMADE CLEANFAIL
+		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status observation unavailable transfer_absent 0 || exit 1
 		bench_data_cleanup() { : >"$T/erased"; return 0; }
 		trap cleanup EXIT
 		exit 125
@@ -4153,7 +4232,7 @@ EOF
 	[ "$_rc" = 1 ] && [ ! -e "$_d/erased" ] &&
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
 		grep -Fq '"work_state":"not_created"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
-		_lc_no_erase "$_d" ||
+		_lc_no_clean_site ||
 		_br_bad "pre-work cleanup" "rc=$_rc state=$(_lc_terminal_state "$_d")"
 	# A fired host deadline records the timeout leaf and keeps the work: the
 	# terminal is failed with retained work and no erasing seam is reached.
@@ -4230,7 +4309,7 @@ EOF
 	_nt=$(grep -c 'private_work_retained' "$_d/err" 2>/dev/null)
 	[ "$_rc" = 125 ] && [ "$_nt" = 1 ] &&
 		[ "$(_lc_terminal_state "$_d")" = in_flight ] &&
-		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_clean_site ||
 		_br_bad "finalizer lost" "rc=$_rc retained=$_nt state=$(_lc_terminal_state "$_d")"
 	# Ordinary owned-container cleanup through the real exit path: a confirmed
 	# removal succeeds quietly; a failed removal reports cleanup_failed against
@@ -4281,7 +4360,7 @@ EOF
 		if [ "$_mode" = ok ]; then
 			[ "$_rc" = 0 ] && [ "$(cat "$_d/ops" 2>/dev/null)" = "rm $_cid" ] &&
 				[ "$(_lc_terminal_state "$_d")" = failed ] &&
-				cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+				cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_clean_site ||
 				_br_bad "container removal $_mode" "rc=$_rc ops=$(cat "$_d/ops" 2>/dev/null)"
 		else
 			# The terminal is written before container removal (the runner's own
@@ -4291,7 +4370,7 @@ EOF
 				[ "$(cat "$_d/ops" 2>/dev/null)" = "rm $_cid" ] &&
 				[ "$(_lc_terminal_state "$_d")" = failed ] &&
 				grep -Fq '"event_count":0' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
-				cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+				cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_clean_site ||
 				_br_bad "container removal $_mode" "rc=$_rc ops=$(cat "$_d/ops" 2>/dev/null)"
 		fi
 	done
@@ -4704,7 +4783,7 @@ bench_retention_self_check() {
 		bench_root bench_data_root bench_ids bench_topology bench_obs bench_emit bench_proc_ok bench_diag_ok bench_overlap_emit bench_overlap \
 		bench_static bench_prove bench_sampler bench_terminal_status bench_output_status bench_sampler_stop bench_sampler_join bench_child_identity_copy bench_run_child \
 		create_ctr bench_create_container bench_env image_inputs bench_publish_run bench_publish_parts bench_publish_records publish_part publish_leaf \
-		bench_data_cleanup bench_child_diag bench_export_staging export_one cp_out cp_raw_over list_one bench_child_exit || {
+		bench_child_diag bench_export_staging export_one cp_out cp_raw_over list_one bench_child_exit || {
 		printf 'BENCH-RETENTION-FAIL extraction\n' >&2
 		exit 1
 	}
