@@ -6249,10 +6249,6 @@ func (h *retainHeldInput) finish(disposition retainActionDisposition, budget *re
 				disposition = retainHeldUntilExit
 			}
 		}
-	} else if result != nil && h.frozen.Load() && h.stderr != nil && !h.actions[retainReporting].started {
-		// Admission refuses every writer after the phase timer freezes the owner.
-		result = errors.Join(result, reportRetainFailure(h.stderr, result))
-		h.actions[retainReporting].started = true
 	}
 	if _, err := budget.remaining(h.clipped()); err != nil {
 		h.freeze()

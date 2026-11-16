@@ -6400,6 +6400,26 @@ func TestBenchRetentionJournalStream(t *testing.T) {
 	}
 }
 
+func TestBenchRetentionLaunchWaitKeepsAwaitedError(t *testing.T) {
+	source, err := os.ReadFile("retention.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits := 0
+	for _, line := range bytes.Split(source, []byte("\n")) {
+		if !bytes.Contains(line, []byte("= h.await(phase, budget,")) {
+			continue
+		}
+		waits++
+		if bytes.Contains(line, []byte("disposition, _")) || !bytes.Contains(line, []byte("awaited")) {
+			t.Fatalf("launch wait dropped awaited.err: %s", bytes.TrimSpace(line))
+		}
+	}
+	if waits != 2 {
+		t.Fatalf("launch waits = %d, want 2", waits)
+	}
+}
+
 func TestBenchRetentionStoreExpiryOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		step string
@@ -6560,6 +6580,28 @@ func TestBenchRetentionFinalOutputAdmission(t *testing.T) {
 			}
 		})
 	}
+	t.Run("frozen finish does not write stderr", func(t *testing.T) {
+		if os.Getenv("BOXSET_FROZEN_FINISH") == "1" {
+			budget, err := newRetainBudget("100", "100", func() (int64, int64, error) { return 0, 0, nil })
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(2)
+			}
+			held := &retainHeldInput{stderr: os.Stderr}
+			held.frozen.Store(true)
+			failure := retainLeaf("BD-AUTHORITY:prepare:budget:check:original_lifetime:status", errRetainDeadline)
+			os.Exit(held.finish(retainHeldUntilExit, budget, failure))
+		}
+		cmd := exec.Command(os.Args[0], "-test.run", "TestBenchRetentionFinalOutputAdmission/frozen_finish", "-test.v")
+		cmd.Env = append(os.Environ(), "BOXSET_FROZEN_FINISH=1")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || stderr.Len() != 0 {
+			t.Fatalf("frozen finish wrote stderr or changed status: %v %q", err, stderr.String())
+		}
+	})
 	t.Run("expired before encoded output", func(t *testing.T) {
 		now := int64(0)
 		budget, err := newRetainBudget("100", "100", func() (int64, int64, error) { return now, 0, nil })
