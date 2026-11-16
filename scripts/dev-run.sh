@@ -112,8 +112,8 @@
 # Cleanup in data mode is the recorded sequence and nothing else: only after the measured container's
 # checked removal, and only while both identities still match, a bounded same-image helper container
 # (fixed uid 1000, --cap-drop ALL, --network none, --log-driver=none, only the RUN/work bind at
-# /bench-data) runs exactly `sh -euc 'chmod -R u+rwX /bench-data; find /bench-data -mindepth 1 -delete'`
-# and is then removed with a checked removal; the host then removes the now-empty work through its own RUN
+# /bench-data) runs exactly `sh -euc 'chmod -R u+rwX /bench-data'`
+# and is then removed with a checked removal; the helper does not delete work bytes. The host removes the work through its own RUN only when that directory is already empty
 # and publishes the four files into the empty RUN. Every exit without publication attempts the same
 # identity-gated cleanup. A mismatch, a helper failure, a non-empty work or a container still present is
 # `dev-run: bench_data_cleanup_failed` and nothing is published; a mismatch or a failed cleanup never
@@ -672,13 +672,19 @@ EOF
 	# prints it, once, and only for a cleanup that failed (the main path marks DATACLEANFAIL and
 	# stops without printing it), so one failure is never reported twice; a publication failure
 	# keeps its own word and leaves this path the residual of the directory it could not finish.
+	# A kept success already wrote the terminal. rmdir still runs and cannot
+	# empty a run that holds work/. Neither residual word belongs on that exit 0.
 	if [ "${HAVE_BENCHDATA:-0}" = 1 ] && [ "${DATADONE:-0}" = 0 ] && [ "${DATAMADE:-0}" = 1 ]; then
+		_kept_ok=0
+		[ "${RET_TERMINAL:-0}" = 1 ] && [ "$_incoming" = 0 ] && [ "${DATACLEANFAIL:-0}" = 0 ] && _kept_ok=1
 		if [ "$_ce_erase" != 1 ] || [ "$CLEANFAIL" != 0 ] || ! bench_cleanup_allowed; then
 			# A terminal that records retained work, a failed cleanup, or an
 			# acquisition without the positive success flag: not one path below the
 			# run is traversed and the erasing helper never runs.
-			printf 'dev-run: private_work_retained=%s\n' "$BENCHRUN" >&2
-			[ "$_incoming" != 0 ] || _incoming=125
+			if [ "$_kept_ok" = 0 ]; then
+				printf 'dev-run: private_work_retained=%s\n' "$BENCHRUN" >&2
+				[ "$_incoming" != 0 ] || _incoming=125
+			fi
 		else
 			if [ "${DATACLEANFAIL:-0}" = 0 ]; then
 				bench_data_cleanup || DATACLEANFAIL=1
@@ -692,7 +698,9 @@ EOF
 				printf 'dev-run: bench_data_cleanup_failed\n' >&2
 				[ "$_incoming" != 0 ] || _incoming=125
 			fi
-			if [ -n "$DATARES" ]; then
+			_kept_ok=0
+			[ "${RET_TERMINAL:-0}" = 1 ] && [ "$_incoming" = 0 ] && [ "${DATACLEANFAIL:-0}" = 0 ] && _kept_ok=1
+			if [ -n "$DATARES" ] && [ "$_kept_ok" = 0 ]; then
 				printf 'dev-run: bench_data_residual=%s\n' "$DATARES" >&2
 				[ "$_incoming" != 0 ] || _incoming=125
 			fi
@@ -1312,8 +1320,9 @@ bench_root() {
 # bench_data_cleanup: the recorded cleanup of the data directory, and nothing else. The measured container
 # must be gone and both identities must still match; a bounded same-image helper (fixed uid 1000, no
 # capabilities, no network, no daemon log, only the work bind at /bench-data) empties the directory the
-# child owns, is removed with a checked removal, and the host removes the now-empty work through its own
-# run directory. A mismatch or any failure leaves the path alone and reports status 1.
+# child owns and is removed with a checked removal. The helper does not delete work bytes. The host
+# removes the work directory only when it is already empty. A mismatch or any failure leaves the path
+# alone and reports status 1.
 bench_data_cleanup() {
 	bench_cleanup_allowed || return 1
 	[ "$CLEANFAIL" = 0 ] || return 1
@@ -1347,7 +1356,7 @@ bench_data_cleanup() {
 	timeout 60 docker create --name "$_hc" --label "boxset.dev-run=$RUNID" --network none \
 		--cap-drop ALL --security-opt no-new-privileges --log-driver=none --user 1000:1000 \
 		--mount "type=bind,source=$WORKSRC,target=/bench-data" "$IMG" \
-		sh -euc 'chmod -R u+rwX /bench-data; find /bench-data -mindepth 1 -delete' >"$T/create.id" 2>/dev/null || {
+		sh -euc 'chmod -R u+rwX /bench-data' >"$T/create.id" 2>/dev/null || {
 		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:create:container:status"
 		return 1
 	}
@@ -1384,10 +1393,13 @@ bench_data_cleanup() {
 		fi
 		return 1
 	}
-	# The helper has emptied the work; this is the irreversible point. The marker
-	# is recorded here so a later inspect, removal or rmdir failure still reports
-	# the work as removed instead of retained.
-	DATADONE=1
+	# A successful start does not delete work bytes. Record removal only when the
+	# identity-checked work is already empty, so leftover bytes stay recoverable.
+	if _rdw=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) &&
+		[ -d "$BENCHRUN/work" ] && [ ! -L "$BENCHRUN/work" ] && [ "$_rdw" = "$WORK_DEVID" ] &&
+		_wf=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -print -quit 2>/dev/null) && [ -z "$_wf" ]; then
+		DATADONE=1
+	fi
 	_hs=$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$_hc" 2>/dev/null) || {
 		bench_leaf "BD-CLEAN-HELPER:cleanup:helper:inspect:successful_exit:read"
 		return 1
@@ -1397,10 +1409,23 @@ bench_data_cleanup() {
 		return 1
 	}
 	remove_container "$_hid" "$_hc" || return 1
-	rmdir -- "$BENCHRUN/work" || {
-		bench_leaf "BD-CLEAN-RMDIR:cleanup:work:rmdir:empty_owned:status"
-		return 1
-	}
+	# Bytes still in an identity-checked work stay. rmdir runs only when that
+	# work is already empty, and DATADONE is set before the directory goes.
+	if _rdw=$(timeout 30 stat -c '%d:%i' -- "$BENCHRUN/work" 2>/dev/null) &&
+		[ -d "$BENCHRUN/work" ] && [ ! -L "$BENCHRUN/work" ] && [ "$_rdw" = "$WORK_DEVID" ] &&
+		_wf=$(timeout 30 find "$BENCHRUN/work" -mindepth 1 -print -quit 2>/dev/null); then
+		if [ -n "$_wf" ]; then
+			return 0
+		fi
+		DATADONE=1
+		rmdir -- "$BENCHRUN/work" || {
+			bench_leaf "BD-CLEAN-RMDIR:cleanup:work:rmdir:empty_owned:status"
+			return 1
+		}
+		return 0
+	fi
+	bench_leaf "BD-CLEAN-RMDIR:cleanup:work:rmdir:empty_owned:status"
+	return 1
 }
 # --- image inputs and retention identity ----------------------------------------
 # The image inputs are read through one throwaway reader container before anything else exists, and
@@ -3273,9 +3298,10 @@ bench_publish_records() {
 		die publish_failed
 	}
 }
-# bench_success_cleanup: the erasing cleanup is the success relation. A failed
-# cleanup keeps the private work and records a failed terminal; only an erased
-# work permits the complete terminal.
+# bench_success_cleanup: success cleanup does not delete work bytes. A failure
+# before any deletion records failed / private_retained and leaves the sentinel.
+# The complete terminal says removed_after_success only when DATADONE shows the
+# bytes are already gone; otherwise it says private_retained.
 bench_success_cleanup() {
 	if ! bench_data_cleanup; then
 		_sc_work=private_retained
@@ -3284,7 +3310,9 @@ bench_success_cleanup() {
 		DATACLEANFAIL=1
 		return 1
 	fi
-	bench_retain_terminal complete removed_after_success true || {
+	_sc_work=private_retained
+	[ "${DATADONE:-0}" = 1 ] && _sc_work=removed_after_success
+	bench_retain_terminal complete "$_sc_work" true || {
 		DATACLEANFAIL=1
 		return 1
 	}

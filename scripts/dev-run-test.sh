@@ -3440,7 +3440,10 @@ exec /usr/bin/awk "$@"' ;;
 			RET_TERMINAL=1
 			cleanup
 		else
-			mkdir -p "$BENCHRUN/work/left" || :
+			rm -rf "$BENCHRUN/work"
+			mkdir -p "$BENCHRUN/work" || :
+			# Empty work. The parent is not writable, so rmdir of that empty directory fails.
+			chmod a-w -- "$BENCHRUN" || :
 			printf 'exited 0\n' >"$FD/state"
 			WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN/work")
 			RET_PROTECT=1 RET_CLEANUP_OK=1
@@ -3784,8 +3787,10 @@ bench_retention_lifecycle_check() {
 		)
 		_rc=$?
 		if [ "$_mode" = ok ]; then
-			[ "$_rc" = 0 ] && [ "$(_lc_terminal_state "$_d")" = complete ] ||
-				_br_bad "success ordering $_mode" "rc=$_rc state=$(_lc_terminal_state "$_d")"
+			[ "$_rc" = 0 ] && [ "$(_lc_terminal_state "$_d")" = complete ] &&
+				grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+				[ -f "$_d/run/work/sentinel" ] ||
+				_br_bad "success ordering $_mode" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -f "$_d/run/work/sentinel" ] && echo kept || echo gone)"
 		else
 			[ "$_rc" = 1 ] && [ "$(_lc_terminal_state "$_d")" = failed ] &&
 				grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
@@ -3957,6 +3962,87 @@ EOF
 		[ "$(_lc_terminal_state "$_d")" = failed ] &&
 		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
 		_br_bad "start failure keeps work" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+	# A real helper that exits 0 without deleting work leaves the bytes: cleanup
+	# succeeds, the terminal is complete, and the work stays private_retained.
+	_d=$_lc/success-bytes-kept
+	_lc_init "$_d" || _br_bad "success bytes kept" init
+	mkdir -p "$_d/bin" "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	cat >"$_d/bin/docker" <<'EOF'
+#!/bin/sh
+_op=$1
+shift
+case $_op in
+create)
+	printf '%s\n' "$@" >"$T/create.argv"
+	_prev=
+	for _a in "$@"; do
+		[ "$_prev" = --name ] && printf '%s\n' "$_a" >"$T/name"
+		_prev=$_a
+	done
+	printf '%064d\n' 7
+	;;
+inspect)
+	case $2 in
+	*State.Status*) printf 'exited 0\n' ;;
+	*HostConfig.LogConfig.Type*) printf 'none 1000:1000 /bench-data true\n' ;;
+	*) printf '%064d /%s %s %s\n' 7 "$(cat "$T/name")" "$RUNID" "$IMG" ;;
+	esac
+	;;
+start) exit 0 ;;
+esac
+EOF
+	chmod 0755 "$_d/bin/docker" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		PATH="$_d/bin:$PATH"
+		R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d
+		RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+		BENCHRUN=$_d/run WORKSRC=$_d/run/work
+		RUN_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHRUN")
+		WORK_DEVID=$(/usr/bin/stat -c '%d:%i' -- "$WORKSRC")
+		CID= CTR=boxset-dev-run-bench-20261031T120000Z RUNID=bench-20261031T120000Z
+		IMG=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+		HAVE_BENCHDATA=1 DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 CHILD=0
+		CLEANFAIL=0 PENDING= BOUND= REMOVED= CAPMADE=0 CAPDONE=0 OWN=
+		export PATH R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
+		export BENCHRUN WORKSRC RUN_DEVID WORK_DEVID CID CTR RUNID IMG CHILD
+		export HAVE_BENCHDATA DATAMADE DATADONE DATACLEANED DATACLEANFAIL CLEANFAIL PENDING BOUND REMOVED CAPMADE CAPDONE OWN
+		bench_success_cleanup
+		cleanup
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	[ "$_rc" = 0 ] && [ -f "$_d/run/work/sentinel" ] &&
+		[ "$(_lc_terminal_state "$_d")" = complete ] &&
+		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		! grep -Fq 'bench_data_residual' "$_d/err" &&
+		! grep -Fq 'private_work_retained' "$_d/err" &&
+		grep -Fq 'chmod -R u+rwX /bench-data' "$_d/create.argv" &&
+		! grep -Fq 'find' "$_d/create.argv" &&
+		! grep -Fq -- '-delete' "$_d/create.argv" ||
+		_br_bad "success bytes kept" "rc=$_rc state=$(_lc_terminal_state "$_d") work=$([ -e "$_d/run/work/sentinel" ] && echo kept || echo erased)"
+	# DATADONE=1 on a successful cleanup is the removed_after_success arm.
+	_d=$_lc/datadone-removed
+	_lc_init "$_d" || _br_bad "datadone removed" init
+	mkdir -p "$_d/run/work" && : >"$_d/run/work/sentinel" || :
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		BENCHRUN=$_d/run DATAMADE=1 DATADONE=0 DATACLEANED=0 DATACLEANFAIL=0 HAVE_BENCHDATA=1 CHILD=0
+		export R T RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN BENCHRUN DATAMADE DATADONE DATACLEANED DATACLEANFAIL HAVE_BENCHDATA CHILD
+		bench_data_cleanup() {
+			DATADONE=1
+			return 0
+		}
+		bench_success_cleanup
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	[ "$_rc" = 0 ] && [ "$(_lc_terminal_state "$_d")" = complete ] &&
+		grep -Fq '"work_state":"removed_after_success"' "$_d/docs/spikes/diagnostics/d/terminal.json" ||
+		_br_bad "datadone removed" "rc=$_rc state=$(_lc_terminal_state "$_d")"
 	# A signal between publication and the erase records the interrupted relation
 	# it can justify: the work is still on disk, so the terminal says retained with
 	# the published flag the runner knows, and the erasing helper is never invoked
