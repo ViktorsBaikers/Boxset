@@ -30,7 +30,7 @@ LC_ALL=C
 export LC_ALL
 # No benchmark value of the caller's shell reaches a gate: every benchmark case names its own, so a
 # caller-exported placement or frozen image cannot move a measurement or mask a refusal.
-unset BOXSET_BENCH_CPUSET BOXSET_BENCH_CONFIG BOXSET_BENCH_CGROUP_PARENT BOXSET_CLOSURE_IMAGE
+unset BOXSET_BENCH_CPUSET BOXSET_BENCH_CONFIG BOXSET_BENCH_CGROUP_PARENT BOXSET_CLOSURE_IMAGE BOXSET_BENCH_EXECUTION_ONLY
 # The runner's own initializers for the globals its extracted seams read; every benchmark case that drives
 # them sets its own values on top.
 HAVE_BENCHINPUT=0 BENCHIMAGE= INSRC= BENCHINPUT=
@@ -6520,6 +6520,135 @@ publish_run_self_check() {
 	done
 }
 
+# The declared execution-only opt-in: the default overlap refusal stays byte-identical,
+# the opt-in admits the same observation with every ineligible record retained,
+# unavailable evidence still refuses, and the declaration rides the leafless
+# publication seam beside the three stage records.
+eo_obs_fixture() { # DIR FUNCTIONS CASE: the branch fixture under the declared opt-in
+	(
+		BENCH_EXEC_ONLY=1
+		export BENCH_EXEC_ONLY
+		obs_branch_fixture "$1" "$2" "$3"
+	)
+}
+eo_leak_assert() { # FUNCTIONS: the default foreign_runnable fixture must still refuse
+	_eo_dir=$(mktemp -d "$TMP/eo-leak.XXXXXX") || { SETUP=1; return 1; }
+	obs_branch_fixture "$_eo_dir" "$1" foreign_runnable || { SETUP=1; return 1; }
+	OBS="default foreign_runnable status=$(cat "$_eo_dir/status")"
+	reached
+	[ "$(cat "$_eo_dir/status")" = 1 ] &&
+		[ "$(grep '^dev-run: bench_obs ' "$_eo_dir/stderr")" = 'dev-run: bench_obs stage=before branch=foreign_runnable allowed=1 runnable=1 seen=2 sibling=0' ] &&
+		[ "$(cat "$_eo_dir/events")" = 'BD-AFFINITY:before:foreign_tasks:classify:reserved_overlap:bounds|observation_auto|ineligible|foreign_runnable' ]
+}
+eo_admit_assert() { # FUNCTIONS CASE: opt-in admits the overlap, every record retained
+	_eo_dir=$(mktemp -d "$TMP/eo-admit.XXXXXX") || { SETUP=1; return 1; }
+	eo_obs_fixture "$_eo_dir" "$1" "$2" || { SETUP=1; return 1; }
+	obs_branch_want "$2" || { SETUP=1; return 1; }
+	case $2 in
+	foreign_allowed) _eo_line='1700000000 1 0 0 1024 1 2 ext4 1 1 0' ;;
+	foreign_runnable) _eo_line='1700000000 1 1 0 1024 1 2 ext4 1 1 0' ;;
+	sibling_runnable) _eo_line='1700000000 0 0 0 1024 1 2 ext4 1 1 1' ;;
+	*) SETUP=1; return 1 ;;
+	esac
+	OBS="execution-only admission case=$2"
+	reached
+	[ ! -s "$_eo_dir/stdout" ] &&
+		[ "$(cat "$_eo_dir/status")" = 0 ] &&
+		[ "$(cat "$_eo_dir/events")" = "$OB_ID|observation_auto|ineligible|$OB_REASON" ] &&
+		[ "$(cat "$_eo_dir/stderr")" = "dev-run: bench_obs stage=before branch=$OB_BRANCH${OB_COUNTS:+ $OB_COUNTS}" ] &&
+		[ "$(cat "$_eo_dir/before.obs")" = "$_eo_line" ]
+}
+eo_admit_mutant_assert() { eo_admit_assert "$1" foreign_runnable; }
+eo_refused_assert() { # FUNCTIONS CASE: opt-in never admits unavailable evidence
+	_eo_dir=$(mktemp -d "$TMP/eo-refused.XXXXXX") || { SETUP=1; return 1; }
+	eo_obs_fixture "$_eo_dir" "$1" "$2" || { SETUP=1; return 1; }
+	obs_branch_want "$2" || { SETUP=1; return 1; }
+	OBS="execution-only refusal case=$2"
+	reached
+	[ "$(cat "$_eo_dir/status")" = 1 ] &&
+		[ "$(cat "$_eo_dir/events")" = "$OB_ID|observation_auto|$OB_OUTCOME|$OB_REASON" ] &&
+		[ "$(grep '^dev-run: bench_obs ' "$_eo_dir/stderr")" = "dev-run: bench_obs stage=before branch=$OB_BRANCH${OB_COUNTS:+ $OB_COUNTS}" ] &&
+		{ [ -d "$_eo_dir/before.obs" ] || [ ! -s "$_eo_dir/before.obs" ]; }
+}
+eo_publish_setup() { # DIR: staged stage records for the publication seam
+	mkdir -p "$1/run" "$1/f" "$1/bin" || return 1
+	for _n in before during after; do
+		printf '{"schema":1}\n' >"$1/f/$_n.json" || return 1
+	done
+}
+eo_publish_run() { # DIR FUNCTIONS MODE: the real bench_publish_records under MODE
+	(
+		cd "$1" || exit 1
+		set +u
+		PATH=$PWD/bin:$PATH
+		. "$2"
+		T=$PWD BENCHRUN=$PWD/run IMG=sha256:$(printf '%064d' 3) INPUTS=$(printf '%064d' 2)
+		BENCH_EXEC_ONLY=$3 RET_PROTECT=0
+		export PATH T BENCHRUN IMG INPUTS BENCH_EXEC_ONLY RET_PROTECT
+		bench_leaf() { printf '%s\n' "$1" >>"$T/leaves"; }
+		die() { printf 'dev-run: %s\n' "$1" >&2; exit 125; }
+		bench_publish_records
+	) >"$1/out" 2>"$1/err"
+}
+exec_only_self_check() {
+	_eo_start=$FAILS
+	_eo_original=$TMP/eo-obs.sh
+	obs_branch_extract "$_eo_original" "$SRC/scripts/dev-run.sh" || return 1
+	holds "execution-only default foreign_runnable still refuses" eo_leak_assert "$_eo_original"
+	# Opt-in leak mutant: inverting the guard admits the default overlap (RED).
+	cp "$_eo_original" "$TMP/eo-leak-mutant.sh" || return 1
+	mutate_file "$TMP/eo-leak-mutant.sh" '[ "${BENCH_EXEC_ONLY:-}" = 1 ] || return 1' '[ "${BENCH_EXEC_ONLY:-}" != 1 ] || return 1' || return 1
+	redgreen "execution-only default refusal leak mutant" eo_leak_assert "$TMP/eo-leak-mutant.sh" "$_eo_original"
+	for _eo_case in foreign_allowed foreign_runnable sibling_runnable; do
+		holds "execution-only opt-in admits $_eo_case with its record" eo_admit_assert "$_eo_original" "$_eo_case"
+	done
+	# Admission mutant: a guard that always refuses reddens the opt-in admission.
+	cp "$_eo_original" "$TMP/eo-noadmit-mutant.sh" || return 1
+	mutate_file "$TMP/eo-noadmit-mutant.sh" '[ "${BENCH_EXEC_ONLY:-}" = 1 ] || return 1' 'return 1' || return 1
+	redgreen "execution-only opt-in admission mutant" eo_admit_mutant_assert "$TMP/eo-noadmit-mutant.sh" "$_eo_original"
+	for _eo_case in read shape; do
+		holds "execution-only opt-in still refuses $_eo_case evidence" eo_refused_assert "$_eo_original" "$_eo_case"
+	done
+	# The declaration publishes through the leafless seam, exact bytes, beside the records.
+	cleanup_extract "$TMP/eo-pub.sh" "$SRC/scripts/dev-run.sh" bench_publish_records publish_part publish_leaf || return 1
+	printf '{"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run":"run","image":"sha256:%s","inputs":"%s","protocol":"closure-v1"}\n' \
+		"$(printf '%064d' 3)" "$(printf '%064d' 2)" >"$TMP/eo-want.json" || return 1
+	_eo_pub=$TMP/eo-pub-healthy
+	eo_publish_setup "$_eo_pub" || { fail "execution-only publication setup" healthy; return 1; }
+	eo_publish_run "$_eo_pub" "$TMP/eo-pub.sh" 1
+	expect "execution-only declaration publishes exact bytes" "$?:$(cmp -s "$_eo_pub/run/execution-only.json" "$TMP/eo-want.json"; printf '%s' $?)" '0:0'
+	expect "execution-only declaration mode is 0644" "$(stat -c '%a' "$_eo_pub/run/execution-only.json" 2>/dev/null)" 644
+	expect "execution-only publication is leafless beside the records" \
+		"$(ls "$_eo_pub/run" | LC_ALL=C sort | tr '\n' ' '):$([ ! -e "$_eo_pub/leaves" ] && printf none):$(wc -c <"$_eo_pub/out" | tr -d ' ')" \
+		'after.json before.json during.json execution-only.json :none:0'
+	_eo_pub=$TMP/eo-pub-default
+	eo_publish_setup "$_eo_pub" || { fail "execution-only publication setup" default; return 1; }
+	eo_publish_run "$_eo_pub" "$TMP/eo-pub.sh" ''
+	expect "default publication publishes no declaration" "$?:$([ ! -e "$_eo_pub/run/execution-only.json" ] && printf absent)" '0:absent'
+	_eo_pub=$TMP/eo-pub-rename
+	eo_publish_setup "$_eo_pub" || { fail "execution-only publication setup" rename; return 1; }
+	_br_shim "$_eo_pub" mv 'case $* in *execution-only.json*) exit 1 ;; esac
+exec /usr/bin/mv "$@"' || { fail "execution-only publication setup" rename-shim; return 1; }
+	eo_publish_run "$_eo_pub" "$TMP/eo-pub.sh" 1
+	expect "declaration rename failure keeps the run failed" \
+		"$?:$(cat "$_eo_pub/err"):$([ ! -e "$_eo_pub/run/execution-only.json" ] && printf absent):$(find "$_eo_pub/run" -name '.*part*' | wc -l | tr -d ' '):$(wc -c <"$_eo_pub/out" | tr -d ' ')" \
+		'125:dev-run: publish_failed:absent:0:0'
+	_eo_pub=$TMP/eo-pub-write
+	eo_publish_setup "$_eo_pub" || { fail "execution-only publication setup" write; return 1; }
+	chmod 0500 "$_eo_pub/f" || { fail "execution-only publication setup" write-chmod; return 1; }
+	eo_publish_run "$_eo_pub" "$TMP/eo-pub.sh" 1
+	_eo_write_rc=$?
+	chmod 0700 "$_eo_pub/f"
+	expect "declaration staging failure keeps the run failed" \
+		"$_eo_write_rc:$(grep -Fxq 'dev-run: publish_failed' "$_eo_pub/err" && printf word):$([ ! -e "$_eo_pub/run/execution-only.json" ] && printf absent)" \
+		'125:word:absent'
+	expect "execution-only marker is the one fixed printf" \
+		"$(grep -c "printf 'dev-run: bench_mode execution-only window=non-reserved budget_valid=false" "$SRC/scripts/dev-run.sh")" 1
+	expect "execution-only declaration is the one fixed printf" \
+		"$(grep -Fc '{"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run":"%s","image":"%s","inputs":"%s","protocol":"closure-v1"}' "$SRC/scripts/dev-run.sh")" 1
+	[ "$FAILS" = "$_eo_start" ] || return 1
+}
+
 classifier_self_check() {
 	META=1
 	: >"$TMP/sc-mut"
@@ -6575,6 +6704,7 @@ classifier_self_check() {
 	scanbound_self_check
 	obs_branch_self_check || fail "observation branch fixture" "controls did not complete"
 	publish_run_self_check
+	exec_only_self_check || fail "execution-only fixture" "controls did not complete"
 	oracle_self_check
 	workimage_self_check
 	benchimage_self_check
@@ -6706,7 +6836,7 @@ META=0
 # The three benchmark values and the frozen capture image are scrubbed above; this control fails if a caller's value survived to a gate.
 rg_reset
 reached
-expect "the caller's benchmark environment is scrubbed" "${BOXSET_BENCH_CPUSET-}:${BOXSET_BENCH_CONFIG-}:${BOXSET_BENCH_CGROUP_PARENT-}:${BOXSET_CLOSURE_IMAGE-}" ":::"
+expect "the caller's benchmark environment is scrubbed" "${BOXSET_BENCH_CPUSET-}:${BOXSET_BENCH_CONFIG-}:${BOXSET_BENCH_CGROUP_PARENT-}:${BOXSET_CLOSURE_IMAGE-}:${BOXSET_BENCH_EXECUTION_ONLY-}" "::::"
 if [ "$SELFCHECK_ONLY" = 1 ]; then
 	if [ "$FAILS" -eq 0 ]; then
 		printf 'DEV-RUN-TEST-SELFCHECK-PASS controls=%s\n' "$PASSES"
@@ -7330,6 +7460,42 @@ mutate_file "$TMP/cg-runner.sh" '/sys/fs/cgroup/$BENCHCG/cpuset.cpus.effective' 
 rrp -w bench_invalid "$ISO" env BOXSET_BENCH_CONFIG="$TMP/benchcfg" BOXSET_BENCH_CGROUP_PARENT=bench-other.slice "$TMP/cg-runner.sh" \
 	--bench 0 --write "$bdata/bench-20260101T000061Z/samples" -- true
 bench_cg_refusal "a placement whose effective cpuset holds other cores is refused as side=cgroup"
+# The declared execution-only opt-in is exactly 1 under --bench: any other value, or a set value without
+# --bench, is bench_invalid side=execution_only before Docker; unset or empty keeps the default path, whose
+# next refusal here is the empty configuration, never execution_only.
+eo_refusal() { # $1 description: the run stopped before Docker as bench_invalid side=execution_only
+	if [ "$RS" = 125 ] && grep -Fxq 'dev-run: bench_invalid side=execution_only' "$TMP/rerr" && ! grep -Eq "$RUNNER_STARTED_RE" "$TMP/rerr"; then
+		pass "$1"
+	else
+		fail "$1" "status $RS, $(head -c 200 "$TMP/rerr")"
+	fi
+}
+for bad in 0 2 true 01 '1 ' ' 1' yes; do
+	rrp -w bench_invalid "$ISO" env BOXSET_BENCH_CONFIG="$TMP/benchcfg" BOXSET_BENCH_EXECUTION_ONLY="$bad" "$RUNNER" \
+		--bench 0 --write "$bdata/bench-20260101T000070Z/samples" -- true
+	eo_refusal "execution-only declaration '$bad' is refused as side=execution_only before Docker"
+done
+for bad in 1 2; do
+	rrp -w bench_invalid "$ISO" env BOXSET_BENCH_EXECUTION_ONLY="$bad" "$RUNNER" -- true
+	eo_refusal "execution-only declaration '$bad' without --bench is refused before Docker"
+done
+for eo_val in unset '' 1; do
+	case $eo_val in
+	unset)
+		rrp -w bench_unavailable "$ISO" env BOXSET_BENCH_CONFIG= "$RUNNER" \
+			--bench 0 --write "$bdata/bench-20260101T000071Z/samples" -- true
+		;;
+	*)
+		rrp -w bench_unavailable "$ISO" env BOXSET_BENCH_CONFIG= BOXSET_BENCH_EXECUTION_ONLY="$eo_val" "$RUNNER" \
+			--bench 0 --write "$bdata/bench-20260101T000071Z/samples" -- true
+		;;
+	esac
+	if [ "$RS" = 125 ] && grep -Fxq 'dev-run: bench_unavailable side=config' "$TMP/rerr" && ! grep -Fq 'execution_only' "$TMP/rerr"; then
+		pass "execution-only declaration '${eo_val}' keeps the default path (the empty config is the refusal)"
+	else
+		fail "execution-only default path '${eo_val}'" "status $RS, $(head -c 200 "$TMP/rerr")"
+	fi
+done
 # The mount-table fallback reads the field after the `-` separator, never a fixed position: a bind's
 # mountinfo line without optional fields carries the mount source (/dev/md4) in field 9, which the old
 # parse read as the filesystem word and turned into data_mounted=false. The runner's own parser is

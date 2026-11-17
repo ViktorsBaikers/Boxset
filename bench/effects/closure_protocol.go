@@ -1092,31 +1092,41 @@ func closureJudgeArms(set *closureRecordSet) closureVerdict {
 	return v
 }
 
-func closureJudgeControl(set *closureRecordSet, kind string) closureVerdict {
-	v := closureVerdict{Status: 0, Marker: "CLOSURE-CONTROL-PASS kind=" + kind}
+// closureControlIdentity proves one control's actual execution identity — the
+// load witness, mode, arms, distinct control binary and write witnesses —
+// without any budget predicate. The ordinary control verdict and the
+// execution-only judge share it, so the identity rules cannot drift apart.
+func closureControlIdentity(set *closureRecordSet, kind string) error {
 	if err := closureLoadWitness(set); err != nil {
-		return closureVerdict{Status: 2, Marker: "CLOSURE-BENCH-INVALID", Reasons: []string{closureReason(err)}}
+		return err
 	}
 	if set.Header.Mode != kind {
-		return closureVerdict{Status: 2, Marker: "CLOSURE-BENCH-INVALID", Reasons: []string{"control_mode"}}
+		return benchprofile.Invalid("control_mode")
 	}
-	healthyID, controlID := "healthy", "control"
+	healthyID := "healthy"
 	healthyOK := set.Header.Arms[0]
 	controlOK := set.Header.Arms[1]
 	if set.Header.Arms[0].ID != healthyID {
 		healthyOK, controlOK = set.Header.Arms[1], set.Header.Arms[0]
 	}
 	if healthyOK.Control != "none" || controlOK.Control != kind {
-		return closureVerdict{Status: 2, Marker: "CLOSURE-BENCH-INVALID", Reasons: []string{"control_arm"}}
+		return benchprofile.Invalid("control_arm")
 	}
 	if kind == "query-slow" && closureBuildDigest(healthyOK.Build) == closureBuildDigest(controlOK.Build) {
-		return closureVerdict{Status: 2, Marker: "CLOSURE-BENCH-INVALID", Reasons: []string{"control_binary"}}
+		return benchprofile.Invalid("control_binary")
 	}
 	if kind == "write-block" {
-		if err := controlWriteWitnesses(set); err != nil {
-			return closureVerdict{Status: 2, Marker: "CLOSURE-BENCH-INVALID", Reasons: []string{err.Error()}}
-		}
+		return controlWriteWitnesses(set)
 	}
+	return nil
+}
+
+func closureJudgeControl(set *closureRecordSet, kind string) closureVerdict {
+	v := closureVerdict{Status: 0, Marker: "CLOSURE-CONTROL-PASS kind=" + kind}
+	if err := closureControlIdentity(set, kind); err != nil {
+		return closureVerdict{Status: 2, Marker: "CLOSURE-BENCH-INVALID", Reasons: []string{closureReason(err)}}
+	}
+	healthyID, controlID := "healthy", "control"
 	failures := 0
 	for _, key := range closureBudgetKeys() {
 		if kind == "write-block" && !key.jobs || kind == "query-slow" && key.jobs {
@@ -1350,6 +1360,10 @@ type closureJudgeInput struct {
 	before  string
 	during  string
 	after   string
+	// declared marks a run carrying the execution-only declaration; declaration
+	// holds its readable bytes, nil when the file exists but the image cannot read it.
+	declared    bool
+	declaration []byte
 }
 
 // closureImageFor resolves the immutable image the judge reads. Tests and the
@@ -1400,8 +1414,18 @@ func closureImageFor(root string) (*benchprofile.Image, error) {
 	return benchprofile.NewImage(imageRoot, uid, manifest), nil
 }
 
-// loadClosureJudgeRun reads one run only through the immutable image.
+// loadClosureJudgeRun reads one run only through the immutable image. A run
+// carrying the runner's execution-only declaration is refused here: its
+// evidence can never earn a budget verdict, even when the declaration itself
+// is unreadable or malformed.
 func loadClosureJudgeRun(im *benchprofile.Image, runDir string) (*closureJudgeInput, error) {
+	return loadClosureJudgeRunMode(im, runDir, false)
+}
+
+// loadClosureJudgeRunMode is the one loader body. executionOnly admits a
+// declared run for the execution-only judge, which verifies the declaration
+// itself; every other consumer refuses it.
+func loadClosureJudgeRunMode(im *benchprofile.Image, runDir string, executionOnly bool) (*closureJudgeInput, error) {
 	run, err := im.Locate(runDir)
 	if err != nil {
 		return nil, err
@@ -1410,6 +1434,14 @@ func loadClosureJudgeRun(im *benchprofile.Image, runDir string) (*closureJudgeIn
 		return nil, err
 	}
 	base := im.RunPath(run)
+	// Declaration detection is existence, never parse: only a missing file is an
+	// undeclared run. An unreadable, mutable, unlisted or malformed declaration is
+	// still declared, so the refusal never depends on a successful parse.
+	declaration, declErr := im.ReadImported(filepath.Join(base, closureExecutionOnlyLeaf), 65536, "declaration")
+	declared := declErr == nil || closureReason(declErr) != "declaration_missing"
+	if declared && !executionOnly {
+		return nil, benchprofile.Invalid("execution_only_run")
+	}
 	paths := [3]string{
 		filepath.Join(base, "before.json"),
 		filepath.Join(base, "during.json"),
@@ -1443,7 +1475,59 @@ func loadClosureJudgeRun(im *benchprofile.Image, runDir string) (*closureJudgeIn
 		return nil, benchprofile.Invalid("identity_mismatch")
 	}
 	return &closureJudgeInput{run: run, set: set, records: records, samples: closureDigestBytes(samples),
-		before: closureDigestBytes(datas[0]), during: closureDigestBytes(datas[1]), after: closureDigestBytes(datas[2])}, nil
+		before: closureDigestBytes(datas[0]), during: closureDigestBytes(datas[1]), after: closureDigestBytes(datas[2]),
+		declared: declared, declaration: declaration}, nil
+}
+
+// closureExecutionOnlyLeaf is the runner-owned declaration beside the three
+// stage records of a declared execution-only run.
+const closureExecutionOnlyLeaf = "execution-only.json"
+
+// closureExecutionOnlyDeclaration is the fixed-key declaration the runner
+// publishes: a non-reserved window, never budget-valid, joined to the run's
+// own wire identity.
+type closureExecutionOnlyDeclaration struct {
+	Declaration string `json:"declaration"`
+	Window      string `json:"window"`
+	BudgetValid bool   `json:"budget_valid"`
+	Run         string `json:"run"`
+	Image       string `json:"image"`
+	Inputs      string `json:"inputs"`
+	Protocol    string `json:"protocol"`
+}
+
+// decodeClosureExecutionOnly strictly decodes the declaration: exactly its
+// seven keys, no duplicate, no null, nothing trailing, and the fixed
+// non-budget-valid values.
+func decodeClosureExecutionOnly(data []byte) (closureExecutionOnlyDeclaration, error) {
+	var d closureExecutionOnlyDeclaration
+	if err := closureDecodeJSON(data, &d, reflect.TypeFor[closureExecutionOnlyDeclaration](), 65536, "declaration"); err != nil {
+		return d, err
+	}
+	if d.Declaration != "execution-only" || d.Window != "non-reserved" || d.BudgetValid || d.Protocol != closureProtocol {
+		return d, benchprofile.Invalid("declaration_invalid")
+	}
+	return d, nil
+}
+
+// closureExecutionOnlyCheck verifies one loaded run's declaration: present,
+// readable through the image, the fixed shape, and joined to the wire header
+// (which the loader already joined to the record envelopes).
+func closureExecutionOnlyCheck(in *closureJudgeInput) error {
+	if !in.declared {
+		return benchprofile.Invalid("declaration_missing")
+	}
+	if in.declaration == nil {
+		return benchprofile.Invalid("declaration_unavailable")
+	}
+	d, err := decodeClosureExecutionOnly(in.declaration)
+	if err != nil {
+		return err
+	}
+	if d.Run != in.run || d.Image != in.set.Header.Image || d.Inputs != in.set.Header.Inputs {
+		return benchprofile.Invalid("declaration_mismatch")
+	}
+	return nil
 }
 
 // closureBaselinePath is the one authoritative leaf.
@@ -1464,20 +1548,24 @@ func loadClosureBaseline(im *benchprofile.Image) (benchprofile.BaselineManifest,
 
 // closureNeed is one judge CLI invocation.
 type closureNeed struct {
-	root      string
-	run       string
-	queryRun  string
-	blockRun  string
-	compare   string
-	expect    string
-	establish bool
-	inputs    string
+	root          string
+	run           string
+	queryRun      string
+	blockRun      string
+	compare       string
+	expect        string
+	establish     bool
+	inputs        string
+	executionOnly bool
 }
 
 // judgeClosure is the direct-built judge entry: 0 PASS, 1 FAIL, 2 INVALID.
 func judgeClosure(n closureNeed, stdout, stderr io.Writer) int {
 	if n.establish {
 		return closureEstablish(n, stdout, stderr)
+	}
+	if n.executionOnly {
+		return closureExecutionOnlyJudge(n, stdout, stderr)
 	}
 	im, err := closureImageFor(n.root)
 	if err != nil {
@@ -1594,6 +1682,79 @@ func judgeClosure(n closureNeed, stdout, stderr io.Writer) int {
 	}
 	say(stdout, "relative=comparison_required\n")
 	say(stdout, "%s\n", verdict.Marker)
+	return 0
+}
+
+// closureExecutionOnlyJudge verifies a declared execution-only run: actual
+// execution, complete wire/identity/load witnesses, the control execution
+// identity and the runner-owned non-reserved-window/not-budget-valid
+// declaration. It never evaluates a budget predicate, never loads or
+// establishes a baseline, and exits 0 or 2 only.
+func closureExecutionOnlyJudge(n closureNeed, stdout, stderr io.Writer) int {
+	invalid := func(err error) int {
+		say(stdout, "CLOSURE-BENCH-INVALID reason=%s\n", closureReason(err))
+		return 2
+	}
+	im, err := closureImageFor(n.root)
+	if err != nil {
+		return invalid(err)
+	}
+	healthy, err := loadClosureJudgeRunMode(im, n.run, true)
+	if err != nil {
+		return invalid(err)
+	}
+	if err := closureExecutionOnlyCheck(healthy); err != nil {
+		return invalid(err)
+	}
+	if n.expect != "" {
+		if err := closureControlIdentity(healthy.set, n.expect); err != nil {
+			return invalid(err)
+		}
+		say(stdout, "CLOSURE-EXECUTION-PASS kind=%s window=non-reserved budget_valid=false\n", n.expect)
+		return 0
+	}
+	if healthy.set.Header.Mode != "aa" || healthy.set.Header.Purpose != "acquisition" {
+		say(stdout, "CLOSURE-BENCH-INVALID reason=candidate_mode\n")
+		return 2
+	}
+	if err := closureLoadWitness(healthy.set); err != nil {
+		return invalid(err)
+	}
+	if n.queryRun == "" || n.blockRun == "" {
+		say(stdout, "CLOSURE-BENCH-INVALID reason=control_missing\n")
+		return 2
+	}
+	query, err := loadClosureJudgeRunMode(im, n.queryRun, true)
+	if err != nil {
+		return invalid(err)
+	}
+	block, err := loadClosureJudgeRunMode(im, n.blockRun, true)
+	if err != nil {
+		return invalid(err)
+	}
+	if err := closureExecutionOnlyCheck(query); err != nil {
+		return invalid(err)
+	}
+	if err := closureExecutionOnlyCheck(block); err != nil {
+		return invalid(err)
+	}
+	if err := closureControlIdentity(query.set, "query-slow"); err != nil {
+		say(stdout, "CLOSURE-BENCH-INVALID reason=query_control\n")
+		return 2
+	}
+	if err := closureControlIdentity(block.set, "write-block"); err != nil {
+		say(stdout, "CLOSURE-BENCH-INVALID reason=block_control\n")
+		return 2
+	}
+	if err := closureIdentityJoin(healthy.set, query.set); err != nil {
+		say(stdout, "CLOSURE-BENCH-INVALID reason=query_join\n")
+		return 2
+	}
+	if err := closureIdentityJoin(healthy.set, block.set); err != nil {
+		say(stdout, "CLOSURE-BENCH-INVALID reason=block_join\n")
+		return 2
+	}
+	say(stdout, "CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false\n")
 	return 0
 }
 

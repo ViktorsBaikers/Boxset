@@ -38,7 +38,7 @@
 # BOXSET_BENCH_CONFIG (an absolute path, read from the environment at run time and never written
 # anywhere) mounted read-only at /config. It is valid only with --write of a fresh
 # docs/spikes/data/bench-<UTC YYYYMMDDTHHMMSSZ>/samples root and never with --capture; every other
-# form is rejected before Docker with `dev-run: bench_invalid side=<cpuset|write|samples|config|cgroup|daemon|image|input>`
+# form is rejected before Docker with `dev-run: bench_invalid side=<cpuset|write|samples|config|cgroup|daemon|image|input|execution_only>`
 # or `dev-run: bench_unavailable side=config` (variable unset or empty), exit 125; the daemon must be
 # a unix socket of this machine that runs this machine's kernel (the host /proc and /sys are what is
 # observed), and no endpoint is ever printed. The container itself is proven to be this machine's: the pid
@@ -108,6 +108,20 @@
 # through `docker image inspect` and requiring the same id back; the image's inputs manifest is still read.
 # Any other shape is `dev-run: bench_invalid side=image` before Docker, and an id this daemon does not hold is
 # the same refusal before the work image is built or any container is created, exit 125. Unset keeps the build.
+#
+# BOXSET_BENCH_EXECUTION_ONLY (--bench only) is the declared opt-in execution-only mode: unset or empty keeps
+# the default reserved-window refusal byte-for-byte; exactly 1 opts in; any other value, or a set value without
+# --bench, is `dev-run: bench_invalid side=execution_only` before Docker, exit 125. The opt-in admits observed
+# overlap ineligibility (foreign_allowed/foreign_runnable/sibling_runnable) at the observation's two overlap
+# refusals only: every ineligible observation, event and line is still recorded, and every read, shape, mount,
+# identity, cap or storage-protection failure still refuses. The runner then emits
+# `dev-run: bench_mode execution-only window=non-reserved budget_valid=false` and publishes
+# RUN/execution-only.json, the fixed-key declaration
+# {"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run","image","inputs","protocol":"closure-v1"}
+# joining run/image/inputs to the wire header and the record envelopes, beside the three stage records through
+# the same leafless publication seam; its failure is the existing publish_failed. The mode claims no budget
+# validity: the ordinary judge and establish refuse a declared run, and only the judge's own -execution-only
+# mode verifies it, never a budget.
 #
 # Cleanup in data mode keeps the work bytes: the private work is the named success
 # escrow and no cleanup erases it. Only after the measured container's checked
@@ -745,6 +759,10 @@ shift
 # never reported as side=write.
 if [ "$HAVE_BENCHDATA" = 1 ] && [ "$HAVE_BENCH" = 0 ]; then die 'bench_invalid side=data'; fi
 if [ "$HAVE_BENCHINPUT" = 1 ] && [ "$HAVE_BENCH" = 0 ]; then die 'bench_invalid side=input'; fi
+# BOXSET_BENCH_EXECUTION_ONLY is read for every invocation, but only --bench may carry it: a set value without
+# --bench is refused here before Docker, whatever else the invocation gets wrong.
+BENCH_EXEC_ONLY=${BOXSET_BENCH_EXECUTION_ONLY:-}
+if [ -n "$BENCH_EXEC_ONLY" ] && [ "$HAVE_BENCH" = 0 ]; then die 'bench_invalid side=execution_only'; fi
 # --timeout is whole seconds. Until 600 s every run may ask for it; above that only a benchmark run may,
 # and never above 3600 s. The rule is checked here, before the benchmark configuration, so an out-of-range
 # deadline is refused as timeout_invalid whatever else the invocation asks for.
@@ -803,6 +821,11 @@ bench_input_path() {
 	INSRC=$_bi_r/$1
 }
 if [ "$HAVE_BENCH" = 1 ]; then
+	# The declared execution-only opt-in is exactly 1; unset or empty keeps the default path.
+	case $BENCH_EXEC_ONLY in
+	'' | 1) ;;
+	*) die 'bench_invalid side=execution_only' ;;
+	esac
 	[ "$HAVE_CAPTURE" = 0 ] || die capture_flag_invalid
 	bench_ids "$BENCHCPU" || die 'bench_invalid side=cpuset'
 	BENCHLIST=$IDS
@@ -2273,9 +2296,10 @@ bench_obs() {
 		return 1
 	}
 	# The overlap already retained an ineligible leaf for a foreign, runnable or
-	# sibling observation: it is sticky, so no later scan can clear it.
+	# sibling observation: it is sticky, so no later scan can clear it. The declared
+	# execution-only opt-in admits the observation; it never clears the record.
 	if [ "$1" -gt 0 ] || [ "$2" -gt 0 ] || [ "$4" -gt 0 ]; then
-		return 1
+		[ "${BENCH_EXEC_ONLY:-}" = 1 ] || return 1
 	fi
 	# The view must be the whole machine's, and the kernel's own total is read after the scan, so on a machine
 	# whose threads churn — this run's own workers included — the snapshot and the scan can land on either side
@@ -2313,7 +2337,7 @@ bench_obs() {
 			return 1
 		}
 		if [ "$1" -gt 0 ] || [ "$2" -gt 0 ] || [ "$4" -gt 0 ]; then
-			return 1
+			[ "${BENCH_EXEC_ONLY:-}" = 1 ] || return 1
 		fi
 	done
 	# A counter that moved (or went backwards) invalidates the sample: recorded as
@@ -2618,6 +2642,8 @@ bench_terminal_status() {
 	return 0
 }
 if [ "$HAVE_BENCH" = 1 ]; then
+	[ "${BENCH_EXEC_ONLY:-}" != 1 ] ||
+		printf 'dev-run: bench_mode execution-only window=non-reserved budget_valid=false\n' >&2
 	mkdir -m 0700 -- "$T/f" || die bench_evidence_failed
 	bench_must bench_static
 	bench_must bench_obs "$T/f/before.obs" 1
@@ -3191,6 +3217,13 @@ bench_publish_records() {
 		}
 		publish_part "$_src" "$BENCHRUN/$_n.json" "${_n}_record" || die publish_failed
 	done
+	# The declared execution-only mode publishes its runner-owned declaration beside
+	# the stage records through the same leafless seam; a failure is publish_failed.
+	if [ "${BENCH_EXEC_ONLY:-}" = 1 ]; then
+		printf '{"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run":"%s","image":"%s","inputs":"%s","protocol":"closure-v1"}\n' \
+			"${BENCHRUN##*/}" "$IMG" "$INPUTS" >"$T/f/execution-only.json" || die publish_failed
+		publish_part "$T/f/execution-only.json" "$BENCHRUN/execution-only.json" '' || die publish_failed
+	fi
 	sync -- "$BENCHRUN" || {
 		bench_leaf "BD-PUBLISH:publish:run:sync:published_directory:sync"
 		die publish_failed

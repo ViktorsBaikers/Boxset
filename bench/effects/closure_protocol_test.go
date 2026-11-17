@@ -2122,6 +2122,416 @@ func TestClosureJudgeBuiltStatus(t *testing.T) {
 	}
 }
 
+// ---- execution-only judgment ----------------------------------------------
+
+// execOnlyDeclarationBytes is the exact declaration the runner publishes: the
+// same fixed keys and values the shell publication fixture asserts byte-for-byte.
+func execOnlyDeclarationBytes(run, image, inputs string) []byte {
+	return []byte(fmt.Sprintf(`{"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run":"%s","image":"%s","inputs":"%s","protocol":"closure-v1"}`+"\n",
+		run, image, inputs))
+}
+
+// writeExecOnlyDeclaration adds one declaration leaf to an already-written
+// judge image. listed=false keeps it out of the manifest and mode 0644 makes
+// it mutable: both exist, neither is readable through the image.
+func writeExecOnlyDeclaration(t *testing.T, root, run string, data []byte, listed bool, mode os.FileMode) {
+	t.Helper()
+	dir := filepath.Join(root, "docs", "spikes", "data", run)
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "execution-only.json"), data, mode); err != nil {
+		t.Fatal(err)
+	}
+	if listed {
+		manifestPath := os.Getenv("BOXSET_CLOSURE_MANIFEST")
+		manifest, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry := sha256Hex(data) + "  /src/docs/spikes/data/" + run + "/execution-only.json\n"
+		if err := os.WriteFile(manifestPath, append(manifest, entry...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type execOnlyWorld struct {
+	root    string
+	paths   map[string]string
+	healthy *closureRecordSet
+	query   *closureRecordSet
+	block   *closureRecordSet
+}
+
+func newExecOnlyWorld(t *testing.T, healthy, query, block *closureRecordSet) *execOnlyWorld {
+	t.Helper()
+	runs := map[string]*closureRecordSet{
+		healthy.Header.Run: healthy, query.Header.Run: query, block.Header.Run: block,
+	}
+	root := t.TempDir()
+	paths := writeJudgeImage(t, root, runs, nil)
+	return &execOnlyWorld{root: root, paths: paths, healthy: healthy, query: query, block: block}
+}
+
+func defaultExecOnlySets() (*closureRecordSet, *closureRecordSet, *closureRecordSet) {
+	return testSet("aa", false),
+		testControlSet("query-slow", "bench-20261029T120001Z"),
+		testControlSet("write-block", "bench-20261029T120002Z")
+}
+
+func newDefaultExecOnlyWorld(t *testing.T) *execOnlyWorld {
+	t.Helper()
+	healthy, query, block := defaultExecOnlySets()
+	return newExecOnlyWorld(t, healthy, query, block)
+}
+
+func (w *execOnlyWorld) declare(t *testing.T, set *closureRecordSet) {
+	t.Helper()
+	writeExecOnlyDeclaration(t, w.root, set.Header.Run,
+		execOnlyDeclarationBytes(set.Header.Run, set.Header.Image, set.Header.Inputs), true, 0o444)
+}
+
+func (w *execOnlyWorld) need() closureNeed {
+	return closureNeed{root: w.root, run: w.paths[w.healthy.Header.Run],
+		queryRun: w.paths[w.query.Header.Run], blockRun: w.paths[w.block.Header.Run], executionOnly: true}
+}
+
+func execOnlyJudge(t *testing.T, n closureNeed) (int, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := judgeClosure(n, &stdout, &stderr)
+	return code, stdout.String()
+}
+
+func execOnlyRefusal(t *testing.T, n closureNeed, reason string) {
+	t.Helper()
+	code, out := execOnlyJudge(t, n)
+	if code != 2 || out != "CLOSURE-BENCH-INVALID reason="+reason+"\n" {
+		t.Fatalf("refusal = %d %q, want 2 reason=%s", code, out, reason)
+	}
+}
+
+func TestClosureExecutionOnly(t *testing.T) {
+	t.Run("aa execution pass without baseline or budget verdict", func(t *testing.T) {
+		w := newDefaultExecOnlyWorld(t)
+		w.declare(t, w.healthy)
+		w.declare(t, w.query)
+		w.declare(t, w.block)
+		code, out := execOnlyJudge(t, w.need())
+		if code != 0 || out != "CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false\n" {
+			t.Fatalf("execution-only aa = %d %q", code, out)
+		}
+	})
+	t.Run("over-budget and noisy samples never earn a budget verdict", func(t *testing.T) {
+		healthy, query, block := defaultExecOnlySets()
+		setArmElapsed(healthy, "a1", 30_000_000)
+		setArmElapsed(healthy, "a2", 60_000_000)
+		if v := closureJudge(healthy); v.Status == 0 {
+			t.Fatalf("the mutated samples must not pass ordinary judgment: %v", v)
+		}
+		w := newExecOnlyWorld(t, healthy, query, block)
+		w.declare(t, w.healthy)
+		w.declare(t, w.query)
+		w.declare(t, w.block)
+		code, out := execOnlyJudge(t, w.need())
+		if code != 0 || out != "CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false\n" {
+			t.Fatalf("over-budget execution-only = %d %q", code, out)
+		}
+		ordinary := w.need()
+		ordinary.executionOnly = false
+		execOnlyRefusal(t, ordinary, "execution_only_run")
+	})
+	t.Run("query-slow execution identity without the control predicate", func(t *testing.T) {
+		healthy, query, block := defaultExecOnlySets()
+		w := newExecOnlyWorld(t, healthy, query, block)
+		w.declare(t, w.query)
+		n := closureNeed{root: w.root, run: w.paths[query.Header.Run], expect: "query-slow", executionOnly: true}
+		code, out := execOnlyJudge(t, n)
+		if code != 0 || out != "CLOSURE-EXECUTION-PASS kind=query-slow window=non-reserved budget_valid=false\n" {
+			t.Fatalf("query-slow execution-only = %d %q", code, out)
+		}
+		// A control whose samples never slow down fails the ordinary predicate;
+		// the execution-only judge still verifies its execution identity.
+		fast := testSet("query-slow", false)
+		fast.Header.Run = "bench-20261029T120011Z"
+		if v := closureJudgeControl(fast, "query-slow"); v.Status != 1 {
+			t.Fatalf("fast control ordinary verdict = %d, want predicate FAIL", v.Status)
+		}
+		w2 := newExecOnlyWorld(t, healthy, fast, block)
+		w2.declare(t, fast)
+		n2 := closureNeed{root: w2.root, run: w2.paths[fast.Header.Run], expect: "query-slow", executionOnly: true}
+		code, out = execOnlyJudge(t, n2)
+		if code != 0 || out != "CLOSURE-EXECUTION-PASS kind=query-slow window=non-reserved budget_valid=false\n" {
+			t.Fatalf("fast control execution-only = %d %q", code, out)
+		}
+	})
+	t.Run("write-block execution identity and missing write witnesses", func(t *testing.T) {
+		healthy, query, block := defaultExecOnlySets()
+		w := newExecOnlyWorld(t, healthy, query, block)
+		w.declare(t, w.block)
+		n := closureNeed{root: w.root, run: w.paths[block.Header.Run], expect: "write-block", executionOnly: true}
+		code, out := execOnlyJudge(t, n)
+		if code != 0 || out != "CLOSURE-EXECUTION-PASS kind=write-block window=non-reserved budget_valid=false\n" {
+			t.Fatalf("write-block execution-only = %d %q", code, out)
+		}
+		for _, c := range []struct {
+			name   string
+			mutate func(*closureRecordSet)
+			reason string
+		}{
+			{"control witness absent", func(s *closureRecordSet) {
+				for i := range s.Executions {
+					if s.Executions[i].Arm != "control" {
+						continue
+					}
+					for j := range s.Executions[i].Jobs {
+						job := &s.Executions[i].Jobs[j]
+						job.ControlHoldNS, job.WriterWaitNS, job.BulkCommits = 0, 0, 0
+					}
+				}
+			}, "control_witness"},
+			{"healthy witness spoiled", func(s *closureRecordSet) {
+				for i := range s.Executions {
+					if s.Executions[i].Arm != "healthy" {
+						continue
+					}
+					s.Executions[i].Jobs[0].ControlHoldNS = 5
+				}
+			}, "healthy_witness"},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				h2, q2, b2 := defaultExecOnlySets()
+				c.mutate(b2)
+				w2 := newExecOnlyWorld(t, h2, q2, b2)
+				w2.declare(t, b2)
+				n2 := closureNeed{root: w2.root, run: w2.paths[b2.Header.Run], expect: "write-block", executionOnly: true}
+				execOnlyRefusal(t, n2, c.reason)
+			})
+		}
+	})
+	t.Run("missing declaration refuses", func(t *testing.T) {
+		w := newDefaultExecOnlyWorld(t)
+		execOnlyRefusal(t, w.need(), "declaration_missing")
+		w.declare(t, w.healthy)
+		w.declare(t, w.block)
+		execOnlyRefusal(t, w.need(), "declaration_missing")
+	})
+	t.Run("mismatched declaration refuses", func(t *testing.T) {
+		for _, c := range []struct{ name, run, image, inputs string }{
+			{"run", "bench-20261029T129999Z", "sha256:" + closureTestDigest, closureTestDigest},
+			{"image", "bench-20261029T120000Z", "sha256:" + strings.Repeat("f", 64), closureTestDigest},
+			{"inputs", "bench-20261029T120000Z", "sha256:" + closureTestDigest, strings.Repeat("f", 64)},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				w := newDefaultExecOnlyWorld(t)
+				writeExecOnlyDeclaration(t, w.root, w.healthy.Header.Run,
+					execOnlyDeclarationBytes(c.run, c.image, c.inputs), true, 0o444)
+				w.declare(t, w.query)
+				w.declare(t, w.block)
+				execOnlyRefusal(t, w.need(), "declaration_mismatch")
+			})
+		}
+	})
+	t.Run("unreadable declaration refuses every consumer", func(t *testing.T) {
+		for _, c := range []struct {
+			name   string
+			listed bool
+			mode   os.FileMode
+		}{
+			{"mutable", true, 0o644},
+			{"unlisted", false, 0o444},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				w := newDefaultExecOnlyWorld(t)
+				writeExecOnlyDeclaration(t, w.root, w.healthy.Header.Run,
+					execOnlyDeclarationBytes(w.healthy.Header.Run, w.healthy.Header.Image, w.healthy.Header.Inputs),
+					c.listed, c.mode)
+				execOnlyRefusal(t, w.need(), "declaration_unavailable")
+				ordinary := w.need()
+				ordinary.executionOnly = false
+				execOnlyRefusal(t, ordinary, "execution_only_run")
+			})
+		}
+	})
+	t.Run("malformed declaration never gates the ordinary refusal", func(t *testing.T) {
+		good := execOnlyDeclarationBytes("bench-20261029T120000Z", "sha256:"+closureTestDigest, closureTestDigest)
+		replace := func(old, new string) []byte {
+			return bytes.Replace(good, []byte(old), []byte(new), 1)
+		}
+		for _, c := range []struct {
+			name   string
+			data   []byte
+			reason string
+		}{
+			{"not json", []byte("not-json\n"), "declaration_malformed"},
+			{"budget valid", replace(`"budget_valid":false`, `"budget_valid":true`), "declaration_invalid"},
+			{"reserved window", replace(`"window":"non-reserved"`, `"window":"reserved"`), "declaration_invalid"},
+			{"wrong kind", replace(`"declaration":"execution-only"`, `"declaration":"budget"`), "declaration_invalid"},
+			{"wrong protocol", replace(`"protocol":"closure-v1"`, `"protocol":"closure-v2"`), "declaration_invalid"},
+			{"extra key", replace(`"protocol":"closure-v1"}`, `"protocol":"closure-v1","extra":1}`), "declaration_unexpected"},
+			{"missing key", replace(`,"protocol":"closure-v1"`, ``), "declaration_incomplete"},
+			{"duplicate key", replace(`{"declaration":`, `{"declaration":"execution-only","declaration":`), "declaration_malformed"},
+			{"trailing object", append(append([]byte{}, good...), []byte("{}\n")...), "declaration_trailing"},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				w := newDefaultExecOnlyWorld(t)
+				writeExecOnlyDeclaration(t, w.root, w.healthy.Header.Run, c.data, true, 0o444)
+				execOnlyRefusal(t, w.need(), c.reason)
+				// F1: the ordinary judge refuses the declared run even though
+				// the declaration cannot be parsed; refusal never depends on it.
+				ordinary := w.need()
+				ordinary.executionOnly = false
+				execOnlyRefusal(t, ordinary, "execution_only_run")
+			})
+		}
+	})
+	t.Run("ordinary judge refuses declared runs beside a baseline", func(t *testing.T) {
+		w := newDefaultExecOnlyWorld(t)
+		w.declare(t, w.healthy)
+		writeClosureBaseline(t, w.root, baselineFor(t, w.healthy, w.query, w.block, w.paths))
+		ordinary := w.need()
+		ordinary.executionOnly = false
+		code, out := execOnlyJudge(t, ordinary)
+		if code != 2 || out != "CLOSURE-BENCH-INVALID reason=execution_only_run\n" || strings.Contains(out, "CLOSURE-BENCH-PASS") {
+			t.Fatalf("declared candidate = %d %q", code, out)
+		}
+		w2 := newDefaultExecOnlyWorld(t)
+		w2.declare(t, w2.query)
+		writeClosureBaseline(t, w2.root, baselineFor(t, w2.healthy, w2.query, w2.block, w2.paths))
+		ordinary2 := w2.need()
+		ordinary2.executionOnly = false
+		execOnlyRefusal(t, ordinary2, "execution_only_run")
+	})
+	t.Run("establish refuses declared runs including unreadable and malformed", func(t *testing.T) {
+		t.Setenv("BOXSET_CLOSURE_IMAGE", "sha256:"+closureTestDigest)
+		source, files := testSourceSHA(t)
+		for _, c := range []struct {
+			name   string
+			data   []byte
+			listed bool
+			mode   os.FileMode
+		}{
+			{"valid", nil, true, 0o444},
+			{"malformed", []byte("not-json\n"), true, 0o444},
+			{"unreadable", nil, true, 0o644},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				healthy := testSet("aa", false)
+				healthy.Header.Run = "bench-20261029T130000Z"
+				query := testControlSet("query-slow", "bench-20261029T130001Z")
+				block := testControlSet("write-block", "bench-20261029T130002Z")
+				for _, set := range []*closureRecordSet{healthy, query, block} {
+					for i := range set.Header.Arms {
+						set.Header.Arms[i].SourceSHA256 = source
+					}
+				}
+				w := newExecOnlyWorld(t, healthy, query, block)
+				data := c.data
+				if data == nil {
+					data = execOnlyDeclarationBytes(healthy.Header.Run, healthy.Header.Image, healthy.Header.Inputs)
+				}
+				writeExecOnlyDeclaration(t, w.root, healthy.Header.Run, data, c.listed, c.mode)
+				writeClosureInputs(t, w.root, healthy.Header.Run,
+					testClosureInputs(t, "bench-20261029T130000Z", source, files))
+				n := closureNeed{root: w.root, run: w.paths[healthy.Header.Run],
+					queryRun: w.paths[query.Header.Run], blockRun: w.paths[block.Header.Run],
+					establish: true, inputs: w.paths[healthy.Header.Run]}
+				var stdout, stderr bytes.Buffer
+				if code := judgeClosure(n, &stdout, &stderr); code != 2 ||
+					stdout.String() != "CLOSURE-BENCH-INVALID reason=execution_only_run\n" {
+					t.Fatalf("establish declared = %d %q", code, stdout.String())
+				}
+			})
+		}
+	})
+	t.Run("wrong control mode and binary refuse", func(t *testing.T) {
+		w := newDefaultExecOnlyWorld(t)
+		w.declare(t, w.healthy)
+		n := closureNeed{root: w.root, run: w.paths[w.healthy.Header.Run], expect: "query-slow", executionOnly: true}
+		execOnlyRefusal(t, n, "control_mode")
+		// Below the wire: two arms sharing one build digest cannot prove a
+		// distinct control binary. The shared identity rule refuses them.
+		q := testSet("query-slow", false)
+		q.Header.Arms[1].Build = q.Header.Arms[0].Build
+		if err := closureControlIdentity(q, "query-slow"); closureReason(err) != "control_binary" {
+			t.Fatalf("identical control build = %v, want control_binary", err)
+		}
+	})
+	t.Run("missing load witness refuses", func(t *testing.T) {
+		w := newDefaultExecOnlyWorld(t)
+		w.declare(t, w.healthy)
+		w.declare(t, w.query)
+		w.declare(t, w.block)
+		// The encoder refuses a zero load window, so the spoiled wire is patched
+		// into the image directly: the judge must still refuse the missing witness.
+		samplesPath := filepath.Join(w.paths[w.healthy.Header.Run], "samples", "samples.jsonl")
+		data, err := os.ReadFile(samplesPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		patched := bytes.Replace(data, []byte(`"operations":[1,1]`), []byte(`"operations":[0,1]`), 1)
+		if bytes.Equal(patched, data) {
+			t.Fatal("the wire holds no load operations token to spoil")
+		}
+		samplesDir := filepath.Dir(samplesPath)
+		if err := os.Chmod(samplesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(samplesPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(samplesPath, patched, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(samplesPath, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(samplesDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := os.Getenv("BOXSET_CLOSURE_MANIFEST")
+		manifest, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		suffix := "  /src/docs/spikes/data/" + w.healthy.Header.Run + "/samples/samples.jsonl"
+		var lines []string
+		for _, line := range strings.Split(string(manifest), "\n") {
+			if strings.HasSuffix(line, suffix) {
+				line = sha256Hex(patched) + suffix
+			}
+			lines = append(lines, line)
+		}
+		if err := os.WriteFile(manifestPath, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		execOnlyRefusal(t, w.need(), "load_witness")
+	})
+	t.Run("flag combinations", func(t *testing.T) {
+		for _, c := range []struct {
+			args     []string
+			conflict bool
+		}{
+			{[]string{"-execution-only"}, true},
+			{[]string{"-closure-judge", "x", "-execution-only"}, false},
+			{[]string{"-closure-judge", "x", "-execution-only", "-expect-control", "query-slow"}, false},
+			{[]string{"-closure-judge", "x", "-execution-only", "-query-run", "q", "-block-run", "b"}, false},
+			{[]string{"-closure-judge", "x", "-execution-only", "-closure-establish", "-closure-inputs", "y"}, true},
+			{[]string{"-closure-judge", "x", "-execution-only", "-compare-run", "y"}, true},
+			{[]string{"-closure-judge", "x", "-execution-only", "-execution-only"}, true},
+		} {
+			var buf bytes.Buffer
+			if got := closureFlagConflict(c.args, io.Discard, &buf); got != c.conflict {
+				t.Fatalf("argv %v conflict=%v, want %v", c.args, got, c.conflict)
+			}
+		}
+	})
+}
+
 // ---- command proof -------------------------------------------------------
 
 type closureCommandWorld struct {

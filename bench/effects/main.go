@@ -74,6 +74,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	closureBlock := fs.String("block-run", "", "closure judge: the write-block control run directory")
 	closureCompare := fs.String("compare-run", "", "closure judge: the interleaved base/head comparison run directory, or none")
 	expectControl := fs.String("expect-control", "", "closure judge: expect the named control's strict pass, query-slow or write-block")
+	executionOnly := fs.Bool("execution-only", false, "closure judge: verify a declared execution-only run's execution and honest recording, never a budget")
 	closureEstablishFlag := fs.Bool("closure-establish", false, "closure judge: validate the three first-baseline runs and print one candidate manifest")
 	closureInputsFlag := fs.String("closure-inputs", "", "closure establish: the prepared input run directory")
 	closureMode := fs.String("closure", "", "closure acquisition: aa, compare, query-slow or write-block")
@@ -154,7 +155,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return judgeClosure(closureNeed{
 			root: *root, run: *closureJudgeRun, queryRun: *closureQuery,
 			blockRun: *closureBlock, compare: *closureCompare, expect: *expectControl,
-			establish: *closureEstablishFlag, inputs: *closureInputsFlag,
+			establish: *closureEstablishFlag, inputs: *closureInputsFlag, executionOnly: *executionOnly,
 		}, stdout, stderr)
 	}
 	if *closureMode != "" || *closureRehearse {
@@ -224,7 +225,7 @@ func closureCommandProofOnly(args []string) bool {
 func closureFlagConflict(args []string, stdout, stderr io.Writer) bool {
 	names := map[string]bool{
 		"closure-judge": true, "query-run": true, "block-run": true, "compare-run": true,
-		"expect-control": true, "closure-establish": true, "closure-inputs": true,
+		"expect-control": true, "closure-establish": true, "closure-inputs": true, "execution-only": true,
 		"closure": true, "arm-plan": true, "arm-plan-sha256": true, "closure-rehearse": true, "arm": true,
 		"closure-worker": true, "closure-build-info": true, "worker-plan": true,
 		"worker-arm": true, "worker-id": true, "worker-kind": true, "worker-dir": true, "worker-plan-sha256": true,
@@ -280,11 +281,17 @@ func closureFlagConflict(args []string, stdout, stderr io.Writer) bool {
 		if active["closure-inputs"] && !active["closure-establish"] {
 			return true
 		}
+		if active["execution-only"] && (active["closure-establish"] || active["compare-run"]) {
+			return true
+		}
 	} else {
 		for _, name := range []string{"query-run", "block-run", "compare-run", "expect-control", "closure-establish", "closure-inputs"} {
 			if active[name] {
 				return true
 			}
+		}
+		if active["execution-only"] {
+			return true
 		}
 	}
 	if active["closure"] && (active["closure-build-info"] || active["closure-worker"]) {
