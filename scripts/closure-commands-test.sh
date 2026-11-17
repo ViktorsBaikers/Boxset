@@ -400,12 +400,14 @@ step_run() {
 	_sr_rc=$TMP/$_sr_id.producer
 	( set +e; "$@" 2>&1; printf '%s' "$?" >"$_sr_rc" ) | head -c 1048577 >"$EVID/$_sr_id.log"
 	_sr_sink=$?
-	chmod 0600 "$EVID/$_sr_id.log" 2>/dev/null || :
+	chmod 0600 "$EVID/$_sr_id.log" ||
+		{ fail_control "closure evidence" "cannot hold the $_sr_id log at 0600"; fail_verdict; }
 	_sr_prod=$(cat "$_sr_rc" 2>/dev/null || printf 'unknown')
 	case $_sr_prod in
 	'' | *[!0-9]*)
+		# The synced in_flight -1 -1 relation stays pending: an unknown producer
+		# exit is never persisted as a fabricated complete terminal.
 		fail_control "$_sr_id" "the producer exit is unknown"
-		write_status "$_sr_id" complete 255 "$_sr_sink" || :
 		return 0
 		;;
 	esac
@@ -444,8 +446,11 @@ command_inputs_inventory() {
 # first broken forward-custody relation, or nothing when the whole chain holds:
 # exactly one post-finalization DEV-RUN-BENCH-PUBLISHED runner marker for this
 # run, exactly one fixed-count CLOSURE-RUN-COMPLETE helper summary after it,
-# the runner's retained identity/terminal complete at generation 2 with the
-# same attempt as the wire header, and the prepared manifest's capture identity.
+# the runner's retained identity/terminal complete at generation 1 with the
+# same attempt as the wire header, and the prepared manifest's capture
+# identity. Generation 1 is the independent sole-finalization expectation:
+# init writes generation 0 in_flight and the one healthy complete finalize
+# adds exactly one (retention.go's generation+1 rule; annex finalize once).
 # This is the shell command policy's correlation; the 005 codec checks only the
 # helper summary, so a missing runner marker refuses here even when the codec
 # would verify the same bytes.
@@ -478,7 +483,7 @@ forward_reason() {
 		printf 'runner_identity'; return 0
 	fi
 	if ! jq -e --arg attempt "$_fr_attempt" '
-		.schema == 1 and .attempt == $attempt and .generation == 2 and .state == "complete" and
+		.schema == 1 and .attempt == $attempt and .generation == 1 and .state == "complete" and
 		.primary == "none" and .child_exit == 0 and .published == true and
 		.work_state == "private_retained" and .artifact_state == "durable"
 	' "$_fr_diag/terminal.json" >/dev/null 2>&1; then
@@ -638,6 +643,8 @@ default_verify() {
 	cmp -s "$TMP/header.expected" "$EVID/header.json" || refuse stale_evidence
 	[ "$(sha "$EVID/header.json")" = "$(jq -r '.header_sha256 // empty' "$EVID/receipt.json")" ] || refuse stale_evidence
 	[ "$(sha "$_run_root/samples/samples.jsonl")" = "$(jq -r '.samples_sha256 // empty' "$EVID/receipt.json")" ] || refuse stale_evidence
+	# jq -s slurps the whole file; hold the codec's 32 MiB samples cap first.
+	[ "$(wc -c <"$_run_root/samples/samples.jsonl" | tr -d ' ')" -le 33554432 ] || refuse samples_bounds
 	jq -s -e '
 		length == 21 and
 		([.[1:][] | .type] | all(. == "execution")) and
@@ -967,7 +974,7 @@ case "$*" in
 		'{schema:1,run:$run,attempt:$attempt,image:$image,inputs:$inputs,protocol:$proto,fixture:$fix,build:$build}' \
 		>"$_diag/identity.json"
 	jq -cn --arg attempt "$CLOSURE_COMMANDS_TEST_ATTEMPT" \
-		'{schema:1,attempt:$attempt,generation:2,state:"complete",primary:"none",cleanup:[],last_stage:"publish",last_operation:0,child_exit:0,artifact_state:"durable",work_state:"private_retained",published:true,event_count:0}' \
+		'{schema:1,attempt:$attempt,generation:1,state:"complete",primary:"none",cleanup:[],last_stage:"publish",last_operation:0,child_exit:0,artifact_state:"durable",work_state:"private_retained",published:true,event_count:0}' \
 		>"$_diag/terminal.json"
 	chmod 0600 "$_diag/identity.json" "$_diag/terminal.json"
 	sync -- "$_diag/identity.json" "$_diag/terminal.json"
@@ -1080,33 +1087,44 @@ STUB
 		printf '%s' "$_mw"
 	}
 
+	# mutant_receipt WORLD JQARGS... applies one jq filter to both the staged
+	# and the public receipt, so a fabricated world stays internally consistent
+	# and only the shell policy discriminates.
+	mutant_receipt() {
+		_mr_world=$1
+		shift
+		for _r in "$_mr_world/evidence/commands-$_run_stamp/receipt.json" "$_mr_world/data/$_run_stamp/command-proof.json"; do
+			jq "$@" "$_r" >"$_r.new" && mv "$_r.new" "$_r"
+			chmod 0600 "$_r"
+		done
+	}
+
 	# mutant_receipt_sync WORLD recomputes the bench step's output binding in
-	# both the staged and the public candidate after a log mutation, so the
-	# fabricated world is internally consistent and only the original
-	# observation discriminates.
+	# both candidates after a log mutation, so only the original observation
+	# discriminates.
 	mutant_receipt_sync() {
 		_mrs=$1
 		_mrs_log=$_mrs/evidence/commands-$_run_stamp/bench.log
 		chmod 0600 "$_mrs_log"
 		_mrs_sha=$(sha "$_mrs_log")
 		_mrs_bytes=$(wc -c <"$_mrs_log" | tr -d ' ')
-		for _r in "$_mrs/evidence/commands-$_run_stamp/receipt.json" "$_mrs/data/$_run_stamp/command-proof.json"; do
-			jq --arg sha "$_mrs_sha" --argjson bytes "$_mrs_bytes" \
-				'.steps |= map(if .id == "bench" then .output_sha256 = $sha | .output_bytes = $bytes else . end)' \
-				"$_r" >"$_r.new" && mv "$_r.new" "$_r"
-			chmod 0600 "$_r"
-		done
+		mutant_receipt "$_mrs" --arg sha "$_mrs_sha" --argjson bytes "$_mrs_bytes" \
+			'.steps |= map(if .id == "bench" then .output_sha256 = $sha | .output_bytes = $bytes else . end)'
 	}
 
-	# expect_refusal NAME WORLD runs the default verifier against one mutant
-	# world and requires a distinct refusal with zero action calls.
+	# expect_refusal NAME WORLD [TOKEN] runs the default verifier against one
+	# mutant world and requires the pinned refusal reason with zero action calls.
 	expect_refusal() {
-		_er_name=$1 _er_world=$2
+		_er_name=$1 _er_world=$2 _er_token=${3:-}
 		: >"$_counter"
 		_er_status=0
 		verify_world "$_er_world/evidence" "$_er_world/data" >"$TMP/mutant-$1.out" 2>&1 || _er_status=$?
 		if [ "$_er_status" != 1 ] || ! grep -q '^CLOSURE-COMMANDS-REFUSED ' "$TMP/mutant-$1.out"; then
 			fail_control "self-check mutant $1" "exit $_er_status: $(awk 'END { print }' "$TMP/mutant-$1.out")"
+			return 0
+		fi
+		if [ -n "$_er_token" ] && ! grep -q "^CLOSURE-COMMANDS-REFUSED $_er_token\$" "$TMP/mutant-$1.out"; then
+			fail_control "self-check mutant $1" "the refusal reason is not $_er_token"
 			return 0
 		fi
 		if grep -q '^CLOSURE-COMMANDS-PASS' "$TMP/mutant-$1.out"; then
@@ -1138,20 +1156,20 @@ STUB
 	else
 		fail_control "self-check mutant missing-runner-marker" "the codec refused before the shell correlation could discriminate"
 	fi
-	expect_refusal missing-runner-marker "$_mw"
+	expect_refusal missing-runner-marker "$_mw" forward_custody:runner_marker
 	_mutants=$((_mutants + 1))
 
 	# Opposed final-Sync outcome: identical candidate bytes, failed terminal.
 	_mw=$(mutant_world opposed-terminal)
 	jq '.state = "failed" | .published = false' "$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
 		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
-	expect_refusal opposed-terminal "$_mw"
+	expect_refusal opposed-terminal "$_mw" forward_custody:runner_terminal
 	_mutants=$((_mutants + 1))
 
 	# Lost controller observation: the terminal is gone, the bytes remain.
 	_mw=$(mutant_world lost-terminal)
 	rm "$_mw/evidence/$_run_stamp/terminal.json"
-	expect_refusal lost-terminal "$_mw"
+	expect_refusal lost-terminal "$_mw" forward_custody:runner_terminal
 	_mutants=$((_mutants + 1))
 
 	# Lost helper closure: the summary is absent while the runner marker remains.
@@ -1159,23 +1177,24 @@ STUB
 	grep -v '^CLOSURE-RUN-COMPLETE ' "$_mw/evidence/commands-$_run_stamp/bench.log" >"$_mw/bench.log" &&
 		mv "$_mw/bench.log" "$_mw/evidence/commands-$_run_stamp/bench.log"
 	mutant_receipt_sync "$_mw"
-	expect_refusal lost-helper-closure "$_mw"
+	expect_refusal lost-helper-closure "$_mw" forward_custody:helper_summary
 	_mutants=$((_mutants + 1))
 
 	# Foreign context: the retained attempt is another acquisition's.
 	_mw=$(mutant_world foreign-context)
 	jq '.attempt = ("b" * 32)' "$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
 		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
-	expect_refusal foreign-context "$_mw"
+	expect_refusal foreign-context "$_mw" forward_custody:runner_terminal
 	_mutants=$((_mutants + 1))
 
 	# Fabricated marker: the runner marker is present but the terminal is still
-	# in flight at generation 1, so finalization never completed.
+	# in flight at generation 0 (the truthful init shape), so finalization never
+	# completed.
 	_mw=$(mutant_world fabricated-marker)
-	jq '.state = "in_flight" | .generation = 1 | .published = false | .child_exit = "unavailable"' \
+	jq '.state = "in_flight" | .generation = 0 | .published = false | .child_exit = "unavailable"' \
 		"$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
 		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
-	expect_refusal fabricated-marker "$_mw"
+	expect_refusal fabricated-marker "$_mw" forward_custody:runner_terminal
 	_mutants=$((_mutants + 1))
 
 	# Fabricated status: the original pending relation replaces the completed
@@ -1183,7 +1202,67 @@ STUB
 	_mw=$(mutant_world fabricated-status)
 	printf '{"schema":1,"id":"bench","phase":"in_flight","producer_exit":-1,"sink_exit":-1}\n' \
 		>"$_mw/evidence/commands-$_run_stamp/bench.status.json"
-	expect_refusal fabricated-status "$_mw"
+	expect_refusal fabricated-status "$_mw" incomplete_receipt
+	_mutants=$((_mutants + 1))
+
+	# Generation 2 complete: the sole-finalization misread. The real runner
+	# finalizes once, so a second-generation complete terminal is fabricated.
+	_mw=$(mutant_world gen2-complete)
+	jq '.generation = 2' "$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
+		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
+	expect_refusal gen2-complete "$_mw" forward_custody:runner_terminal
+	_mutants=$((_mutants + 1))
+
+	# Single-field terminal conjuncts: each alone must refuse.
+	_mw=$(mutant_world terminal-gen0-complete)
+	jq '.generation = 0' "$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
+		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
+	expect_refusal terminal-gen0-complete "$_mw" forward_custody:runner_terminal
+	_mutants=$((_mutants + 1))
+
+	_mw=$(mutant_world terminal-unpublished)
+	jq '.published = false' "$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
+		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
+	expect_refusal terminal-unpublished "$_mw" forward_custody:runner_terminal
+	_mutants=$((_mutants + 1))
+
+	_mw=$(mutant_world terminal-child-exit)
+	jq '.child_exit = 1' "$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
+		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
+	expect_refusal terminal-child-exit "$_mw" forward_custody:runner_terminal
+	_mutants=$((_mutants + 1))
+
+	# Receipt content: the shell-only exact-argv/count/selection/currentness
+	# layer. The codec validates bounds and schema, never these values, so each
+	# internally consistent world must still refuse here.
+	_mw=$(mutant_world receipt-no-input-run)
+	mutant_receipt "$_mw" '.steps |= map(if .id == "bench" then .argv |= map(select(startswith("INPUT_RUN=") | not)) else . end)'
+	expect_refusal receipt-no-input-run "$_mw" mixed_receipt
+	_mutants=$((_mutants + 1))
+
+	_mw=$(mutant_world receipt-bench-tests-19)
+	mutant_receipt "$_mw" '.steps |= map(if .id == "bench" then .tests = 19 else . end)'
+	expect_refusal receipt-bench-tests-19 "$_mw" mixed_receipt
+	_mutants=$((_mutants + 1))
+
+	_mw=$(mutant_world receipt-selection-missing)
+	_sel=$_mw/evidence/commands-$_run_stamp/selection-ordinary.log
+	grep -vx 'TestInputLimitsLarge' "$_sel" >"$_mw/sel" && mv "$_mw/sel" "$_sel"
+	chmod 0600 "$_sel"
+	_sel_sha=$(sha "$_sel")
+	_sel_bytes=$(wc -c <"$_sel" | tr -d ' ')
+	_sel_tests=$(grep -c '^Test' "$_sel" || :)
+	mutant_receipt "$_mw" --arg sha "$_sel_sha" --argjson bytes "$_sel_bytes" --argjson tests "$_sel_tests" \
+		'.steps |= map(if .id == "selection-ordinary" then .output_sha256 = $sha | .output_bytes = $bytes | .tests = $tests else . end)'
+	expect_refusal receipt-selection-missing "$_mw" incomplete_receipt
+	_mutants=$((_mutants + 1))
+
+	_mw=$(mutant_world receipt-command-inputs)
+	_ci_file=$_mw/evidence/commands-$_run_stamp/command-inputs.json
+	jq '.inputs[0].sha256 = ("f" * 64)' "$_ci_file" >"$_mw/ci" && mv "$_mw/ci" "$_ci_file"
+	chmod 0600 "$_ci_file"
+	mutant_receipt "$_mw" --arg sha "$(sha "$_ci_file")" '.command_inputs_sha256 = $sha'
+	expect_refusal receipt-command-inputs "$_mw" stale_evidence
 	_mutants=$((_mutants + 1))
 
 	# The originals survive every mutant byte-for-byte and still verify green.
@@ -1204,6 +1283,140 @@ STUB
 		fail_verdict
 	fi
 	pass "self-check survival: the original evidence is byte-identical and verifies again with zero action calls"
+
+	# ---- the actual runner terminal sequence through forward_reason --------
+	# The seam terminal is a fixture; this probe drives the actual runner
+	# producer functions against the real helper, so the generation expectation
+	# binds the real sole-finalization shape instead of the seam's bytes.
+	if ! timeout --kill-after=10s 600s docker build --file deploy/dev/Dockerfile --target host-redact \
+		--output "type=local,dest=$_seam/redact" . >"$_seam/redact.log" 2>&1 </dev/null; then
+		fail_control "closure self-check" "the host-redact helper build failed"
+		fail_verdict
+	fi
+	_rs_r=$_seam/redact/redact
+	[ -x "$_rs_r" ] || { fail_control "closure self-check" "no host-redact helper binary"; fail_verdict; }
+	retain_extract() {
+		_rx_out=$1 _rx_src=$2
+		shift 2
+		: >"$_rx_out" || return 1
+		for _rx_name in "$@"; do
+			[ "$(grep -c "^$_rx_name() {" "$_rx_src")" = 1 ] || return 1
+			awk -v name="$_rx_name" '
+				substr($0, 1, length(name) + 4) == name "() {" { on = 1 }
+				on { print }
+				on && $0 == "}" { exit }
+			' "$_rx_src" >>"$_rx_out" || return 1
+		done
+	}
+	_rs=$TMP/real-sequence
+	mkdir -p "$_rs/docs/spikes/diagnostics" ||
+		{ fail_control "closure self-check" "cannot stage the real-sequence world"; fail_verdict; }
+	mkdir -m 0700 "$_rs/docs/spikes/diagnostics/$_run_stamp" ||
+		{ fail_control "closure self-check" "cannot create the real-sequence diagnostic root"; fail_verdict; }
+	retain_extract "$_rs/functions.sh" "$REPO/scripts/dev-run.sh" \
+		bench_retain_failed bench_retain_event bench_journal bench_retain_terminal bench_cleanup_allowed bench_success_cleanup ||
+		{ fail_control "closure self-check" "cannot extract the runner producer functions"; fail_verdict; }
+	[ "$(grep -c '^bench_.*() {' "$_rs/functions.sh")" = 6 ] ||
+		{ fail_control "closure self-check" "the runner function extraction is incomplete"; fail_verdict; }
+	_rs_proto=$(printf '%s' closure-v1 | sha256sum | cut -d' ' -f1)
+	_rs_fix=$(printf '%s' closure-fixture-v1 | sha256sum | cut -d' ' -f1)
+	_rs_build=$(printf '%s:%s' "$_img" "$_ci" | sha256sum | cut -d' ' -f1)
+	_rs_ctx='{"run":"'"$_run_stamp"'","attempt":"'"$_attempt"'","image":"'"$_img"'","inputs":"'"$_ci"'","protocol":"'"$_rs_proto"'","fixture":"'"$_rs_fix"'","build":"'"$_rs_build"'"}'
+	_rs_ctx=$(printf '%s' "$_rs_ctx" | sed 's/["\\]/\\&/g') ||
+		{ fail_control "closure self-check real sequence" "cannot escape the original context"; fail_verdict; }
+	if ! (
+		cd "$_rs" || exit 1
+		set +u
+		BOXSET_BENCH_ORIGINAL_CONTEXT7='["'"$_rs_ctx"'",null]'
+		BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500
+		export BOXSET_BENCH_ORIGINAL_CONTEXT7 BOXSET_BENCH_ORIGINAL_BUDGET_CS
+		timeout 5 "$_rs_r" -bench-retain init -dir "docs/spikes/diagnostics/$_run_stamp" \
+			-run "$_run_stamp" -attempt "$_attempt" -image "$_img" -inputs "$_ci" \
+			-protocol "$_rs_proto" -fixture "$_rs_fix" -build "$_rs_build" || exit 1
+		. "$_rs/functions.sh"
+		R=$_rs_r RET_PROTECT=1 RET_CLEANUP_OK=1 RET_DIR=docs/spikes/diagnostics/$_run_stamp \
+			RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0 CHILD=0
+		export R RET_PROTECT RET_CLEANUP_OK RET_DIR RET_EVENTS RET_GEN RET_TERMINAL CHILD
+		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status observation unavailable transfer_absent 0 || exit 1
+		[ "$(jq -r '.state' "$RET_DIR/terminal.json")" = in_flight ] || exit 9
+		[ "$(jq -r '.generation' "$RET_DIR/terminal.json")" = 0 ] || exit 9
+		bench_success_cleanup || exit 1
+		[ "$(jq -r '.state' "$RET_DIR/terminal.json")" = complete ] || exit 9
+		[ "$(jq -r '.generation' "$RET_DIR/terminal.json")" = 1 ] || exit 9
+	); then
+		fail_control "closure self-check real sequence" "the actual runner did not finalize complete at generation 1"
+		fail_verdict
+	fi
+	pass "self-check real sequence: init gen0 in_flight, diagnostic event, success cleanup, complete gen1 through the actual runner functions"
+	cp "$_evid_base/commands-$_run_stamp/bench.log" "$_rs/bench.log" ||
+		{ fail_control "closure self-check real sequence" "cannot stage the original bench log"; fail_verdict; }
+	_rs_reason=$(forward_reason "$_rs/bench.log" "$_run_stamp" "$_rs/docs/spikes/diagnostics/$_run_stamp" \
+		"$_data_base/$_input_stamp/inputs.json" "$_evid_base/commands-$_run_stamp/header.json" "$_ready")
+	if [ -n "$_rs_reason" ]; then
+		fail_control "closure self-check real sequence" "forward_reason refuses the actual terminal: $_rs_reason"
+		fail_verdict
+	fi
+	pass "self-check real sequence: forward_reason accepts the actual generation-1 terminal"
+	mkdir -p "$_rs/gen2" ||
+		{ fail_control "closure self-check real sequence" "cannot stage the generation-2 candidate"; fail_verdict; }
+	cp "$_rs/docs/spikes/diagnostics/$_run_stamp/identity.json" "$_rs/gen2/identity.json" ||
+		{ fail_control "closure self-check real sequence" "cannot copy the real identity"; fail_verdict; }
+	jq '.generation = 2' "$_rs/docs/spikes/diagnostics/$_run_stamp/terminal.json" >"$_rs/gen2/terminal.json" ||
+		{ fail_control "closure self-check real sequence" "cannot encode the generation-2 terminal"; fail_verdict; }
+	_rs_reason=$(forward_reason "$_rs/bench.log" "$_run_stamp" "$_rs/gen2" \
+		"$_data_base/$_input_stamp/inputs.json" "$_evid_base/commands-$_run_stamp/header.json" "$_ready")
+	if [ "$_rs_reason" != runner_terminal ]; then
+		fail_control "closure self-check real sequence" "a generation-2 complete terminal is not refused as runner_terminal: ${_rs_reason:-accepted}"
+		fail_verdict
+	fi
+	pass "self-check real sequence: forward_reason refuses a generation-2 complete terminal as runner_terminal"
+
+	# ---- unknown producer exit: the truthful pending relation survives -----
+	# The producer subshell dies before writing its rc file. The synced
+	# in_flight -1 -1 relation must stay pending and the step must FAIL; a
+	# fabricated complete terminal would destroy the truthful unknown.
+	rm -f "$TMP/unknown-producer.producer"
+	if (
+		EVID=$_seam/unknown-producer
+		mkdir -m 0700 "$EVID" || exit 1
+		CONTROL_LOG=$EVID/host-controls.log
+		: >"$CONTROL_LOG"
+		FAILED=0
+		CONTROLS=0
+		step_run unknown-producer sh -c 'kill -9 "$PPID"'
+		[ "$FAILED" = 1 ] || exit 1
+		grep -q '^FAIL: unknown-producer: the producer exit is unknown$' "$CONTROL_LOG" || exit 1
+		[ "$(jq -r '.phase' "$EVID/unknown-producer.status.json")" = in_flight ] || exit 1
+		[ "$(jq -r '.producer_exit' "$EVID/unknown-producer.status.json")" = -1 ] || exit 1
+		[ "$(jq -r '.sink_exit' "$EVID/unknown-producer.status.json")" = -1 ] || exit 1
+	); then
+		pass "self-check unknown producer: the pending in_flight -1 -1 relation survives with a FAIL verdict"
+	else
+		fail_control "self-check unknown producer" "the unknown exit did not keep the truthful pending relation"
+		fail_verdict
+	fi
+
+	# ---- missing expectations: the default path is NOT-RUN, exit 2 ---------
+	: >"$_counter"
+	_status=0
+	(
+		cd "$REPO" || exit 2
+		unset RUN PREPARED_INPUT_RUN CPUSET BOXSET_BENCH_CONFIG BOXSET_CLOSURE_COMMAND_ORIGIN BOXSET_CLOSURE_INPUTS_SHA256
+		CLOSURE_COMMANDS_TEST_SEAM=$_seam \
+			CLOSURE_COMMANDS_TEST_COUNTER=$_counter \
+			CLOSURE_COMMANDS_TEST_EVIDENCE_BASE=$_evid_base \
+			CLOSURE_COMMANDS_TEST_DATA_BASE=$_data_base \
+			sh scripts/closure-commands-test.sh
+	) >"$TMP/self-check-notrun.out" 2>&1 || _status=$?
+	if [ "$_status" != 2 ] || ! grep -q '^CLOSURE-COMMANDS-NOT-RUN bench=PREPARED_INPUT_RUN$' "$TMP/self-check-notrun.out"; then
+		fail_control "self-check missing expectations" "exit $_status: $(awk 'END { print }' "$TMP/self-check-notrun.out")"
+		fail_verdict
+	fi
+	if [ -s "$_counter" ]; then
+		fail_control "self-check missing expectations" "the NOT-RUN path executed $(wc -l <"$_counter" | tr -d ' ') accepted commands"
+		fail_verdict
+	fi
+	pass "self-check missing expectations: the default path is NOT-RUN exit 2 with zero action calls"
 	if [ "$FAILED" -ne 0 ]; then
 		fail_verdict
 	fi
