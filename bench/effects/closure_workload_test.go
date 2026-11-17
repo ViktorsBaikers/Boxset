@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -763,4 +764,137 @@ func TestClosureExecutionRefusesPreExistingWork(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "boxset.db")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("refused work copied a fixture: %v", err)
 	}
+}
+
+// TestClosureIdentityDecoderRefusals proves the live file-based identity
+// transport refuses before seed, DB open and execution: an absent, malformed,
+// duplicate-key or bad-shape identity file each names its exact token, and a
+// literal bound to another run/attempt refuses placement_context. The healthy
+// identity binds the same held work root through the same seam.
+func TestClosureIdentityDecoderRefusals(t *testing.T) {
+	base := t.TempDir()
+	work := filepath.Join(base, "work")
+	prepared := filepath.Join(base, "prepared")
+	public := filepath.Join(base, "public")
+	for _, dir := range []string{work, prepared} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, literal := closurePlacementFixture(t, work)
+	closurePlacementStatfs = closureFakeExt4(p.Fsid0, p.Fsid1)
+	t.Cleanup(func() { closurePlacementStatfs = syscall.Fstatfs })
+	source, files := testSourceSHA(t)
+	inputs := testClosureInputs(t, p.Run, source, files)
+	data, err := json.Marshal(&inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prepared, "inputs.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOXSET_CLOSURE_PLACEMENT", string(literal))
+	t.Setenv("BOXSET_DATA_DIR", work)
+	healthy := closureWriteIdentity(t, base, p.Run, p.Attempt)
+	id := closureIdentity{Run: p.Run, Attempt: p.Attempt, Image: "sha256:" + closureTestDigest,
+		Inputs: closureTestDigest, Protocol: closureTestDigest, Fixture: closureTestDigest, Build: closureTestDigest}
+	writeVariant := func(name string, mutate func(*closureIdentity)) string {
+		v := id
+		mutate(&v)
+		raw, err := json.Marshal(&v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(base, name)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	badRun := writeVariant("bad-run.json", func(v *closureIdentity) { v.Run = "not-a-run" })
+	badAttempt := writeVariant("bad-attempt.json", func(v *closureIdentity) { v.Attempt = "zz" })
+	otherAttempt := writeVariant("other-attempt.json", func(v *closureIdentity) { v.Attempt = strings.Repeat("c", 32) })
+	healthyBytes, err := os.ReadFile(healthy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformed := filepath.Join(base, "malformed.json")
+	if err := os.WriteFile(malformed, []byte(`{"run":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	duplicate := filepath.Join(base, "duplicate.json")
+	if err := os.WriteFile(duplicate, []byte(strings.Replace(string(healthyBytes), `"run":"`, `"run":"x","run":"`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	absent := filepath.Join(base, "absent.json")
+	for _, tc := range []struct{ name, path, want string }{
+		{"absent", absent, "identity_unavailable"},
+		{"unreadable", base, "identity_unavailable"},
+		{"malformed", malformed, "identity_malformed"},
+		{"duplicate key", duplicate, "identity_malformed"},
+		{"bad run shape", badRun, "identity_shape"},
+		{"bad attempt shape", badAttempt, "identity_shape"},
+	} {
+		if _, err := readClosureIdentity(tc.path); err == nil || err.Error() != tc.want {
+			t.Fatalf("%s identity: err = %v, want %s", tc.name, err, tc.want)
+		}
+	}
+	got, err := readClosureIdentity(healthy)
+	if err != nil || got.Run != p.Run || got.Attempt != p.Attempt {
+		t.Fatalf("healthy identity = %+v, %v", got, err)
+	}
+	executions := 0
+	a := closureAcquisition{
+		inputsPath: filepath.Join(prepared, "inputs.json"), planSHA256: sha256Hex(data),
+		mode: "aa", run: p.Run, purpose: "acquisition",
+		out:          filepath.Join(public, p.Run, "samples", "samples.jsonl"),
+		identityPath: healthy,
+		testMountinfo: func() ([]byte, error) { return closureMountinfoFor(work, p, 200), nil },
+		testExecution: func(*closureAcquisition, closureArm, int64, int64, int64, int64) (*closureExecution, error) {
+			executions++
+			return nil, errors.New("execution seam reached")
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*closureAcquisition)
+		want   string
+	}{
+		{"absent", func(b *closureAcquisition) { b.identityPath = absent }, "identity_unavailable"},
+		{"malformed", func(b *closureAcquisition) { b.identityPath = malformed }, "identity_malformed"},
+		{"duplicate key", func(b *closureAcquisition) { b.identityPath = duplicate }, "identity_malformed"},
+		{"bad shape", func(b *closureAcquisition) { b.identityPath = badRun }, "identity_shape"},
+		{"another attempt", func(b *closureAcquisition) { b.identityPath = otherAttempt }, "placement_context"},
+		{"another run", func(b *closureAcquisition) {
+			b.run = "bench-20261031T120001Z"
+			b.out = filepath.Join(public, b.run, "samples", "samples.jsonl")
+		}, "placement_context"},
+	} {
+		b := a
+		tc.mutate(&b)
+		var stdout, stderr bytes.Buffer
+		if code := acquireClosure(t.Context(), b, &stdout, &stderr); code != exitFail ||
+			stderr.String() != "bencheffects: closure "+tc.want+"\n" {
+			t.Fatalf("%s: code=%d stderr=%q, want the exact %s refusal", tc.name, code, stderr.String(), tc.want)
+		}
+		if executions != 0 {
+			t.Fatalf("%s reached %d executions", tc.name, executions)
+		}
+		if _, err := os.Stat(filepath.Join(work, "fixture")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s seeded a fixture: %v", tc.name, err)
+		}
+		if _, err := os.Stat(b.out); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s published samples: %v", tc.name, err)
+		}
+	}
+	// The healthy identity binds the same held work root through the same seam:
+	// the refusals above are the decoder's, not a broken fixture's.
+	bound := a
+	if err := closureAcquirePlacement(&bound); err != nil {
+		t.Fatalf("healthy identity placement: %v", err)
+	}
+	if bound.placement == nil || bound.workFD < 0 {
+		t.Fatal("healthy identity bound no work root")
+	}
+	_ = syscall.Close(bound.workFD)
 }
