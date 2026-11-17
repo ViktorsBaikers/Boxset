@@ -2969,6 +2969,7 @@ bench_child_diag || :
 bench_export_staging() {
 	[ "$HAVE_WRITE" = 1 ] || return 0
 	{ [ "$WRITE" = docs/spikes/issue-drafts ] || [ "$CHILD" = 0 ]; } || return 0
+	bench_export_eligibility
 	mkdir -m 0700 -- "$T/x" "$T/p" || {
 		bench_leaf "BD-SAMPLES:export:staging:mkdir:private:write"
 		die export_failed
@@ -2976,6 +2977,60 @@ bench_export_staging() {
 	for _n in $DRAFTS; do
 		export_one "$_n"
 	done
+}
+# bench_export_eligibility: the reserved-window swap/host export rules over the
+# recorded observations, before the bench-data samples leave the stopped child.
+# The declared execution-only opt-in skips exactly these rules — the declaration
+# disclaims them — while a missing or unreadable observation still refuses the
+# export in both modes. Every refusal reuses an already-enumerated leaf.
+bench_export_eligibility() {
+	case $WRITE in
+	docs/spikes/data/bench-*/samples) ;;
+	*) return 0 ;;
+	esac
+	for _n in before during after; do
+		{ [ -r "$T/f/$_n.obs" ] && [ -s "$T/f/$_n.obs" ]; } || {
+			bench_leaf "BD-ENCODE:encode_$_n:observation:read:stage_input:read"
+			die export_failed
+		}
+	done
+	[ "${BENCH_EXEC_ONLY:-}" != 1 ] || return 0
+	_be_v=$(awk '
+		FNR == 1 {
+			if (FILENAME ~ /before\.obs$/) { stage = "before"; si0 = $6; so0 = $7 }
+			else if (FILENAME ~ /during\.obs$/) stage = "during_final"
+			else stage = "after"
+		}
+		NF != 11 && NF != 16 { print "shape " stage; exit }
+		{
+			for (i = 1; i <= NF; i++)
+				if (i != 8 && i != 12 && $i !~ /^[0-9]+$/) { print "shape " stage; exit }
+			if ($8 !~ /^(ext4|xfs|other)$/) { print "shape " stage; exit }
+			if (NF == 16 && $12 !~ /^(ext4|xfs|other)$/) { print "shape " stage; exit }
+		}
+		$2 + 0 > 0 || $3 + 0 > 0 || $11 + 0 > 0 { print "overlap " stage; exit }
+		si0 != "" && ($6 != si0 || $7 != so0) { print "swap " stage; exit }
+	' "$T/f/before.obs" "$T/f/during.obs" "$T/f/after.obs") || {
+		bench_leaf "BD-ENCODE:encode_before:observation:read:stage_input:read"
+		die export_failed
+	}
+	case $_be_v in
+	'') return 0 ;;
+	esac
+	_be_stage=${_be_v#* }
+	case ${_be_v%% *} in
+	overlap) bench_leaf "BD-AFFINITY:$_be_stage:foreign_tasks:classify:reserved_overlap:bounds" ;;
+	swap) bench_leaf "BD-VMSTAT:$_be_stage:host_swap:compare:swap_delta:bounds" ;;
+	*)
+		case $_be_stage in
+		before) _be_enc=encode_before ;;
+		during_final) _be_enc=encode_during ;;
+		*) _be_enc=encode_after ;;
+		esac
+		bench_leaf "BD-ENCODE:$_be_enc:observation:read:stage_input:shape"
+		;;
+	esac
+	die export_failed
 }
 bench_export_staging
 # bench_child_exit: a nonzero child without its own accepted leaf.

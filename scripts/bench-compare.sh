@@ -589,6 +589,14 @@ establish() {
 		if [ "$with_inputs" = yes ] && [ -f "$src/inputs.json" ]; then
 			cp "$src/inputs.json" "$dst/inputs.json" || return 1
 		fi
+		# A declared execution-only run stages its declaration or staging refuses:
+		# dropping a present declaration would undeclare the staged run and let
+		# establish publish a baseline from execution-only evidence. Any present
+		# nonregular type refuses; a regular file copies whole under the same freeze.
+		if [ -e "$src/execution-only.json" ] || [ -L "$src/execution-only.json" ]; then
+			{ [ -f "$src/execution-only.json" ] && [ ! -L "$src/execution-only.json" ]; } || return 1
+			cp "$src/execution-only.json" "$dst/execution-only.json" || return 1
+		fi
 		find "$dst" -type f -exec chmod 0444 {} + || return 1
 		find "$dst" -type d -exec chmod 0555 {} + || return 1
 	}

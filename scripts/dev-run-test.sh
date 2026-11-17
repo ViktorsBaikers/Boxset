@@ -360,6 +360,29 @@ mutate_file() {
 		return 1
 	fi
 }
+# mutate_file_second FILE OLD NEW: exact-string replace of the SECOND occurrence in place, read back.
+# The two bench_obs opt-in guards share one token; an occurrence-targeted mutant reaches the rescan
+# site that a first-occurrence-only replace can never touch.
+mutate_file_second() {
+	_mfs=$(cat "$1"; printf x)
+	_mfs=${_mfs%x}
+	_mfs_head=${_mfs%%"$2"*}
+	_mfs_rest=${_mfs#*"$2"}
+	case $_mfs_rest in
+	*"$2"*) ;;
+	*)
+		fail "mutant setup" "pattern not present twice in $1: $2"
+		return 1
+		;;
+	esac
+	_mfs_new="${_mfs_head}$2${_mfs_rest%%"$2"*}$3${_mfs_rest#*"$2"}"
+	printf '%s' "$_mfs_new" >"$1"
+	_mfs_r=$(cat "$1"; printf x)
+	if [ "${_mfs_r%x}" != "$_mfs_new" ] || [ "$_mfs_new" = "$_mfs" ]; then
+		fail "mutant setup" "the second-occurrence replacement was not read back as the intended change in $1: $2"
+		return 1
+	fi
+}
 # variant NAME [OLD NEW]...: a SHA-bound copy of the runner with injected seams. Every replacement must
 # be constructed and read back; a partly built variant is removed and can never run or earn a RED.
 variant() {
@@ -5007,7 +5030,7 @@ bench_retention_self_check() {
 		bench_root bench_data_root bench_ids bench_topology bench_obs bench_emit bench_proc_ok bench_diag_ok bench_overlap_emit bench_overlap \
 		bench_static bench_prove bench_sampler bench_terminal_status bench_output_status bench_sampler_stop bench_sampler_join bench_child_identity_copy bench_run_child \
 		create_ctr bench_create_container bench_env image_inputs bench_publish_run bench_publish_parts bench_publish_records publish_part publish_leaf \
-		bench_child_diag bench_export_staging export_one cp_out cp_raw_over list_one bench_child_exit || {
+		bench_child_diag bench_export_staging bench_export_eligibility export_one cp_out cp_raw_over list_one bench_child_exit || {
 		printf 'BENCH-RETENTION-FAIL extraction\n' >&2
 		exit 1
 	}
@@ -6570,6 +6593,167 @@ eo_refused_assert() { # FUNCTIONS CASE: opt-in never admits unavailable evidence
 		[ "$(grep '^dev-run: bench_obs ' "$_eo_dir/stderr")" = "dev-run: bench_obs stage=before branch=$OB_BRANCH${OB_COUNTS:+ $OB_COUNTS}" ] &&
 		{ [ -d "$_eo_dir/before.obs" ] || [ ! -s "$_eo_dir/before.obs" ]; }
 }
+# The second bench_obs refusal site is reached only through the loadavg-shortfall
+# rescan: the first scan is clean but reads short against the kernel total, and the
+# sleep shim performs the deterministic recovery and introduces the foreign task
+# before the rescan's own overlap scan. No elapsed-time assertion.
+eo_rescan_fixture() { # DIR FUNCTIONS MODE: MODE 1 opts in, 0 keeps the default
+	_br_storage_tree "$1" || return 125
+	(
+		cd "$1" || exit 125
+		set +u
+		PATH=$PWD/bin:$PATH T=$PWD
+		export PATH T
+		. "$2" || exit 125
+		_brd_obs_env before || exit 125
+		CFG_ID=$(/usr/bin/stat -c '%d:%i' -- "$BENCHCFG") || exit 125
+		TOPO_SIBLIST= RET_PROTECT=1 RET_EVENTS=0
+		export CFG_ID TOPO_SIBLIST RET_PROTECT RET_EVENTS
+		_br_shim "$PWD" date 'printf "1700000000\n"' || exit 125
+		bench_retain_event() { printf '%s|%s|%s|%s\n' "$@" >>"$PWD/events"; }
+		BENCH_EXEC_ONLY=$3
+		export BENCH_EXEC_ONLY
+		printf '0.00 0.00 0.00 1/1000 1\n' >"$PROCROOT/loadavg"
+		_br_shim "$PWD" sleep 'printf "0.00 0.00 0.00 1/2 1\n" >"$PROCROOT/loadavg"
+mkdir -p "$PROCROOT/7000/task/7000" "$SYSROOT/fs/cgroup/fixture"
+printf "0\n" >"$SYSROOT/fs/cgroup/fixture/cpuset.cpus.effective"
+printf "Tgid:\t1\nPPid:\t0\nState:\tR\nVmSize:\t1024 kB\nCpus_allowed_list:\t0\n" >"$PROCROOT/7000/task/7000/status"
+printf "0::/fixture\n" >"$PROCROOT/7000/task/7000/cgroup"
+printf "7000 (foreign) R" >"$PROCROOT/7000/task/7000/stat"
+awk "BEGIN { for (i = 1; i <= 35; i++) printf \" 0\"; printf \" 4 0\\n\" }" >>"$PROCROOT/7000/task/7000/stat"' || exit 125
+		: >"$PWD/reached" || exit 125
+		bench_obs "$PWD/before.obs" 1
+	) >"$1/stdout" 2>"$1/stderr"
+	printf '%s\n' "$?" >"$1/status" || return 125
+	[ -f "$1/reached" ] && [ "$(cat "$1/status")" != 125 ]
+}
+eo_rescan_assert() { # FUNCTIONS MODE: the second site refuses under default, admits under opt-in
+	_eo_dir=$(mktemp -d "$TMP/eo-rescan.XXXXXX") || { SETUP=1; return 1; }
+	eo_rescan_fixture "$_eo_dir" "$1" "$2" || { SETUP=1; return 1; }
+	OBS="execution-only rescan mode=$2 status=$(cat "$_eo_dir/status")"
+	reached
+	[ "$(cat "$_eo_dir/events")" = 'BD-AFFINITY:before:foreign_tasks:classify:reserved_overlap:bounds|observation_auto|ineligible|foreign_runnable' ] &&
+		[ "$(grep '^dev-run: bench_obs ' "$_eo_dir/stderr")" = 'dev-run: bench_obs stage=before branch=foreign_runnable allowed=1 runnable=1 seen=2 sibling=0' ] || return 1
+	if [ "$2" = 1 ]; then
+		[ "$(cat "$_eo_dir/status")" = 0 ] &&
+			[ ! -s "$_eo_dir/stdout" ] &&
+			[ "$(cat "$_eo_dir/before.obs")" = '1700000000 1 1 0 1024 1 2 ext4 1 1 0' ]
+	else
+		[ "$(cat "$_eo_dir/status")" = 1 ] &&
+			{ [ ! -e "$_eo_dir/before.obs" ] || [ ! -s "$_eo_dir/before.obs" ]; }
+	fi
+}
+eo_rescan_default_assert() { eo_rescan_assert "$1" 0; }
+eo_rescan_optin_assert() { eo_rescan_assert "$1" 1; }
+# The marker's behavioral proof drives the verbatim HAVE_BENCH=1 preflight block
+# with shimmed observation seams under both declaration states; the grep
+# source-uniqueness checks stay auxiliary.
+eo_marker_extract() { # OUT SOURCE: the one preflight block carrying the marker
+	awk '
+		/^if \[ "\$HAVE_BENCH" = 1 \]; then$/ { buf = $0 "\n"; on = 1; next }
+		on { buf = buf $0 "\n" }
+		/^fi$/ { if (on && buf ~ /bench_mode execution-only/) printf "%s", buf; on = 0; buf = "" }
+	' "$2" >"$1"
+}
+eo_marker_fixture() { # DIR BLOCK MODE: MODE 1 opts in, empty keeps the default
+	(
+		cd "$1" || exit 125
+		set +u
+		T=$PWD HAVE_BENCH=1
+		export T HAVE_BENCH
+		if [ "$3" = 1 ]; then
+			BENCH_EXEC_ONLY=1
+			export BENCH_EXEC_ONLY
+		else
+			unset BENCH_EXEC_ONLY
+		fi
+		die() { printf 'dev-run: %s\n' "$1" >&2; exit 125; }
+		bench_must() { "$@" || die bench_evidence_failed; }
+		bench_static() { :; }
+		bench_obs() { :; }
+		bench_emit() { :; }
+		. "$2"
+	) >"$1/stdout" 2>"$1/stderr"
+	printf '%s\n' "$?" >"$1/status" || return 125
+	[ "$(cat "$1/status")" != 125 ]
+}
+eo_marker_assert() { # BLOCK MODE: the exact marker stderr under opt-in, none under default
+	_eo_dir=$(mktemp -d "$TMP/eo-marker.XXXXXX") || { SETUP=1; return 1; }
+	eo_marker_fixture "$_eo_dir" "$1" "$2" || { SETUP=1; return 1; }
+	OBS="execution-only marker mode=$2 status=$(cat "$_eo_dir/status")"
+	reached
+	[ "$(cat "$_eo_dir/status")" = 0 ] && [ ! -s "$_eo_dir/stdout" ] || return 1
+	if [ "$2" = 1 ]; then
+		[ "$(cat "$_eo_dir/stderr")" = 'dev-run: bench_mode execution-only window=non-reserved budget_valid=false' ]
+	else
+		[ ! -s "$_eo_dir/stderr" ]
+	fi
+}
+eo_marker_optin_assert() { eo_marker_assert "$1" 1; }
+eo_marker_default_assert() { eo_marker_assert "$1" ''; }
+# The post-test export seam: the opt-in skips the reserved-window swap/host export
+# eligibility the declaration disclaims; the default still refuses a swap delta,
+# and a missing observation refuses the export in both modes.
+eo_export_fixture() { # DIR FUNCTIONS MODE SI SO [MISSING]: the export gate over recorded observations
+	(
+		cd "$1" || exit 125
+		set +u
+		T=$PWD HAVE_BENCH=1 HAVE_WRITE=1 CHILD=0 RET_PROTECT=0
+		WRITE=docs/spikes/data/bench-20261031T120000Z/samples DRAFTS='samples.jsonl'
+		BENCH_EXEC_ONLY=$3
+		export T HAVE_BENCH HAVE_WRITE CHILD RET_PROTECT WRITE DRAFTS BENCH_EXEC_ONLY
+		. "$2" || exit 125
+		bench_leaf() { printf '%s\n' "$1" >>"$T/leaves"; }
+		die() { printf 'dev-run: %s\n' "$1" >&2; exit 125; }
+		export_one() { printf 'exported %s\n' "$1" >>"$T/exported"; }
+		mkdir -p "$T/f" || exit 125
+		printf '1700000000 0 0 0 1024 1 2 ext4 1 1 0\n' >"$T/f/before.obs"
+		printf '1700000001 0 0 0 1024 %s %s ext4 1 1 0\n' "$4" "$5" >"$T/f/during.obs"
+		printf '1700000002 0 0 0 1024 1 2 ext4 1 1 0\n' >"$T/f/after.obs"
+		[ -z "${6:-}" ] || rm -f "$T/f/$6.obs"
+		: >"$PWD/reached" || exit 125
+		bench_export_staging
+	) >"$1/stdout" 2>"$1/stderr"
+	printf '%s\n' "$?" >"$1/status" || return 125
+	[ -f "$1/reached" ]
+}
+eo_export_assert() { # FUNCTIONS MODE SI SO: an honest swap delta exports under opt-in, refuses under default
+	_eo_dir=$(mktemp -d "$TMP/eo-export.XXXXXX") || { SETUP=1; return 1; }
+	eo_export_fixture "$_eo_dir" "$1" "$2" "$3" "$4" || { SETUP=1; return 1; }
+	OBS="execution-only export mode=$2 swap=$3:$4 status=$(cat "$_eo_dir/status")"
+	reached
+	if [ "$2" = 1 ]; then
+		[ "$(cat "$_eo_dir/status")" = 0 ] && [ ! -s "$_eo_dir/stderr" ] &&
+			[ ! -e "$_eo_dir/leaves" ] &&
+			[ "$(cat "$_eo_dir/exported")" = 'exported samples.jsonl' ]
+	else
+		[ "$(cat "$_eo_dir/status")" = 125 ] &&
+			[ "$(cat "$_eo_dir/stderr")" = 'dev-run: export_failed' ] &&
+			[ "$(cat "$_eo_dir/leaves")" = 'BD-VMSTAT:during_final:host_swap:compare:swap_delta:bounds' ] &&
+			[ ! -e "$_eo_dir/exported" ]
+	fi
+}
+eo_export_optin_assert() { eo_export_assert "$1" 1 9 8; }
+eo_export_default_assert() { eo_export_assert "$1" '' 9 8; }
+eo_export_clean_assert() { # FUNCTIONS: honest observations export under the default too
+	_eo_dir=$(mktemp -d "$TMP/eo-export-clean.XXXXXX") || { SETUP=1; return 1; }
+	eo_export_fixture "$_eo_dir" "$1" '' 1 2 || { SETUP=1; return 1; }
+	OBS="default export honest observations status=$(cat "$_eo_dir/status")"
+	reached
+	[ "$(cat "$_eo_dir/status")" = 0 ] && [ ! -s "$_eo_dir/stderr" ] &&
+		[ ! -e "$_eo_dir/leaves" ] &&
+		[ "$(cat "$_eo_dir/exported")" = 'exported samples.jsonl' ]
+}
+eo_export_missing_assert() { # FUNCTIONS: a missing observation refuses the export under opt-in
+	_eo_dir=$(mktemp -d "$TMP/eo-export-missing.XXXXXX") || { SETUP=1; return 1; }
+	eo_export_fixture "$_eo_dir" "$1" 1 1 2 during || { SETUP=1; return 1; }
+	OBS="execution-only export missing observation status=$(cat "$_eo_dir/status")"
+	reached
+	[ "$(cat "$_eo_dir/status")" = 125 ] &&
+		[ "$(cat "$_eo_dir/stderr")" = 'dev-run: export_failed' ] &&
+		[ "$(cat "$_eo_dir/leaves")" = 'BD-ENCODE:encode_during:observation:read:stage_input:read' ] &&
+		[ ! -e "$_eo_dir/exported" ]
+}
 eo_publish_setup() { # DIR: staged stage records for the publication seam
 	mkdir -p "$1/run" "$1/f" "$1/bin" || return 1
 	for _n in before during after; do
@@ -6590,6 +6774,30 @@ eo_publish_run() { # DIR FUNCTIONS MODE: the real bench_publish_records under MO
 		bench_publish_records
 	) >"$1/out" 2>"$1/err"
 }
+eo_publish_complete_run() { # DIR FUNCTIONS MODE: the real bench_publish_complete under MODE
+	(
+		cd "$1" || exit 1
+		set +u
+		PATH=$PWD/bin:$PATH
+		. "$2"
+		T=$PWD BENCHRUN=$PWD/run IMG=sha256:$(printf '%064d' 3) INPUTS=$(printf '%064d' 2)
+		BENCH_EXEC_ONLY=$3 RET_PROTECT=0 HAVE_BENCHDATA=0
+		export PATH T BENCHRUN IMG INPUTS BENCH_EXEC_ONLY RET_PROTECT HAVE_BENCHDATA
+		bench_leaf() { printf '%s\n' "$1" >>"$T/leaves"; }
+		die() { printf 'dev-run: %s\n' "$1" >&2; exit 125; }
+		bench_publish_complete
+	) >"$1/out" 2>"$1/err"
+}
+eo_files4_assert() { # FUNCTIONS: the opt-in publication marker is exactly files=4, declaration uncounted
+	_eo_dir=$(mktemp -d "$TMP/eo-files4.XXXXXX") || { SETUP=1; return 1; }
+	eo_publish_setup "$_eo_dir" || { SETUP=1; return 1; }
+	eo_publish_complete_run "$_eo_dir" "$1" 1 || { SETUP=1; return 1; }
+	OBS="execution-only files=4 marker out=$(cat "$_eo_dir/out")"
+	reached
+	[ "$(cat "$_eo_dir/out")" = 'DEV-RUN-BENCH-PUBLISHED run=run files=4' ] &&
+		[ -f "$_eo_dir/run/execution-only.json" ] &&
+		[ ! -e "$_eo_dir/leaves" ]
+}
 exec_only_self_check() {
 	_eo_start=$FAILS
 	_eo_original=$TMP/eo-obs.sh
@@ -6606,7 +6814,7 @@ exec_only_self_check() {
 	cp "$_eo_original" "$TMP/eo-noadmit-mutant.sh" || return 1
 	mutate_file "$TMP/eo-noadmit-mutant.sh" '[ "${BENCH_EXEC_ONLY:-}" = 1 ] || return 1' 'return 1' || return 1
 	redgreen "execution-only opt-in admission mutant" eo_admit_mutant_assert "$TMP/eo-noadmit-mutant.sh" "$_eo_original"
-	for _eo_case in read shape; do
+	for _eo_case in read shape bound work append mounted_identity_shape; do
 		holds "execution-only opt-in still refuses $_eo_case evidence" eo_refused_assert "$_eo_original" "$_eo_case"
 	done
 	# The declaration publishes through the leafless seam, exact bytes, beside the records.
@@ -6646,6 +6854,54 @@ exec /usr/bin/mv "$@"' || { fail "execution-only publication setup" rename-shim;
 		"$(grep -c "printf 'dev-run: bench_mode execution-only window=non-reserved budget_valid=false" "$SRC/scripts/dev-run.sh")" 1
 	expect "execution-only declaration is the one fixed printf" \
 		"$(grep -Fc '{"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run":"%s","image":"%s","inputs":"%s","protocol":"closure-v1"}' "$SRC/scripts/dev-run.sh")" 1
+	# The second bench_obs site: the loadavg shortfall forces the rescan, where the
+	# foreign task appears; the default refuses there and the opt-in admits with its
+	# record. Occurrence-targeted mutants reach the second guard; a first-occurrence
+	# mutant stays GREEN under this fixture because its first scan is clean.
+	holds "execution-only default refuses at the rescan site" eo_rescan_default_assert "$_eo_original"
+	holds "execution-only opt-in admits at the rescan site with its record" eo_rescan_optin_assert "$_eo_original"
+	cp "$_eo_original" "$TMP/eo-rescan-leak-mutant.sh" || return 1
+	mutate_file_second "$TMP/eo-rescan-leak-mutant.sh" '[ "${BENCH_EXEC_ONLY:-}" = 1 ] || return 1' '[ "${BENCH_EXEC_ONLY:-}" != 1 ] || return 1' || return 1
+	redgreen "execution-only second-site default refusal leak mutant" eo_rescan_default_assert "$TMP/eo-rescan-leak-mutant.sh" "$_eo_original"
+	cp "$_eo_original" "$TMP/eo-rescan-noadmit-mutant.sh" || return 1
+	mutate_file_second "$TMP/eo-rescan-noadmit-mutant.sh" '[ "${BENCH_EXEC_ONLY:-}" = 1 ] || return 1' 'return 1' || return 1
+	redgreen "execution-only second-site opt-in admission mutant" eo_rescan_optin_assert "$TMP/eo-rescan-noadmit-mutant.sh" "$_eo_original"
+	cp "$_eo_original" "$TMP/eo-rescan-site1-mutant.sh" || return 1
+	mutate_file "$TMP/eo-rescan-site1-mutant.sh" '[ "${BENCH_EXEC_ONLY:-}" = 1 ] || return 1' 'return 1' || return 1
+	holds "execution-only first-occurrence mutant stays green under the rescan fixture" eo_rescan_optin_assert "$TMP/eo-rescan-site1-mutant.sh"
+	# The marker is proven behaviorally: the verbatim preflight block under both
+	# declaration states, with gate-removal and gate-inversion mutants.
+	eo_marker_extract "$TMP/eo-marker-block.sh" "$SRC/scripts/dev-run.sh" || return 1
+	expect "execution-only preflight block extracts verbatim and unique" \
+		"$(grep -c '^if ' "$TMP/eo-marker-block.sh"):$(wc -l <"$TMP/eo-marker-block.sh" | tr -d ' ')" '1:8'
+	holds "execution-only marker emits under opt-in" eo_marker_optin_assert "$TMP/eo-marker-block.sh"
+	holds "execution-only marker absent under default" eo_marker_default_assert "$TMP/eo-marker-block.sh"
+	cp "$TMP/eo-marker-block.sh" "$TMP/eo-marker-removal-mutant.sh" || return 1
+	mutate_file "$TMP/eo-marker-removal-mutant.sh" "printf 'dev-run: bench_mode execution-only window=non-reserved budget_valid=false\\n' >&2" ':' || return 1
+	redgreen "execution-only marker gate-removal mutant" eo_marker_optin_assert "$TMP/eo-marker-removal-mutant.sh" "$TMP/eo-marker-block.sh"
+	cp "$TMP/eo-marker-block.sh" "$TMP/eo-marker-inversion-mutant.sh" || return 1
+	mutate_file "$TMP/eo-marker-inversion-mutant.sh" '[ "${BENCH_EXEC_ONLY:-}" != 1 ] ||' '[ "${BENCH_EXEC_ONLY:-}" = 1 ] ||' || return 1
+	redgreen "execution-only marker gate-inversion mutant" eo_marker_default_assert "$TMP/eo-marker-inversion-mutant.sh" "$TMP/eo-marker-block.sh"
+	# The export seam: the opt-in skips the reserved-window swap/host export rules,
+	# the default still refuses the swap delta, and missing evidence still refuses.
+	cleanup_extract "$TMP/eo-export.sh" "$SRC/scripts/dev-run.sh" bench_export_staging bench_export_eligibility || return 1
+	holds "execution-only export admits an honest swap delta" eo_export_optin_assert "$TMP/eo-export.sh"
+	holds "default export refuses the swap delta" eo_export_default_assert "$TMP/eo-export.sh"
+	holds "default export admits honest observations" eo_export_clean_assert "$TMP/eo-export.sh"
+	holds "execution-only export still refuses a missing observation" eo_export_missing_assert "$TMP/eo-export.sh"
+	cp "$TMP/eo-export.sh" "$TMP/eo-export-leak-mutant.sh" || return 1
+	mutate_file "$TMP/eo-export-leak-mutant.sh" '[ "${BENCH_EXEC_ONLY:-}" != 1 ] || return 0' '[ "${BENCH_EXEC_ONLY:-}" = 1 ] || return 0' || return 1
+	redgreen "execution-only export default refusal leak mutant" eo_export_default_assert "$TMP/eo-export-leak-mutant.sh" "$TMP/eo-export.sh"
+	cp "$TMP/eo-export.sh" "$TMP/eo-export-noskip-mutant.sh" || return 1
+	mutate_file "$TMP/eo-export-noskip-mutant.sh" '[ "${BENCH_EXEC_ONLY:-}" != 1 ] || return 0' 'true' || return 1
+	redgreen "execution-only export opt-in skip mutant" eo_export_optin_assert "$TMP/eo-export-noskip-mutant.sh" "$TMP/eo-export.sh"
+	# The published marker counts the four samples/record files; the leafless
+	# declaration is intentionally uncounted, and a files=5 emission is RED.
+	cleanup_extract "$TMP/eo-pub-complete.sh" "$SRC/scripts/dev-run.sh" bench_publish_complete bench_publish_records publish_part publish_leaf || return 1
+	holds "execution-only opt-in publishes the exact files=4 marker" eo_files4_assert "$TMP/eo-pub-complete.sh"
+	cp "$TMP/eo-pub-complete.sh" "$TMP/eo-pub-files5-mutant.sh" || return 1
+	mutate_file "$TMP/eo-pub-files5-mutant.sh" 'DEV-RUN-BENCH-PUBLISHED run=%s files=4' 'DEV-RUN-BENCH-PUBLISHED run=%s files=5' || return 1
+	redgreen "execution-only files=5 emission mutant" eo_files4_assert "$TMP/eo-pub-files5-mutant.sh" "$TMP/eo-pub-complete.sh"
 	[ "$FAILS" = "$_eo_start" ] || return 1
 }
 

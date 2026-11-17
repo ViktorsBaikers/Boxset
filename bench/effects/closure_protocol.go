@@ -1424,7 +1424,10 @@ func loadClosureJudgeRun(im *benchprofile.Image, runDir string) (*closureJudgeIn
 
 // loadClosureJudgeRunMode is the one loader body. executionOnly admits a
 // declared run for the execution-only judge, which verifies the declaration
-// itself; every other consumer refuses it.
+// itself; every other consumer refuses it. The execution-only path skips the
+// reserved-window eligibility call itself — never a tolerance of its reason
+// tokens, whose first-failing-rule answer would mask a structural failure —
+// and keeps the cross-envelope identity join that call otherwise enforces.
 func loadClosureJudgeRunMode(im *benchprofile.Image, runDir string, executionOnly bool) (*closureJudgeInput, error) {
 	run, err := im.Locate(runDir)
 	if err != nil {
@@ -1459,8 +1462,10 @@ func loadClosureJudgeRunMode(im *benchprofile.Image, runDir string, executionOnl
 	if err != nil {
 		return nil, err
 	}
-	if err := benchprofile.CheckDataEligibility(run, records); err != nil {
-		return nil, err
+	if !executionOnly {
+		if err := benchprofile.CheckDataEligibility(run, records); err != nil {
+			return nil, err
+		}
 	}
 	samples, err := im.ReadImported(filepath.Join(base, "samples", "samples.jsonl"), closureTotalMax, "samples")
 	if err != nil {
@@ -1473,6 +1478,16 @@ func loadClosureJudgeRunMode(im *benchprofile.Image, runDir string, executionOnl
 	if set.Header.Run != run || set.Header.Image != records[0].Image ||
 		set.Header.Inputs != records[0].Inputs {
 		return nil, benchprofile.Invalid("identity_mismatch")
+	}
+	if executionOnly {
+		// The skipped call's cross-envelope rule survives: every stage
+		// envelope joins the header, not just the first record's.
+		for i := 1; i < len(records); i++ {
+			rec := &records[i]
+			if rec.Run != run || rec.Image != records[0].Image || rec.Inputs != records[0].Inputs {
+				return nil, benchprofile.Invalid("identity_mismatch")
+			}
+		}
 	}
 	return &closureJudgeInput{run: run, set: set, records: records, samples: closureDigestBytes(samples),
 		before: closureDigestBytes(datas[0]), during: closureDigestBytes(datas[1]), after: closureDigestBytes(datas[2]),

@@ -2159,6 +2159,128 @@ func writeExecOnlyDeclaration(t *testing.T, root, run string, data []byte, liste
 	}
 }
 
+// patchExecOnlyRecords rewrites one run's three stage records in place with
+// mutate applied to each and refreshes their manifest lines: the honest host
+// facts of the authorized non-reserved host are ineligible under the reference
+// profile, and only the execution-only loader path admits them.
+func patchExecOnlyRecords(t *testing.T, root, run string, mutate func(*benchprofile.Record)) {
+	t.Helper()
+	dir := filepath.Join(root, "docs", "spikes", "data", run)
+	manifestPath := os.Getenv("BOXSET_CLOSURE_MANIFEST")
+	manifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(manifest), "\n")
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range []string{"before", "during", "after"} {
+		path := filepath.Join(dir, stage+".json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := benchprofile.DecodeRecord(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutate(&rec)
+		out, err := json.Marshal(&rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, out, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		suffix := "  /src/docs/spikes/data/" + run + "/" + stage + ".json"
+		for i, line := range lines {
+			if strings.HasSuffix(line, suffix) {
+				lines[i] = sha256Hex(out) + suffix
+			}
+		}
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// execOnlyEligibilityMutantBin builds the judge from a one-file overlay that
+// reintroduces the unconditional reserved-window eligibility call on the
+// execution-only loader path: the honest overlap fixture must exit 2 overlap.
+func execOnlyEligibilityMutantBin(t *testing.T) string {
+	t.Helper()
+	src, err := os.ReadFile("closure_protocol.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := "if !executionOnly {\n\t\tif err := benchprofile.CheckDataEligibility(run, records); err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t}"
+	replacement := "if err := benchprofile.CheckDataEligibility(run, records); err != nil {\n\t\treturn nil, err\n\t}"
+	patched := bytes.Replace(src, []byte(old), []byte(replacement), 1)
+	if bytes.Equal(patched, src) {
+		t.Fatal("the loader holds no eligibility skip to reintroduce")
+	}
+	dir := t.TempDir()
+	mutPath := filepath.Join(dir, "closure_protocol.go")
+	if err := os.WriteFile(mutPath, patched, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	abs, err := filepath.Abs("closure_protocol.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlayPath := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(overlayPath, []byte(fmt.Sprintf(`{"Replace":{%q:%q}}`, abs, mutPath)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "judge-mutant")
+	build := exec.Command("go", "build", "-trimpath", "-overlay", overlayPath, "-o", bin, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=local")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("mutant build: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// execOnlyCrossing runs one real bench-compare.sh establish over the source
+// runs and reports its status, combined output and whether a baseline leaf or
+// candidate survived: the TestClosureShellEstablishStaged fake-docker harness.
+func execOnlyCrossing(t *testing.T, script, healthy, query, block, inputs, baselineDir, image, fakeBin string) (int, string, bool) {
+	t.Helper()
+	cmd := exec.Command("sh", script, "establish",
+		"--inputs", inputs, "--healthy", healthy, "--query", query, "--block", block)
+	cmd.Dir = filepath.Join("..", "..")
+	cmd.Env = append(os.Environ(),
+		"BOXSET_CLOSURE_IMAGE="+image,
+		"BOXSET_CLOSURE_BASELINE_DIR="+baselineDir,
+		"FAKE_DOCKER_IMAGE="+image,
+		"PATH="+fakeBin+":"+os.Getenv("PATH"),
+	)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		code = exit.ExitCode()
+	} else if err != nil {
+		t.Fatalf("shell establish: %v\n%s", err, out)
+	}
+	published := false
+	if _, err := os.Stat(filepath.Join(baselineDir, "foundation.json")); err == nil {
+		published = true
+	}
+	candidates, _ := filepath.Glob(filepath.Join(baselineDir, ".candidate.*"))
+	return code, string(out), published || len(candidates) > 0
+}
+
 type execOnlyWorld struct {
 	root    string
 	paths   map[string]string
@@ -2418,6 +2540,7 @@ func TestClosureExecutionOnly(t *testing.T) {
 			{"valid", nil, true, 0o444},
 			{"malformed", []byte("not-json\n"), true, 0o444},
 			{"unreadable", nil, true, 0o644},
+			{"oversized", bytes.Repeat([]byte("x"), 65537), true, 0o444},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				healthy := testSet("aa", false)
@@ -2529,6 +2652,305 @@ func TestClosureExecutionOnly(t *testing.T) {
 				t.Fatalf("argv %v conflict=%v, want %v", c.args, got, c.conflict)
 			}
 		}
+	})
+	t.Run("honest non-reference host facts reach execution pass", func(t *testing.T) {
+		for _, c := range []struct {
+			name   string
+			mutate func(*benchprofile.Record)
+			reason string
+		}{
+			{"overlap", func(r *benchprofile.Record) {
+				r.Host.ForeignAllowedMax = 2
+				r.Host.ForeignRunnableMax = 1
+			}, "overlap"},
+			{"swap delta", func(r *benchprofile.Record) {
+				r.Host.SwapInEnd = r.Host.SwapInStart + 7
+				r.Host.SwapOutEnd = r.Host.SwapOutStart + 3
+			}, "swap"},
+			{"smt siblings", func(r *benchprofile.Record) {
+				r.Host.ThreadsPerCoreMax = 2
+				r.Host.SiblingsOutsideSet = 4
+				r.Host.SiblingRunnableMax = 1
+			}, "smt"},
+			{"mdraid storage", func(r *benchprofile.Record) {
+				r.Data.NVMe = false
+			}, "data_filesystem"},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				healthy, query, block := defaultExecOnlySets()
+				w := newExecOnlyWorld(t, healthy, query, block)
+				for _, set := range []*closureRecordSet{healthy, query, block} {
+					patchExecOnlyRecords(t, w.root, set.Header.Run, c.mutate)
+					w.declare(t, set)
+				}
+				// The fixture is genuinely ineligible: the reserved-window call
+				// refuses these exact records with its own first-failing rule, so
+				// reintroducing it on the execution-only path would exit 2 here.
+				im, err := closureImageFor(w.root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, set := range []*closureRecordSet{healthy, query, block} {
+					in, err := loadClosureJudgeRunMode(im, w.paths[set.Header.Run], true)
+					if err != nil {
+						t.Fatalf("execution-only load: %v", err)
+					}
+					if err := benchprofile.CheckDataEligibility(in.run, in.records); closureReason(err) != c.reason {
+						t.Fatalf("reference eligibility = %v, want %s", err, c.reason)
+					}
+				}
+				code, out := execOnlyJudge(t, w.need())
+				if code != 0 || out != "CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false\n" {
+					t.Fatalf("honest %s execution-only = %d %q", c.name, code, out)
+				}
+				ordinary := w.need()
+				ordinary.executionOnly = false
+				execOnlyRefusal(t, ordinary, "execution_only_run")
+			})
+		}
+	})
+	t.Run("eligibility-refusal mutant reddens the honest overlap pass", func(t *testing.T) {
+		healthy, query, block := defaultExecOnlySets()
+		w := newExecOnlyWorld(t, healthy, query, block)
+		for _, set := range []*closureRecordSet{healthy, query, block} {
+			patchExecOnlyRecords(t, w.root, set.Header.Run, func(r *benchprofile.Record) {
+				r.Host.ForeignAllowedMax = 2
+				r.Host.ForeignRunnableMax = 1
+			})
+			w.declare(t, set)
+		}
+		code, out := execOnlyJudge(t, w.need())
+		if code != 0 || out != "CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false\n" {
+			t.Fatalf("honest overlap execution-only = %d %q", code, out)
+		}
+		bin := execOnlyEligibilityMutantBin(t)
+		cmd := exec.Command(bin, "-closure-judge", w.paths[healthy.Header.Run],
+			"-query-run", w.paths[query.Header.Run], "-block-run", w.paths[block.Header.Run], "-execution-only")
+		mutOut, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 2 || string(mutOut) != "CLOSURE-BENCH-INVALID reason=overlap\n" {
+			t.Fatalf("eligibility mutant = %v %q, want exit 2 reason=overlap", err, mutOut)
+		}
+	})
+	t.Run("mismatched envelope refuses on every stage record", func(t *testing.T) {
+		for _, c := range []struct{ stage, field string }{
+			{"before", "image"}, {"during", "run"}, {"after", "inputs"},
+		} {
+			t.Run(c.stage+" "+c.field, func(t *testing.T) {
+				mutate := func(r *benchprofile.Record) {
+					if r.Stage != c.stage {
+						return
+					}
+					switch c.field {
+					case "image":
+						r.Image = "sha256:" + strings.Repeat("f", 64)
+					case "run":
+						r.Run = "bench-20261029T120009Z"
+					case "inputs":
+						r.Inputs = strings.Repeat("f", 64)
+					}
+				}
+				w := newDefaultExecOnlyWorld(t)
+				w.declare(t, w.healthy)
+				w.declare(t, w.query)
+				w.declare(t, w.block)
+				patchExecOnlyRecords(t, w.root, w.healthy.Header.Run, mutate)
+				execOnlyRefusal(t, w.need(), "identity_mismatch")
+				// The ordinary path keeps the same cross-envelope rule through
+				// the eligibility call, even without a declaration.
+				w2 := newDefaultExecOnlyWorld(t)
+				patchExecOnlyRecords(t, w2.root, w2.healthy.Header.Run, mutate)
+				ordinary := w2.need()
+				ordinary.executionOnly = false
+				execOnlyRefusal(t, ordinary, "identity_mismatch")
+			})
+		}
+	})
+	t.Run("oversized and nonregular declarations refuse by existence", func(t *testing.T) {
+		for _, c := range []struct {
+			name  string
+			setup func(t *testing.T, root, run string)
+		}{
+			{"oversized", func(t *testing.T, root, run string) {
+				writeExecOnlyDeclaration(t, root, run, bytes.Repeat([]byte("x"), 65537), true, 0o444)
+			}},
+			{"directory", func(t *testing.T, root, run string) {
+				dir := filepath.Join(root, "docs", "spikes", "data", run)
+				if err := os.Chmod(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(filepath.Join(dir, "execution-only.json"), 0o555); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+			}},
+			{"fifo", func(t *testing.T, root, run string) {
+				dir := filepath.Join(root, "docs", "spikes", "data", run)
+				if err := os.Chmod(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Mkfifo(filepath.Join(dir, "execution-only.json"), 0o444); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+			}},
+			{"symlink", func(t *testing.T, root, run string) {
+				dir := filepath.Join(root, "docs", "spikes", "data", run)
+				if err := os.Chmod(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("before.json", filepath.Join(dir, "execution-only.json")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				w := newDefaultExecOnlyWorld(t)
+				c.setup(t, w.root, w.healthy.Header.Run)
+				execOnlyRefusal(t, w.need(), "declaration_unavailable")
+				ordinary := w.need()
+				ordinary.executionOnly = false
+				execOnlyRefusal(t, ordinary, "execution_only_run")
+			})
+		}
+	})
+	t.Run("real-shell establish crossing refuses declared runs", func(t *testing.T) {
+		image := "sha256:" + closureTestDigest
+		t.Setenv("BOXSET_CLOSURE_IMAGE", image)
+		source, files := testSourceSHA(t)
+		fakeBin := t.TempDir()
+		dockerStub := "#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ]; then printf '%s\\n' \"$FAKE_DOCKER_IMAGE\"; exit 0; fi\nexit 1\n"
+		if err := os.WriteFile(filepath.Join(fakeBin, "docker"), []byte(dockerStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		world := func(t *testing.T) *execOnlyWorld {
+			healthy := testSet("aa", false)
+			healthy.Header.Run = "bench-20261029T170000Z"
+			query := testControlSet("query-slow", "bench-20261029T170001Z")
+			block := testControlSet("write-block", "bench-20261029T170002Z")
+			for _, set := range []*closureRecordSet{healthy, query, block} {
+				set.Header.Image = image
+				for i := range set.Header.Arms {
+					set.Header.Arms[i].SourceSHA256 = source
+				}
+			}
+			w := newExecOnlyWorld(t, healthy, query, block)
+			inputs := testClosureInputs(t, healthy.Header.Run, source, files)
+			inputs.CaptureImage = image
+			writeClosureInputs(t, w.root, healthy.Header.Run, inputs)
+			return w
+		}
+		declare := func(t *testing.T, w *execOnlyWorld, run, variant string) {
+			good := execOnlyDeclarationBytes(run, image, w.healthy.Header.Inputs)
+			switch variant {
+			case "valid":
+				writeExecOnlyDeclaration(t, w.root, run, good, true, 0o444)
+			case "malformed":
+				writeExecOnlyDeclaration(t, w.root, run, []byte("not-json\n"), true, 0o444)
+			case "unreadable":
+				writeExecOnlyDeclaration(t, w.root, run, good, true, 0o644)
+			case "oversized":
+				writeExecOnlyDeclaration(t, w.root, run, bytes.Repeat([]byte("x"), 65537), true, 0o444)
+			}
+		}
+		baseline := func(t *testing.T) string {
+			dir := filepath.Join(t.TempDir(), "closure-baselines")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}
+		for _, position := range []string{"healthy", "query", "block"} {
+			for _, variant := range []string{"valid", "malformed", "unreadable", "oversized"} {
+				t.Run(position+" "+variant, func(t *testing.T) {
+					w := world(t)
+					run := map[string]string{
+						"healthy": w.healthy.Header.Run, "query": w.query.Header.Run, "block": w.block.Header.Run,
+					}[position]
+					declare(t, w, run, variant)
+					code, out, published := execOnlyCrossing(t, "scripts/bench-compare.sh",
+						w.paths[w.healthy.Header.Run], w.paths[w.query.Header.Run], w.paths[w.block.Header.Run],
+						w.paths[w.healthy.Header.Run], baseline(t), image, fakeBin)
+					if code != 2 || !strings.Contains(out, "CLOSURE-BENCH-INVALID reason=execution_only_run") || published {
+						t.Fatalf("crossing %s %s = %d published=%v out=%q", position, variant, code, published, out)
+					}
+				})
+			}
+		}
+		t.Run("nonregular declaration refuses establish_stage", func(t *testing.T) {
+			w := world(t)
+			dir := w.paths[w.healthy.Header.Run]
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(dir, "execution-only.json"), 0o555); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			code, out, published := execOnlyCrossing(t, "scripts/bench-compare.sh",
+				w.paths[w.healthy.Header.Run], w.paths[w.query.Header.Run], w.paths[w.block.Header.Run],
+				w.paths[w.healthy.Header.Run], baseline(t), image, fakeBin)
+			if code != 2 || !strings.Contains(out, "bench-compare: establish_stage") || published {
+				t.Fatalf("nonregular crossing = %d published=%v out=%q", code, published, out)
+			}
+		})
+		t.Run("staging-drop mutant reddens the crossing refusal", func(t *testing.T) {
+			script, err := os.ReadFile(filepath.Join("..", "..", "scripts", "bench-compare.sh"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			drop := "\t\tif [ -e \"$src/execution-only.json\" ] || [ -L \"$src/execution-only.json\" ]; then\n" +
+				"\t\t\t{ [ -f \"$src/execution-only.json\" ] && [ ! -L \"$src/execution-only.json\" ]; } || return 1\n" +
+				"\t\t\tcp \"$src/execution-only.json\" \"$dst/execution-only.json\" || return 1\n" +
+				"\t\tfi\n"
+			patched := bytes.Replace(script, []byte(drop), nil, 1)
+			if bytes.Equal(patched, script) {
+				t.Fatal("stage_run holds no declaration staging to drop")
+			}
+			mutant, err := os.CreateTemp(filepath.Join("..", "..", "scripts"), ".bench-compare-eo-mutant-*.sh")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Remove(mutant.Name()) })
+			if _, err := mutant.Write(patched); err != nil {
+				t.Fatal(err)
+			}
+			if err := mutant.Close(); err != nil {
+				t.Fatal(err)
+			}
+			mutantPath, err := filepath.Abs(mutant.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := world(t)
+			declare(t, w, w.healthy.Header.Run, "valid")
+			code, out, published := execOnlyCrossing(t, mutantPath,
+				w.paths[w.healthy.Header.Run], w.paths[w.query.Header.Run], w.paths[w.block.Header.Run],
+				w.paths[w.healthy.Header.Run], baseline(t), image, fakeBin)
+			// RED: the dropped declaration undeclares the staged run, so the
+			// mutant establishes the baseline the original refuses.
+			if code != 0 || !published || !strings.Contains(out, "CLOSURE-BASELINE-ESTABLISHED") {
+				t.Fatalf("staging-drop mutant = %d published=%v out=%q, want an established baseline", code, published, out)
+			}
+			// GREEN: the original script refuses the same declared crossing.
+			w2 := world(t)
+			declare(t, w2, w2.healthy.Header.Run, "valid")
+			code, out, published = execOnlyCrossing(t, "scripts/bench-compare.sh",
+				w2.paths[w2.healthy.Header.Run], w2.paths[w2.query.Header.Run], w2.paths[w2.block.Header.Run],
+				w2.paths[w2.healthy.Header.Run], baseline(t), image, fakeBin)
+			if code != 2 || !strings.Contains(out, "CLOSURE-BENCH-INVALID reason=execution_only_run") || published {
+				t.Fatalf("original crossing = %d published=%v out=%q", code, published, out)
+			}
+		})
 	})
 }
 
