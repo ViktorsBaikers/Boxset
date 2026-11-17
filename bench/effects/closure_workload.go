@@ -88,6 +88,10 @@ type closureAcquisition struct {
 	// or child process. Production leaves both nil.
 	testNow       func() time.Time
 	testExecution func(a *closureAcquisition, arm closureArm, pair, slot, start, end int64) (*closureExecution, error)
+
+	// testPreparedHooks injects the prepared-reader's read/re-fstat seam;
+	// production leaves it nil.
+	testPreparedHooks *closurePreparedReaderHooks
 }
 
 // readClosureInputs strictly decodes the immutable input bundle.
@@ -106,10 +110,16 @@ func readClosureInputs(path string) (benchprofile.ClosureInputs, []byte, error) 
 	return c, data, nil
 }
 
+// closurePreparedReaderHooks is the reader's one test seam: afterRead runs
+// between the complete read and the unchanged re-fstat. Production passes nil.
+type closurePreparedReaderHooks struct {
+	afterRead func()
+}
+
 // closurePreparedReader is the race-safe prepared-bundle reader: one held
 // directory descriptor, no-follow leaves, complete bounded read, independent
 // digest and an unchanged re-fstat. It never lstat-then-opens a path.
-func closurePreparedReader(dirfd int, digest string) (benchprofile.ClosureInputs, []byte, error) {
+func closurePreparedReader(dirfd int, digest string, hooks *closurePreparedReaderHooks) (benchprofile.ClosureInputs, []byte, error) {
 	fd, err := syscall.Openat(dirfd, "inputs.json", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return benchprofile.ClosureInputs{}, nil, errors.New("inputs_unavailable")
@@ -149,6 +159,9 @@ func closurePreparedReader(dirfd int, digest string) (benchprofile.ClosureInputs
 	c, err := benchprofile.DecodeClosureInputs(data)
 	if err != nil {
 		return benchprofile.ClosureInputs{}, nil, err
+	}
+	if hooks != nil && hooks.afterRead != nil {
+		hooks.afterRead()
 	}
 	var after syscall.Stat_t
 	if err := syscall.Fstat(fd, &after); err != nil {
@@ -295,7 +308,7 @@ func acquireClosure(ctx context.Context, a closureAcquisition, stdout, stderr io
 		var dirfd int
 		dirfd, err = syscall.Open(filepath.Dir(a.inputsPath), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		if err == nil {
-			inputs, raw, err = closurePreparedReader(dirfd, a.planSHA256)
+			inputs, raw, err = closurePreparedReader(dirfd, a.planSHA256, a.testPreparedHooks)
 			_ = syscall.Close(dirfd)
 		}
 	} else {
@@ -727,7 +740,7 @@ func runClosureWorker(ctx context.Context, cfg closureWorkerConfig, stdout io.Wr
 		if cfg.testPlanFD != 0 {
 			planFD = cfg.testPlanFD
 		}
-		inputs, _, err = closurePreparedReader(planFD, cfg.planSHA256)
+		inputs, _, err = closurePreparedReader(planFD, cfg.planSHA256, nil)
 	} else {
 		var raw []byte
 		inputs, raw, err = readClosureInputs(cfg.planPath)
@@ -1550,7 +1563,7 @@ type closureSlotLoad func(ctx context.Context, publish func(operations, commits 
 // written its first operation: a slot can hold its lease and still be starved
 // before its first write, and a window opened on that slot measures nothing.
 func closureStartLoad(ctx context.Context, serving *server.Serving) (*closureLoad, func(), error) {
-	return closureStartLoadWith(ctx, serving, closureLoadStartWait, [2]closureSlotLoad{
+	return closureStartLoadWith(ctx, serving, time.After(closureLoadStartWait), [2]closureSlotLoad{
 		func(ctx context.Context, publish func(int64, int64)) (int64, int64, error) {
 			return closureStoreLoad(ctx, serving.Effects.DB, publish)
 		},
@@ -1560,7 +1573,9 @@ func closureStartLoad(ctx context.Context, serving *server.Serving) (*closureLoa
 	})
 }
 
-func closureStartLoadWith(ctx context.Context, serving *server.Serving, wait time.Duration, slots [2]closureSlotLoad) (*closureLoad, func(), error) {
+// closureStartLoadWith takes the deadline as a signal so a test fires the
+// refusal as a controlled event, never a wall-clock bound.
+func closureStartLoadWith(ctx context.Context, serving *server.Serving, timeout <-chan time.Time, slots [2]closureSlotLoad) (*closureLoad, func(), error) {
 	load := &closureLoad{
 		Slots: 2, AcquiredNS: make([]int64, 2), ReleasedNS: make([]int64, 2),
 		Operations: make([]int64, 2), Commits: make([]int64, 2), live: &closureLiveState{},
@@ -1593,7 +1608,8 @@ func closureStartLoadWith(ctx context.Context, serving *server.Serving, wait tim
 		case <-ctx.Done():
 		}
 	}
-	deadline := time.Now().Add(wait)
+	poll := time.NewTicker(closureJobPoll)
+	defer poll.Stop()
 	for {
 		dead := closureLoadDeadSlot(load)
 		if dead < 0 {
@@ -1604,12 +1620,13 @@ func closureStartLoadWith(ctx context.Context, serving *server.Serving, wait tim
 			closureStopLoad(ctx, load, done)
 			return nil, nil, err
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-timeout:
 			cancel()
 			closureStopLoad(ctx, load, done)
 			return nil, nil, fmt.Errorf("load_start: slot %d", dead)
+		case <-poll.C:
 		}
-		time.Sleep(closureJobPoll)
 	}
 	var once sync.Once
 	stop := func() {

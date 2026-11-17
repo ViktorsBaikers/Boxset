@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -284,7 +285,7 @@ func TestClosureStartLoadWaitsForLiveWitness(t *testing.T) {
 		}
 		started := make(chan result, 1)
 		go func() {
-			load, stop, err := closureStartLoadWith(t.Context(), serving, 5*time.Second, [2]closureSlotLoad{hold, live})
+			load, stop, err := closureStartLoadWith(t.Context(), serving, time.After(5*time.Second), [2]closureSlotLoad{hold, live})
 			started <- result{load: load, stop: stop, err: err}
 		}()
 		<-held
@@ -312,26 +313,59 @@ func TestClosureStartLoadWaitsForLiveWitness(t *testing.T) {
 		}
 	})
 	t.Run("a slot that never writes returns load_start", func(t *testing.T) {
+		held := make(chan struct{})
+		silentDrained, liveDrained := make(chan struct{}), make(chan struct{})
 		silent := func(ctx context.Context, _ func(int64, int64)) (int64, int64, error) {
+			close(held)
 			<-ctx.Done()
+			close(silentDrained)
 			return 0, 0, nil
 		}
 		live := func(ctx context.Context, publish func(int64, int64)) (int64, int64, error) {
 			publish(1, 0)
 			<-ctx.Done()
+			close(liveDrained)
 			return 1, 0, nil
 		}
-		begin := time.Now()
-		load, stop, err := closureStartLoadWith(t.Context(), serving, 50*time.Millisecond, [2]closureSlotLoad{silent, live})
-		elapsed := time.Since(begin)
-		if load != nil || stop != nil {
-			t.Fatalf("failed start returned load=%v stop=%v", load, stop != nil)
+		timeout := make(chan time.Time)
+		type result struct {
+			load *closureLoad
+			stop func()
+			err  error
 		}
-		if err == nil || err.Error() != "load_start: slot 0" {
-			t.Fatalf("start = %v, want load_start: slot 0", err)
+		started := make(chan result, 1)
+		go func() {
+			load, stop, err := closureStartLoadWith(t.Context(), serving, timeout, [2]closureSlotLoad{silent, live})
+			started <- result{load: load, stop: stop, err: err}
+		}()
+		<-held
+		select {
+		case got := <-started:
+			t.Fatalf("start returned before the timeout event: %v", got.err)
+		case <-time.After(50 * time.Millisecond):
 		}
-		if elapsed < 50*time.Millisecond || elapsed > 5*time.Second {
-			t.Fatalf("start returned after %v, want the bound", elapsed)
+		close(timeout)
+		var got result
+		select {
+		case got = <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("start did not return after the timeout event")
+		}
+		if got.load != nil || got.stop != nil {
+			t.Fatalf("failed start returned load=%v stop=%v", got.load, got.stop != nil)
+		}
+		if got.err == nil || got.err.Error() != "load_start: slot 0" {
+			t.Fatalf("start = %v, want load_start: slot 0", got.err)
+		}
+		select {
+		case <-silentDrained:
+		default:
+			t.Fatal("the silent lease was not drained")
+		}
+		select {
+		case <-liveDrained:
+		default:
+			t.Fatal("the live lease was not drained")
 		}
 	})
 }
@@ -699,5 +733,34 @@ func TestClosureWorkerReportCanonicalArrays(t *testing.T) {
 	if decoded.Jobs == nil || decoded.Worker.Queries[0].Samples == nil ||
 		decoded.Worker.Load.IntervalOperations[0] == nil || decoded.Worker.Store.Probes == nil {
 		t.Fatalf("decoded report kept a nil array: %+v", decoded)
+	}
+}
+
+// TestClosureExecutionRefusesPreExistingWork proves the exclusive-create
+// boundary: another attempt's work directory is refused, never reset, and the
+// refusal precedes the fixture copy.
+func TestClosureExecutionRefusesPreExistingWork(t *testing.T) {
+	base := t.TempDir()
+	run := "bench-20261031T120000Z"
+	out := filepath.Join(base, "public", run, "samples", "samples.jsonl")
+	dir := filepath.Join(base, "public", run, "work", "pair-01-slot-1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(dir, "prior-attempt.bin")
+	if err := os.WriteFile(sentinel, []byte("another attempt's bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := closureAcquisition{out: out, mode: "aa", run: run}
+	_, err := closureExecutionOnce(t.Context(), a, closureArm{ID: "a1"}, nil, 1, 1, "", time.Now())
+	if err == nil || err.Error() != "work_exists" {
+		t.Fatalf("pre-existing work = %v, want work_exists", err)
+	}
+	got, err := os.ReadFile(sentinel)
+	if err != nil || string(got) != "another attempt's bytes" {
+		t.Fatalf("refused work reset the prior attempt: %q/%v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "boxset.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused work copied a fixture: %v", err)
 	}
 }

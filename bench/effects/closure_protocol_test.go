@@ -912,6 +912,11 @@ func TestClosureResources(t *testing.T) {
 			strings.Replace(string(literal), fmt.Sprintf(`"%d"`, p.Major), `"4096"`, 1),
 			string(literal) + " []",
 			string(literal[:len(literal)-1]),
+			string(closureReplaceMember(literal, 10, fmt.Sprintf("%d", p.DomainInode))),
+			string(closureReplaceMember(literal, 8, "1048576")),
+			string(closureReplaceMember(literal, 11, "4294967296")),
+			string(closureReplaceMember(literal, 12, "4294967296")),
+			string(closureReplaceMember(literal, 2, strings.Repeat("e", 65))),
 		} {
 			if _, err := decodeClosurePlacement([]byte(bad)); err == nil {
 				t.Fatalf("shape accepted %q", bad)
@@ -1233,12 +1238,12 @@ func TestClosureSourceInputs(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = syscall.Close(dirfd) })
 		// Positive: the held-descriptor reader returns the exact bytes.
-		c, raw, err := closurePreparedReader(dirfd, digest)
+		c, raw, err := closurePreparedReader(dirfd, digest, nil)
 		if err != nil || c.Run != inputs.Run || !bytes.Equal(raw, data) {
 			t.Fatalf("prepared reader = %v/%v", c.Run, err)
 		}
 		// Wrong independent digest refuses.
-		if _, _, err := closurePreparedReader(dirfd, strings.Repeat("0", 64)); closureReason(err) != "inputs_digest" {
+		if _, _, err := closurePreparedReader(dirfd, strings.Repeat("0", 64), nil); closureReason(err) != "inputs_digest" {
 			t.Fatalf("wrong digest = %v", err)
 		}
 		// Symlink substitution refuses no-follow.
@@ -1248,7 +1253,7 @@ func TestClosureSourceInputs(t *testing.T) {
 		if err := os.Symlink("real.json", leaf); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := closurePreparedReader(dirfd, digest); err == nil {
+		if _, _, err := closurePreparedReader(dirfd, digest, nil); err == nil {
 			t.Fatal("symlinked manifest accepted")
 		}
 		if err := os.Remove(leaf); err != nil {
@@ -1261,7 +1266,7 @@ func TestClosureSourceInputs(t *testing.T) {
 		if err := os.Link(leaf, filepath.Join(prepared, "extra.json")); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := closurePreparedReader(dirfd, digest); closureReason(err) != "inputs_metadata" {
+		if _, _, err := closurePreparedReader(dirfd, digest, nil); closureReason(err) != "inputs_metadata" {
 			t.Fatalf("hardlink = %v", err)
 		}
 		if err := os.Remove(filepath.Join(prepared, "extra.json")); err != nil {
@@ -1271,7 +1276,7 @@ func TestClosureSourceInputs(t *testing.T) {
 		if err := os.Chmod(leaf, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := closurePreparedReader(dirfd, digest); closureReason(err) != "inputs_metadata" {
+		if _, _, err := closurePreparedReader(dirfd, digest, nil); closureReason(err) != "inputs_metadata" {
 			t.Fatalf("mode = %v", err)
 		}
 		if err := os.Chmod(leaf, 0o600); err != nil {
@@ -1280,7 +1285,7 @@ func TestClosureSourceInputs(t *testing.T) {
 		if err := os.Remove(leaf); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := closurePreparedReader(dirfd, digest); err == nil {
+		if _, _, err := closurePreparedReader(dirfd, digest, nil); err == nil {
 			t.Fatal("missing manifest accepted")
 		}
 		if err := os.WriteFile(leaf, data, 0o600); err != nil {
@@ -1290,7 +1295,7 @@ func TestClosureSourceInputs(t *testing.T) {
 		if err := os.WriteFile(leaf, bytes.Repeat([]byte("x"), (1<<20)+1), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := closurePreparedReader(dirfd, digest); closureReason(err) != "inputs_metadata" {
+		if _, _, err := closurePreparedReader(dirfd, digest, nil); closureReason(err) != "inputs_metadata" {
 			t.Fatalf("oversize = %v", err)
 		}
 		if err := os.WriteFile(leaf, data, 0o600); err != nil {
@@ -1323,6 +1328,41 @@ func TestClosureSourceInputs(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(dir, "boxset.db")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("refused worker opened a store: %v", err)
+		}
+		// A leaf changed between the complete read and the re-fstat refuses
+		// inputs_changed; the seam perturbs the held inode once, after the read.
+		perturb := &closurePreparedReaderHooks{afterRead: func() {
+			if err := os.Truncate(leaf, int64(len(data))+1); err != nil {
+				t.Fatal(err)
+			}
+		}}
+		if _, _, err := closurePreparedReader(dirfd, digest, perturb); closureReason(err) != "inputs_changed" {
+			t.Fatalf("changed leaf = %v", err)
+		}
+		if err := os.WriteFile(leaf, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The same refusal stops the acquisition before any fixture, work
+		// directory or execution appears.
+		changed := closureAcquisition{
+			inputsPath: leaf, planSHA256: digest,
+			mode: "aa", run: "bench-20261031T120000Z", purpose: "acquisition",
+			out:               filepath.Join(public, "bench-20261031T120000Z", "samples", "samples.jsonl"),
+			testPreparedHooks: perturb,
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := acquireClosure(t.Context(), changed, &stdout, &stderr); code != exitFail || !strings.Contains(stderr.String(), "inputs_changed") {
+			t.Fatalf("changed acquisition code=%d stderr=%q", code, stderr.String())
+		}
+		for _, absent := range []string{
+			filepath.Join(public, "bench-20261031T120000Z", "fixture"),
+			filepath.Join(public, "bench-20261031T120000Z", "work"),
+			filepath.Join(public, "bench-20261031T120000Z", "samples", "samples.jsonl"),
+		} {
+			if _, err := os.Stat(absent); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("changed inputs left %s: %v", absent, err)
+			}
 		}
 	})
 	t.Run("sole seven-file overlay ownership", func(t *testing.T) {
