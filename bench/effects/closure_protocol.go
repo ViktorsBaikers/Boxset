@@ -1862,9 +1862,14 @@ type closureCommandStatus struct {
 }
 
 // closureCommandProofHooks is the publisher's one test seam: partReady runs
-// after the staged part is durable and before the link.
+// after the staged part is durable and before the link; the operation fields
+// fault one exact write/sync/link boundary each. Production passes nil.
 type closureCommandProofHooks struct {
 	partReady func(path string) error
+	writeAll  func(fd int, data []byte) error
+	fileSync  func(fd int) error
+	dirSync   func(fd int) error
+	link      func() error
 }
 
 func closureCommandProofInvalid(reason string) error { return benchprofile.Invalid(reason) }
@@ -2095,6 +2100,27 @@ func closureCommandSyncDir(r *closureCommandRoot) error {
 	return syscall.Fsync(r.fd)
 }
 
+func closureCommandWriteAllHooked(fd int, data []byte, hooks *closureCommandProofHooks) error {
+	if hooks != nil && hooks.writeAll != nil {
+		return hooks.writeAll(fd, data)
+	}
+	return closureCommandWriteAll(fd, data)
+}
+
+func closureCommandFileSyncHooked(fd int, hooks *closureCommandProofHooks) error {
+	if hooks != nil && hooks.fileSync != nil {
+		return hooks.fileSync(fd)
+	}
+	return syscall.Fsync(fd)
+}
+
+func closureCommandSyncDirHooked(r *closureCommandRoot, hooks *closureCommandProofHooks) error {
+	if hooks != nil && hooks.dirSync != nil {
+		return hooks.dirSync(r.fd)
+	}
+	return closureCommandSyncDir(r)
+}
+
 func closureCommandWriteAll(fd int, data []byte) error {
 	for len(data) > 0 {
 		n, err := syscall.Write(fd, data)
@@ -2321,7 +2347,7 @@ func publishClosureCommandProof(evidencePath, runPath string, req closureCommand
 		_ = syscall.Close(partFD)
 		return "", err
 	}
-	if err := closureCommandWriteAll(partFD, receipt); err != nil {
+	if err := closureCommandWriteAllHooked(partFD, receipt, hooks); err != nil {
 		_ = syscall.Close(partFD)
 		return "", err
 	}
@@ -2343,14 +2369,14 @@ func publishClosureCommandProof(evidencePath, runPath string, req closureCommand
 		_ = syscall.Close(partFD)
 		return "", closureCommandProofInvalid("part_identity")
 	}
-	if err := syscall.Fsync(partFD); err != nil {
+	if err := closureCommandFileSyncHooked(partFD, hooks); err != nil {
 		_ = syscall.Close(partFD)
 		return "", err
 	}
 	if err := syscall.Close(partFD); err != nil {
 		return "", err
 	}
-	if err := closureCommandSyncDir(run); err != nil {
+	if err := closureCommandSyncDirHooked(run, hooks); err != nil {
 		return "", err
 	}
 	if hooks != nil && hooks.partReady != nil {
@@ -2358,7 +2384,11 @@ func publishClosureCommandProof(evidencePath, runPath string, req closureCommand
 			return "", err
 		}
 	}
-	if err := unix.Linkat(run.fd, closureCommandProofPart, run.fd, closureCommandProofPublic, 0); err != nil {
+	link := func() error { return unix.Linkat(run.fd, closureCommandProofPart, run.fd, closureCommandProofPublic, 0) }
+	if hooks != nil && hooks.link != nil {
+		link = hooks.link
+	}
+	if err := link(); err != nil {
 		return "", err
 	}
 	publicFD, err := syscall.Openat(run.fd, closureCommandProofPublic,
@@ -2378,13 +2408,13 @@ func publishClosureCommandProof(evidencePath, runPath string, req closureCommand
 	if err := syscall.Close(publicFD); err != nil {
 		return "", err
 	}
-	if err := closureCommandSyncDir(run); err != nil {
+	if err := closureCommandSyncDirHooked(run, hooks); err != nil {
 		return "", err
 	}
 	if err := unix.Unlinkat(run.fd, closureCommandProofPart, 0); err != nil {
 		return "", err
 	}
-	if err := closureCommandSyncDir(run); err != nil {
+	if err := closureCommandSyncDirHooked(run, hooks); err != nil {
 		return "", err
 	}
 	final, err := closureCommandReadAt(run.fd, closureCommandProofPublic, closureCommandProofMax, true)
@@ -2494,4 +2524,279 @@ func runClosureCommandProof(operation string, stdin io.Reader, stdout, stderr io
 		say(stdout, "CLOSURE-COMMAND-PROOF-VERIFIED sha256=%s\n", digest)
 	}
 	return exitPass
+}
+
+// ---- assigned-root placement ----------------------------------------------
+
+// closurePlacement is the private 13-member assigned-root literal: the 003
+// retention encoder is its sole producer, this decoder its sole consumer. It
+// binds the held work directory, never a wire, diagnostic or input member.
+type closurePlacement struct {
+	ManifestSHA256 string
+	Epoch          string
+	Role           string
+	Slot           string
+	Run            string
+	Attempt        string
+	Major          uint64
+	Minor          uint64
+	DomainInode    uint64
+	WorkInode      uint64
+	Fsid0          uint64
+	Fsid1          uint64
+}
+
+const (
+	closurePlacementMax   = 2048
+	closureMountinfoMax   = 1 << 20
+	closureExt4SuperMagic = 0xef53
+)
+
+func closurePlacementToken(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// closurePlacementNumber accepts one canonical U member within its API bound.
+func closurePlacementNumber(s string, max uint64) (uint64, error) {
+	if s == "" || len(s) > 20 || len(s) > 1 && s[0] == '0' {
+		return 0, benchprofile.Invalid("placement_shape")
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, benchprofile.Invalid("placement_shape")
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || v > max {
+		return 0, benchprofile.Invalid("placement_shape")
+	}
+	return v, nil
+}
+
+func decodeClosurePlacement(data []byte) (closurePlacement, error) {
+	var p closurePlacement
+	var members []string
+	if err := closureDecodeJSON(data, &members, reflect.TypeFor[[]string](), closurePlacementMax, "placement"); err != nil {
+		return p, err
+	}
+	if len(members) != 13 || members[0] != "placement1" {
+		return p, benchprofile.Invalid("placement_shape")
+	}
+	if !closureDigest(members[1]) || !closurePlacementToken(members[2]) ||
+		len(members[3]) != 2 || members[3][0] != 'W' || members[3][1] < '1' || members[3][1] > '7' ||
+		!closurePlacementToken(members[4]) || !benchprofile.ValidRunName(members[5]) ||
+		!benchprofile.IsLowerHex(members[6], 32) {
+		return p, benchprofile.Invalid("placement_shape")
+	}
+	p.ManifestSHA256, p.Epoch, p.Role, p.Slot = members[1], members[2], members[3], members[4]
+	p.Run, p.Attempt = members[5], members[6]
+	var err error
+	if p.Major, err = closurePlacementNumber(members[7], 4095); err != nil {
+		return p, err
+	}
+	if p.Minor, err = closurePlacementNumber(members[8], 1048575); err != nil {
+		return p, err
+	}
+	if p.DomainInode, err = closurePlacementNumber(members[9], math.MaxInt64); err != nil {
+		return p, err
+	}
+	if p.WorkInode, err = closurePlacementNumber(members[10], math.MaxInt64); err != nil {
+		return p, err
+	}
+	if p.Fsid0, err = closurePlacementNumber(members[11], math.MaxUint32); err != nil {
+		return p, err
+	}
+	if p.Fsid1, err = closurePlacementNumber(members[12], math.MaxUint32); err != nil {
+		return p, err
+	}
+	if p.DomainInode == 0 || p.WorkInode == 0 || p.DomainInode == p.WorkInode {
+		return p, benchprofile.Invalid("placement_shape")
+	}
+	return p, nil
+}
+
+// closurePlacementDev encodes the literal's major/minor the way the kernel
+// reports Stat_t.Dev, so the comparison never equates raw mount numbers.
+func closurePlacementDev(p closurePlacement) uint64 {
+	return p.Minor&0xff | p.Major<<8 | (p.Minor&^0xff)<<12
+}
+
+// closurePlacementStatfs observes the filesystem identity. Tests substitute
+// the external ext4 observation for a disposable directory; production always
+// uses the real syscall.
+var closurePlacementStatfs = syscall.Fstatfs
+
+// validateRoot checks one held work-directory descriptor against the literal:
+// object identity first, then the ext4 filesystem identity.
+func (p closurePlacement) validateRoot(fd int) error {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Mode&0o777 != 0o700 ||
+		int(st.Uid) != os.Geteuid() || int(st.Gid) != os.Getegid() || st.Nlink < 2 ||
+		uint64(st.Ino) != p.WorkInode || uint64(st.Dev) != closurePlacementDev(p) {
+		return benchprofile.Invalid("placement_object")
+	}
+	var fs syscall.Statfs_t
+	if err := closurePlacementStatfs(fd, &fs); err != nil {
+		return err
+	}
+	if fs.Type != closureExt4SuperMagic ||
+		uint64(uint32(fs.Fsid.X__val[0])) != p.Fsid0 || uint64(uint32(fs.Fsid.X__val[1])) != p.Fsid1 {
+		return benchprofile.Invalid("placement_filesystem")
+	}
+	return nil
+}
+
+// closureMountinfoEscape decodes the four octal escapes mountinfo uses.
+func closureMountinfoEscape(s string) (string, bool) {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			b.WriteByte(s[i])
+			continue
+		}
+		if i+3 >= len(s) {
+			return "", false
+		}
+		v := 0
+		for j := 1; j <= 3; j++ {
+			c := s[i+j]
+			if c < '0' || c > '7' {
+				return "", false
+			}
+			v = v*8 + int(c-'0')
+		}
+		if v > 255 {
+			return "", false
+		}
+		b.WriteByte(byte(v))
+		i += 3
+	}
+	return b.String(), true
+}
+
+type closureMountEntry struct {
+	device   string
+	root     string
+	point    string
+	writable bool
+}
+
+func closureParseMountinfo(data []byte) ([]closureMountEntry, error) {
+	if len(data) > closureMountinfoMax {
+		return nil, benchprofile.Invalid("placement_mountinfo")
+	}
+	var entries []closureMountEntry
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 10 {
+			return nil, benchprofile.Invalid("placement_mountinfo")
+		}
+		sep := -1
+		for i := 6; i < len(fields); i++ {
+			if fields[i] == "-" {
+				sep = i
+				break
+			}
+		}
+		if sep < 0 || len(fields) < sep+4 {
+			return nil, benchprofile.Invalid("placement_mountinfo")
+		}
+		point, ok := closureMountinfoEscape(fields[4])
+		if !ok {
+			return nil, benchprofile.Invalid("placement_mountinfo")
+		}
+		root, ok := closureMountinfoEscape(fields[3])
+		if !ok {
+			return nil, benchprofile.Invalid("placement_mountinfo")
+		}
+		writable := false
+		for _, opt := range strings.Split(fields[5], ",") {
+			if opt == "rw" {
+				writable = true
+			}
+		}
+		entries = append(entries, closureMountEntry{device: fields[2], root: root, point: point, writable: writable})
+	}
+	return entries, nil
+}
+
+// closureCheckMountinfo requires exactly one writable bind of the literal's
+// device at target and no writable alias of that same bound object. Mount IDs
+// are namespace-local: they are never equated across host and container.
+func closureCheckMountinfo(data []byte, target string, p closurePlacement) error {
+	entries, err := closureParseMountinfo(data)
+	if err != nil {
+		return err
+	}
+	device := strconv.FormatUint(p.Major, 10) + ":" + strconv.FormatUint(p.Minor, 10)
+	var bound *closureMountEntry
+	for i := range entries {
+		e := &entries[i]
+		if e.point == target {
+			if bound != nil || !e.writable || e.device != device {
+				return benchprofile.Invalid("placement_bind")
+			}
+			bound = e
+		}
+	}
+	if bound == nil {
+		return benchprofile.Invalid("placement_bind")
+	}
+	for i := range entries {
+		e := &entries[i]
+		if e != bound && e.writable && e.device == device && e.root == bound.root {
+			return benchprofile.Invalid("placement_alias")
+		}
+	}
+	return nil
+}
+
+func closureReadMountinfo() ([]byte, error) {
+	data, err := readBounded("/proc/self/mountinfo", closureMountinfoMax)
+	if err != nil {
+		return nil, benchprofile.Invalid("placement_mountinfo")
+	}
+	return data, nil
+}
+
+// closurePlacementContext binds the literal to the independently received
+// seven-key identity: the same run and attempt, never a regenerated expectation.
+func closurePlacementContext(p closurePlacement, run, attempt string) error {
+	if p.Run != run || p.Attempt != attempt {
+		return benchprofile.Invalid("placement_context")
+	}
+	return nil
+}
+
+// closureOpenWorkRoot opens the held work directory no-follow and validates it
+// against the literal and the namespace's own mountinfo.
+func closureOpenWorkRoot(target string, p closurePlacement, mountinfo []byte) (int, error) {
+	fd, err := syscall.Open(target, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	if err := p.validateRoot(fd); err != nil {
+		_ = syscall.Close(fd)
+		return -1, err
+	}
+	if err := closureCheckMountinfo(mountinfo, target, p); err != nil {
+		_ = syscall.Close(fd)
+		return -1, err
+	}
+	return fd, nil
 }

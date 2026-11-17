@@ -195,6 +195,7 @@ BENCHINPUT=
 BENCHIMAGE=
 INSRC=
 WORKSRC=
+PLACEMENT_LITERAL=
 RUN_DEVID=
 WORK_DEVID=
 # shellcheck disable=SC2034 # identically 0 after the erasing-cleanup retirement; read by the historical seam fixtures
@@ -688,6 +689,9 @@ EOF
 trap cleanup EXIT
 trap 'SIGNALLED=1; [ "${RET_PROTECT:-0}" = 0 ] || bench_retain_event BD-SIGNAL:terminal:runner:signal:catchable:status observation interrupted signal; printf "dev-run: interrupted\n" >&2; exit 125' HUP INT TERM
 SIGNALLED=0
+# The assigned-root placement literal is runner-produced private transport: a
+# caller-supplied value refuses before any scratch, query or measurement.
+[ -z "${BOXSET_CLOSURE_PLACEMENT+x}" ] || die 'bench_invalid side=placement'
 
 # --- arguments ---------------------------------------------------------------
 while [ $# -gt 0 ]; do
@@ -1394,6 +1398,27 @@ bench_data_root() {
 	esac
 	return 0
 }
+# bench_placement_literal: the sole 003 retention encoder produces the
+# assigned-root literal from the held work directory (FD5) under the original
+# owner-ingress handoff. The literal is private transport, never fabricated
+# from shell expectations; without the handoff the guarded acquisition refuses.
+bench_placement_literal() {
+	[ -n "${RET_PLACEMENT_LAUNCH:-}" ] || return 1
+	[ -n "${RET_PLACEMENT_EXPECTED:-}" ] || return 1
+	[ -n "${RET_PLACEMENT_CONTEXT:-}" ] || return 1
+	[ -n "${BOXSET_BENCH_ORIGINAL_BUDGET_CS:-}" ] || return 1
+	_pl_d=${BOXSET_BENCH_ORIGINAL_BUDGET_CS%%:*}
+	_pl_r=${BOXSET_BENCH_ORIGINAL_BUDGET_CS#*:}
+	exec 5<"$WORKSRC" || return 1
+	_pl=$(timeout 5 "$R" -bench-retain placement "$_pl_d" "$_pl_r" \
+		"$RET_PLACEMENT_LAUNCH" "$RET_PLACEMENT_EXPECTED" "$RET_PLACEMENT_CONTEXT") || { exec 5<&-; return 1; }
+	exec 5<&-
+	case $_pl in '['*']') ;; *) return 1 ;; esac
+	[ "${#_pl}" -le 2048 ] || return 1
+	case $_pl in *"
+"*) return 1 ;; esac
+	printf '%s' "$_pl"
+}
 if [ "$HAVE_BENCHDATA" = 1 ]; then
 	# The run directory and its work child exist before the container is created: plain checked mkdir, host
 	# owned, and both device:inode pairs are kept in memory for every later identity check.
@@ -1403,6 +1428,11 @@ if [ "$HAVE_BENCHDATA" = 1 ]; then
 		run) die 'bench_invalid side=data' ;;
 		*) die bench_evidence_failed ;;
 		esac
+	fi
+	# The assigned-root literal is provider-produced before any child start;
+	# the guarded handoff's absence refuses the acquisition, never fabricates.
+	if [ -n "${RET_PLACEMENT_LAUNCH:-}" ]; then
+		PLACEMENT_LITERAL=$(bench_placement_literal) || die 'bench_invalid side=placement'
 	fi
 fi
 
@@ -1438,6 +1468,9 @@ fi
 # Data mode adds only its own synthetic data directory.
 if [ "$HAVE_BENCHDATA" = 1 ]; then
 	printf 'BOXSET_DATA_DIR=/bench-data\n' >>"$T/lit" || die create_failed
+fi
+if [ "$HAVE_BENCHDATA" = 1 ] && [ -n "${PLACEMENT_LITERAL:-}" ]; then
+	printf 'BOXSET_CLOSURE_PLACEMENT=%s\n' "$PLACEMENT_LITERAL" >>"$T/lit" || die create_failed
 fi
 # create_ctr CHILD_ARGV...: docker create of the owned container, with no mount, or with --bench the
 # read-only /config bind, with --bench-data the writable work bind beside it and with --bench-input the
@@ -1523,6 +1556,15 @@ bench_env() {
 			return 1
 		fi
 	done <"$T/lit"
+	# The placement literal is exactly one effective line; a duplicate refuses
+	# before start through the existing extra-literal seam.
+	if [ "$HAVE_BENCHDATA" = 1 ] && [ -n "${PLACEMENT_LITERAL:-}" ]; then
+		_pc=$(grep -Fxc -- "BOXSET_CLOSURE_PLACEMENT=$PLACEMENT_LITERAL" "$T/eff") || _pc=0
+		[ "$_pc" = 1 ] || {
+			bench_ineligible "BD-ENV:prepare:measured:validate:extra_literal:identity"
+			return 1
+		}
+	fi
 	return 0
 }
 bench_create_container "$@"
@@ -3170,6 +3212,22 @@ bench_success_cleanup() {
 	}
 	return 0
 }
+# bench_publish_complete: the publication boundary. The host records are
+# durably published first; with --bench-data the original FINALIZER CLI result
+# and its known invocation closure (the complete terminal) must succeed while
+# the runner still runs, and only then does the marker appear. A lost FINALIZER
+# leaves no marker; the helper observes the runner status/closure afterward.
+bench_publish_complete() {
+	bench_publish_records
+	# The positive flag is set only after samples and host records are durably
+	# published, before cleanup is authorized.
+	RET_PUBLISHED=1
+	if [ "$HAVE_BENCHDATA" = 1 ]; then
+		RET_CLEANUP_OK=1
+		bench_success_cleanup || return 1
+	fi
+	printf 'DEV-RUN-BENCH-PUBLISHED run=%s files=4\n' "${BENCHRUN##*/}"
+}
 if [ "$HAVE_BENCH" = 1 ] && [ -f "$T/p/samples.jsonl" ]; then
 	bench_publish_run
 fi
@@ -3177,17 +3235,7 @@ if [ "$HAVE_WRITE" = 1 ]; then
 	bench_publish_parts
 fi
 if [ "$HAVE_BENCH" = 1 ] && [ -f "$T/p/samples.jsonl" ]; then
-	bench_publish_records
-	# The publication boundary: the positive flag is set only after samples and
-	# host records are durably published, before cleanup is authorized.
-	RET_PUBLISHED=1
-	printf 'DEV-RUN-BENCH-PUBLISHED run=%s files=4\n' "${BENCHRUN##*/}"
-	if [ "$HAVE_BENCHDATA" = 1 ]; then
-		# Success cleanup is authorized only after that publication; it keeps
-		# the work bytes and records the complete terminal.
-		RET_CLEANUP_OK=1
-		bench_success_cleanup || exit 125
-	fi
+	bench_publish_complete || exit 125
 fi
 if [ "$CAPOK" = 1 ]; then
 	chain_ok "${CAPTURE%/*}" || die capture_root_changed

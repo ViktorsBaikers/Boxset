@@ -78,6 +78,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	closureInputsFlag := fs.String("closure-inputs", "", "closure establish: the prepared input run directory")
 	closureMode := fs.String("closure", "", "closure acquisition: aa, compare, query-slow or write-block")
 	closureArmPlan := fs.String("arm-plan", "", "closure acquisition: the immutable inputs.json")
+	closureArmPlanSHA := fs.String("arm-plan-sha256", "", "closure acquisition: the independent READY digest of inputs.json")
 	closureRehearse := fs.Bool("closure-rehearse", false, "closure acquisition: run exactly one selected execution")
 	closureArm := fs.String("arm", "", "closure acquisition: the selected arm id")
 	closureWorker := fs.Bool("closure-worker", false, "internal: one closure worker process")
@@ -85,6 +86,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	closureDecodeInputs := fs.String("closure-decode-inputs", "", "internal: strictly decode one inputs.json through the canonical decoder")
 	closureCommandProof := fs.String("closure-command-proof", "", "closure command receipt: publish or verify the staged receipt")
 	workerPlan := fs.String("worker-plan", "", "internal: worker input bundle")
+	workerPlanSHA := fs.String("worker-plan-sha256", "", "internal: worker independent plan digest")
 	workerArm := fs.String("worker-arm", "", "internal: worker arm id")
 	workerID := fs.Int64("worker-id", 0, "internal: worker ordinal")
 	workerKind := fs.String("worker-kind", "", "internal: cold or warm")
@@ -144,7 +146,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *closureWorker {
 		return runClosureWorker(context.Background(), closureWorkerConfig{
-			planPath: *workerPlan, armID: *workerArm, mode: *workerMode,
+			planPath: *workerPlan, planSHA256: *workerPlanSHA, armID: *workerArm, mode: *workerMode,
 			dir: *workerDir, id: *workerID, kind: *workerKind, control: *workerControl,
 		}, stdout)
 	}
@@ -156,9 +158,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}, stdout, stderr)
 	}
 	if *closureMode != "" || *closureRehearse {
-		if *closureMode == "" || *closureArmPlan == "" || *out == "" ||
+		if *closureMode == "" || *closureArmPlan == "" || *closureArmPlanSHA == "" || *out == "" ||
 			(*closureRehearse && *closureArm == "") || fs.NArg() != 0 {
-			say(stderr, "usage: bencheffects -closure MODE -arm-plan INPUTS -out SAMPLES [-closure-rehearse -arm ARM]\n")
+			say(stderr, "usage: bencheffects -closure MODE -arm-plan INPUTS -arm-plan-sha256 DIGEST -out SAMPLES [-closure-rehearse -arm ARM]\n")
 			return exitUsage
 		}
 		purpose := "acquisition"
@@ -167,8 +169,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		runName := filepath.Base(filepath.Dir(filepath.Dir(*out)))
 		return acquireClosure(context.Background(), closureAcquisition{
-			inputsPath: *closureArmPlan, mode: *closureMode, run: runName,
+			inputsPath: *closureArmPlan, planSHA256: *closureArmPlanSHA, mode: *closureMode, run: runName,
 			out: *out, purpose: purpose, rehearse: *closureRehearse, arm: *closureArm,
+			identityPath: "/closure-identity.json",
 		}, stdout, stderr)
 	}
 	modes := 0
@@ -222,9 +225,9 @@ func closureFlagConflict(args []string, stdout, stderr io.Writer) bool {
 	names := map[string]bool{
 		"closure-judge": true, "query-run": true, "block-run": true, "compare-run": true,
 		"expect-control": true, "closure-establish": true, "closure-inputs": true,
-		"closure": true, "arm-plan": true, "closure-rehearse": true, "arm": true,
+		"closure": true, "arm-plan": true, "arm-plan-sha256": true, "closure-rehearse": true, "arm": true,
 		"closure-worker": true, "closure-build-info": true, "worker-plan": true,
-		"worker-arm": true, "worker-id": true, "worker-kind": true, "worker-dir": true,
+		"worker-arm": true, "worker-id": true, "worker-kind": true, "worker-dir": true, "worker-plan-sha256": true,
 		"worker-mode": true, "worker-control": true, "closure-command-proof": true,
 	}
 	seen := map[string]bool{}
@@ -255,7 +258,7 @@ func closureFlagConflict(args []string, stdout, stderr io.Writer) bool {
 		return true
 	}
 	if active["closure-worker"] {
-		for _, required := range []string{"worker-plan", "worker-arm", "worker-kind", "worker-dir", "worker-mode"} {
+		for _, required := range []string{"worker-plan", "worker-plan-sha256", "worker-arm", "worker-kind", "worker-dir", "worker-mode"} {
 			if !active[required] {
 				return true
 			}
@@ -285,6 +288,12 @@ func closureFlagConflict(args []string, stdout, stderr io.Writer) bool {
 		}
 	}
 	if active["closure"] && (active["closure-build-info"] || active["closure-worker"]) {
+		return true
+	}
+	if active["arm-plan-sha256"] && !active["closure"] && !active["closure-rehearse"] {
+		return true
+	}
+	if active["worker-plan-sha256"] && !active["closure-worker"] {
 		return true
 	}
 	return false

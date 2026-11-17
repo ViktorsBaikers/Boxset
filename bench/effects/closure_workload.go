@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	storebench "github.com/ViktorsBaikers/Boxset/bench/store"
@@ -69,6 +70,19 @@ type closureAcquisition struct {
 	arm        string
 	oracle     *closureOracle
 
+	// placement binds the held assigned work root; workFD stays open for the
+	// whole acquisition and reaches every worker as fd4. identityPath is the
+	// existing seven-key transport the literal's run/attempt must equal.
+	placement    *closurePlacement
+	workFD       int
+	workRoot     string
+	identityPath string
+	planSHA256   string
+
+	// testMountinfo injects the namespace mountinfo the placement checks
+	// consume; production reads /proc/self/mountinfo.
+	testMountinfo func() ([]byte, error)
+
 	// testNow and testExecution are the test-only construction seam: they
 	// inject a deterministic clock and one execution report without a fixture
 	// or child process. Production leaves both nil.
@@ -90,6 +104,133 @@ func readClosureInputs(path string) (benchprofile.ClosureInputs, []byte, error) 
 		return benchprofile.ClosureInputs{}, nil, benchprofile.Invalid("inputs_leaf")
 	}
 	return c, data, nil
+}
+
+// closurePreparedReader is the race-safe prepared-bundle reader: one held
+// directory descriptor, no-follow leaves, complete bounded read, independent
+// digest and an unchanged re-fstat. It never lstat-then-opens a path.
+func closurePreparedReader(dirfd int, digest string) (benchprofile.ClosureInputs, []byte, error) {
+	fd, err := syscall.Openat(dirfd, "inputs.json", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return benchprofile.ClosureInputs{}, nil, errors.New("inputs_unavailable")
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return benchprofile.ClosureInputs{}, nil, errors.New("inputs_unavailable")
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 ||
+		int(st.Uid) != os.Geteuid() || st.Mode&0o777 != 0o600 || st.Size < 0 || st.Size > 1<<20 {
+		return benchprofile.ClosureInputs{}, nil, benchprofile.Invalid("inputs_metadata")
+	}
+	data := make([]byte, int(st.Size))
+	for off := 0; off < len(data); {
+		n, err := syscall.Pread(fd, data[off:], int64(off))
+		if n > 0 {
+			off += n
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return benchprofile.ClosureInputs{}, nil, errors.New("inputs_unavailable")
+		}
+		if n == 0 {
+			return benchprofile.ClosureInputs{}, nil, errors.New("inputs_unavailable")
+		}
+	}
+	var extra [1]byte
+	if n, err := syscall.Pread(fd, extra[:], int64(len(data))); n != 0 || err != nil && !errors.Is(err, io.EOF) {
+		return benchprofile.ClosureInputs{}, nil, benchprofile.Invalid("inputs_metadata")
+	}
+	if digest != "" && sha256Hex(data) != digest {
+		return benchprofile.ClosureInputs{}, nil, benchprofile.Invalid("inputs_digest")
+	}
+	c, err := benchprofile.DecodeClosureInputs(data)
+	if err != nil {
+		return benchprofile.ClosureInputs{}, nil, err
+	}
+	var after syscall.Stat_t
+	if err := syscall.Fstat(fd, &after); err != nil {
+		return benchprofile.ClosureInputs{}, nil, errors.New("inputs_unavailable")
+	}
+	if after.Dev != st.Dev || after.Ino != st.Ino || after.Mode != st.Mode ||
+		after.Uid != st.Uid || after.Gid != st.Gid || after.Nlink != st.Nlink || after.Size != st.Size ||
+		after.Mtim != st.Mtim || after.Ctim != st.Ctim {
+		return benchprofile.ClosureInputs{}, nil, benchprofile.Invalid("inputs_changed")
+	}
+	return c, data, nil
+}
+
+// closureIdentity is the existing seven-key acquisition context the runner
+// copies into the child; the placement literal must name the same run/attempt.
+type closureIdentity struct {
+	Run      string `json:"run"`
+	Attempt  string `json:"attempt"`
+	Image    string `json:"image"`
+	Inputs   string `json:"inputs"`
+	Protocol string `json:"protocol"`
+	Fixture  string `json:"fixture"`
+	Build    string `json:"build"`
+}
+
+func readClosureIdentity(path string) (closureIdentity, error) {
+	var id closureIdentity
+	data, err := readBounded(path, 4096)
+	if err != nil {
+		return id, errors.New("identity_unavailable")
+	}
+	if err := closureDecodeJSON(data, &id, reflect.TypeFor[closureIdentity](), 4096, "identity"); err != nil {
+		return id, err
+	}
+	if !benchprofile.ValidRunName(id.Run) || !benchprofile.IsLowerHex(id.Attempt, 32) {
+		return id, benchprofile.Invalid("identity_shape")
+	}
+	return id, nil
+}
+
+// closureAcquirePlacement consumes the runner-injected literal once, binds it
+// to the independent identity and holds the validated work root. Every refusal
+// precedes seed, copy, DB open and worker composition.
+func closureAcquirePlacement(a *closureAcquisition) error {
+	literal := os.Getenv("BOXSET_CLOSURE_PLACEMENT")
+	if literal == "" {
+		return nil
+	}
+	p, err := decodeClosurePlacement([]byte(literal))
+	if err != nil {
+		return err
+	}
+	id, err := readClosureIdentity(a.identityPath)
+	if err != nil {
+		return err
+	}
+	if err := closurePlacementContext(p, id.Run, id.Attempt); err != nil {
+		return err
+	}
+	if id.Run != a.run {
+		return benchprofile.Invalid("placement_context")
+	}
+	target := os.Getenv("BOXSET_DATA_DIR")
+	if target == "" {
+		target = dataMount
+	}
+	mountinfo := closureReadMountinfo
+	if a.testMountinfo != nil {
+		mountinfo = a.testMountinfo
+	}
+	data, err := mountinfo()
+	if err != nil {
+		return err
+	}
+	fd, err := closureOpenWorkRoot(target, p, data)
+	if err != nil {
+		return err
+	}
+	a.placement = &p
+	a.workFD = fd
+	a.workRoot = target
+	return nil
 }
 
 func closureArms(inputs benchprofile.ClosureInputs, mode string) ([]closureArm, error) {
@@ -143,16 +284,36 @@ func closureArms(inputs benchprofile.ClosureInputs, mode string) ([]closureArm, 
 // acquireClosure runs the fixed series and publishes the complete wire after
 // every execution. A failed execution publishes nothing.
 func acquireClosure(ctx context.Context, a closureAcquisition, stdout, stderr io.Writer) int {
-	inputs, raw, err := readClosureInputs(a.inputsPath)
+	if !benchprofile.ValidRunName(a.run) {
+		say(stderr, "bencheffects: closure run_invalid\n")
+		return exitFail
+	}
+	var inputs benchprofile.ClosureInputs
+	var raw []byte
+	var err error
+	if a.planSHA256 != "" {
+		var dirfd int
+		dirfd, err = syscall.Open(filepath.Dir(a.inputsPath), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err == nil {
+			inputs, raw, err = closurePreparedReader(dirfd, a.planSHA256)
+			_ = syscall.Close(dirfd)
+		}
+	} else {
+		inputs, raw, err = readClosureInputs(a.inputsPath)
+	}
 	if err != nil {
 		say(stderr, "bencheffects: closure %v\n", err)
 		return exitFail
 	}
 	a.inputs, a.inputsRaw = inputs, raw
 	a.inputDir = filepath.Dir(a.inputsPath)
-	if !benchprofile.ValidRunName(a.run) {
-		say(stderr, "bencheffects: closure run_invalid\n")
+	a.planSHA256 = sha256Hex(raw)
+	if err := closureAcquirePlacement(&a); err != nil {
+		say(stderr, "bencheffects: closure %v\n", err)
 		return exitFail
+	}
+	if a.placement != nil {
+		defer func() { _ = syscall.Close(a.workFD) }()
 	}
 	arms, err := closureArms(inputs, a.mode)
 	if err != nil {
@@ -170,6 +331,9 @@ func acquireClosure(ctx context.Context, a closureAcquisition, stdout, stderr io
 		return exitFail
 	}
 	fixtureDir := filepath.Join(runRoot, "fixture")
+	if a.workRoot != "" {
+		fixtureDir = filepath.Join(a.workRoot, "fixture")
+	}
 	if !closureFixtureReady(fixtureDir) {
 		if err := os.MkdirAll(fixtureDir, 0o755); err != nil {
 			say(stderr, "bencheffects: closure fixture_dir\n")
@@ -304,8 +468,8 @@ func closureCountsOf(set *closureRecordSet) closureObservedCounts {
 	return c
 }
 
-// closureExecutionOnce resets one store copy and runs the 130 cold workers
-// followed by the one warm worker, then assembles the execution.
+// closureExecutionOnce creates one exclusive store copy and runs the 130 cold
+// workers followed by the one warm worker, then assembles the execution.
 func closureExecutionOnce(ctx context.Context, a closureAcquisition, arm closureArm, binaries map[string]string, pair, slot int64, fixtureDigest string, runStart time.Time) (*closureExecution, error) {
 	if a.testExecution != nil {
 		now := time.Now
@@ -317,14 +481,21 @@ func closureExecutionOnce(ctx context.Context, a closureAcquisition, arm closure
 		return a.testExecution(&a, arm, pair, slot, testStart, testEnd)
 	}
 	workRoot := filepath.Join(filepath.Dir(filepath.Dir(a.out)), "work")
-	dir := filepath.Join(workRoot, fmt.Sprintf("pair-%02d-slot-%d", pair, slot))
-	if err := os.RemoveAll(dir); err != nil {
-		return nil, errors.New("work_reset")
+	fixtureBase := filepath.Join(filepath.Dir(filepath.Dir(a.out)), "fixture")
+	if a.workRoot != "" {
+		workRoot = a.workRoot
+		fixtureBase = filepath.Join(a.workRoot, "fixture")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir := filepath.Join(workRoot, fmt.Sprintf("pair-%02d-slot-%d", pair, slot))
+	if err := os.Mkdir(workRoot, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, errors.New("work_create")
 	}
-	snapshot := filepath.Join(filepath.Dir(filepath.Dir(a.out)), "fixture", closureSnapshotDB)
+	// Pre-existing work is refused, never reset: a reused installation could
+	// carry another attempt's bytes.
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return nil, errors.New("work_exists")
+	}
+	snapshot := filepath.Join(fixtureBase, closureSnapshotDB)
 	if err := copyClosureFile(snapshot, filepath.Join(dir, "boxset.db")); err != nil {
 		return nil, errors.New("fixture_copy")
 	}
@@ -455,9 +626,14 @@ func closureRunWorker(ctx context.Context, a closureAcquisition, arm closureArm,
 	if warm {
 		kind = "warm"
 	}
+	planPath := a.inputsPath
+	if a.placement != nil {
+		planPath = "inputs.json"
+	}
 	args := []string{
 		"-closure-worker",
-		"-worker-plan", a.inputsPath,
+		"-worker-plan", planPath,
+		"-worker-plan-sha256", a.planSHA256,
 		"-worker-id", strconv.FormatInt(id, 10),
 		"-worker-kind", kind,
 		"-worker-arm", arm.ID,
@@ -470,6 +646,22 @@ func closureRunWorker(ctx context.Context, a closureAcquisition, arm closureArm,
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env = append(os.Environ(), "GOMAXPROCS=4", "CGO_ENABLED=0", "GOTOOLCHAIN=local")
 	cmd.Stderr = os.Stderr
+	// fd3 is the read-only prepared plan; fd4 duplicates the held work root.
+	// The parent keeps both roots until the worker completes.
+	planFD, err := syscall.Open(a.inputsPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, errors.New("worker_plan")
+	}
+	defer func() { _ = syscall.Close(planFD) }()
+	cmd.ExtraFiles = []*os.File{os.NewFile(uintptr(planFD), "prepared-plan")}
+	if a.placement != nil {
+		workFD, dupErr := syscall.Dup(a.workFD)
+		if dupErr != nil {
+			return nil, nil, errors.New("worker_root")
+		}
+		defer func() { _ = syscall.Close(workFD) }()
+		cmd.ExtraFiles = append(cmd.ExtraFiles, os.NewFile(uintptr(workFD), "held-work"))
+	}
 	launch := time.Since(runStart).Nanoseconds()
 	out, err := cmd.Output()
 	if err != nil {
@@ -493,20 +685,56 @@ func closureRunWorker(ctx context.Context, a closureAcquisition, arm closureArm,
 // ---- worker ----------------------------------------------------------------
 
 type closureWorkerConfig struct {
-	planPath string
-	armID    string
-	mode     string
-	dir      string
-	id       int64
-	kind     string
-	control  bool
+	planPath   string
+	planSHA256 string
+	armID      string
+	mode       string
+	dir        string
+	id         int64
+	kind       string
+	control    bool
+
+	// testMountinfo injects the namespace mountinfo; production reads
+	// /proc/self/mountinfo. testPlanFD/testWorkFD override the inherited fd
+	// numbers for in-process tests only; production uses the exec boundary's
+	// fd3/fd4 and leaves both zero.
+	testMountinfo func() ([]byte, error)
+	testPlanFD    int
+	testWorkFD    int
 }
+
+const (
+	closureWorkerPlanFD = 3
+	closureWorkerWorkFD = 4
+)
 
 // runClosureWorker is one separately executed arm: it starts the production
 // composition, runs the fixed query/job/load inventory and prints its bounded
 // report on stdout.
 func runClosureWorker(ctx context.Context, cfg closureWorkerConfig, stdout io.Writer) int {
-	inputs, _, err := readClosureInputs(cfg.planPath)
+	if cfg.planSHA256 == "" || !closureDigest(cfg.planSHA256) {
+		say(os.Stderr, "bencheffects: worker plan_digest\n")
+		return exitFail
+	}
+	var inputs benchprofile.ClosureInputs
+	var err error
+	if os.Getenv("BOXSET_CLOSURE_PLACEMENT") != "" {
+		if err := closureWorkerPlacement(cfg); err != nil {
+			say(os.Stderr, "bencheffects: worker %v\n", err)
+			return exitFail
+		}
+		planFD := closureWorkerPlanFD
+		if cfg.testPlanFD != 0 {
+			planFD = cfg.testPlanFD
+		}
+		inputs, _, err = closurePreparedReader(planFD, cfg.planSHA256)
+	} else {
+		var raw []byte
+		inputs, raw, err = readClosureInputs(cfg.planPath)
+		if err == nil && sha256Hex(raw) != cfg.planSHA256 {
+			err = benchprofile.Invalid("inputs_digest")
+		}
+	}
 	if err != nil {
 		say(os.Stderr, "bencheffects: worker %v\n", err)
 		return exitFail
@@ -536,6 +764,84 @@ func runClosureWorker(ctx context.Context, cfg closureWorkerConfig, stdout io.Wr
 		return exitFail
 	}
 	return exitPass
+}
+
+// closureWorkerPlacement verifies the inherited held work descriptor fd4 and
+// the local bind against the SAME immutable literal, then proves the selected
+// installation lies below the held root. Every check precedes store open and
+// startServing; mount IDs stay namespace-local.
+func closureWorkerPlacement(cfg closureWorkerConfig) error {
+	p, err := decodeClosurePlacement([]byte(os.Getenv("BOXSET_CLOSURE_PLACEMENT")))
+	if err != nil {
+		return err
+	}
+	workFD := closureWorkerWorkFD
+	if cfg.testWorkFD != 0 {
+		workFD = cfg.testWorkFD
+	}
+	held, err := syscall.Dup(workFD)
+	if err != nil {
+		return errors.New("worker_root")
+	}
+	defer func() { _ = syscall.Close(held) }()
+	if err := p.validateRoot(held); err != nil {
+		return err
+	}
+	target := os.Getenv("BOXSET_DATA_DIR")
+	if target == "" {
+		target = dataMount
+	}
+	local, err := syscall.Open(target, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Close(local) }()
+	if err := p.validateRoot(local); err != nil {
+		return err
+	}
+	mountinfo := closureReadMountinfo
+	if cfg.testMountinfo != nil {
+		mountinfo = cfg.testMountinfo
+	}
+	data, err := mountinfo()
+	if err != nil {
+		return err
+	}
+	if err := closureCheckMountinfo(data, target, p); err != nil {
+		return err
+	}
+	return closureWorkerInstallation(workFD, target, cfg.dir)
+}
+
+// closureWorkerInstallation walks the selected installation relative to the
+// held root, refusing escapes and any no-follow component that is not a real
+// directory. Lookup custody only: no writable descriptor is inherited.
+func closureWorkerInstallation(rootFD int, target, dir string) error {
+	rel, err := filepath.Rel(target, dir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return benchprofile.Invalid("placement_installation")
+	}
+	cur := rootFD
+	for _, comp := range strings.Split(rel, string(filepath.Separator)) {
+		if comp == "" || comp == "." || comp == ".." {
+			return benchprofile.Invalid("placement_installation")
+		}
+		next, err := syscall.Openat(cur, comp, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			if cur != rootFD {
+				_ = syscall.Close(cur)
+			}
+			return errors.New("worker_root")
+		}
+		if cur != rootFD {
+			_ = syscall.Close(cur)
+		}
+		cur = next
+	}
+	if cur != rootFD {
+		_ = syscall.Close(cur)
+	}
+	return nil
 }
 
 // canonicalizeWorkerReport fills every nil array in the report graph so the

@@ -11,6 +11,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	storebench "github.com/ViktorsBaikers/Boxset/bench/store"
+	"golang.org/x/sys/unix"
 
 	"github.com/ViktorsBaikers/Boxset/bench/internal/benchprofile"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
@@ -778,6 +781,289 @@ func TestClosureResources(t *testing.T) {
 			t.Fatalf("container readings = %+v", c)
 		}
 	}
+	// ---- assigned-root placement: positive per-leaf reached and mutants ----
+	t.Run("placement", func(t *testing.T) {
+		reached := 0
+		base := t.TempDir()
+		work := filepath.Join(base, "work")
+		if err := os.Mkdir(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p, literal := closurePlacementFixture(t, work)
+		reached++
+		decoded, err := decodeClosurePlacement(literal)
+		if err != nil || decoded != p {
+			t.Fatalf("canonical literal decode = %+v/%v, want %+v", decoded, err, p)
+		}
+		reached++
+		closurePlacementStatfs = closureFakeExt4(p.Fsid0, p.Fsid1)
+		t.Cleanup(func() { closurePlacementStatfs = syscall.Fstatfs })
+		fd, err := closureOpenWorkRoot(work, p, closureMountinfoFor(work, p, 200))
+		if err != nil {
+			t.Fatalf("held work root: %v", err)
+		}
+		_ = syscall.Close(fd)
+		reached++
+		workFD, err := syscall.Open(work, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = syscall.Close(workFD) })
+		// A changed otherwise-valid Wi refuses with the seven identities intact.
+		wrongWi := p
+		wrongWi.Minor ^= 1
+		if err := wrongWi.validateRoot(workFD); closureReason(err) != "placement_object" {
+			t.Fatalf("wrong Wi = %v", err)
+		}
+		reached++
+		// A sibling work inode with the same device refuses.
+		sibling := filepath.Join(base, "sibling")
+		if err := os.Mkdir(sibling, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var sibSt syscall.Stat_t
+		if err := syscall.Stat(sibling, &sibSt); err != nil {
+			t.Fatal(err)
+		}
+		sib := p
+		sib.WorkInode = uint64(sibSt.Ino)
+		if err := sib.validateRoot(workFD); closureReason(err) != "placement_object" {
+			t.Fatalf("sibling inode = %v", err)
+		}
+		reached++
+		// A changed fsid pair refuses after the object matched.
+		closurePlacementStatfs = closureFakeExt4(p.Fsid0+1, p.Fsid1)
+		if err := p.validateRoot(workFD); closureReason(err) != "placement_filesystem" {
+			t.Fatalf("wrong fsid = %v", err)
+		}
+		closurePlacementStatfs = closureFakeExt4(p.Fsid0, p.Fsid1)
+		reached++
+		// A non-0700 work directory refuses.
+		if err := os.Chmod(work, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.validateRoot(workFD); closureReason(err) != "placement_object" {
+			t.Fatalf("wrong mode = %v", err)
+		}
+		if err := os.Chmod(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reached++
+		// Mount numbers are namespace-local: the healthy fixture carries a
+		// namespace ID different from the host's, and production accepts it.
+		healthyMounts := closureMountinfoFor(work, p, 200)
+		if err := closureCheckMountinfo(healthyMounts, work, p); err != nil {
+			t.Fatalf("namespace-local mount IDs: %v", err)
+		}
+		// The mount-number-equality mutant rejects those same healthy bytes.
+		if closureMountNumberMutant(healthyMounts, work, 100) {
+			t.Fatal("mount-number-equality mutant accepted the healthy namespace")
+		}
+		reached++
+		// A writable alias of the same bound object refuses.
+		device := fmt.Sprintf("%d:%d", p.Major, p.Minor)
+		alias := append(append([]byte{}, healthyMounts...),
+			[]byte(fmt.Sprintf("201 1 %s /work %s rw,relatime - ext4 /dev/sda1 rw\n", device, filepath.Join(base, "alias")))...)
+		if err := closureCheckMountinfo(alias, work, p); closureReason(err) != "placement_alias" {
+			t.Fatalf("writable alias = %v", err)
+		}
+		reached++
+		// Duplicate, read-only, wrong-device and missing binds each refuse.
+		dup := append(append([]byte{}, healthyMounts...),
+			[]byte(fmt.Sprintf("202 1 %s /work %s rw,relatime - ext4 /dev/sda1 rw\n", device, work))...)
+		if err := closureCheckMountinfo(dup, work, p); closureReason(err) != "placement_bind" {
+			t.Fatalf("duplicate bind = %v", err)
+		}
+		ro := []byte(fmt.Sprintf("200 1 %s /work %s ro,relatime - ext4 /dev/sda1 ro\n", device, work))
+		if err := closureCheckMountinfo(ro, work, p); closureReason(err) != "placement_bind" {
+			t.Fatalf("readonly bind = %v", err)
+		}
+		otherDev := []byte(fmt.Sprintf("200 1 9:9 /work %s rw,relatime - ext4 /dev/sda1 rw\n", work))
+		if err := closureCheckMountinfo(otherDev, work, p); closureReason(err) != "placement_bind" {
+			t.Fatalf("wrong device bind = %v", err)
+		}
+		if err := closureCheckMountinfo(healthyMounts, filepath.Join(base, "elsewhere"), p); closureReason(err) != "placement_bind" {
+			t.Fatalf("missing bind = %v", err)
+		}
+		reached++
+		// Grammar faults refuse before any bind decision.
+		for _, bad := range [][]byte{
+			[]byte("200 1\n"),
+			[]byte(fmt.Sprintf("200 1 %s /work %s rw,relatime ext4 /dev/sda1 rw\n", device, work)),
+			[]byte(fmt.Sprintf("200 1 %s /work %s rw,relatime - ext4 /dev/sda1\n", device, work)),
+			[]byte(fmt.Sprintf("200 1 %s /work %s rw,relatime - ext4 /dev/sda1 rw\n", device, work+"\\400")),
+		} {
+			if err := closureCheckMountinfo(bad, work, p); closureReason(err) != "placement_mountinfo" {
+				t.Fatalf("grammar %q = %v", bad, err)
+			}
+		}
+		reached++
+		// Literal shape refusals: cardinality, tag, identities, numbers.
+		for _, bad := range []string{
+			`["placement1","a","b"]`,
+			strings.Replace(string(literal), `"placement1"`, `"placement2"`, 1),
+			strings.Replace(string(literal), `"W1"`, `"W8"`, 1),
+			strings.Replace(string(literal), `"W1"`, `"Q"`, 1),
+			strings.Replace(string(literal), p.Attempt, strings.Repeat("B", 32), 1),
+			strings.Replace(string(literal), p.Run, "not-a-run", 1),
+			strings.Replace(string(literal), fmt.Sprintf(`"%d"`, p.WorkInode), `"0"`, 1),
+			strings.Replace(string(literal), fmt.Sprintf(`"%d"`, p.WorkInode), `"01"`, 1),
+			strings.Replace(string(literal), fmt.Sprintf(`"%d"`, p.WorkInode), `"99999999999999999999"`, 1),
+			strings.Replace(string(literal), fmt.Sprintf(`"%d"`, p.Major), `"4096"`, 1),
+			string(literal) + " []",
+			string(literal[:len(literal)-1]),
+		} {
+			if _, err := decodeClosurePlacement([]byte(bad)); err == nil {
+				t.Fatalf("shape accepted %q", bad)
+			}
+		}
+		reached++
+		// The literal must name the independently received run and attempt.
+		if err := closurePlacementContext(p, p.Run, strings.Repeat("c", 32)); closureReason(err) != "placement_context" {
+			t.Fatalf("attempt context = %v", err)
+		}
+		if err := closurePlacementContext(p, "bench-20261031T120001Z", p.Attempt); closureReason(err) != "placement_context" {
+			t.Fatalf("run context = %v", err)
+		}
+		if err := closurePlacementContext(p, p.Run, p.Attempt); err != nil {
+			t.Fatalf("healthy context = %v", err)
+		}
+		reached++
+		if reached < 12 {
+			t.Fatalf("placement leaves reached=%d, want at least 12", reached)
+		}
+		t.Logf("placement leaves reached=%d", reached)
+	})
+	t.Run("placement worker fd4", func(t *testing.T) {
+		base := t.TempDir()
+		work := filepath.Join(base, "work")
+		install := filepath.Join(work, "pair-01-slot-1")
+		if err := os.MkdirAll(install, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p, literal := closurePlacementFixture(t, work)
+		closurePlacementStatfs = closureFakeExt4(p.Fsid0, p.Fsid1)
+		t.Cleanup(func() { closurePlacementStatfs = syscall.Fstatfs })
+		plan := filepath.Join(base, "inputs.json")
+		if err := os.WriteFile(plan, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		planFD, err := syscall.Open(plan, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		workFD, err := syscall.Open(work, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = syscall.Close(planFD); _ = syscall.Close(workFD) })
+		t.Setenv("BOXSET_CLOSURE_PLACEMENT", string(literal))
+		t.Setenv("BOXSET_DATA_DIR", work)
+		mounts := func() ([]byte, error) { return closureMountinfoFor(work, p, 200), nil }
+		cfg := closureWorkerConfig{dir: install, testMountinfo: mounts, testPlanFD: planFD, testWorkFD: workFD}
+		if err := closureWorkerPlacement(cfg); err != nil {
+			t.Fatalf("worker fd4 positive: %v", err)
+		}
+		// The parent→worker alias mutant hands the worker the prepared-plan
+		// descriptor instead of the held work root: it must refuse.
+		alias := cfg
+		alias.testWorkFD = planFD
+		if err := closureWorkerPlacement(alias); closureReason(err) != "placement_object" {
+			t.Fatalf("parent->worker alias mutant = %v", err)
+		}
+		// An installation outside the held root refuses.
+		outside := cfg
+		outside.dir = filepath.Join(base, "sibling")
+		if err := closureWorkerPlacement(outside); closureReason(err) != "placement_installation" {
+			t.Fatalf("outside installation = %v", err)
+		}
+		// A symlinked installation component refuses no-follow.
+		if err := os.Symlink(base, filepath.Join(work, "link")); err != nil {
+			t.Fatal(err)
+		}
+		linked := cfg
+		linked.dir = filepath.Join(work, "link", "pair-01-slot-1")
+		if err := closureWorkerPlacement(linked); err == nil {
+			t.Fatal("symlinked installation accepted")
+		}
+	})
+	t.Run("placement routes the fixture under the held root", func(t *testing.T) {
+		base := t.TempDir()
+		work := filepath.Join(base, "work")
+		prepared := filepath.Join(base, "prepared")
+		public := filepath.Join(base, "public")
+		for _, dir := range []string{work, prepared} {
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p, literal := closurePlacementFixture(t, work)
+		closurePlacementStatfs = closureFakeExt4(p.Fsid0, p.Fsid1)
+		t.Cleanup(func() { closurePlacementStatfs = syscall.Fstatfs })
+		source, files := testSourceSHA(t)
+		inputs := testClosureInputs(t, "bench-20261031T110000Z", source, files)
+		data, err := json.Marshal(&inputs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(prepared, "inputs.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		identity := closureWriteIdentity(t, base, p.Run, p.Attempt)
+		t.Setenv("BOXSET_CLOSURE_PLACEMENT", string(literal))
+		t.Setenv("BOXSET_DATA_DIR", work)
+		sentinel := errors.New("execution seam reached")
+		a := closureAcquisition{
+			inputsPath: filepath.Join(prepared, "inputs.json"), planSHA256: sha256Hex(data),
+			mode: "aa", run: p.Run, purpose: "acquisition",
+			out:          filepath.Join(public, p.Run, "samples", "samples.jsonl"),
+			identityPath: identity,
+			testMountinfo: func() ([]byte, error) { return closureMountinfoFor(work, p, 200), nil },
+			testExecution: func(*closureAcquisition, closureArm, int64, int64, int64, int64) (*closureExecution, error) {
+				return nil, sentinel
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		if code := acquireClosure(t.Context(), a, &stdout, &stderr); code != exitFail || !strings.Contains(stderr.String(), sentinel.Error()) {
+			t.Fatalf("acquisition code=%d stderr=%q", code, stderr.String())
+		}
+		// The fixture was seeded below the held work root, never below -out.
+		if _, err := os.Stat(filepath.Join(work, "fixture", closureManifest)); err != nil {
+			t.Fatalf("held-root fixture missing: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(public, p.Run, "fixture")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("public fixture exists: %v", err)
+		}
+		if _, err := os.Stat(a.out); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed execution published samples: %v", err)
+		}
+		// A wrong Wi refuses before any seed, copy or DB open.
+		wrong := filepath.Join(base, "wrong-work")
+		if err := os.Mkdir(wrong, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wrongP, wrongLiteral := closurePlacementFixture(t, wrong)
+		wrongP.Minor ^= 1
+		wrongLiteral = closureReplaceMember(wrongLiteral, 8, fmt.Sprintf("%d", wrongP.Minor))
+		t.Setenv("BOXSET_CLOSURE_PLACEMENT", string(wrongLiteral))
+		t.Setenv("BOXSET_DATA_DIR", wrong)
+		b := a
+		b.out = filepath.Join(public, "bench-20261031T120000Z", "samples", "samples.jsonl")
+		b.run = wrongP.Run
+		b.identityPath = closureWriteIdentity(t, base, wrongP.Run, wrongP.Attempt)
+		b.testMountinfo = func() ([]byte, error) { return closureMountinfoFor(wrong, wrongP, 200), nil }
+		stdout.Reset()
+		stderr.Reset()
+		if code := acquireClosure(t.Context(), b, &stdout, &stderr); code != exitFail || !strings.Contains(stderr.String(), "placement_object") {
+			t.Fatalf("wrong Wi code=%d stderr=%q", code, stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(wrong, "fixture")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("wrong Wi seeded a fixture: %v", err)
+		}
+	})
 }
 
 func TestClosureBenchstat(t *testing.T) {
@@ -924,6 +1210,154 @@ func TestClosureSourceInputs(t *testing.T) {
 	if _, err := benchprofile.DecodeClosureInputs(data); err != nil {
 		t.Fatalf("decode inputs: %v", err)
 	}
+	t.Run("prepared reader refusals", func(t *testing.T) {
+		base := t.TempDir()
+		prepared := filepath.Join(base, "prepared")
+		if err := os.Mkdir(prepared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		source, files := testSourceSHA(t)
+		inputs := testClosureInputs(t, "bench-20261031T110000Z", source, files)
+		data, err := json.Marshal(&inputs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := filepath.Join(prepared, "inputs.json")
+		if err := os.WriteFile(leaf, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256Hex(data)
+		dirfd, err := syscall.Open(prepared, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = syscall.Close(dirfd) })
+		// Positive: the held-descriptor reader returns the exact bytes.
+		c, raw, err := closurePreparedReader(dirfd, digest)
+		if err != nil || c.Run != inputs.Run || !bytes.Equal(raw, data) {
+			t.Fatalf("prepared reader = %v/%v", c.Run, err)
+		}
+		// Wrong independent digest refuses.
+		if _, _, err := closurePreparedReader(dirfd, strings.Repeat("0", 64)); closureReason(err) != "inputs_digest" {
+			t.Fatalf("wrong digest = %v", err)
+		}
+		// Symlink substitution refuses no-follow.
+		if err := os.Rename(leaf, filepath.Join(prepared, "real.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real.json", leaf); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := closurePreparedReader(dirfd, digest); err == nil {
+			t.Fatal("symlinked manifest accepted")
+		}
+		if err := os.Remove(leaf); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(prepared, "real.json"), leaf); err != nil {
+			t.Fatal(err)
+		}
+		// A hardlinked manifest refuses the single-link rule.
+		if err := os.Link(leaf, filepath.Join(prepared, "extra.json")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := closurePreparedReader(dirfd, digest); closureReason(err) != "inputs_metadata" {
+			t.Fatalf("hardlink = %v", err)
+		}
+		if err := os.Remove(filepath.Join(prepared, "extra.json")); err != nil {
+			t.Fatal(err)
+		}
+		// Wrong mode and missing leaf refuse.
+		if err := os.Chmod(leaf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := closurePreparedReader(dirfd, digest); closureReason(err) != "inputs_metadata" {
+			t.Fatalf("mode = %v", err)
+		}
+		if err := os.Chmod(leaf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(leaf); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := closurePreparedReader(dirfd, digest); err == nil {
+			t.Fatal("missing manifest accepted")
+		}
+		if err := os.WriteFile(leaf, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Oversized manifest refuses before decode.
+		if err := os.WriteFile(leaf, bytes.Repeat([]byte("x"), (1<<20)+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := closurePreparedReader(dirfd, digest); closureReason(err) != "inputs_metadata" {
+			t.Fatalf("oversize = %v", err)
+		}
+		if err := os.WriteFile(leaf, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// A wrong READY digest stops the acquisition before any seed, DB open
+		// or execution: zero fixture directories appear anywhere.
+		public := filepath.Join(base, "public")
+		a := closureAcquisition{
+			inputsPath: leaf, planSHA256: strings.Repeat("0", 64),
+			mode: "aa", run: "bench-20261031T120000Z", purpose: "acquisition",
+			out: filepath.Join(public, "bench-20261031T120000Z", "samples", "samples.jsonl"),
+		}
+		var stdout, stderr bytes.Buffer
+		if code := acquireClosure(t.Context(), a, &stdout, &stderr); code != exitFail || !strings.Contains(stderr.String(), "inputs_digest") {
+			t.Fatalf("acquisition code=%d stderr=%q", code, stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(public, "bench-20261031T120000Z", "fixture")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refused digest seeded a fixture: %v", err)
+		}
+		// The worker's independent digest refuses before store open too.
+		dir := filepath.Join(base, "install")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := closureWorkerConfig{planPath: leaf, planSHA256: strings.Repeat("0", 64),
+			armID: "a1", mode: "aa", dir: dir, id: 1, kind: "cold"}
+		if code := runClosureWorker(t.Context(), cfg, &stdout); code != exitFail {
+			t.Fatalf("worker digest code=%d", code)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "boxset.db")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refused worker opened a store: %v", err)
+		}
+	})
+	t.Run("sole seven-file overlay ownership", func(t *testing.T) {
+		data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "bench-compare.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := string(data)
+		want := "bench/effects/main.go bench/effects/protocol.go bench/effects/workload.go " +
+			"bench/effects/closure_fixture.go bench/effects/closure_protocol.go bench/effects/closure_workload.go " +
+			"internal/library/list_benchqueryslow.go"
+		line := ""
+		for _, l := range strings.Split(script, "\n") {
+			if strings.HasPrefix(l, "CLOSURE_OVERLAY_FILES=") {
+				line = l
+			}
+		}
+		if line != `CLOSURE_OVERLAY_FILES="`+want+`"` {
+			t.Fatalf("overlay ownership list = %q", line)
+		}
+		// Every copy/digest consumer shares the one list; no second hardcoded
+		// ownership list survives, and production List/Search stay excluded.
+		if strings.Count(script, "for file in $CLOSURE_OVERLAY_FILES; do") != 4 {
+			t.Fatal("overlay copy consumers do not share the sole list")
+		}
+		if !strings.Contains(script, "cat $CLOSURE_OVERLAY_FILES | sha256sum") {
+			t.Fatal("overlay digest does not consume the sole list")
+		}
+		if strings.Contains(script, "internal/library/list.go internal/library/search.go") {
+			t.Fatal("nine-file production overlay survived")
+		}
+		if strings.Contains(script, "build_info()") {
+			t.Fatal("host copied-arm build_info survived")
+		}
+	})
 }
 
 // TestClosureJudgeReadsRootOwnedImage runs the judge's image consumer in the
@@ -2204,4 +2638,220 @@ func TestClosureCommandProof(t *testing.T) {
 		}
 		requireAbsent(t, w.publicPath())
 	})
+	t.Run("write, sync and link faults reconcile offline", func(t *testing.T) {
+		eio := errors.New("EIO fault")
+		cases := []struct {
+			name  string
+			hooks func(*closureCommandWorld) *closureCommandProofHooks
+			part  bool
+		}{
+			{"short write", func(w *closureCommandWorld) *closureCommandProofHooks {
+				return &closureCommandProofHooks{writeAll: func(fd int, data []byte) error {
+					_, _ = syscall.Write(fd, data[:len(data)/2])
+					return io.ErrShortWrite
+				}}
+			}, true},
+			{"file sync", func(w *closureCommandWorld) *closureCommandProofHooks {
+				return &closureCommandProofHooks{fileSync: func(int) error { return eio }}
+			}, true},
+			{"directory sync before link", func(w *closureCommandWorld) *closureCommandProofHooks {
+				return &closureCommandProofHooks{dirSync: func(int) error { return eio }}
+			}, true},
+			{"link", func(w *closureCommandWorld) *closureCommandProofHooks {
+				return &closureCommandProofHooks{link: func() error { return eio }}
+			}, true},
+			{"directory sync after link", func(w *closureCommandWorld) *closureCommandProofHooks {
+				calls := 0
+				return &closureCommandProofHooks{dirSync: func(int) error {
+					calls++
+					if calls == 2 {
+						return eio
+					}
+					return nil
+				}}
+			}, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				w := newClosureCommandWorld(t)
+				stagedBefore, err := os.ReadFile(w.stagedPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = publishClosureCommandProof(w.evidence, w.runRoot, w.request, tc.hooks(w))
+				if !errors.Is(err, eio) && !errors.Is(err, io.ErrShortWrite) {
+					t.Fatalf("fault err = %v", err)
+				}
+				// The staged receipt is untouched; no replay is attempted.
+				stagedAfter, err := os.ReadFile(w.stagedPath())
+				if err != nil || !bytes.Equal(stagedBefore, stagedAfter) {
+					t.Fatalf("staged receipt changed: %v", err)
+				}
+				if tc.part {
+					requireAbsent(t, w.publicPath())
+				}
+				// A second publish refuses the retained destination instead of
+				// replacing or replaying it.
+				code, _, stderr := w.cli("publish")
+				requireInvalid(t, code, stderr)
+			})
+		}
+	})
+	t.Run("cross-bind source link is EXDEV, never the publisher's path", func(t *testing.T) {
+		w := newClosureCommandWorld(t)
+		// The public receipt must be the destination-local part's inode, never
+		// the staged receipt's: a cross-bind-source-link mutant would carry the
+		// staged inode instead.
+		var partIno uint64
+		hooks := &closureCommandProofHooks{partReady: func(path string) error {
+			var st syscall.Stat_t
+			if err := syscall.Stat(path, &st); err != nil {
+				return err
+			}
+			partIno = uint64(st.Ino)
+			return nil
+		}}
+		if _, err := publishClosureCommandProof(w.evidence, w.runRoot, w.request, hooks); err != nil {
+			t.Fatal(err)
+		}
+		var publicSt, stagedSt syscall.Stat_t
+		if err := syscall.Stat(w.publicPath(), &publicSt); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Stat(w.stagedPath(), &stagedSt); err != nil {
+			t.Fatal(err)
+		}
+		if uint64(publicSt.Ino) != partIno || uint64(publicSt.Ino) == uint64(stagedSt.Ino) {
+			t.Fatalf("public ino=%d part=%d staged=%d", publicSt.Ino, partIno, stagedSt.Ino)
+		}
+		// A real cross-device link attempt fails EXDEV: the publisher's
+		// same-held-directory link is the only path that can succeed.
+		shm, err := os.MkdirTemp("/dev/shm", "closure-exdev-*")
+		if err != nil {
+			t.Fatalf("cross-device fixture unavailable: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shm) })
+		if err := os.Chmod(shm, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		source := filepath.Join(shm, "receipt.json")
+		if err := os.WriteFile(source, w.receipt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		shmFD, err := syscall.Open(shm, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = syscall.Close(shmFD) }()
+		runFD, err := syscall.Open(w.runRoot, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = syscall.Close(runFD) }()
+		var shmSt, runSt syscall.Stat_t
+		if err := syscall.Fstat(shmFD, &shmSt); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Fstat(runFD, &runSt); err != nil {
+			t.Fatal(err)
+		}
+		if shmSt.Dev == runSt.Dev {
+			t.Fatal("cross-device fixture shares the run device")
+		}
+		err = unix.Linkat(shmFD, "receipt.json", runFD, "cross-bind.json", 0)
+		if !errors.Is(err, syscall.EXDEV) {
+			t.Fatalf("cross-bind link = %v, want EXDEV", err)
+		}
+		if _, err := os.Stat(filepath.Join(w.runRoot, "cross-bind.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cross-bind leaf exists: %v", err)
+		}
+	})
+}
+
+// ---- assigned-root placement fixtures -------------------------------------
+
+// closurePlacementFixture derives the canonical 13-member literal from a real
+// disposable work directory, in the exact shape the 003 retention encoder
+// emits. The ext4 fsid pair is the independent external observation.
+func closurePlacementFixture(t *testing.T, work string) (closurePlacement, []byte) {
+	t.Helper()
+	var st, parentSt syscall.Stat_t
+	if err := syscall.Stat(work, &st); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Stat(filepath.Dir(work), &parentSt); err != nil {
+		t.Fatal(err)
+	}
+	p := closurePlacement{
+		ManifestSHA256: strings.Repeat("a", 64),
+		Epoch:          "epoch", Role: "W1", Slot: "i1",
+		Run: "bench-20261031T120000Z", Attempt: strings.Repeat("b", 32),
+		Major:       (uint64(st.Dev) >> 8) & 0xfff,
+		Minor:       (uint64(st.Dev) & 0xff) | ((uint64(st.Dev) >> 12) & 0xfff00),
+		DomainInode: uint64(parentSt.Ino), WorkInode: uint64(st.Ino),
+		Fsid0: 91, Fsid1: 92,
+	}
+	literal := fmt.Sprintf(`["placement1","%s","%s","%s","%s","%s","%s","%d","%d","%d","%d","%d","%d"]`,
+		p.ManifestSHA256, p.Epoch, p.Role, p.Slot, p.Run, p.Attempt,
+		p.Major, p.Minor, p.DomainInode, p.WorkInode, p.Fsid0, p.Fsid1)
+	return p, []byte(literal)
+}
+
+// closureFakeExt4 supplies the external filesystem observation for a
+// disposable directory; the object identity checks stay real.
+func closureFakeExt4(fsid0, fsid1 uint64) func(int, *syscall.Statfs_t) error {
+	return func(_ int, fs *syscall.Statfs_t) error {
+		fs.Type = closureExt4SuperMagic
+		fs.Fsid.X__val[0] = int32(fsid0)
+		fs.Fsid.X__val[1] = int32(fsid1)
+		return nil
+	}
+}
+
+// closureMountinfoFor writes the namespace's own mountinfo: a host entry and
+// the work bind carry different mount numbers for the same device.
+func closureMountinfoFor(target string, p closurePlacement, mountID int) []byte {
+	device := fmt.Sprintf("%d:%d", p.Major, p.Minor)
+	return []byte(fmt.Sprintf("100 0 %s / rw,relatime shared:1 - ext4 /dev/sda1 rw\n%d 100 %s /work %s rw,relatime shared:2 - ext4 /dev/sda1 rw\n",
+		device, mountID, device, target))
+}
+
+// closureMountNumberMutant is the rejected validator that equates the host's
+// mount number with the namespace's: the healthy bytes fail it.
+func closureMountNumberMutant(data []byte, target string, hostID int) bool {
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 4 && fields[4] == target {
+			return fields[0] == fmt.Sprintf("%d", hostID)
+		}
+	}
+	return false
+}
+
+func closureReplaceMember(literal []byte, index int, value string) []byte {
+	var members []string
+	if err := json.Unmarshal(literal, &members); err != nil {
+		panic(err)
+	}
+	members[index] = value
+	data, err := json.Marshal(members)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func closureWriteIdentity(t *testing.T, dir, run, attempt string) string {
+	t.Helper()
+	id := closureIdentity{Run: run, Attempt: attempt, Image: "sha256:" + closureTestDigest,
+		Inputs: closureTestDigest, Protocol: closureTestDigest, Fixture: closureTestDigest, Build: closureTestDigest}
+	data, err := json.Marshal(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "identity-"+run+".json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

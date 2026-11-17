@@ -3739,7 +3739,7 @@ bench_retention_lifecycle_check() {
 	cleanup_extract "$_lc/functions.sh" "$SRC/scripts/dev-run.sh" \
 		cleanup bench_sampler_settle bench_child_identity bench_retain_init bench_retain_terminal bench_journal bench_retain_event bench_retain_failed bench_leaf \
 		bench_ineligible bench_cleanup_allowed bench_success_cleanup bench_retain_storage bench_terminal_status \
-		full_id bind_container container_absent remove_container || return 1
+		full_id bind_container container_absent remove_container bench_publish_complete bench_publish_records publish_part publish_leaf bench_placement_literal bench_env || return 1
 	_lc_trap=$(sed -n '/^trap .*HUP INT TERM$/p' "$SRC/scripts/dev-run.sh")
 	[ -n "$_lc_trap" ] || return 1
 	_lc_published=$(sed -n '/^[[:blank:]]*RET_PUBLISHED=1$/p' "$SRC/scripts/dev-run.sh")
@@ -4311,6 +4311,230 @@ EOF
 		[ "$(_lc_terminal_state "$_d")" = in_flight ] &&
 		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_clean_site ||
 		_br_bad "finalizer lost" "rc=$_rc retained=$_nt state=$(_lc_terminal_state "$_d")"
+	# --- marker cutover: FINALIZER closure precedes the publication marker ----
+	# The healthy boundary publishes records, completes the original FINALIZER
+	# CLI with known invocation closure while the runner still runs, and only
+	# then prints the marker. The wrapper finalizer refuses an early marker.
+	_lc_marker_setup() { # DIR: sandbox with a wrapper finalizer and host records
+		mkdir -p "$1/run/work" "$1/f" "$1/bin" || return 1
+		: >"$1/run/work/sentinel" || return 1
+		for _n in before during after; do
+			printf '{"schema":1}\n' >"$1/f/$_n.json" || return 1
+		done
+		cat >"$1/bin/redact" <<EOF
+#!/bin/sh
+if grep -Fq 'DEV-RUN-BENCH-PUBLISHED' "$1/out" 2>/dev/null; then
+	printf 'early-marker\n' >"$1/order"
+	exit 1
+fi
+printf 'finalizer-first\n' >"$1/order"
+exec "$R" "\$@"
+EOF
+		chmod 0755 "$1/bin/redact" || return 1
+	}
+	_lc_marker_env() { # DIR: the boundary's exported environment
+		R=$1/bin/redact T=$1 RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0
+		RET_CLEANUP_OK=0 RET_TERMINAL=0 RET_PUBLISHED=0 RET_READY=1
+		BENCHRUN=$1/run DATAMADE=1 DATACLEANFAIL=0 HAVE_BENCHDATA=1 CHILD=0
+		export R T RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_CLEANUP_OK RET_TERMINAL RET_PUBLISHED RET_READY
+		export BENCHRUN DATAMADE DATACLEANFAIL HAVE_BENCHDATA CHILD
+		_br_export_pub || exit 1
+	}
+	_d=$_lc/marker-healthy
+	_lc_init "$_d" || _br_bad "marker healthy" init
+	_lc_marker_setup "$_d" || _br_bad "marker healthy" setup
+	_lc_inventory "$_d/run/work" >"$_d/inv.before"
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		_lc_marker_env "$_d"
+		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status observation unavailable transfer_absent 0 || exit 1
+		bench_publish_complete
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	_lc_inventory "$_d/run/work" >"$_d/inv.after"
+	_nm=$(grep -Fc 'DEV-RUN-BENCH-PUBLISHED run=run files=4' "$_d/out" 2>/dev/null)
+	[ "$_rc" = 0 ] && [ "$_nm" = 1 ] && [ "$(cat "$_d/order" 2>/dev/null)" = finalizer-first ] &&
+		[ "$(_lc_terminal_state "$_d")" = complete ] &&
+		grep -Fq '"work_state":"private_retained"' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		grep -Fq '"published":true' "$_d/docs/spikes/diagnostics/d/terminal.json" &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_erase "$_d" ||
+		_br_bad "marker healthy" "rc=$_rc marker=$_nm order=$(cat "$_d/order" 2>/dev/null) state=$(_lc_terminal_state "$_d")"
+	# Lost FINALIZER: no marker, the in_flight terminal stays, work retained.
+	_d=$_lc/marker-lost-finalizer
+	_lc_init "$_d" || _br_bad "marker lost finalizer" init
+	_lc_marker_setup "$_d" || _br_bad "marker lost finalizer" setup
+	printf '#!/bin/sh\nexit 1\n' >"$_d/bin/redact"
+	chmod 0755 "$_d/bin/redact" || :
+	_lc_inventory "$_d/run/work" >"$_d/inv.before"
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		_lc_marker_env "$_d"
+		bench_publish_complete
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	_lc_inventory "$_d/run/work" >"$_d/inv.after"
+	_nm=$(grep -Fc 'DEV-RUN-BENCH-PUBLISHED' "$_d/out" 2>/dev/null)
+	[ "$_rc" = 1 ] && [ "$_nm" = 0 ] &&
+		[ "$(_lc_terminal_state "$_d")" = in_flight ] &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" && _lc_no_clean_site "$_d" ||
+		_br_bad "marker lost finalizer" "rc=$_rc marker=$_nm state=$(_lc_terminal_state "$_d")"
+	# Lost RUNNER after the marker: the same visible terminal/work bytes as the
+	# healthy pair, but the runner's own closure is unknown (signal), so the
+	# marker alone earns no completion credit. Opposed observation, not bytes.
+	_d=$_lc/marker-lost-runner
+	_lc_init "$_d" || _br_bad "marker lost runner" init
+	_lc_marker_setup "$_d" || _br_bad "marker lost runner" setup
+	_lc_inventory "$_d/run/work" >"$_d/inv.before"
+	_lc_real_r=$R
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		_lc_marker_env "$_d"
+		R=$_lc_real_r
+		export R
+		bench_retain_event BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status observation unavailable transfer_absent 0 || exit 1
+		bench_publish_complete || exit 125
+		exec sh -c 'kill -KILL $$'
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	_lc_inventory "$_d/run/work" >"$_d/inv.after"
+	_nm=$(grep -Fc 'DEV-RUN-BENCH-PUBLISHED run=run files=4' "$_d/out" 2>/dev/null)
+	sed 's/"attempt":"[0-9a-f]*"/"attempt":"X"/' "$_lc/marker-healthy/docs/spikes/diagnostics/d/terminal.json" >"$_d/term.healthy"
+	sed 's/"attempt":"[0-9a-f]*"/"attempt":"X"/' "$_d/docs/spikes/diagnostics/d/terminal.json" >"$_d/term.lost"
+	[ "$_rc" = 137 ] && [ "$_nm" = 1 ] &&
+		[ "$(_lc_terminal_state "$_d")" = complete ] &&
+		cmp -s "$_d/term.healthy" "$_d/term.lost" &&
+		cmp -s "$_d/inv.before" "$_d/inv.after" ||
+		_br_bad "marker lost runner" "rc=$_rc marker=$_nm state=$(_lc_terminal_state "$_d")"
+	# Early-marker mutant: the pre-cutover order prints the marker before the
+	# FINALIZER; the wrapper finalizer detects it and refuses (red).
+	_d=$_lc/marker-early-mutant
+	_lc_init "$_d" || _br_bad "marker early mutant" init
+	_lc_marker_setup "$_d" || _br_bad "marker early mutant" setup
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		_lc_marker_env "$_d"
+		_mutant_publish_early() {
+			bench_publish_records
+			RET_PUBLISHED=1
+			printf 'DEV-RUN-BENCH-PUBLISHED run=%s files=4\n' "${BENCHRUN##*/}"
+			if [ "$HAVE_BENCHDATA" = 1 ]; then
+				RET_CLEANUP_OK=1
+				bench_success_cleanup || return 1
+			fi
+		}
+		_mutant_publish_early
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	[ "$_rc" = 1 ] && [ "$(cat "$_d/order" 2>/dev/null)" = early-marker ] &&
+		[ "$(_lc_terminal_state "$_d")" = in_flight ] ||
+		_br_bad "marker early mutant" "rc=$_rc order=$(cat "$_d/order" 2>/dev/null) state=$(_lc_terminal_state "$_d")"
+	# --- assigned-root placement transport -----------------------------------
+	# A caller-supplied placement literal refuses before any docker call.
+	_d=$_lc/placement-caller
+	mkdir -p "$_d/bin" || _br_bad "placement caller" setup
+	printf '#!/bin/sh\nprintf "%%s\\n" "$1" >>"%s/ops"\nexit 1\n' "$_d" >"$_d/bin/docker"
+	chmod 0755 "$_d/bin/docker" || :
+	(
+		cd "$_d" || exit 1
+		PATH="$_d/bin:$PATH"
+		export PATH
+		BOXSET_CLOSURE_PLACEMENT='["placement1"]' sh "$SRC/scripts/dev-run.sh" -- true
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	[ "$_rc" = 125 ] && grep -Fq 'bench_invalid side=placement' "$_d/err" && [ ! -s "$_d/ops" ] ||
+		_br_bad "placement caller" "rc=$_rc ops=$(cat "$_d/ops" 2>/dev/null)"
+	# The runner injects exactly one provider-format literal through the same
+	# env-file create_ctr consumes; bench_env compares effective equality,
+	# missing and duplicate before start.
+	_pl='["placement1","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","epoch","W1","i1","bench-20261031T120000Z","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","8","1","100","200","91","92"]'
+	_d=$_lc/placement-inject
+	mkdir -p "$_d" || _br_bad "placement inject" setup
+	printf 'PATH=/bin\n' >"$_d/lit"
+	_lc_inject=$(sed -n "/^[[:blank:]]*printf 'BOXSET_CLOSURE_PLACEMENT=/p" "$SRC/scripts/dev-run.sh")
+	[ -n "$_lc_inject" ] || _br_bad "placement inject" "no producer line"
+	(
+		T=$_d PLACEMENT_LITERAL=$_pl
+		eval "$_lc_inject"
+	) || _br_bad "placement inject" write
+	[ "$(grep -Fc "BOXSET_CLOSURE_PLACEMENT=$_pl" "$_d/lit")" = 1 ] ||
+		_br_bad "placement inject" "count=$(grep -Fc "BOXSET_CLOSURE_PLACEMENT=$_pl" "$_d/lit")"
+	_d=$_lc/placement-env
+	mkdir -p "$_d/bin" || _br_bad "placement env" setup
+	printf 'PATH=/usr/local/go/bin:/usr/bin:/bin\nBOXSET_DATA_DIR=/bench-data\nBOXSET_CLOSURE_PLACEMENT=%s\n' "$_pl" >"$_d/lit"
+	: >"$_d/imgenv"
+	cat >"$_d/bin/docker" <<EOF
+#!/bin/sh
+case \$1 in
+inspect) cat "$_d/effsrc" ;;
+image) cat "$_d/imgenv" ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod 0755 "$_d/bin/docker" || :
+	for _mode in healthy duplicate missing foreign; do
+		case $_mode in
+		healthy) cp "$_d/lit" "$_d/effsrc" ;;
+		duplicate) { cat "$_d/lit"; printf 'BOXSET_CLOSURE_PLACEMENT=%s\n' "$_pl"; } >"$_d/effsrc" ;;
+		missing) grep -v '^BOXSET_CLOSURE_PLACEMENT=' "$_d/lit" >"$_d/effsrc" ;;
+		foreign) sed 's/"92"/"93"/' "$_d/lit" >"$_d/effsrc" ;;
+		esac
+		(
+			cd "$_d" || exit 1
+			set +u
+			. "$_lc/functions.sh"
+			PATH="$_d/bin:$PATH"
+			T=$_d CTR=ctr IMG=img HAVE_BENCHDATA=1 PLACEMENT_LITERAL=$_pl RET_PROTECT=0
+			export PATH T CTR IMG HAVE_BENCHDATA PLACEMENT_LITERAL RET_PROTECT
+			bench_env
+		) >"$_d/out.$_mode" 2>"$_d/err.$_mode"
+		_rc=$?
+		if [ "$_mode" = healthy ]; then
+			[ "$_rc" = 0 ] || _br_bad "placement env $_mode" "rc=$_rc err=$(cat "$_d/err.$_mode")"
+		else
+			[ "$_rc" = 1 ] || _br_bad "placement env $_mode" "rc=$_rc accepted"
+		fi
+	done
+	# The 003 placement verb refuses without the admitted owner-ingress handoff:
+	# the runner never fabricates a literal from shell expectations.
+	_d=$_lc/placement-verb
+	mkdir -p "$_d/run/work" || _br_bad "placement verb" setup
+	_z64=$(printf '%064d' 1)
+	_z32=$(printf '%032d' 1)
+	_launch="launch1:acquire:$_z64:$_z64:$_z64:epoch:owner:$_z64:$_z64:$_z64:$_z64:W1:i1:bench-20261031T120000Z:$_z32:$_z32"
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d WORKSRC=$_d/run/work
+		RET_PLACEMENT_LAUNCH=$_launch RET_PLACEMENT_EXPECTED='[null,null]' RET_PLACEMENT_CONTEXT='{}'
+		BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500
+		export R T WORKSRC RET_PLACEMENT_LAUNCH RET_PLACEMENT_EXPECTED RET_PLACEMENT_CONTEXT BOXSET_BENCH_ORIGINAL_BUDGET_CS
+		bench_placement_literal
+	) >"$_d/out" 2>"$_d/err"
+	_rc=$?
+	[ "$_rc" = 1 ] && [ ! -s "$_d/out" ] ||
+		_br_bad "placement verb" "rc=$_rc out=$(cat "$_d/out" 2>/dev/null)"
+	(
+		cd "$_d" || exit 1
+		set +u
+		. "$_lc/functions.sh"
+		R=$R T=$_d WORKSRC=$_d/run/work
+		RET_PLACEMENT_LAUNCH= RET_PLACEMENT_EXPECTED= RET_PLACEMENT_CONTEXT=
+		BOXSET_BENCH_ORIGINAL_BUDGET_CS=99999999999:500
+		export R T WORKSRC RET_PLACEMENT_LAUNCH RET_PLACEMENT_EXPECTED RET_PLACEMENT_CONTEXT BOXSET_BENCH_ORIGINAL_BUDGET_CS
+		bench_placement_literal
+	) >"$_d/out2" 2>"$_d/err2"
+	_rc=$?
+	[ "$_rc" = 1 ] && [ ! -s "$_d/out2" ] ||
+		_br_bad "placement verb absent handoff" "rc=$_rc"
 	# Ordinary owned-container cleanup through the real exit path: a confirmed
 	# removal succeeds quietly; a failed removal reports cleanup_failed against
 	# the sealed terminal and keeps the terminal and work. No erasing seam runs.

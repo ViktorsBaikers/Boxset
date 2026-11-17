@@ -21,6 +21,11 @@ lock=
 lock_owned=
 lock_fail_reason=busy
 
+# The sole seven-file harness/control overlay ownership list, shared by the
+# prepare copies, overlay_hash and the self-check. Production List/Search stay
+# each arm's own source and are excluded from every overlay copy and digest.
+CLOSURE_OVERLAY_FILES="bench/effects/main.go bench/effects/protocol.go bench/effects/workload.go bench/effects/closure_fixture.go bench/effects/closure_protocol.go bench/effects/closure_workload.go internal/library/list_benchqueryslow.go"
+
 usage() {
 	cat >&2 <<'EOF'
 usage: sh scripts/bench-compare.sh prepare --first --out RUN
@@ -159,6 +164,10 @@ build_arm() {
 	[ -n "${BOXSET_CLOSURE_IMAGE:-}" ] || die 2 "prepare_image_unavailable"
 	boutdir=$(dirname "$bdest")
 	boutname=$(basename "$bdest")
+	# parm1: compile, then execute THAT new binary's -closure-build-info inside
+	# the pinned image with GOMAXPROCS=4. OUT stays in the environment, never in
+	# the CLI map; the bounded metadata is captured, strictly parsed and
+	# associated before the stopped binary export and checked removal.
 	cid=$(docker create --network=none --user 0 -e "OUT=$boutname" \
 		-v "$(CDPATH= cd -- "$bsrc" && pwd):/src:ro" \
 		"$BOXSET_CLOSURE_IMAGE" sh -c '
@@ -167,7 +176,9 @@ build_arm() {
 			env GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/var/cache/go-build \
 				GOTOOLCHAIN=local GOENV=off GOFLAGS=-mod=readonly GOPROXY=off \
 				CGO_ENABLED=0 GOMAXPROCS=4 \
-				go build -trimpath "$@" -o "/tmp/out/$OUT" ./bench/effects
+				go build -trimpath "$@" -o "/tmp/out/$OUT" ./bench/effects || exit 1
+			env GOMAXPROCS=4 "/tmp/out/$OUT" -closure-build-info >/tmp/out/build.json || exit 1
+			[ "$(stat -c "%s" /tmp/out/build.json)" -le 262144 ] || exit 1
 		' sh "$@") || die 2 "prepare_build_create"
 	case $cid in
 	????????????*) ;;
@@ -179,19 +190,25 @@ build_arm() {
 		rm -f "$boutdir/.build.stderr"
 		die 2 "prepare_build"
 	fi
-	if ! docker cp "$cid:/tmp/out/$boutname" "$bdest" >/dev/null 2>&1; then
+	if ! docker cp "$cid:/tmp/out/$boutname" "$bdest" >/dev/null 2>&1 ||
+		! docker cp "$cid:/tmp/out/build.json" "$boutdir/.build.json" >/dev/null 2>&1; then
 		docker rm -f "$cid" >/dev/null 2>&1 || true
-		rm -f "$boutdir/.build.stderr"
+		rm -f "$boutdir/.build.stderr" "$boutdir/.build.json"
 		die 2 "prepare_build_transport"
 	fi
 	docker rm -f "$cid" >/dev/null 2>&1 || true
 	rm -f "$boutdir/.build.stderr"
 	[ -s "$bdest" ] || die 2 "prepare_binary_missing"
 	[ "$(stat -c '%s' "$bdest")" -le 33554432 ] || die 2 "prepare_binary_oversized"
-}
-
-build_info() {
-	env GOMAXPROCS=4 "$1" -closure-build-info
+	jq -e '
+		.go_version == "go1.27.2" and .goos == "linux" and .goarch == "amd64" and
+		.compiler == "gc" and .cgo_enabled == false and .trimpath == true and
+		.race == false and .coverage == false and .gomaxprocs == 4 and
+		(.tags == [] or .tags == ["benchqueryslow"]) and
+		(.modules | type == "array") and (.modules_sha256 | test("^[0-9a-f]{64}$"))
+	' "$boutdir/.build.json" >/dev/null || { rm -f "$boutdir/.build.json"; die 2 "prepare_build_info"; }
+	cat "$boutdir/.build.json"
+	rm -f "$boutdir/.build.json"
 }
 
 # host_judge_build builds the direct judge with module-write guards and host
@@ -202,9 +219,8 @@ host_judge_build() {
 }
 
 overlay_hash() {
-	files="bench/effects/main.go bench/effects/protocol.go bench/effects/workload.go bench/effects/closure_fixture.go bench/effects/closure_protocol.go bench/effects/closure_workload.go internal/library/list.go internal/library/search.go internal/library/list_benchqueryslow.go"
 	# shellcheck disable=SC2086
-	cat $files | sha256sum | cut -d' ' -f1
+	cat $CLOSURE_OVERLAY_FILES | sha256sum | cut -d' ' -f1
 }
 
 prepare() {
@@ -299,17 +315,16 @@ prepare() {
 	head_files=$(canonical_files_json "$staging/head")
 	# The frozen harness overlay: reviewed non-test bench/effects source and the
 	# control seam replace their arm copies.
-	for file in bench/effects/main.go bench/effects/protocol.go bench/effects/workload.go \
-		bench/effects/closure_fixture.go bench/effects/closure_protocol.go bench/effects/closure_workload.go \
-		internal/library/list.go internal/library/search.go internal/library/list_benchqueryslow.go; do
+	# shellcheck disable=SC2086
+	for file in $CLOSURE_OVERLAY_FILES; do
 		mkdir -p "$staging/head/$(dirname "$file")"
 		cp "$file" "$staging/head/$file"
 	done
 	overlay=$(overlay_hash)
-	build_arm "$staging/head" "$out/samples/head.bin" 
-	build_arm "$staging/head" "$out/samples/query.bin" -tags benchqueryslow
-	head_build=$(build_info "$out/samples/head.bin")
-	query_build=$(build_info "$out/samples/query.bin")
+	head_build=$(build_arm "$staging/head" "$out/samples/head.bin")
+	query_build=$(build_arm "$staging/head" "$out/samples/query.bin" -tags benchqueryslow)
+	printf '%s' "$head_build" | jq -e '.tags == []' >/dev/null || die 2 "prepare_head_tags"
+	printf '%s' "$query_build" | jq -e '.tags == ["benchqueryslow"]' >/dev/null || die 2 "prepare_query_tags"
 
 	disposition=first_candidate
 	baseline_manifest=none
@@ -348,14 +363,13 @@ prepare() {
 		base_sum=$(sha "$out/base.src.tar")
 		base_files=$(canonical_files_json "$staging/base")
 		base_source=$(printf '%s' "$base_files" | jq -cj '.' | sha256sum | cut -d' ' -f1)
-		for file in bench/effects/main.go bench/effects/protocol.go bench/effects/workload.go \
-			bench/effects/closure_fixture.go bench/effects/closure_protocol.go bench/effects/closure_workload.go \
-			internal/library/list.go internal/library/search.go internal/library/list_benchqueryslow.go; do
+		# shellcheck disable=SC2086
+		for file in $CLOSURE_OVERLAY_FILES; do
 			mkdir -p "$staging/base/$(dirname "$file")"
 			cp "$file" "$staging/base/$file"
 		done
-		build_arm "$staging/base" "$out/samples/base.bin"
-		base_build=$(build_info "$out/samples/base.bin")
+		base_build=$(build_arm "$staging/base" "$out/samples/base.bin")
+		printf '%s' "$base_build" | jq -e '.tags == []' >/dev/null || die 2 "prepare_base_tags"
 		base_artifact_json=$(jq -nc --arg leaf "samples/base.bin" --arg source "$base_source" --arg overlay "$overlay" \
 			--arg binary "$(sha "$out/samples/base.bin")" --argjson build "$base_build" \
 			'{role:"base",leaf:$leaf,source_sha256:$source,overlay_sha256:$overlay,binary_sha256:$binary,build:$build}')
@@ -463,10 +477,11 @@ series() {
 	if [ "${BOXSET_CLOSURE_SELFCHECK:-0}" = 1 ] && [ -n "${BOXSET_CLOSURE_DEV_RUN:-}" ]; then
 		dev_run=$BOXSET_CLOSURE_DEV_RUN
 	fi
+	plan_sha=$(sha "$inputs/inputs.json")
 	# shellcheck disable=SC2086
 	"$dev_run" --bench "$cpuset" --write "$run/samples" --bench-data "$run/work" \
 		--bench-input "$inputs" --timeout "$timeout" -- \
-		"$orchestrator" -closure "$mode" -arm-plan "$inputs/inputs.json" -out "$run/samples/samples.jsonl" $extra ||
+		"$orchestrator" -closure "$mode" -arm-plan "$inputs/inputs.json" -arm-plan-sha256 "$plan_sha" -out "$run/samples/samples.jsonl" $extra ||
 		status=$?
 	status=${status:-0}
 	[ "$status" = 0 ] || exit "$status"
@@ -845,17 +860,14 @@ self_check() {
 	cases=$((cases + 1))
 	mkdir "$T/arm"
 	tar -xf "$T/head.src.tar" -C "$T/arm"
-	for file in bench/effects/main.go bench/effects/protocol.go bench/effects/workload.go \
-		bench/effects/closure_fixture.go bench/effects/closure_protocol.go bench/effects/closure_workload.go \
-		internal/library/list.go internal/library/search.go internal/library/list_benchqueryslow.go; do
+	# shellcheck disable=SC2086
+	for file in $CLOSURE_OVERLAY_FILES; do
 		mkdir -p "$T/arm/$(dirname "$file")"
 		cp "$file" "$T/arm/$file"
 	done
-	build_arm "$T/arm" "$T/head.bin"
-	build_arm "$T/arm" "$T/query.bin" -tags benchqueryslow
+	head_info=$(build_arm "$T/arm" "$T/head.bin")
+	query_info=$(build_arm "$T/arm" "$T/query.bin" -tags benchqueryslow)
 	cases=$((cases + 1))
-	head_info=$(build_info "$T/head.bin")
-	query_info=$(build_info "$T/query.bin")
 	[ "$(printf '%s' "$head_info" | jq -r '.tags | length')" = 0 ] || die 2 "selfcheck_head_tags"
 	[ "$(printf '%s' "$query_info" | jq -r '.tags[0]')" = benchqueryslow ] || die 2 "selfcheck_query_tags"
 	head_sha=$(sha "$T/head.bin")
@@ -863,6 +875,45 @@ self_check() {
 	[ "$head_sha" != "$query_sha" ] || die 2 "selfcheck_selection"
 	# A substituted query binary must not satisfy the head role.
 	check_binary_identity "$T/query.bin" "$head_sha" 2>/dev/null && die 2 "selfcheck_substitution"
+	cases=$((cases + 1))
+	# Sole seven-file overlay: production List/Search bytes are each arm's own.
+	# The healthy copy loop leaves distinct base production bytes untouched;
+	# each copied-body mutant (head List or head Search over base) is detected
+	# by the independent byte oracle, and the overlay digest excludes both.
+	mkdir -p "$T/ovl-base/internal/library"
+	printf 'distinct base List\n' >"$T/ovl-base/internal/library/list.go"
+	printf 'distinct base Search\n' >"$T/ovl-base/internal/library/search.go"
+	_ovl_list_before=$(sha "$T/ovl-base/internal/library/list.go")
+	_ovl_search_before=$(sha "$T/ovl-base/internal/library/search.go")
+	_ovl_seven=$(overlay_hash)
+	# shellcheck disable=SC2086
+	for file in $CLOSURE_OVERLAY_FILES; do
+		mkdir -p "$T/ovl-base/$(dirname "$file")"
+		cp "$file" "$T/ovl-base/$file"
+	done
+	[ "$(sha "$T/ovl-base/internal/library/list.go")" = "$_ovl_list_before" ] || die 2 "selfcheck_overlay_list_copied"
+	[ "$(sha "$T/ovl-base/internal/library/search.go")" = "$_ovl_search_before" ] || die 2 "selfcheck_overlay_search_copied"
+	for _mut in list search; do
+		cp "internal/library/$_mut.go" "$T/ovl-base/internal/library/$_mut.go"
+		case $_mut in
+		list) _ovl_before=$_ovl_list_before ;;
+		search) _ovl_before=$_ovl_search_before ;;
+		esac
+		[ "$(sha "$T/ovl-base/internal/library/$_mut.go")" != "$_ovl_before" ] || die 2 "selfcheck_copied_$_mut"
+		_ovl_mut=$( (CLOSURE_OVERLAY_FILES="$CLOSURE_OVERLAY_FILES internal/library/$_mut.go"; overlay_hash) )
+		[ "$_ovl_mut" != "$_ovl_seven" ] || die 2 "selfcheck_overlay_mutant_digest_$_mut"
+		printf 'distinct base %s\n' "$_mut" >"$T/ovl-base/internal/library/$_mut.go"
+	done
+	cases=$((cases + 1))
+	# OUT reintroduced into the CLI map: the parm1 compile receives it as a
+	# package argument and refuses; the healthy producer keeps OUT in -e only.
+	awk '/^build_arm\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$0" >"$T/build-arm.sh"
+	grep -Fq "' sh \"\$@\")" "$T/build-arm.sh" || die 2 "selfcheck_out_healthy"
+	sed 's/'"'"' sh "$@")/'"'"' sh "OUT=$boutname" "$@")/' "$T/build-arm.sh" >"$T/build-arm-out.sh"
+	if (. "$T/build-arm-out.sh"; build_arm "$T/arm" "$T/out-mutant.bin") 2>"$T/outmut.err"; then
+		die 2 "selfcheck_out_mutant"
+	fi
+	grep -q 'prepare_build' "$T/outmut.err" || die 2 "selfcheck_out_mutant_diag"
 	cases=$((cases + 1))
 	# Path, symlink and duplicate refusals.
 	badlist="$T/bad.list"
@@ -1470,6 +1521,7 @@ STUBDEVRUN
 	grep -Fq -- "--bench-input $prep_first" "$T/argv.args" || die 2 "selfcheck_series_input"
 	grep -Fq -- "--write $argv_run/samples" "$T/argv.args" || die 2 "selfcheck_series_write"
 	grep -Fq -- "$prep_first/samples/head.bin" "$T/argv.args" || die 2 "selfcheck_series_orchestrator"
+	grep -Fq -- "-arm-plan-sha256 $(sha "$prep_first/inputs.json")" "$T/argv.args" || die 2 "selfcheck_series_plan_digest"
 	[ "$(cat "$T/argv.image")" = "$BOXSET_CLOSURE_IMAGE" ] || die 2 "selfcheck_series_image"
 	grep -q 'CLOSURE-RUN-COMPLETE mode=aa' "$T/series.out" || die 2 "selfcheck_series_marker"
 	rm -rf "$argv_run"
