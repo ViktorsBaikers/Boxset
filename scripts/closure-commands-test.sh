@@ -8,29 +8,51 @@
 # concrete command, that the bench recipe accepts only validated
 # MODE/CPUSET/RUN/INPUT_RUN values and refuses a missing or hostile one before
 # the helper (and therefore Docker) is reached, that the frozen Bun install is
-# the only one, and that no Node/npm/pnpm/yarn lockfile exists. Then the actual
-# targets run: test (ordinary CGO_ENABLED=0, the small native CGO_ENABLED=1 race
-# set over ./internal/... ./cmd/... ./deploy/dev/redact/..., and the Bun tests,
-# each in its own pinned invocation so every one fits the runner deadline), lint
-# (explicit CGO_ENABLED=0 over the whole tree), build (the static production binary),
-# fixtures-record and the offline replay. The race-excluded large ingest
-# tests are proved by compiling both selections and comparing their test lists.
+# the only one, and that no Node/npm/pnpm/yarn lockfile exists.
 #
-# The bench consumer is the evidence annex's exact initially-unexported
-# INPUT_RUN sequence. It needs the already authorized healthy acquisition:
-# PREPARED_INPUT_RUN is a successful prepare output (nonempty inputs.json and
-# real samples/head.bin), RUN is a fresh docs/spikes/data/bench-<UTC> directory,
-# CPUSET is the owner's reserved cpuset and BOXSET_BENCH_CONFIG the read-only
-# host configuration. Without them the bench branch is NOT-RUN, never success,
-# and nothing is run: this script then exits 2 before any Docker work.
+# --acquire is the sole healthy-action owner: it runs the eight command steps
+# (test, lint, build, the two selection lists, fixtures-record, the offline
+# replay, and make bench last, exactly once, through the evidence annex's
+# initially-unexported INPUT_RUN sequence), persists each step's original
+# bounded output and producer/sink status as it runs, correlates the forward
+# runner marker DEV-RUN-BENCH-PUBLISHED and the runner's retained terminal with
+# the helper summary CLOSURE-RUN-COMPLETE and the wire header, and only then
+# publishes RUN/command-proof.json through the 005 codec in the frozen image
+# over real distinct /command-proof and /command-run binds. It needs the
+# already authorized healthy acquisition: PREPARED_INPUT_RUN is a successful
+# prepare output, RUN a fresh docs/spikes/data/bench-<UTC>, CPUSET the owner's
+# reserved cpuset, BOXSET_BENCH_CONFIG the read-only host configuration,
+# BOXSET_CLOSURE_COMMAND_ORIGIN the root-observed 32-hex origin and
+# BOXSET_CLOSURE_INPUTS_SHA256 the retained READY digest. Without them the
+# bench branch is NOT-RUN, never success, and nothing is run.
+#
+# The default invocation is read-only proof verification. It consumes the
+# retained expectations RUN, PREPARED_INPUT_RUN, BOXSET_CLOSURE_COMMAND_ORIGIN
+# and BOXSET_CLOSURE_INPUTS_SHA256 -- never values read from the receipt --
+# independently rehashes the retained evidence, checks the exact argv, counts,
+# statuses, source-input/manifest/header relations and the forward marker
+# correlation, and passes the same emitted bytes to the 005 verifier over
+# read-only binds. It never executes make, prepare, run or acquisition, and
+# never creates, writes, removes or syncs either proof root. Missing
+# expectations are NOT-RUN; missing, stale, mixed or malformed proof refuses.
+#
+# --self-check drives the actual --acquire branch under disposable command and
+# I/O seams (synthetic fixtures, never measurement credit), retains the emitted
+# evidence at the default host locations, verifies it with the default path,
+# and contrasts identical recovered candidates with opposed/lost/foreign
+# original observations and fabricated marker/status bytes. Every verify and
+# refusal counts zero make/prepare/helper-run calls.
 #
 # Verdicts, printed once as the last token line:
-#   CLOSURE-COMMANDS-PASS     exit 0  every host control and every target ran green
+#   CLOSURE-COMMANDS-PASS     exit 0  every host control and every target ran green,
+#                                     or the retained proof verified read-only
 #   CLOSURE-COMMANDS-FAIL     exit 1  a host control or a target failed
 #   CLOSURE-COMMANDS-PARTIAL  exit 1  a target failed, so the bench measurement was
 #                                     skipped rather than paying for a full series
-#   CLOSURE-COMMANDS-NOT-RUN  exit 2  the bench prerequisite is absent; nothing was
-#                                     measured and nothing after the host phase ran
+#   CLOSURE-COMMANDS-NOT-RUN  exit 2  the bench prerequisite or the retained
+#                                     expectations are absent; nothing was measured
+#   CLOSURE-COMMANDS-REFUSED  exit 1  the retained proof is missing, stale, mixed,
+#                                     malformed or its original observations refuse
 #
 # A failed host control is a FAIL, never a NOT-RUN. The fault-injection hook
 # CLOSURE_COMMANDS_TEST_FAULT=control|target forces the FAIL and PARTIAL paths
@@ -47,7 +69,7 @@ fail() {
 REPO=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 [ "$(pwd -P)" = "$REPO" ] || fail run_from_repository_root
 { [ -f Makefile ] && [ -f go.mod ] && [ -d scripts ]; } || fail not_repository_root
-for _t in make sh sha256sum cmp od grep awk jq stat; do
+for _t in make sh sha256sum cmp od grep awk jq stat head sync; do
 	command -v "$_t" >/dev/null 2>&1 || fail "tool_missing $_t"
 done
 
@@ -64,10 +86,16 @@ case $# in
 *) fail "usage: $0 [--acquire|--self-check]" ;;
 esac
 # The self-check exercises --acquire in a disposable tree through a physical
-# seam and a stub judge; production runs leave all three unset.
+# seam; production runs leave the hooks unset. INPUT_BASE names the repository
+# whose command inputs are inventoried when the execution tree is disposable.
 SEAM=${CLOSURE_COMMANDS_TEST_SEAM:-}
 EVIDENCE_BASE=${CLOSURE_COMMANDS_TEST_EVIDENCE_BASE:-docs/spikes/diagnostics}
 DATA_BASE=${CLOSURE_COMMANDS_TEST_DATA_BASE:-docs/spikes/data}
+INPUT_BASE=${CLOSURE_COMMANDS_TEST_INPUT_BASE:-$REPO}
+# Docker bind sources must be absolute; the relative defaults resolve against
+# the repository root, never the caller's working directory.
+case $EVIDENCE_BASE in /*) ;; *) EVIDENCE_BASE=$REPO/$EVIDENCE_BASE ;; esac
+case $DATA_BASE in /*) ;; *) DATA_BASE=$REPO/$DATA_BASE ;; esac
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/closure-commands-test.XXXXXX") || fail temp_dir_failed
 { [ -d "$TMP" ] && [ ! -L "$TMP" ] && [ -O "$TMP" ]; } || fail temp_dir_failed
@@ -107,6 +135,11 @@ partial_verdict() {
 	exit 1
 }
 
+refuse() {
+	printf 'CLOSURE-COMMANDS-REFUSED %s\n' "$1" >&2
+	exit 1
+}
+
 # recipe TARGET: the recipe lines of TARGET exactly as make reads them.
 recipe() {
 	awk -v target="$1:" '
@@ -137,17 +170,24 @@ target_run() {
 	fi
 }
 
-closure_judge() {
-	if [ -n "$SEAM" ]; then
-		closure-judge "$@"
-	else
-		./bin/closure-judge "$@"
-	fi
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+lower_hex() {
+	case $1 in
+	"") return 1 ;;
+	esac
+	[ "${#1}" = "$2" ] || return 1
+	case $1 in
+	*[!0-9a-f]*) return 1 ;;
+	esac
+	return 0
 }
 
-refuse() {
-	printf 'CLOSURE-COMMANDS-REFUSED %s\n' "$1" >&2
-	exit 1
+valid_run_leaf() {
+	case $1 in
+	bench-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) return 0 ;;
+	*) return 1 ;;
+	esac
 }
 
 # ---- recipes are their documented concrete commands ----------------------
@@ -284,6 +324,7 @@ bench_refuses "bench refuses an INPUT_RUN without inputs.json" "$INPUT_MISSING" 
 # The distinct existing-RUN refusal, on a directory this probe creates and the
 # EXIT trap removes.
 EXISTING_RUN=docs/spikes/data/bench-19990101T000001Z
+mkdir -p -- docs/spikes/data
 if [ -e "$EXISTING_RUN" ]; then
 	fail_control "bench refuses an existing RUN" "$EXISTING_RUN already exists; remove it"
 elif mkdir -- "$EXISTING_RUN"; then
@@ -335,54 +376,293 @@ else
 	fail_control "static production build" "the binary stage is not the pinned static build"
 fi
 
+# ---- command evidence custody --------------------------------------------
+
+# write_status ID PHASE PRODUCER SINK persists one step's status relation:
+# in_flight with -1 unknown exits before its command, the original completed
+# exits immediately after it. A persistence failure keeps the last synced
+# relation and is itself a failure, never a silently successful step.
+write_status() {
+	printf '{"schema":1,"id":"%s","phase":"%s","producer_exit":%s,"sink_exit":%s}\n' \
+		"$1" "$2" "$3" "$4" >"$EVID/$1.status.json" || return 1
+	chmod 0600 "$EVID/$1.status.json" || return 1
+	sync -- "$EVID/$1.status.json" || return 1
+}
+
+# step_run ID COMMAND... runs one command with its original bounded output and
+# separate producer/capped-sink statuses. The log is capped at 1 MiB plus one
+# sentinel byte; an overflow is a failure, never a truncated success.
+step_run() {
+	_sr_id=$1
+	shift
+	write_status "$_sr_id" in_flight -1 -1 ||
+		{ fail_control "closure evidence" "cannot persist the pending $_sr_id status"; fail_verdict; }
+	_sr_rc=$TMP/$_sr_id.producer
+	( set +e; "$@" 2>&1; printf '%s' "$?" >"$_sr_rc" ) | head -c 1048577 >"$EVID/$_sr_id.log"
+	_sr_sink=$?
+	chmod 0600 "$EVID/$_sr_id.log" 2>/dev/null || :
+	_sr_prod=$(cat "$_sr_rc" 2>/dev/null || printf 'unknown')
+	case $_sr_prod in
+	'' | *[!0-9]*)
+		fail_control "$_sr_id" "the producer exit is unknown"
+		write_status "$_sr_id" complete 255 "$_sr_sink" || :
+		return 0
+		;;
+	esac
+	write_status "$_sr_id" complete "$_sr_prod" "$_sr_sink" ||
+		{ fail_control "closure evidence" "cannot persist the completed $_sr_id status"; fail_verdict; }
+	if [ "$(wc -c <"$EVID/$_sr_id.log" | tr -d ' ')" -gt 1048576 ]; then
+		fail_control "$_sr_id" "output exceeds the 1 MiB cap"
+		return 0
+	fi
+	if [ "$_sr_prod" != 0 ] || [ "$_sr_sink" != 0 ]; then
+		fail_control "$_sr_id" "producer_exit=$_sr_prod sink_exit=$_sr_sink"
+	fi
+}
+
+# command_inputs_inventory BASE writes the canonical ordered path/mode/size/hash
+# inventory of the command surface: the frozen measured sources/locks, the
+# non-integration fixture/build/lint inputs and the exact command scripts. The
+# later records-only leaves are excluded from currentness by construction.
+command_inputs_inventory() {
+	_ci_base=$1
+	: >"$TMP/command-inputs.entries"
+	for _path in .dockerignore .golangci.yml Makefile deploy/dev/Dockerfile go.mod go.sum \
+		internal/outbound/testdata/fixtures/outbound-contract/exchanges.json \
+		scripts/bench-compare.sh scripts/closure-commands-test.sh scripts/dev-run.sh \
+		web/bun.lock web/package.json; do
+		[ -f "$_ci_base/$_path" ] || return 1
+		jq -cn --arg path "$_path" --arg mode "$(stat -c '%a' -- "$_ci_base/$_path")" \
+			--argjson size "$(wc -c <"$_ci_base/$_path" | tr -d ' ')" \
+			--arg sha256 "$(sha "$_ci_base/$_path")" \
+			'{path:$path,mode:$mode,size:$size,sha256:$sha256}' >>"$TMP/command-inputs.entries" || return 1
+	done
+	jq -s '{schema:1,kind:"closure-command-inputs",inputs:.}' "$TMP/command-inputs.entries"
+}
+
+# forward_reason LOG RUN_LEAF DIAG INPUTS_JSON HEADER_JSON READY echoes the
+# first broken forward-custody relation, or nothing when the whole chain holds:
+# exactly one post-finalization DEV-RUN-BENCH-PUBLISHED runner marker for this
+# run, exactly one fixed-count CLOSURE-RUN-COMPLETE helper summary after it,
+# the runner's retained identity/terminal complete at generation 2 with the
+# same attempt as the wire header, and the prepared manifest's capture identity.
+# This is the shell command policy's correlation; the 005 codec checks only the
+# helper summary, so a missing runner marker refuses here even when the codec
+# would verify the same bytes.
+forward_reason() {
+	_fr_log=$1 _fr_leaf=$2 _fr_diag=$3 _fr_inputs=$4 _fr_header=$5 _fr_ready=$6
+	if [ "$(grep -c "^DEV-RUN-BENCH-PUBLISHED run=$_fr_leaf files=4$" "$_fr_log" || :)" != 1 ]; then
+		printf 'runner_marker'; return 0
+	fi
+	if [ "$(grep -c '^CLOSURE-RUN-COMPLETE mode=aa executions=20 cold_workers=2600 warm_workers=20 query_calls=54600 jobs=1000 ' "$_fr_log" || :)" != 1 ]; then
+		printf 'helper_summary'; return 0
+	fi
+	_fr_order=$(awk -v leaf="$_fr_leaf" '
+		$0 == "DEV-RUN-BENCH-PUBLISHED run=" leaf " files=4" { m = NR }
+		/^CLOSURE-RUN-COMPLETE mode=aa executions=20 / { s = NR }
+		END { if (m && s && m < s) print "ok"; else print "bad" }' "$_fr_log")
+	if [ "$_fr_order" != ok ]; then
+		printf 'marker_order'; return 0
+	fi
+	if [ ! -f "$_fr_diag/identity.json" ] || [ ! -f "$_fr_diag/terminal.json" ]; then
+		printf 'runner_terminal'; return 0
+	fi
+	_fr_attempt=$(jq -r '.attempt // empty' "$_fr_diag/identity.json" 2>/dev/null) || _fr_attempt=
+	if ! lower_hex "$_fr_attempt" 32; then
+		printf 'runner_identity'; return 0
+	fi
+	if ! jq -e --arg run "$_fr_leaf" --arg image "$(jq -r '.capture_image // empty' "$_fr_inputs" 2>/dev/null)" \
+		--arg inputs "$(jq -r '.capture_inputs_sha256 // empty' "$_fr_inputs" 2>/dev/null)" '
+		.schema == 1 and .run == $run and .image == $image and .inputs == $inputs
+	' "$_fr_diag/identity.json" >/dev/null 2>&1; then
+		printf 'runner_identity'; return 0
+	fi
+	if ! jq -e --arg attempt "$_fr_attempt" '
+		.schema == 1 and .attempt == $attempt and .generation == 2 and .state == "complete" and
+		.primary == "none" and .child_exit == 0 and .published == true and
+		.work_state == "private_retained" and .artifact_state == "durable"
+	' "$_fr_diag/terminal.json" >/dev/null 2>&1; then
+		printf 'runner_terminal'; return 0
+	fi
+	if ! jq -e --arg run "$_fr_leaf" --arg attempt "$_fr_attempt" --arg ready "$_fr_ready" \
+		--arg image "$(jq -r '.capture_image // empty' "$_fr_inputs" 2>/dev/null)" \
+		--arg inputs "$(jq -r '.capture_inputs_sha256 // empty' "$_fr_inputs" 2>/dev/null)" '
+		.type == "header" and .mode == "aa" and .run == $run and .attempt == $attempt and
+		.source_inputs == $ready and .image == $image and .inputs == $inputs
+	' "$_fr_header" >/dev/null 2>&1; then
+		printf 'header_context'; return 0
+	fi
+}
+
+# proof_transport OP EVID RUNDIR IMAGE REQFILE RW OUTPREFIX runs the actual 005
+# codec in the frozen image over the two exact evidence binds, with the
+# selected daemon, a fresh empty private client configuration, network none,
+# all capabilities dropped, no-new-privileges, no daemon log, user 1000:1000
+# and workdir /src. The proof binary is built offline inside the image; no
+# source, checkout, owner-config or socket bind reaches it. The created
+# container's image/user/log/mount/RW facts are inspected before start; the
+# attach, terminal, inspect and removal statuses stay separate, and the host
+# rechecks are the caller's. RW is ro for verify and rw for publish.
+proof_transport() {
+	_pt_op=$1 _pt_evid=$2 _pt_run=$3 _pt_img=$4 _pt_req=$5 _pt_rw=$6 _pt_out=$7
+	command -v docker >/dev/null 2>&1 || return 1
+	case $_pt_op in publish | verify) ;; *) return 1 ;; esac
+	case $_pt_rw in ro | rw) ;; *) return 1 ;; esac
+	[ -f "$_pt_req" ] || return 1
+	[ "$(wc -c <"$_pt_req" | tr -d ' ')" -le 8192 ] || return 1
+	_pt_did=$(timeout 30 docker info --format '{{.ID}}' 2>/dev/null) || return 1
+	_pt_dh=$(timeout 30 docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null) || return 1
+	_pt_cfg=$TMP/pt-cfg.$_pt_op
+	mkdir -m 0700 "$_pt_cfg" || return 1
+	(
+		set +e
+		export DOCKER_CONFIG="$_pt_cfg" DOCKER_HOST="$_pt_dh"
+		unset DOCKER_CONTEXT
+		[ "$(timeout 30 docker info --format '{{.ID}}' 2>/dev/null)" = "$_pt_did" ] || exit 1
+		_pt_id=$(timeout 30 docker image inspect --format '{{.Id}}' "$_pt_img" 2>/dev/null) || exit 1
+		[ "$_pt_id" = "$_pt_img" ] || exit 1
+		_pt_cid=$(timeout 30 docker create -i --network none --cap-drop ALL \
+			--security-opt no-new-privileges --log-driver none --user 1000:1000 --workdir /src \
+			-v "$_pt_evid:/command-proof:ro" -v "$_pt_run:/command-run:$_pt_rw" "$_pt_img" \
+			sh -euc 'env GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/var/cache/go-build GOTOOLCHAIN=local GOENV=off GOFLAGS=-mod=readonly GOPROXY=off CGO_ENABLED=0 go build -trimpath -o /tmp/closure-proof ./bench/effects && exec /tmp/closure-proof -closure-command-proof '"$_pt_op" 2>/dev/null) || exit 1
+		case $_pt_cid in
+		????????????*) ;;
+		*) exit 1 ;;
+		esac
+		_pt_meta=$(timeout 30 docker inspect --format '{{.Config.Image}}|{{.Config.User}}|{{.HostConfig.LogConfig.Type}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.CapDrop}}|{{.HostConfig.SecurityOpt}}|{{.HostConfig.Privileged}}' "$_pt_cid" 2>/dev/null) ||
+			{ timeout 30 docker rm -f "$_pt_cid" >/dev/null 2>&1; exit 1; }
+		if [ "$_pt_meta" != "$_pt_img|1000:1000|none|none|[ALL]|[no-new-privileges]|false" ]; then
+			timeout 30 docker rm -f "$_pt_cid" >/dev/null 2>&1
+			exit 1
+		fi
+		_pt_mounts=$(timeout 30 docker inspect --format '{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}} {{.RW}}{{println}}{{end}}' "$_pt_cid" 2>/dev/null) ||
+			{ timeout 30 docker rm -f "$_pt_cid" >/dev/null 2>&1; exit 1; }
+		_pt_runrw=false
+		[ "$_pt_rw" = rw ] && _pt_runrw=true
+		if [ "$_pt_mounts" != "bind $_pt_evid /command-proof false
+bind $_pt_run /command-run $_pt_runrw" ]; then
+			timeout 30 docker rm -f "$_pt_cid" >/dev/null 2>&1
+			exit 1
+		fi
+		timeout 600 docker start -a -i "$_pt_cid" <"$_pt_req" >"$_pt_out.out" 2>"$_pt_out.err"
+		printf '%s\n' "$?" >"$_pt_out.attach"
+		timeout 30 docker inspect --format '{{.State.ExitCode}}' "$_pt_cid" >"$_pt_out.terminal" 2>/dev/null
+		printf '%s\n' "$?" >"$_pt_out.inspect"
+		timeout 30 docker rm "$_pt_cid" >/dev/null 2>&1
+		printf '%s\n' "$?" >"$_pt_out.removal"
+	) || return 1
+	for _pt_f in attach terminal inspect removal; do
+		_pt_v=$(cat "$_pt_out.$_pt_f" 2>/dev/null) || return 1
+		[ "$_pt_v" = 0 ] || return 1
+	done
+	[ "$(wc -c <"$_pt_out.out" | tr -d ' ')" -le 65536 ] || return 1
+	[ "$(wc -c <"$_pt_out.err" | tr -d ' ')" -le 65536 ] || return 1
+	[ ! -s "$_pt_out.err" ] || return 1
+	_pt_marker=$(grep -E '^CLOSURE-COMMAND-PROOF-(PUBLISHED|VERIFIED) sha256=[0-9a-f]+$' "$_pt_out.out" | head -n 1) || return 1
+	_pt_digest=${_pt_marker##*sha256=}
+	lower_hex "$_pt_digest" 64 || return 1
+	case $_pt_op in
+	publish) case $_pt_marker in CLOSURE-COMMAND-PROOF-PUBLISHED\ *) ;; *) return 1 ;; esac ;;
+	verify) case $_pt_marker in CLOSURE-COMMAND-PROOF-VERIFIED\ *) ;; *) return 1 ;; esac ;;
+	esac
+	printf '%s\n' "$_pt_digest" >"$_pt_out.digest"
+	return 0
+}
+
 # ---- default: verify the retained receipt, never execute a target --------
 
-# default_verify finds the one retained proof, has the judge verify it against
-# staged receipt and evidence, and independently recomputes the identity,
-# counts and argv the receipt claims. Every refusal is distinct and exits 1.
+# default_verify consumes the independently retained expectations, recomputes
+# every identity from the actual retained bytes, checks the exact argv, counts,
+# statuses and the forward marker/terminal correlation, and passes the same
+# emitted bytes to the 005 verifier over read-only binds. It writes nothing.
 default_verify() {
-	_proofs=
-	for _candidate in "$DATA_BASE"/*/work/command-proof.json; do
-		[ -f "$_candidate" ] || continue
-		_proofs="$_proofs $_candidate"
-	done
-	set -- $_proofs
-	if [ "$#" -eq 0 ]; then
-		# The old prerequisite refusal survives only where no proof exists.
-		if [ -n "$NOTRUN" ]; then
-			printf 'CLOSURE-COMMANDS-NOT-RUN bench=%s\n' "$NOTRUN"
-			exit 2
-		fi
-		refuse no_receipt
+	_dv_missing=
+	[ -n "${PREPARED_INPUT_RUN:-}" ] || _dv_missing=PREPARED_INPUT_RUN
+	[ -n "${RUN:-}" ] || _dv_missing=${_dv_missing:-RUN}
+	[ -n "${BOXSET_CLOSURE_COMMAND_ORIGIN:-}" ] || _dv_missing=${_dv_missing:-origin}
+	[ -n "${BOXSET_CLOSURE_INPUTS_SHA256:-}" ] || _dv_missing=${_dv_missing:-ready_digest}
+	if [ -n "$_dv_missing" ]; then
+		printf 'CLOSURE-COMMANDS-NOT-RUN bench=%s\n' "$_dv_missing"
+		exit 2
 	fi
-	[ "$#" -eq 1 ] || refuse "multiple_receipts:$*"
-	_proof=$1
-	_leaf=${_proof%/work/command-proof.json}
-	_leaf=${_leaf##*/}
-	EVID=$EVIDENCE_BASE/$_leaf
-	_run_root=$DATA_BASE/$_leaf/work
-	[ -f "$EVID/receipt.json" ] || refuse incomplete_receipt
-	_request=$(jq -cn --slurpfile p "$_proof" \
-		'{schema:1,operation:"verify",run:$p[0].run,input_run:$p[0].input_run,origin:$p[0].origin,source_inputs:$p[0].source_inputs}' 2>/dev/null) ||
-		refuse incomplete_receipt
-	_status=0
-	(
-		export BOXSET_CLOSURE_COMMAND_PROOF_ROOT=$EVID
-		export BOXSET_CLOSURE_COMMAND_RUN_ROOT=$_run_root
-		printf '%s\n' "$_request" | closure_judge -closure-command-proof verify
-	) >"$TMP/verify.out" 2>"$TMP/verify.err" || _status=$?
-	_digest=$(awk '/^CLOSURE-COMMAND-PROOF-VERIFIED sha256:[0-9a-f]+$/{sub(/.*sha256:/, ""); print; exit}' "$TMP/verify.out")
-	if [ "$_status" != 0 ] || [ -z "$_digest" ]; then
-		refuse "judge_refused $(awk 'END { print }' "$TMP/verify.err")"
+	_run_leaf=${RUN##*/}
+	_input_leaf=${PREPARED_INPUT_RUN##*/}
+	valid_run_leaf "$_run_leaf" || refuse run_shape
+	valid_run_leaf "$_input_leaf" || refuse input_run_shape
+	[ "$_run_leaf" != "$_input_leaf" ] || refuse same_runs
+	lower_hex "$BOXSET_CLOSURE_COMMAND_ORIGIN" 32 || refuse origin_shape
+	lower_hex "$BOXSET_CLOSURE_INPUTS_SHA256" 64 || refuse ready_shape
+	pass "default expectations are the retained run, input run, origin and READY digest"
+
+	EVID=$EVIDENCE_BASE/commands-$_run_leaf
+	_run_root=$DATA_BASE/$_run_leaf
+	_diag=$EVIDENCE_BASE/$_run_leaf
+	[ -d "$EVID" ] && [ ! -L "$EVID" ] || refuse missing_evidence
+	[ -d "$_run_root" ] && [ ! -L "$_run_root" ] || refuse missing_run
+	[ ! -e "$_run_root/.command-proof.part" ] || refuse part_present
+	[ -f "$_run_root/command-proof.json" ] && [ ! -L "$_run_root/command-proof.json" ] || refuse no_receipt
+	[ -f "$EVID/receipt.json" ] && [ ! -L "$EVID/receipt.json" ] || refuse incomplete_receipt
+	cmp -s "$_run_root/command-proof.json" "$EVID/receipt.json" || refuse mixed_receipt
+	_receipt_digest=$(sha "$_run_root/command-proof.json")
+	[ "$(stat -c '%a %h %u' "$_run_root/command-proof.json")" = "600 1 $(id -u)" ] || refuse public_identity
+
+	# The verify request is built only from the independent expectations.
+	_request=$(jq -cn --arg run "$_run_leaf" --arg input "$_input_leaf" \
+		--arg origin "$BOXSET_CLOSURE_COMMAND_ORIGIN" --arg source "$BOXSET_CLOSURE_INPUTS_SHA256" \
+		'{schema:1,operation:"verify",run:$run,input_run:$input,origin:$origin,source_inputs:$source}') ||
+		refuse request_encode
+	printf '%s\n' "$_request" >"$TMP/verify.request"
+
+	[ -f "$EVID/inputs.json" ] || refuse incomplete_receipt
+	_inputs_sha=$(sha "$EVID/inputs.json")
+	[ "$_inputs_sha" = "$BOXSET_CLOSURE_INPUTS_SHA256" ] || refuse stale_evidence
+	[ "$(jq -r '.run // empty' "$EVID/inputs.json")" = "$_input_leaf" ] || refuse stale_evidence
+	_capture_image=$(jq -r '.capture_image // empty' "$EVID/inputs.json") || refuse incomplete_receipt
+	_capture_inputs=$(jq -r '.capture_inputs_sha256 // empty' "$EVID/inputs.json") || refuse incomplete_receipt
+	case $_capture_image in sha256:*) ;; *) refuse stale_evidence ;; esac
+	lower_hex "${_capture_image#sha256:}" 64 || refuse stale_evidence
+	lower_hex "$_capture_inputs" 64 || refuse stale_evidence
+	if [ -d "$DATA_BASE/$_input_leaf" ]; then
+		cmp -s "$EVID/inputs.json" "$DATA_BASE/$_input_leaf/inputs.json" || refuse stale_evidence
 	fi
-	cmp -s "$_proof" "$EVID/receipt.json" || refuse mixed_receipt
+	jq -e --arg image "$_capture_image" --arg inputs "$_capture_inputs" --arg source "$_inputs_sha" \
+		--arg run "$_run_leaf" --arg input "$_input_leaf" --arg origin "$BOXSET_CLOSURE_COMMAND_ORIGIN" '
+		.capture_image == $image and .capture_inputs_sha256 == $inputs and .source_inputs == $source and
+		.run == $run and .input_run == $input and .origin == $origin
+	' "$EVID/receipt.json" >/dev/null || refuse mixed_receipt
+	pass "the retained manifest binds the READY digest and the receipt identity"
+
+	[ -f "$EVID/header.json" ] || refuse incomplete_receipt
+	[ -s "$_run_root/samples/samples.jsonl" ] || refuse incomplete_receipt
+	head -n 1 "$_run_root/samples/samples.jsonl" >"$TMP/header.expected" || refuse incomplete_receipt
+	cmp -s "$TMP/header.expected" "$EVID/header.json" || refuse stale_evidence
+	[ "$(sha "$EVID/header.json")" = "$(jq -r '.header_sha256 // empty' "$EVID/receipt.json")" ] || refuse stale_evidence
+	[ "$(sha "$_run_root/samples/samples.jsonl")" = "$(jq -r '.samples_sha256 // empty' "$EVID/receipt.json")" ] || refuse stale_evidence
+	jq -s -e '
+		length == 21 and
+		([.[1:][] | .type] | all(. == "execution")) and
+		([.[1:][] | .workers | length] | add) == 2620 and
+		([.[1:][] | .jobs | length] | add) == 1000 and
+		([.[1:][].workers[].queries[].samples[]] | length) == 54600
+	' "$_run_root/samples/samples.jsonl" >/dev/null || refuse incomplete_receipt
+	pass "the published samples rehash to the receipt and hold the fixed series counts"
+
+	[ -f "$EVID/command-inputs.json" ] || refuse incomplete_receipt
+	[ "$(sha "$EVID/command-inputs.json")" = "$(jq -r '.command_inputs_sha256 // empty' "$EVID/receipt.json")" ] || refuse stale_evidence
+	command_inputs_inventory "$REPO" >"$TMP/command-inputs.current" || refuse incomplete_receipt
+	cmp -s "$TMP/command-inputs.current" "$EVID/command-inputs.json" || refuse stale_evidence
+	pass "the command-input inventory is current with the repository"
+
 	if ! jq -e '
 		.schema == 1 and .kind == "closure-command-proof" and .status == "complete" and
 		.target_count == 5 and .healthy_actions == 1 and .inputs_initially_unexported == true and
 		(.steps | length) == 8 and
 		([.steps[].id] == ["test","lint","build","selection-ordinary","selection-race","fixtures-record","replay","bench"]) and
+		([.steps[].cwd] | all(. == ".")) and
+		([.steps[] | .exit, .producer_exit, .sink_exit] | all(. == 0)) and
 		.steps[0].runner_invocations == 3 and .steps[0].packages > 0 and .steps[0].tests > 0 and
-		.steps[3].tests > 0 and .steps[4].tests > 0 and .steps[5].tests > 0 and .steps[6].tests > 0
+		.steps[3].tests > 0 and .steps[4].tests > 0 and .steps[5].tests > 0 and .steps[6].tests > 0 and
+		.steps[7].tests == 20 and .steps[7].controls == 1
 	' "$EVID/receipt.json" >/dev/null; then
 		refuse mixed_receipt
 	fi
@@ -397,83 +677,229 @@ default_verify() {
 	' "$EVID/receipt.json" >/dev/null; then
 		refuse mixed_receipt
 	fi
-	_run_claim=$(jq -r .run "$EVID/receipt.json") || refuse incomplete_receipt
-	_input_claim=$(jq -r .input_run "$EVID/receipt.json") || refuse incomplete_receipt
-	jq -e --arg run "$_run_claim" --arg input "$_input_claim" '
+	jq -e --arg run "$_run_leaf" --arg input "$_input_leaf" '
 		.steps[7].argv[0] == "make" and .steps[7].argv[1] == "bench" and
-		(.steps[7].argv | index("MODE=aa")) != null and
-		(.steps[7].argv | map(select(startswith("RUN=") and endswith("/" + $run))) | length) == 1 and
-		(.steps[7].argv | map(select(startswith("INPUT_RUN=") and endswith("/" + $input))) | length) == 1
+		([.steps[7].argv[] | select(. == "MODE=aa")] | length) == 1 and
+		([.steps[7].argv[] | select(startswith("RUN=") and (endswith("/" + $run) or . == "RUN=" + $run))] | length) == 1 and
+		([.steps[7].argv[] | select(startswith("INPUT_RUN=") and (endswith("/" + $input) or . == "INPUT_RUN=" + $input))] | length) == 1 and
+		([.steps[7].argv[] | select(startswith("CPUSET="))] | length) == 1
 	' "$EVID/receipt.json" >/dev/null || refuse mixed_receipt
-
-	_inputs_sha=$(sha256sum "$EVID/inputs.json" | cut -d' ' -f1) || refuse incomplete_receipt
-	[ "$_inputs_sha" = "$(jq -r .source_inputs "$EVID/receipt.json")" ] || refuse stale_evidence
-	[ "$(jq -r .run "$EVID/inputs.json")" = "$_input_claim" ] || refuse stale_evidence
-	[ "$(jq -r .capture_image "$EVID/inputs.json")" = "$(jq -r .capture_image "$EVID/receipt.json")" ] || refuse stale_evidence
-	[ "$(jq -r .capture_inputs_sha256 "$EVID/inputs.json")" = "$(jq -r .capture_inputs_sha256 "$EVID/receipt.json")" ] || refuse stale_evidence
-
-	head -n 1 "$_run_root/samples/samples.jsonl" >"$TMP/header.expected" || refuse incomplete_receipt
-	cmp -s "$TMP/header.expected" "$EVID/header.json" || refuse stale_evidence
-	[ "$(sha256sum "$EVID/header.json" | cut -d' ' -f1)" = "$(jq -r .header_sha256 "$EVID/receipt.json")" ] || refuse stale_evidence
-	jq -e --arg run "$_run_claim" --arg source "$_inputs_sha" '
-		.type == "header" and .mode == "aa" and .run == $run and .source_inputs == $source
-	' "$EVID/header.json" >/dev/null || refuse mixed_receipt
-	[ "$(sha256sum "$_run_root/samples/samples.jsonl" | cut -d' ' -f1)" = "$(jq -r .samples_sha256 "$EVID/receipt.json")" ] || refuse stale_evidence
-	jq -s -e '
-		length == 21 and ([.[1:][] | (.jobs | length)] | add) == 1000 and
-		([.[1:][] | .type] | all(. == "execution"))
-	' "$_run_root/samples/samples.jsonl" >/dev/null || refuse incomplete_receipt
-	[ "$(sha256sum "$EVID/command-inputs.json" | cut -d' ' -f1)" = "$(jq -r .command_inputs_sha256 "$EVID/receipt.json")" ] || refuse stale_evidence
+	_cpuset_arg=$(jq -r '.steps[7].argv[] | select(startswith("CPUSET=")) | sub("^CPUSET="; "")' "$EVID/receipt.json")
+	case $_cpuset_arg in
+	'' | *[!0-9,-]*) refuse mixed_receipt ;;
+	esac
+	if [ -n "${CPUSET:-}" ] && [ "$_cpuset_arg" != "$CPUSET" ]; then
+	 refuse mixed_receipt
+	fi
+	pass "the receipt holds the exact five-target argv and the bench handoff relations"
 
 	for _id in test lint build selection-ordinary selection-race fixtures-record replay bench; do
 		[ -f "$EVID/$_id.log" ] || refuse incomplete_receipt
-		[ "$(sha256sum "$EVID/$_id.log" | cut -d' ' -f1)" = "$(jq -r --arg id "$_id" '.steps[] | select(.id == $id) | .output_sha256' "$EVID/receipt.json")" ] || refuse stale_evidence
+		[ "$(sha "$EVID/$_id.log")" = "$(jq -r --arg id "$_id" '.steps[] | select(.id == $id) | .output_sha256' "$EVID/receipt.json")" ] || refuse stale_evidence
 		[ "$(wc -c <"$EVID/$_id.log" | tr -d ' ')" = "$(jq -r --arg id "$_id" '.steps[] | select(.id == $id) | .output_bytes' "$EVID/receipt.json")" ] || refuse stale_evidence
+		[ "$(jq -r --arg id "$_id" '.steps[] | select(.id == $id) | .output_leaf' "$EVID/receipt.json")" = "$_id.log" ] || refuse mixed_receipt
 		jq -e --arg id "$_id" '
 			.schema == 1 and .id == $id and .phase == "complete" and .producer_exit == 0 and .sink_exit == 0
 		' "$EVID/$_id.status.json" >/dev/null || refuse incomplete_receipt
 	done
-
 	_packages=$(grep -c '^ok[[:space:]]' "$EVID/test.log" || :)
 	[ "${_packages:-0}" -gt 0 ] || refuse incomplete_receipt
 	[ "$_packages" = "$(jq -r '.steps[0].packages' "$EVID/receipt.json")" ] || refuse stale_evidence
-	[ "$(grep -c '^CLOSURE-RUN-COMPLETE ' "$EVID/bench.log" || :)" = 1 ] || refuse incomplete_receipt
+	_selection_tests=$(grep -c '^Test' "$EVID/selection-ordinary.log" || :)
+	_race_tests=$(grep -c '^Test' "$EVID/selection-race.log" || :)
+	[ "$_selection_tests" = "$(jq -r '.steps[3].tests' "$EVID/receipt.json")" ] || refuse stale_evidence
+	[ "$_race_tests" = "$(jq -r '.steps[4].tests' "$EVID/receipt.json")" ] || refuse stale_evidence
+	for _name in TestInputLimits TestInputLimitsLarge TestBodyGzipBomb TestRejectHeapBounded TestSharedParserIsConcurrencySafe; do
+		grep -qx "$_name" "$EVID/selection-ordinary.log" || refuse incomplete_receipt
+	done
+	grep -qx 'TestInputLimits' "$EVID/selection-race.log" || refuse incomplete_receipt
+	if grep -Eqx 'TestInputLimitsLarge|TestBodyGzipBomb|TestRejectHeapBounded|TestSharedParserIsConcurrencySafe' "$EVID/selection-race.log"; then
+		refuse mixed_receipt
+	fi
+	[ "${_race_tests:-0}" -lt "${_selection_tests:-0}" ] || refuse mixed_receipt
+	_replayed=$(grep -c '^ok[[:space:]]' "$EVID/replay.log" || :)
+	[ "${_replayed:-0}" -gt 0 ] || refuse incomplete_receipt
+	[ "$_replayed" = "$(jq -r '.steps[6].packages' "$EVID/receipt.json")" ] || refuse stale_evidence
+	pass "the original logs, statuses and named-test selections rehash and agree"
+
+	_fr_reason=$(forward_reason "$EVID/bench.log" "$_run_leaf" "$_diag" "$EVID/inputs.json" "$EVID/header.json" "$BOXSET_CLOSURE_INPUTS_SHA256")
+	[ -z "$_fr_reason" ] || refuse "forward_custody:$_fr_reason"
+	pass "the forward runner marker, retained terminal and header bind one healthy completion"
+
+	_before_receipt=$(sha "$EVID/receipt.json")
+	if ! proof_transport verify "$EVID" "$_run_root" "$_capture_image" "$TMP/verify.request" ro "$TMP/verify"; then
+		refuse "judge_refused $(awk 'END { print }' "$TMP/verify.err" 2>/dev/null)"
+	fi
+	_ver_digest=$(cat "$TMP/verify.digest")
+	[ "$_ver_digest" = "$_receipt_digest" ] || refuse mixed_receipt
+	[ ! -e "$_run_root/.command-proof.part" ] || refuse part_present
+	[ "$(sha "$EVID/receipt.json")" = "$_before_receipt" ] || refuse mixed_receipt
+	pass "the 005 verifier consumed the same emitted bytes over read-only binds"
 
 	printf 'CLOSURE-COMMANDS-PASS targets=5 controls=%s packages=%s receipt=sha256:%s\n' \
-		"$CONTROLS" "$_packages" "$_digest"
+		"$CONTROLS" "$_packages" "$_receipt_digest"
 	exit 0
 }
 
 # ---- self-check: drive --acquire through disposable seams ----------------
 
 self_check() {
+	command -v docker >/dev/null 2>&1 || { fail_control "closure self-check" "docker is unavailable"; fail_verdict; }
 	_seam=$TMP/self-check
-	_stamp=bench-$(date -u +%Y%m%dT%H%M%SZ)
+	_input_stamp=bench-19990101T000010Z
+	_run_stamp=bench-19990101T000011Z
+	_origin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+	_attempt=0123456789abcdef0123456789abcdef
+	_evid_base=$REPO/docs/spikes/diagnostics
+	_data_base=$REPO/docs/spikes/data
 	_repo=$_seam/repo
 	_counter=$_seam/counter
-	mkdir -p "$_seam/bin" "$_seam/evidence" "$_seam/data" \
+	mkdir -p "$_seam/evidence" "$_seam/data" "$_evid_base" "$_data_base" \
 		"$_repo/scripts" "$_repo/web" "$_repo/deploy" "$_repo/internal/outbound/testdata/fixtures" \
-		"$_repo/docs/spikes/data" \
-		"$_seam/prepared/$_stamp/samples" || fail_control "closure self-check" "cannot stage the disposable tree"
+		"$_repo/docs/spikes/data" || fail_control "closure self-check" "cannot stage the disposable tree"
+
+	# A prior self-check world is removed only when its public bytes positively
+	# identify as this self-check's own synthetic fixture; anything else refuses
+	# and stays untouched.
+	for _prior in "$_data_base/$_run_stamp" "$_evid_base/commands-$_run_stamp" "$_evid_base/$_run_stamp" "$_data_base/$_input_stamp"; do
+		[ -e "$_prior" ] || continue
+		_synthetic=0
+		case $_prior in
+		"$_data_base/$_run_stamp")
+			if [ -f "$_prior/command-proof.json" ] &&
+				jq -e --arg run "$_run_stamp" --arg input "$_input_stamp" --arg origin "$_origin" '
+					.kind == "closure-command-proof" and .run == $run and .input_run == $input and .origin == $origin
+				' "$_prior/command-proof.json" >/dev/null 2>&1; then
+				_synthetic=1
+			fi
+			;;
+		"$_evid_base/commands-$_run_stamp")
+			if [ -f "$_prior/receipt.json" ] &&
+				jq -e --arg run "$_run_stamp" --arg input "$_input_stamp" --arg origin "$_origin" '
+					.kind == "closure-command-proof" and .run == $run and .input_run == $input and .origin == $origin
+				' "$_prior/receipt.json" >/dev/null 2>&1; then
+				_synthetic=1
+			fi
+			;;
+		"$_evid_base/$_run_stamp")
+			if [ -f "$_prior/identity.json" ] &&
+				jq -e --arg run "$_run_stamp" --arg attempt "$_attempt" '
+					.run == $run and .attempt == $attempt
+				' "$_prior/identity.json" >/dev/null 2>&1; then
+				_synthetic=1
+			fi
+			;;
+		"$_data_base/$_input_stamp")
+			if [ -f "$_prior/inputs.json" ] &&
+				jq -e --arg run "$_input_stamp" '.kind == "closure-inputs" and .run == $run' "$_prior/inputs.json" >/dev/null 2>&1; then
+				_synthetic=1
+			fi
+			;;
+		esac
+		if [ "$_synthetic" != 1 ]; then
+			fail_control "closure self-check" "unrecognized prior evidence at $_prior; remove it manually"
+			fail_verdict
+		fi
+		rm -rf -- "$_prior"
+	done
+
+	# The frozen image is the current work image resolved to its immutable id,
+	# exactly as prepare freezes it; the proof transport builds inside it.
+	if ! timeout --kill-after=10s 1800s docker build --file deploy/dev/Dockerfile --target work \
+		--iidfile "$_seam/iid" --progress plain . >"$_seam/image.log" 2>&1 </dev/null; then
+		fail_control "closure self-check" "the work image build failed"
+		fail_verdict
+	fi
+	_img=$(cat "$_seam/iid" 2>/dev/null)
+	case $_img in
+	sha256:????????????????????????????????????????????????????????????????) ;;
+	*) fail_control "closure self-check" "no immutable image id"; fail_verdict ;;
+	esac
+	[ "$(timeout 30 docker image inspect --format '{{.Id}}' "$_img" 2>/dev/null)" = "$_img" ] ||
+		{ fail_control "closure self-check" "the daemon does not hold the frozen image"; fail_verdict; }
+	# The image inputs digest is read through one throwaway reader container,
+	# created, copied and removed, never started.
+	_reader=$(timeout 30 docker create --network none --cap-drop ALL --security-opt no-new-privileges \
+		--log-driver none --user 1000:1000 "$_img" 2>/dev/null) ||
+		{ fail_control "closure self-check" "the inputs reader create failed"; fail_verdict; }
+	if ! timeout 60 docker cp "$_reader:/usr/local/share/boxset/inputs.sha256" "$_seam/image-inputs" >/dev/null 2>&1; then
+		timeout 30 docker rm -f "$_reader" >/dev/null 2>&1
+		fail_control "closure self-check" "the inputs reader copy failed"
+		fail_verdict
+	fi
+	timeout 30 docker rm "$_reader" >/dev/null 2>&1 ||
+		{ fail_control "closure self-check" "the inputs reader removal failed"; fail_verdict; }
+	_ci=$(sha "$_seam/image-inputs")
+	_mh=$(printf '[]' | sha256sum | cut -d' ' -f1)
+	_d=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+	# The synthetic prepared bundle is a strictly decodable ClosureInputs whose
+	# capture identity is the frozen image; it is fixture evidence, never a
+	# measurement or an actual-command credit.
+	mkdir -p "$_data_base/$_input_stamp/samples" || fail_control "closure self-check" "cannot stage the prepared bundle"
+	_files='[{"path":"go.mod","mode":420,"bytes":1,"sha256":"'"$_d"'"}]'
+	_src=$(printf '%s' "$_files" | sha256sum | cut -d' ' -f1)
+	jq -cn --arg run "$_input_stamp" --arg img "$_img" --arg ci "$_ci" --arg d "$_d" \
+		--arg src "$_src" --arg mh "$_mh" --argjson files "$_files" '
+		def build($tags): {go_version:"go1.27.2",goos:"linux",goarch:"amd64",compiler:"gc",cgo_enabled:false,trimpath:true,race:false,coverage:false,gomaxprocs:4,tags:$tags,modules:[],modules_sha256:$mh};
+		{schema:1,kind:"closure-inputs",run:$run,capture_image:$img,capture_inputs_sha256:$ci,
+		 harness_sha256:$d,protocol_sha256:$d,fixture_recipe_sha256:$d,schema_sha256:$d,
+		 toolchain_sha256:$d,benchstat_sha256:$d,profile_sha256:$d,embedded_shell_sha256:$d,
+		 baseline_disposition:"first_candidate",baseline_manifest_sha256:"none",
+		 head:{kind:"image",identity:$img,archive_sha256:$d,source_sha256:$src,files:$files},
+		 base:"none",
+		 builds:[{role:"head",leaf:"samples/head.bin",source_sha256:$src,overlay_sha256:$d,binary_sha256:$d,build:build([])},
+		         {role:"query",leaf:"samples/query.bin",source_sha256:$src,overlay_sha256:$d,binary_sha256:("e" * 64),build:build(["benchqueryslow"])}]}' \
+		>"$_data_base/$_input_stamp/inputs.json" ||
+		{ fail_control "closure self-check" "cannot encode the prepared manifest"; fail_verdict; }
+	chmod 0600 "$_data_base/$_input_stamp/inputs.json"
+	printf 'stub\n' >"$_data_base/$_input_stamp/samples/head.bin"
+	chmod 0755 "$_data_base/$_input_stamp/samples/head.bin"
+	_ready=$(sha "$_data_base/$_input_stamp/inputs.json")
+
 	cp Makefile go.mod "$_repo/"
 	cp -R deploy/. "$_repo/deploy/"
 	cp web/bun.lock "$_repo/web/"
 	cp -R internal/outbound/testdata/fixtures/outbound-contract "$_repo/internal/outbound/testdata/fixtures/"
 	cp scripts/closure-commands-test.sh "$_repo/scripts/"
-	_hex=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-	printf '{"schema":1,"kind":"closure-inputs","run":"%s","capture_image":"sha256:%s","capture_inputs_sha256":"%s"}\n' \
-		"$_stamp" "$_hex" "$_hex" >"$_seam/prepared/$_stamp/inputs.json"
-	printf 'stub\n' >"$_seam/prepared/$_stamp/samples/head.bin"
-	chmod 0755 "$_seam/prepared/$_stamp/samples/head.bin"
+	printf 'synthetic self-check configuration\n' >"$_seam/bench.conf"
+
+	# The wire fixture is the frozen twenty-execution aa series with the fixed
+	# units, population, inventory and counts; every digest is a synthetic
+	# constant and every duration a small integer, never a measurement.
+	cat >"$_seam/wire.jq" <<'WIREJQ'
+def digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+def build: {go_version:"go1.27.2",goos:"linux",goarch:"amd64",compiler:"gc",cgo_enabled:false,trimpath:true,race:false,coverage:false,gomaxprocs:4,tags:[],modules:[],modules_sha256:$modules_hash};
+def process: {rss_start_bytes:100,rss_end_bytes:100,hwm_bytes:100,heap_start_bytes:10,heap_end_bytes:10,go_sys_start_bytes:20,go_sys_end_bytes:20,mallocs_start:1,mallocs_end:1,alloc_bytes_start:1,alloc_bytes_end:1,read_bytes_start:5,read_bytes_end:6,write_bytes_start:7,write_bytes_end:10,operations:1,local_start_ns:0,local_end_ns:1};
+def policy: {foreign_keys:1,busy_timeout_ms:0,cache_size:-8192,mmap_size:0,journal_size_limit:0,journal_mode:"wal",synchronous:2,query_only:0,auto_vacuum:0,full_fsync:0,checkpoint_full_fsync:0};
+def store: {settings:{writer:policy,reader:policy,reader_count:2,writer_max_open:1,reader_max_open:2},connects_writer:1,connects_reader:1,commits_start:0,commits_end:1,probes:[{wait_ns:1,commit_ns:1,ordinal:1}],wal:{file_bytes:1,db_bytes:1,page_size:4096,checkpoint_busy:0,log_frames:1,checkpointed:1},written_bytes:3,logical_bytes:1};
+def load($end): {slots:2,acquired_ns:[0,0],released_ns:[$end,$end],operations:[1,1],commits:[1,0],interval_operations:[[0,1]]};
+def case($id): {id:$id,limit:50,
+  library:(if $id >= 24 then "all" elif $id < 12 then "all" else "second" end),
+  kind:(if $id >= 24 then "all" else (["all","movie","series"][(($id % 12) / 4 | floor)]) end),
+  sort:(if $id >= 24 then "id" else (["id","kind"][(($id % 4) / 2 | floor)]) end),
+  desc:(if $id >= 24 then false else ($id % 2 == 1) end),
+  search:(if $id == 24 then "unique-alias" elif $id == 25 then "common-title" else "none" end)};
+def call($n): {ordinal:$n,start_ns:(1000+$n),end_ns:(1000+$n+500000),elapsed_ns:500000,result_sha256:digest,result_count:1};
+def cold($id;$end): {id:$id,kind:"cold",binary_sha256:digest,build_sha256:digest,launch_ns:0,exit_ns:$end,local_elapsed_ns:$end,resources:process,queries:[{case:case(($id-1)%26),cache:"cold",warmups:0,samples:[call(1)]}],load:load($end),store:store};
+def warm($end): {id:131,kind:"warm",binary_sha256:digest,build_sha256:digest,launch_ns:0,exit_ns:$end,local_elapsed_ns:$end,resources:process,queries:[range(26) as $i | {case:case($i),cache:"warm",warmups:20,samples:[range(1;101) | call(.)]}],load:load($end),store:store};
+def jobs: [range(1;51) | {ordinal:.,worker:131,job_id:.,accept_start_ns:1,accept_end_ns:2,running_ns:10,succeeded_ns:20,start_ns:9,post_accept_ns:8,control_hold_ns:0,writer_wait_ns:1,bulk_commits:1}];
+def execution($pair;$slot;$arm;$end;$pos): {schema:1,type:"execution",header_sha256:$header_hash,position:$pos,pair:$pair,slot:$slot,arm:$arm,start_ns:0,end_ns:$end,fixture_logical_sha256:digest,workers:([range(1;131) | cold(.;$end)] + [warm($end)]),jobs:jobs,parent:process,container:{current_start_bytes:1,current_end_bytes:1,peak_bytes:1,oom_start:0,oom_end:0,oom_kill_start:0,oom_kill_end:0},work_peak_bytes:1,elapsed_ns:$end};
+def header: {schema:1,type:"header",run:$run,attempt:$attempt,purpose:"acquisition",mode:"aa",image:$image,inputs:$inputs,source_inputs:$source,protocol:"closure-v1",protocol_sha256:digest,fixture_recipe_sha256:digest,fixture_logical_sha256:digest,schema_sha256:digest,harness_sha256:digest,toolchain_sha256:digest,benchstat_sha256:digest,profile_sha256:digest,time_unit:"ns",byte_unit:"B",counter_unit:"count",cache_definition:"process-sqlite-cold/kernel-uncontrolled",seed:20261029,fixture:{movies:10000,series:5000,episodes:150000,slot_episodes:300000,history:500000,releases:1000,visible_aliases:30000,titles:15000,slots:30000},arms:[{id:"a1",source_sha256:digest,binary_sha256:digest,build:build,control:"none"},{id:"a2",source_sha256:digest,binary_sha256:digest,build:build,control:"none"}],expected:{pairs:10,executions:20,list_cases:24,fts_cases:2,cold_per_case:5,warmups_per_case:20,warm_per_case:100,cold_workers_per_execution:130,warm_workers_per_execution:1,jobs_per_execution:50}};
+if $part == "header" then header
+else [range(1;11) as $pair | (if $pair % 2 == 1 then ["a1","a2"] else ["a2","a1"] end) as $arms |
+  execution($pair;1;$arms[0];(1000000000+2*($pair-1));(2*($pair-1)+1)),
+  execution($pair;2;$arms[1];(1000000001+2*($pair-1));(2*($pair-1)+2))] | .[]
+end
+WIREJQ
 
 	cat >"$_seam/physical" <<'STUB'
 #!/bin/sh
 set -eu
 printf '%s\n' "$*" >>"$CLOSURE_COMMANDS_TEST_COUNTER"
-_image=sha256:0000000000000000000000000000000000000000000000000000000000000000
-_inputs=0000000000000000000000000000000000000000000000000000000000000000
 _identity() {
-	printf 'dev-run: image=%s inputs=%s timeout=600s container=boxset-dev-run-seam log=none\n' "$_image" "$_inputs"
+	printf 'dev-run: image=%s inputs=%s timeout=600s container=boxset-dev-run-seam log=none\n' \
+		"$CLOSURE_COMMANDS_TEST_IMAGE" "$CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS"
 }
 case "$*" in
 "make test")
@@ -515,22 +941,42 @@ case "$*" in
 		INPUT_RUN=*) _input=${_arg#INPUT_RUN=} ;;
 		esac
 	done
+	# The runner creates RUN under its own umask; the command owner tightens it
+	# to 0700 before the proof transport, so the seam leaves the runner's mode.
 	mkdir -p "$_run/samples"
-	_sha=$(sha256sum "$_input/inputs.json" | cut -d' ' -f1)
-	printf '{"type":"header","mode":"aa","run":"%s","source_inputs":"%s"}\n' "${_run##*/}" "$_sha" >"$_run/samples/samples.jsonl"
-	_jobs=$(jq -cn '[range(50) | {}]')
-	_i=0
-	while [ "$_i" -lt 20 ]; do
-		printf '{"type":"execution","jobs":%s}\n' "$_jobs" >>"$_run/samples/samples.jsonl"
-		_i=$((_i + 1))
-	done
+	_source=$(sha256sum "$_input/inputs.json" | cut -d' ' -f1)
+	_args="--arg run ${_run##*/} --arg attempt $CLOSURE_COMMANDS_TEST_ATTEMPT --arg image $CLOSURE_COMMANDS_TEST_IMAGE --arg inputs $CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS --arg source $_source --arg modules_hash $CLOSURE_COMMANDS_TEST_MODULES_HASH"
+	# shellcheck disable=SC2086
+	jq -cn -f "$CLOSURE_COMMANDS_TEST_WIRE_JQ" $_args --arg header_hash "" --arg part header >"$_run/samples/samples.jsonl"
+	_hh=$(sha256sum "$_run/samples/samples.jsonl" | cut -d' ' -f1)
+	# shellcheck disable=SC2086
+	jq -cn -f "$CLOSURE_COMMANDS_TEST_WIRE_JQ" $_args --arg header_hash "$_hh" --arg part executions >>"$_run/samples/samples.jsonl"
+	chmod 0600 "$_run/samples/samples.jsonl"
 	for _artifact in before during after; do
 		printf '{}\n' >"$_run/$_artifact.json"
+		chmod 0600 "$_run/$_artifact.json"
 	done
-	printf 'CLOSURE-RUN-COMPLETE mode=aa executions=20 cold_workers=2600 warm_workers=20 query_calls=54600 jobs=1000 \n'
-	;;
-*"go build"*)
-	_identity
+	_diag=$CLOSURE_COMMANDS_TEST_EVIDENCE_BASE/${_run##*/}
+	mkdir -m 0700 "$_diag"
+	_proto=$(printf 'closure-v1' | sha256sum | cut -d' ' -f1)
+	_fix=$(printf 'closure-fixture-v1' | sha256sum | cut -d' ' -f1)
+	_build=$(printf '%s:%s' "$CLOSURE_COMMANDS_TEST_IMAGE" "$CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS" | sha256sum | cut -d' ' -f1)
+	jq -cn --arg run "${_run##*/}" --arg attempt "$CLOSURE_COMMANDS_TEST_ATTEMPT" \
+		--arg image "$CLOSURE_COMMANDS_TEST_IMAGE" --arg inputs "$CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS" \
+		--arg proto "$_proto" --arg fix "$_fix" --arg build "$_build" \
+		'{schema:1,run:$run,attempt:$attempt,image:$image,inputs:$inputs,protocol:$proto,fixture:$fix,build:$build}' \
+		>"$_diag/identity.json"
+	jq -cn --arg attempt "$CLOSURE_COMMANDS_TEST_ATTEMPT" \
+		'{schema:1,attempt:$attempt,generation:2,state:"complete",primary:"none",cleanup:[],last_stage:"publish",last_operation:0,child_exit:0,artifact_state:"durable",work_state:"private_retained",published:true,event_count:0}' \
+		>"$_diag/terminal.json"
+	chmod 0600 "$_diag/identity.json" "$_diag/terminal.json"
+	sync -- "$_diag/identity.json" "$_diag/terminal.json"
+	printf 'DEV-RUN-BENCH-PUBLISHED run=%s files=4\n' "${_run##*/}"
+	_bytes=$(wc -c <"$_run/samples/samples.jsonl" | tr -d ' ')
+	_header_bytes=$(head -n 1 "$_run/samples/samples.jsonl" | wc -c | tr -d ' ')
+	_forecast=$((_header_bytes + (_bytes - _header_bytes) / 20 * 20))
+	printf 'CLOSURE-RUN-COMPLETE mode=aa executions=20 cold_workers=2600 warm_workers=20 query_calls=54600 jobs=1000 bytes=%s forecast_20=%s\n' \
+		"$_bytes" "$_forecast"
 	;;
 *)
 	printf 'seam: unexpected command: %s\n' "$*" >&2
@@ -540,53 +986,41 @@ esac
 STUB
 	chmod 0755 "$_seam/physical"
 
-	cat >"$_seam/bin/closure-judge" <<'STUB'
-#!/bin/sh
-set -eu
-printf 'judge %s\n' "$*" >>"$CLOSURE_COMMANDS_TEST_COUNTER"
-_operation=$(jq -r .operation)
-_staged=$BOXSET_CLOSURE_COMMAND_PROOF_ROOT/receipt.json
-_public=$BOXSET_CLOSURE_COMMAND_RUN_ROOT/command-proof.json
-case $_operation in
-publish)
-	if [ -e "$_public" ] || [ -e "$BOXSET_CLOSURE_COMMAND_RUN_ROOT/.command-proof.part" ]; then
-		printf 'CLOSURE-COMMAND-PROOF-INVALID destination_present\n' >&2
-		exit 2
-	fi
-	cp "$_staged" "$_public"
-	chmod 0600 "$_public"
-	printf 'CLOSURE-COMMAND-PROOF-PUBLISHED sha256:%s\n' "$(sha256sum "$_public" | cut -d' ' -f1)"
-	;;
-verify)
-	if [ -e "$BOXSET_CLOSURE_COMMAND_RUN_ROOT/.command-proof.part" ]; then
-		printf 'CLOSURE-COMMAND-PROOF-INVALID part_present\n' >&2
-		exit 2
-	fi
-	if ! cmp -s "$_staged" "$_public"; then
-		printf 'CLOSURE-COMMAND-PROOF-INVALID receipt_mismatch\n' >&2
-		exit 2
-	fi
-	printf 'CLOSURE-COMMAND-PROOF-VERIFIED sha256:%s\n' "$(sha256sum "$_public" | cut -d' ' -f1)"
-	;;
-*)
-	printf 'CLOSURE-COMMAND-PROOF-INVALID request_operation\n' >&2
-	exit 2
-	;;
-esac
-STUB
-	chmod 0755 "$_seam/bin/closure-judge"
-
 	_acquire() {
 		(
 			cd "$_repo" || exit 2
 			CLOSURE_COMMANDS_TEST_SEAM=$_seam \
 				CLOSURE_COMMANDS_TEST_COUNTER=$_counter \
-				CLOSURE_COMMANDS_TEST_EVIDENCE_BASE=$_seam/evidence \
-				CLOSURE_COMMANDS_TEST_DATA_BASE=$_seam/data \
-				PATH=$_seam/bin:$PATH \
-				PREPARED_INPUT_RUN=$_seam/prepared/$_stamp \
-				CPUSET=0 RUN=$_seam/data/$_stamp BOXSET_BENCH_CONFIG=$_seam/bench.conf \
+				CLOSURE_COMMANDS_TEST_EVIDENCE_BASE=$_evid_base \
+				CLOSURE_COMMANDS_TEST_DATA_BASE=$_data_base \
+				CLOSURE_COMMANDS_TEST_INPUT_BASE=$REPO \
+				CLOSURE_COMMANDS_TEST_WIRE_JQ=$_seam/wire.jq \
+				CLOSURE_COMMANDS_TEST_ATTEMPT=$_attempt \
+				CLOSURE_COMMANDS_TEST_IMAGE=$_img \
+				CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS=$_ci \
+				CLOSURE_COMMANDS_TEST_MODULES_HASH=$_mh \
+				PREPARED_INPUT_RUN=$_data_base/$_input_stamp \
+				CPUSET=0 RUN=$_data_base/$_run_stamp BOXSET_BENCH_CONFIG=$_seam/bench.conf \
+				BOXSET_CLOSURE_COMMAND_ORIGIN=$_origin \
+				BOXSET_CLOSURE_INPUTS_SHA256=$_ready \
 				sh scripts/closure-commands-test.sh "$@"
+		)
+	}
+
+	# verify_world EVID_BASE DATA_BASE: one default invocation against a named
+	# evidence world, with the same independent expectations and the physical
+	# counter attached so any accidental action call is visible.
+	verify_world() {
+		(
+			cd "$REPO" || exit 2
+			CLOSURE_COMMANDS_TEST_SEAM=$_seam \
+				CLOSURE_COMMANDS_TEST_COUNTER=$_counter \
+				CLOSURE_COMMANDS_TEST_EVIDENCE_BASE=$1 \
+				CLOSURE_COMMANDS_TEST_DATA_BASE=$2 \
+				RUN=$_run_stamp PREPARED_INPUT_RUN=$_input_stamp CPUSET=0 \
+				BOXSET_CLOSURE_COMMAND_ORIGIN=$_origin \
+				BOXSET_CLOSURE_INPUTS_SHA256=$_ready \
+				sh scripts/closure-commands-test.sh
 		)
 	}
 
@@ -596,38 +1030,187 @@ STUB
 	if [ "$_status" != 0 ] || ! grep -q '^CLOSURE-COMMANDS-PASS targets=5 ' "$TMP/self-check-acquire.out"; then
 		grep '^FAIL:' "$TMP/self-check-acquire.out" >&2 || :
 		fail_control "closure self-check acquire" "exit $_status: $(awk 'END { print }' "$TMP/self-check-acquire.out")"
-	else
-		_physical=$(grep -vc '^judge ' "$_counter" || :)
-		if [ "${_physical:-0}" != 9 ]; then
-			fail_control "closure self-check acquire" "$_physical physical commands, want 9"
-		elif [ "$(grep -c '^make test$' "$_counter" || :)" != 1 ] ||
-			[ "$(grep -c '^make lint$' "$_counter" || :)" != 1 ] ||
-			[ "$(grep -c '^make build$' "$_counter" || :)" != 1 ] ||
-			[ "$(grep -c '^make fixtures-record SET=outbound-contract$' "$_counter" || :)" != 1 ] ||
-			[ "$(grep -c '^make bench ' "$_counter" || :)" != 1 ] ||
-			[ "$(grep -c 'go test -count=1 ./internal/fixture/... ./internal/outbound/...' "$_counter" || :)" != 1 ] ||
-			[ "$(grep -c 'go test -race' "$_counter" || :)" != 1 ]; then
-			fail_control "closure self-check acquire" "an accepted command is missing from the physical counters"
-		else
-			pass "self-check acquire executed every accepted command through the seam"
-		fi
+		fail_verdict
 	fi
+	_physical=$(wc -l <"$_counter" | tr -d ' ')
+	if [ "$_physical" != 8 ] ||
+		[ "$(grep -c '^make test$' "$_counter" || :)" != 1 ] ||
+		[ "$(grep -c '^make lint$' "$_counter" || :)" != 1 ] ||
+		[ "$(grep -c '^make build$' "$_counter" || :)" != 1 ] ||
+		[ "$(grep -c '^make fixtures-record SET=outbound-contract$' "$_counter" || :)" != 1 ] ||
+		[ "$(grep -c '^make bench ' "$_counter" || :)" != 1 ] ||
+		[ "$(grep -c 'go test -count=1 ./internal/fixture/... ./internal/outbound/...' "$_counter" || :)" != 1 ] ||
+		[ "$(grep -c 'go test -race' "$_counter" || :)" != 1 ] ||
+		[ "$(grep -c 'go test -count=1 -list' "$_counter" || :)" != 1 ]; then
+		fail_control "closure self-check acquire" "$_physical physical commands, want the exact eight-step set"
+		fail_verdict
+	fi
+	pass "self-check acquire executed every accepted command through the seam and published the receipt"
+	_receipt_digest=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^receipt=sha256:/) { sub(/^receipt=sha256:/, "", $i); print $i; exit } }' "$TMP/self-check-acquire.out")
 
 	: >"$_counter"
 	_status=0
-	_acquire >"$TMP/self-check-default.out" 2>&1 || _status=$?
+	verify_world "$_evid_base" "$_data_base" >"$TMP/self-check-default.out" 2>&1 || _status=$?
 	if [ "$_status" != 0 ] ||
 		! grep -Eq '^CLOSURE-COMMANDS-PASS targets=5 controls=[0-9]+ packages=[0-9]+ receipt=sha256:[0-9a-f]{64}$' "$TMP/self-check-default.out"; then
 		fail_control "closure self-check default" "exit $_status: $(awk 'END { print }' "$TMP/self-check-default.out")"
-	elif grep -Eq '^(make|scripts/dev-run\.sh|go )' "$_counter"; then
-		fail_control "closure self-check default" "the default path executed $(grep -Ec '^(make|scripts/dev-run\.sh|go )' "$_counter") accepted commands"
-	else
-		_digest=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^receipt=sha256:/) { sub(/^receipt=sha256:/, "", $i); print $i; exit } }' "$TMP/self-check-default.out")
-		pass "self-check default verified the retained receipt and executed no accepted command"
-		printf 'CLOSURE-COMMANDS-SELF-CHECK-PASS targets=5 controls=%s receipt=sha256:%s\n' "$CONTROLS" "$_digest"
-		exit 0
+		fail_verdict
 	fi
-	fail_verdict
+	if [ -s "$_counter" ]; then
+		fail_control "closure self-check default" "the default path executed $(wc -l <"$_counter" | tr -d ' ') accepted commands"
+		fail_verdict
+	fi
+	pass "self-check default verified the retained receipt and executed no accepted command"
+
+	# Snapshot the healthy world's bytes; every mutant contrasts a disposable
+	# recovered candidate against these originals, which must survive untouched.
+	: >"$TMP/survival.before"
+	for _leaf in "$_evid_base/commands-$_run_stamp" "$_evid_base/$_run_stamp" "$_data_base/$_run_stamp"; do
+		find "$_leaf" -type f -exec sha256sum {} + >>"$TMP/survival.before"
+	done
+	LC_ALL=C sort -o "$TMP/survival.before" "$TMP/survival.before"
+
+	# mutant_world NAME: one disposable copy of the healthy evidence and run.
+	mutant_world() {
+		_mw=$TMP/mutants/$1
+		mkdir -p "$_mw/evidence" "$_mw/data"
+		cp -a "$_evid_base/commands-$_run_stamp" "$_mw/evidence/commands-$_run_stamp"
+		cp -a "$_evid_base/$_run_stamp" "$_mw/evidence/$_run_stamp"
+		cp -a "$_data_base/$_run_stamp" "$_mw/data/$_run_stamp"
+		printf '%s' "$_mw"
+	}
+
+	# mutant_receipt_sync WORLD recomputes the bench step's output binding in
+	# both the staged and the public candidate after a log mutation, so the
+	# fabricated world is internally consistent and only the original
+	# observation discriminates.
+	mutant_receipt_sync() {
+		_mrs=$1
+		_mrs_log=$_mrs/evidence/commands-$_run_stamp/bench.log
+		chmod 0600 "$_mrs_log"
+		_mrs_sha=$(sha "$_mrs_log")
+		_mrs_bytes=$(wc -c <"$_mrs_log" | tr -d ' ')
+		for _r in "$_mrs/evidence/commands-$_run_stamp/receipt.json" "$_mrs/data/$_run_stamp/command-proof.json"; do
+			jq --arg sha "$_mrs_sha" --argjson bytes "$_mrs_bytes" \
+				'.steps |= map(if .id == "bench" then .output_sha256 = $sha | .output_bytes = $bytes else . end)' \
+				"$_r" >"$_r.new" && mv "$_r.new" "$_r"
+			chmod 0600 "$_r"
+		done
+	}
+
+	# expect_refusal NAME WORLD runs the default verifier against one mutant
+	# world and requires a distinct refusal with zero action calls.
+	expect_refusal() {
+		_er_name=$1 _er_world=$2
+		: >"$_counter"
+		_er_status=0
+		verify_world "$_er_world/evidence" "$_er_world/data" >"$TMP/mutant-$1.out" 2>&1 || _er_status=$?
+		if [ "$_er_status" != 1 ] || ! grep -q '^CLOSURE-COMMANDS-REFUSED ' "$TMP/mutant-$1.out"; then
+			fail_control "self-check mutant $1" "exit $_er_status: $(awk 'END { print }' "$TMP/mutant-$1.out")"
+			return 0
+		fi
+		if grep -q '^CLOSURE-COMMANDS-PASS' "$TMP/mutant-$1.out"; then
+			fail_control "self-check mutant $1" "a refused world printed PASS"
+			return 0
+		fi
+		if [ -s "$_counter" ]; then
+			fail_control "self-check mutant $1" "the refusal executed $(wc -l <"$_counter" | tr -d ' ') accepted commands"
+			return 0
+		fi
+		pass "self-check mutant $1 refuses with zero action calls: $(awk '/^CLOSURE-COMMANDS-REFUSED /{print $2; exit}' "$TMP/mutant-$1.out")"
+	}
+
+	_mutants=0
+
+	# S1: the forward runner marker is absent while the helper summary remains.
+	# The 005 codec alone verifies these bytes; the shell correlation refuses.
+	_mw=$(mutant_world missing-runner-marker)
+	grep -v '^DEV-RUN-BENCH-PUBLISHED ' "$_mw/evidence/commands-$_run_stamp/bench.log" >"$_mw/bench.log" &&
+		mv "$_mw/bench.log" "$_mw/evidence/commands-$_run_stamp/bench.log"
+	mutant_receipt_sync "$_mw"
+	: >"$_counter"
+	_blind_status=0
+	_blind_req=$TMP/blind.request
+	jq -cn --arg run "$_run_stamp" --arg input "$_input_stamp" --arg origin "$_origin" --arg source "$_ready" \
+		'{schema:1,operation:"verify",run:$run,input_run:$input,origin:$origin,source_inputs:$source}' >"$_blind_req"
+	if proof_transport verify "$_mw/evidence/commands-$_run_stamp" "$_mw/data/$_run_stamp" "$_img" "$_blind_req" ro "$TMP/blind"; then
+		pass "self-check mutant missing-runner-marker: the codec alone verifies the marker-less bytes"
+	else
+		fail_control "self-check mutant missing-runner-marker" "the codec refused before the shell correlation could discriminate"
+	fi
+	expect_refusal missing-runner-marker "$_mw"
+	_mutants=$((_mutants + 1))
+
+	# Opposed final-Sync outcome: identical candidate bytes, failed terminal.
+	_mw=$(mutant_world opposed-terminal)
+	jq '.state = "failed" | .published = false' "$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
+		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
+	expect_refusal opposed-terminal "$_mw"
+	_mutants=$((_mutants + 1))
+
+	# Lost controller observation: the terminal is gone, the bytes remain.
+	_mw=$(mutant_world lost-terminal)
+	rm "$_mw/evidence/$_run_stamp/terminal.json"
+	expect_refusal lost-terminal "$_mw"
+	_mutants=$((_mutants + 1))
+
+	# Lost helper closure: the summary is absent while the runner marker remains.
+	_mw=$(mutant_world lost-helper-closure)
+	grep -v '^CLOSURE-RUN-COMPLETE ' "$_mw/evidence/commands-$_run_stamp/bench.log" >"$_mw/bench.log" &&
+		mv "$_mw/bench.log" "$_mw/evidence/commands-$_run_stamp/bench.log"
+	mutant_receipt_sync "$_mw"
+	expect_refusal lost-helper-closure "$_mw"
+	_mutants=$((_mutants + 1))
+
+	# Foreign context: the retained attempt is another acquisition's.
+	_mw=$(mutant_world foreign-context)
+	jq '.attempt = ("b" * 32)' "$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
+		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
+	expect_refusal foreign-context "$_mw"
+	_mutants=$((_mutants + 1))
+
+	# Fabricated marker: the runner marker is present but the terminal is still
+	# in flight at generation 1, so finalization never completed.
+	_mw=$(mutant_world fabricated-marker)
+	jq '.state = "in_flight" | .generation = 1 | .published = false | .child_exit = "unavailable"' \
+		"$_mw/evidence/$_run_stamp/terminal.json" >"$_mw/t" &&
+		mv "$_mw/t" "$_mw/evidence/$_run_stamp/terminal.json"
+	expect_refusal fabricated-marker "$_mw"
+	_mutants=$((_mutants + 1))
+
+	# Fabricated status: the original pending relation replaces the completed
+	# one while the receipt still claims success.
+	_mw=$(mutant_world fabricated-status)
+	printf '{"schema":1,"id":"bench","phase":"in_flight","producer_exit":-1,"sink_exit":-1}\n' \
+		>"$_mw/evidence/commands-$_run_stamp/bench.status.json"
+	expect_refusal fabricated-status "$_mw"
+	_mutants=$((_mutants + 1))
+
+	# The originals survive every mutant byte-for-byte and still verify green.
+	: >"$TMP/survival.after"
+	for _leaf in "$_evid_base/commands-$_run_stamp" "$_evid_base/$_run_stamp" "$_data_base/$_run_stamp"; do
+		find "$_leaf" -type f -exec sha256sum {} + >>"$TMP/survival.after"
+	done
+	LC_ALL=C sort -o "$TMP/survival.after" "$TMP/survival.after"
+	if ! cmp -s "$TMP/survival.before" "$TMP/survival.after"; then
+		fail_control "self-check survival" "the original evidence changed under the mutants"
+		fail_verdict
+	fi
+	: >"$_counter"
+	_status=0
+	verify_world "$_evid_base" "$_data_base" >"$TMP/self-check-survival.out" 2>&1 || _status=$?
+	if [ "$_status" != 0 ] || ! grep -q '^CLOSURE-COMMANDS-PASS targets=5 ' "$TMP/self-check-survival.out" || [ -s "$_counter" ]; then
+		fail_control "self-check survival" "exit $_status: $(awk 'END { print }' "$TMP/self-check-survival.out")"
+		fail_verdict
+	fi
+	pass "self-check survival: the original evidence is byte-identical and verifies again with zero action calls"
+	if [ "$FAILED" -ne 0 ]; then
+		fail_verdict
+	fi
+
+	printf 'CLOSURE-COMMANDS-SELF-CHECK-PASS targets=5 controls=%s mutants=%s actions=0 receipt=sha256:%s\n' \
+		"$CONTROLS" "$_mutants" "$_receipt_digest"
+	exit 0
 }
 
 # ---- bench prerequisites: NOT-RUN before Docker --------------------------
@@ -641,6 +1224,10 @@ elif [ -z "${RUN:-}" ]; then
 	NOTRUN=RUN
 elif [ -z "${BOXSET_BENCH_CONFIG:-}" ]; then
 	NOTRUN=BOXSET_BENCH_CONFIG
+elif [ -z "${BOXSET_CLOSURE_COMMAND_ORIGIN:-}" ]; then
+	NOTRUN=origin
+elif [ -z "${BOXSET_CLOSURE_INPUTS_SHA256:-}" ]; then
+	NOTRUN=ready_digest
 elif [ ! -s "$PREPARED_INPUT_RUN/inputs.json" ]; then
 	NOTRUN=prepared_manifest
 elif [ ! -x "$PREPARED_INPUT_RUN/samples/head.bin" ]; then
@@ -710,104 +1297,115 @@ fi
 
 # ---- the actual targets in the pinned private environment ----------------
 
-_status=0
-target_run make test >"$TMP/test.log" 2>&1 || _status=$?
-emit_identities make-test "$TMP/test.log"
-if [ "$_status" != 0 ]; then
-	fail_control "make test" "exit $_status: $(awk 'END { print }' "$TMP/test.log")"
-else
-	PACKAGES=$(grep -c '^ok[[:space:]]' "$TMP/test.log" || :)
-	_invocations=$(grep -cE '^dev-run: image=sha256:[0-9a-f]+ inputs=[0-9a-f]+ timeout=[0-9]+s container=boxset-dev-run-[[:alnum:]]+ log=none$' "$TMP/test.log" || :)
-	_bun=$(awk '{ gsub(/\033\[[0-9;]*m/, "") } /^ *Tests[[:space:]]+[0-9]+ passed/ { print; exit }' "$TMP/test.log" || :)
+# The command evidence root is exclusive, private and outside RUN/work/runner
+# scratch; it is created and synced before the first target, never reused.
+_run_leaf=${RUN##*/}
+_input_leaf=${PREPARED_INPUT_RUN##*/}
+valid_run_leaf "$_run_leaf" || refuse run_shape
+valid_run_leaf "$_input_leaf" || refuse input_run_shape
+[ "$_run_leaf" != "$_input_leaf" ] || refuse same_runs
+lower_hex "$BOXSET_CLOSURE_COMMAND_ORIGIN" 32 || refuse origin_shape
+lower_hex "$BOXSET_CLOSURE_INPUTS_SHA256" 64 || refuse ready_shape
+_source_inputs=$(sha "$PREPARED_INPUT_RUN/inputs.json")
+[ "$_source_inputs" = "$BOXSET_CLOSURE_INPUTS_SHA256" ] || refuse ready_digest_mismatch
+mkdir -p -m 0700 "$EVIDENCE_BASE" 2>/dev/null || :
+EVID=$EVIDENCE_BASE/commands-$_run_leaf
+if [ -e "$EVID" ]; then
+	fail_control "closure evidence" "$EVID already exists; a receipt root is never reused"
+	fail_verdict
+fi
+mkdir -m 0700 "$EVID" || { fail_control "closure evidence" "cannot create $EVID"; fail_verdict; }
+sync -- "$EVID" || { fail_control "closure evidence" "cannot sync $EVID"; fail_verdict; }
+
+step_run test target_run make test
+emit_identities make-test "$EVID/test.log"
+if [ "$FAILED" -eq 0 ]; then
+	PACKAGES=$(grep -c '^ok[[:space:]]' "$EVID/test.log" || :)
+	_invocations=$(grep -cE '^dev-run: image=sha256:[0-9a-f]+ inputs=[0-9a-f]+ timeout=[0-9]+s container=boxset-dev-run-[[:alnum:]]+ log=none$' "$EVID/test.log" || :)
+	_bun=$(awk '{ gsub(/\033\[[0-9;]*m/, "") } /^ *Tests[[:space:]]+[0-9]+ passed/ { print; exit }' "$EVID/test.log" || :)
 	if [ "${PACKAGES:-0}" -lt 1 ]; then
 		fail_control "make test" "no package reported ok"
-	elif grep -q '^FAIL' "$TMP/test.log"; then
+	elif grep -q '^FAIL' "$EVID/test.log"; then
 		fail_control "make test" "a package or test failed"
 	elif [ -z "$_bun" ]; then
 		fail_control "make test" "no Bun test summary"
 	elif [ "${_invocations:-0}" != 3 ]; then
 		fail_control "make test" "the pinned private runner ran ${_invocations:-0} invocations, want 3"
 	else
-		pass "make test ran $PACKAGES packages in 3 pinned invocations and $(printf '%s' "$_bun" | awk '{ print $2 }') Bun tests: ordinary, native race over ./internal/... ./cmd/... ./deploy/dev/redact/..., Bun"
+		BUN_TESTS=$(printf '%s' "$_bun" | awk '{ print $2 }')
+		pass "make test ran $PACKAGES packages in 3 pinned invocations and $BUN_TESTS Bun tests: ordinary, native race over ./internal/... ./cmd/... ./deploy/dev/redact/..., Bun"
 	fi
 fi
 
-_status=0
-target_run make lint >"$TMP/lint.log" 2>&1 || _status=$?
-emit_identities make-lint "$TMP/lint.log"
-if [ "$_status" != 0 ]; then
-	fail_control "make lint" "exit $_status: $(awk 'END { print }' "$TMP/lint.log")"
-elif ! grep -Eq '^dev-run: image=sha256:[0-9a-f]+ inputs=' "$TMP/lint.log"; then
+step_run lint target_run make lint
+emit_identities make-lint "$EVID/lint.log"
+if [ "$FAILED" -eq 0 ] && ! grep -Eq '^dev-run: image=sha256:[0-9a-f]+ inputs=' "$EVID/lint.log"; then
 	fail_control "make lint" "the pinned private runner did not run it"
-else
+elif [ "$FAILED" -eq 0 ]; then
 	pass "make lint ran with explicit CGO_ENABLED=0"
 fi
 
-_status=0
-target_run make build >"$TMP/build.log" 2>&1 || _status=$?
-if [ "$_status" != 0 ]; then
-	fail_control "make build" "exit $_status"
-elif [ ! -s bin/boxset ]; then
-	fail_control "make build" "no exported bin/boxset"
-elif [ "$(od -An -tx1 -N4 bin/boxset | tr -d ' \n')" != 7f454c46 ]; then
-	fail_control "make build" "bin/boxset is not an ELF binary"
-elif ! grep -aq 'CGO_ENABLED=0' bin/boxset; then
-	fail_control "make build" "bin/boxset does not record CGO_ENABLED=0"
-elif grep -aq 'CGO_ENABLED=1' bin/boxset; then
-	fail_control "make build" "bin/boxset records CGO_ENABLED=1"
-else
-	pass "make build exported a static CGO_ENABLED=0 production binary"
+step_run build target_run make build
+if [ "$FAILED" -eq 0 ]; then
+	if [ ! -s bin/boxset ]; then
+		fail_control "make build" "no exported bin/boxset"
+	elif [ "$(od -An -tx1 -N4 bin/boxset | tr -d ' \n')" != 7f454c46 ]; then
+		fail_control "make build" "bin/boxset is not an ELF binary"
+	elif ! grep -aq 'CGO_ENABLED=0' bin/boxset; then
+		fail_control "make build" "bin/boxset does not record CGO_ENABLED=0"
+	elif grep -aq 'CGO_ENABLED=1' bin/boxset; then
+		fail_control "make build" "bin/boxset records CGO_ENABLED=1"
+	else
+		pass "make build exported a static CGO_ENABLED=0 production binary"
+	fi
 fi
 
-if target_run scripts/dev-run.sh -- env CGO_ENABLED=0 go test -count=1 -list '.*' ./internal/ingest ./internal/parse >"$TMP/list-ordinary" 2>&1 &&
-	target_run scripts/dev-run.sh -- env CGO_ENABLED=1 go test -race -count=1 -list '.*' ./internal/ingest ./internal/parse >"$TMP/list-race" 2>&1; then
-	_ordinary=$(grep -c '^Test' "$TMP/list-ordinary" || :)
-	_race=$(grep -c '^Test' "$TMP/list-race" || :)
-	if ! grep -qx 'TestInputLimits' "$TMP/list-ordinary" ||
-		! grep -qx 'TestInputLimitsLarge' "$TMP/list-ordinary" ||
-		! grep -qx 'TestBodyGzipBomb' "$TMP/list-ordinary" ||
-		! grep -qx 'TestRejectHeapBounded' "$TMP/list-ordinary" ||
-		! grep -qx 'TestSharedParserIsConcurrencySafe' "$TMP/list-ordinary"; then
+step_run selection-ordinary target_run scripts/dev-run.sh -- env CGO_ENABLED=0 go test -count=1 -list '.*' ./internal/ingest ./internal/parse
+step_run selection-race target_run scripts/dev-run.sh -- env CGO_ENABLED=1 go test -race -count=1 -list '.*' ./internal/ingest ./internal/parse
+if [ "$FAILED" -eq 0 ]; then
+	_ordinary=$(grep -c '^Test' "$EVID/selection-ordinary.log" || :)
+	_race=$(grep -c '^Test' "$EVID/selection-race.log" || :)
+	if ! grep -qx 'TestInputLimits' "$EVID/selection-ordinary.log" ||
+		! grep -qx 'TestInputLimitsLarge' "$EVID/selection-ordinary.log" ||
+		! grep -qx 'TestBodyGzipBomb' "$EVID/selection-ordinary.log" ||
+		! grep -qx 'TestRejectHeapBounded' "$EVID/selection-ordinary.log" ||
+		! grep -qx 'TestSharedParserIsConcurrencySafe' "$EVID/selection-ordinary.log"; then
 		fail_control "ordinary selection" "the ordinary run does not build every retained test"
-	elif ! grep -qx 'TestInputLimits' "$TMP/list-race"; then
+	elif ! grep -qx 'TestInputLimits' "$EVID/selection-race.log"; then
 		fail_control "small ingest selection" "the race run does not build TestInputLimits"
-	elif grep -Eqx 'TestInputLimitsLarge|TestBodyGzipBomb|TestRejectHeapBounded|TestSharedParserIsConcurrencySafe' "$TMP/list-race"; then
+	elif grep -Eqx 'TestInputLimitsLarge|TestBodyGzipBomb|TestRejectHeapBounded|TestSharedParserIsConcurrencySafe' "$EVID/selection-race.log"; then
 		fail_control "race exclusion" "a whole-limit or wall-clock test is built for the race run"
 	elif [ "${_race:-0}" -ge "${_ordinary:-0}" ]; then
 		fail_control "race exclusion" "race selected $_race of $_ordinary tests"
 	else
 		pass "selection is $_race of $_ordinary tests over ingest and parse: whole-limit and wall-clock bodies stay ordinary-only"
 	fi
-else
-	fail_control "selection" "a selection list did not build"
 fi
 
 cp internal/outbound/testdata/fixtures/outbound-contract/exchanges.json "$TMP/exchanges.before"
-_status=0
-target_run make fixtures-record SET=outbound-contract >"$TMP/record.log" 2>&1 || _status=$?
-emit_identities make-fixtures-record "$TMP/record.log"
-if [ "$_status" != 0 ]; then
-	fail_control "make fixtures-record" "exit $_status"
-elif ! grep -Eq '^FIXTURE-RECORD set=outbound-contract exchanges=[1-9][0-9]* provenance=synthetic redistribution=repository-tests-only$' "$TMP/record.log"; then
-	fail_control "make fixtures-record" "no complete recorder result"
-elif ! cmp -s "$TMP/exchanges.before" internal/outbound/testdata/fixtures/outbound-contract/exchanges.json; then
-	fail_control "make fixtures-record" "the committed exchange file changed"
-else
-	pass "make fixtures-record reproduced the committed synthetic exchange file byte-for-byte"
+step_run fixtures-record target_run make fixtures-record SET=outbound-contract
+emit_identities make-fixtures-record "$EVID/fixtures-record.log"
+if [ "$FAILED" -eq 0 ]; then
+	if ! grep -Eq '^FIXTURE-RECORD set=outbound-contract exchanges=[1-9][0-9]* provenance=synthetic redistribution=repository-tests-only$' "$EVID/fixtures-record.log"; then
+		fail_control "make fixtures-record" "no complete recorder result"
+	elif ! cmp -s "$TMP/exchanges.before" internal/outbound/testdata/fixtures/outbound-contract/exchanges.json; then
+		fail_control "make fixtures-record" "the committed exchange file changed"
+	else
+		pass "make fixtures-record reproduced the committed synthetic exchange file byte-for-byte"
+	fi
 fi
 
-_status=0
-target_run scripts/dev-run.sh -- env CGO_ENABLED=0 go test -count=1 ./internal/fixture/... ./internal/outbound/... >"$TMP/replay.log" 2>&1 || _status=$?
-emit_identities offline-replay "$TMP/replay.log"
-_replayed=$(grep -c '^ok[[:space:]]' "$TMP/replay.log" || :)
-if [ "$_status" != 0 ]; then
-	fail_control "offline fixture replay" "exit $_status"
-elif [ "${_replayed:-0}" -lt 1 ]; then
-	fail_control "offline fixture replay" "no package reported ok"
-elif grep -q '^FAIL' "$TMP/replay.log"; then
-	fail_control "offline fixture replay" "a package or test failed"
-else
-	pass "the committed fixture set replays offline in $_replayed packages"
+step_run replay target_run scripts/dev-run.sh -- env CGO_ENABLED=0 go test -count=1 ./internal/fixture/... ./internal/outbound/...
+emit_identities offline-replay "$EVID/replay.log"
+_replayed=$(grep -c '^ok[[:space:]]' "$EVID/replay.log" || :)
+if [ "$FAILED" -eq 0 ]; then
+	if [ "${_replayed:-0}" -lt 1 ]; then
+		fail_control "offline fixture replay" "no package reported ok"
+	elif grep -q '^FAIL' "$EVID/replay.log"; then
+		fail_control "offline fixture replay" "a package or test failed"
+	else
+		pass "the committed fixture set replays offline in $_replayed packages"
+	fi
 fi
 
 # A failed target makes the measurement branch meaningless; report the partial
@@ -828,127 +1426,92 @@ bench_consumer() (
 	target_run make bench CPUSET="$CPUSET" RUN="$RUN" MODE=aa INPUT_RUN="$INPUT_RUN"
 )
 
-_before_inputs=$(sha256sum "$PREPARED_INPUT_RUN/inputs.json" | cut -d' ' -f1)
-_before_head=$(sha256sum "$PREPARED_INPUT_RUN/samples/head.bin" | cut -d' ' -f1)
-_status=0
-bench_consumer >"$TMP/bench.log" 2>&1 || _status=$?
-emit_identities make-bench "$TMP/bench.log"
-_run_name=${RUN##*/}
-_after_inputs=$(sha256sum "$PREPARED_INPUT_RUN/inputs.json" | cut -d' ' -f1)
-_after_head=$(sha256sum "$PREPARED_INPUT_RUN/samples/head.bin" | cut -d' ' -f1)
-if [ "$_status" = 3 ]; then
-	fail_control "make bench INPUT_RUN handoff" "INPUT_RUN was exported before make"
-elif [ "$_status" != 0 ]; then
-	fail_control "make bench" "exit $_status"
-elif [ "$(grep -c '^CLOSURE-RUN-COMPLETE ' "$TMP/bench.log" || :)" != 1 ]; then
-	fail_control "make bench" "not exactly one completed series"
-elif ! grep -Eq '^CLOSURE-RUN-COMPLETE mode=aa executions=20 cold_workers=2600 warm_workers=20 query_calls=54600 jobs=1000 ' "$TMP/bench.log"; then
-	fail_control "make bench" "the complete fixed twenty-execution aa series did not run"
-elif ! [ -s "$RUN/samples/samples.jsonl" ]; then
-	fail_control "make bench" "no samples.jsonl"
-elif [ "$_before_inputs" != "$_after_inputs" ] || [ "$_before_head" != "$_after_head" ]; then
-	fail_control "make bench bundle identity" "the prepared bundle changed"
-elif ! head -n 1 "$RUN/samples/samples.jsonl" |
-	jq -e --arg run "$_run_name" --arg inputs "$_before_inputs" \
-		'.type == "header" and .mode == "aa" and .run == $run and .source_inputs == $inputs' >/dev/null; then
-	fail_control "make bench bundle identity" "the header does not bind the prepared manifest byte-for-byte"
-else
-	pass "make bench ran the prepared bundle unchanged: $RUN bound to sha256=$_before_inputs"
+_before_inputs=$(sha "$PREPARED_INPUT_RUN/inputs.json")
+_before_head=$(sha "$PREPARED_INPUT_RUN/samples/head.bin")
+step_run bench bench_consumer
+emit_identities make-bench "$EVID/bench.log"
+_after_inputs=$(sha "$PREPARED_INPUT_RUN/inputs.json")
+_after_head=$(sha "$PREPARED_INPUT_RUN/samples/head.bin")
+if [ "$FAILED" -eq 0 ]; then
+	if [ "$(grep -c '^CLOSURE-RUN-COMPLETE ' "$EVID/bench.log" || :)" != 1 ]; then
+		fail_control "make bench" "not exactly one completed series"
+	elif ! grep -Eq '^CLOSURE-RUN-COMPLETE mode=aa executions=20 cold_workers=2600 warm_workers=20 query_calls=54600 jobs=1000 ' "$EVID/bench.log"; then
+		fail_control "make bench" "the complete fixed twenty-execution aa series did not run"
+	elif ! [ -s "$RUN/samples/samples.jsonl" ]; then
+		fail_control "make bench" "no samples.jsonl"
+	elif [ "$_before_inputs" != "$_after_inputs" ] || [ "$_before_head" != "$_after_head" ]; then
+		fail_control "make bench bundle identity" "the prepared bundle changed"
+	elif ! head -n 1 "$RUN/samples/samples.jsonl" |
+		jq -e --arg run "$_run_leaf" --arg inputs "$_before_inputs" \
+			'.type == "header" and .mode == "aa" and .run == $run and .source_inputs == $inputs' >/dev/null; then
+		fail_control "make bench bundle identity" "the header does not bind the prepared manifest byte-for-byte"
+	else
+		pass "make bench ran the prepared bundle unchanged: $RUN bound to sha256=$_before_inputs"
+	fi
 fi
 
 if [ "$FAILED" -ne 0 ]; then
 	fail_verdict
 fi
 
-# ---- publish the run's receipt through the built judge -------------------
+# ---- forward custody: the runner marker, terminal and header agree -------
 
-_status=0
-target_run scripts/dev-run.sh -- env CGO_ENABLED=0 go build -trimpath -buildvcs=false -o bin/closure-judge ./bench/effects \
-	>"$TMP/judge-build.log" 2>&1 || _status=$?
-if [ "$_status" != 0 ]; then
-	fail_control "closure judge build" "exit $_status"
+head -n 1 "$RUN/samples/samples.jsonl" >"$TMP/header.json" ||
+	{ fail_control "closure evidence" "no run header"; fail_verdict; }
+_fr_reason=$(forward_reason "$EVID/bench.log" "$_run_leaf" "$EVIDENCE_BASE/$_run_leaf" \
+	"$PREPARED_INPUT_RUN/inputs.json" "$TMP/header.json" "$_source_inputs")
+if [ -n "$_fr_reason" ]; then
+	fail_control "make bench forward custody" "the original observations refuse: $_fr_reason"
 	fail_verdict
 fi
-# The runner's own filesystem never reaches this host, so the publisher is
-# linked here from the identical inputs the runner just compiled.
-if [ -z "$SEAM" ]; then
-	command -v go >/dev/null 2>&1 || { fail_control "closure judge build" "the host has no go toolchain"; fail_verdict; }
-	mkdir -p bin
-	CGO_ENABLED=0 go build -trimpath -buildvcs=false -o bin/closure-judge ./bench/effects \
-		>>"$TMP/judge-build.log" 2>&1 ||
-		{ fail_control "closure judge build" "the host compile failed"; fail_verdict; }
-fi
+pass "the forward runner marker, retained terminal and header bind one healthy completion"
 
-_run_leaf=${RUN##*/}
-_input_leaf=${PREPARED_INPUT_RUN##*/}
-_source_inputs=$(sha256sum "$PREPARED_INPUT_RUN/inputs.json" | cut -d' ' -f1)
-_capture_image=$(jq -r .capture_image "$PREPARED_INPUT_RUN/inputs.json") || fail_control "closure proof request" "inputs.json has no capture_image"
-_capture_inputs=$(jq -r .capture_inputs_sha256 "$PREPARED_INPUT_RUN/inputs.json") || fail_control "closure proof request" "inputs.json has no capture_inputs_sha256"
-_origin=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-case $_origin in
-*[!0-9a-f]* | '') fail_control "closure proof request" "origin is not 32 lowercase hex" ;;
-esac
-EVID=$EVIDENCE_BASE/$_run_leaf
-mkdir -p -m 0700 "$EVID" 2>/dev/null || :
-chmod 0700 "$EVID" 2>/dev/null || :
-for _pair in "test:$TMP/test.log" "lint:$TMP/lint.log" "build:$TMP/build.log" \
-	"selection-ordinary:$TMP/list-ordinary" "selection-race:$TMP/list-race" \
-	"fixtures-record:$TMP/record.log" "replay:$TMP/replay.log" "bench:$TMP/bench.log"; do
-	_id=${_pair%%:*}
-	_src=${_pair#*:}
-	cp -- "$_src" "$EVID/$_id.log" || { fail_control "closure evidence" "cannot stage $_id.log"; fail_verdict; }
-	chmod 0600 "$EVID/$_id.log" 2>/dev/null || :
-	if [ "$(wc -c <"$EVID/$_id.log" | tr -d ' ')" -gt 1048576 ]; then
-		fail_control "closure evidence" "$_id.log exceeds 1 MiB"
-	fi
-	printf '{"schema":1,"id":"%s","phase":"complete","producer_exit":0,"sink_exit":0}\n' "$_id" \
-		>"$EVID/$_id.status.json"
-	chmod 0600 "$EVID/$_id.status.json" 2>/dev/null || :
-done
-cp -- "$PREPARED_INPUT_RUN/inputs.json" "$EVID/inputs.json" || fail_control "closure evidence" "cannot stage inputs.json"
-chmod 0600 "$EVID/inputs.json" 2>/dev/null || :
+# ---- retain the original evidence and encode the receipt -----------------
 
-: >"$TMP/command-inputs.entries"
-for _path in go.mod go.sum Makefile scripts/dev-run.sh scripts/bench-compare.sh \
-	scripts/closure-commands-test.sh deploy/dev/Dockerfile web/bun.lock web/package.json \
-	internal/outbound/testdata/fixtures/outbound-contract/exchanges.json; do
-	[ -f "$_path" ] || continue
-	jq -cn --arg path "$_path" --arg mode "$(stat -c '%a' -- "$_path")" \
-		--argjson size "$(wc -c <"$_path" | tr -d ' ')" \
-		--arg sha256 "$(sha256sum "$_path" | cut -d' ' -f1)" \
-		'{path:$path,mode:$mode,size:$size,sha256:$sha256}' >>"$TMP/command-inputs.entries" ||
-		fail_control "closure evidence" "cannot inventory $_path"
-done
-jq -s '{schema:1,kind:"closure-command-inputs",inputs:.}' "$TMP/command-inputs.entries" >"$EVID/command-inputs.json" ||
-	fail_control "closure evidence" "cannot write command-inputs.json"
-chmod 0600 "$EVID/command-inputs.json" 2>/dev/null || :
-
-head -n 1 "$RUN/samples/samples.jsonl" >"$EVID/header.json" || fail_control "closure evidence" "no run header"
-chmod 0600 "$EVID/header.json" 2>/dev/null || :
+cp -- "$PREPARED_INPUT_RUN/inputs.json" "$EVID/inputs.json" ||
+	{ fail_control "closure evidence" "cannot stage inputs.json"; fail_verdict; }
+chmod 0600 "$EVID/inputs.json"
+[ "$(wc -c <"$EVID/inputs.json" | tr -d ' ')" -le 1048576 ] ||
+	{ fail_control "closure evidence" "inputs.json exceeds 1 MiB"; fail_verdict; }
+command_inputs_inventory "$INPUT_BASE" >"$EVID/command-inputs.json" ||
+	{ fail_control "closure evidence" "cannot inventory the command inputs"; fail_verdict; }
+chmod 0600 "$EVID/command-inputs.json"
+[ "$(wc -c <"$EVID/command-inputs.json" | tr -d ' ')" -le 1048576 ] ||
+	{ fail_control "closure evidence" "command-inputs.json exceeds 1 MiB"; fail_verdict; }
+cp -- "$TMP/header.json" "$EVID/header.json" ||
+	{ fail_control "closure evidence" "cannot stage header.json"; fail_verdict; }
+chmod 0600 "$EVID/header.json"
+[ "$(wc -c <"$EVID/header.json" | tr -d ' ')" -le 65536 ] ||
+	{ fail_control "closure evidence" "header.json exceeds 64 KiB"; fail_verdict; }
 for _artifact in before during after; do
-	if [ -f "$RUN/$_artifact.json" ]; then
-		cp -- "$RUN/$_artifact.json" "$EVID/$_artifact.json" || fail_control "closure evidence" "cannot stage $_artifact.json"
-	else
-		printf '{}\n' >"$EVID/$_artifact.json"
-	fi
-	chmod 0600 "$EVID/$_artifact.json" 2>/dev/null || :
+	[ -f "$RUN/$_artifact.json" ] ||
+		{ fail_control "closure evidence" "the runner published no $_artifact.json"; fail_verdict; }
+	cp -- "$RUN/$_artifact.json" "$EVID/$_artifact.json" ||
+		{ fail_control "closure evidence" "cannot stage $_artifact.json"; fail_verdict; }
+	chmod 0600 "$EVID/$_artifact.json"
+	[ "$(wc -c <"$EVID/$_artifact.json" | tr -d ' ')" -le 65536 ] ||
+		{ fail_control "closure evidence" "$_artifact.json exceeds 64 KiB"; fail_verdict; }
 done
+cp -- "$CONTROL_LOG" "$EVID/host-controls.log" ||
+	{ fail_control "closure evidence" "cannot stage host-controls.log"; fail_verdict; }
+chmod 0600 "$EVID/host-controls.log"
+sync -- "$EVID" ||
+	{ fail_control "closure evidence" "cannot sync the evidence root"; fail_verdict; }
 
-# The command root is this run's work child; the judge re-derives the series
-# from its own samples copy, so it is staged from the published measurement.
-mkdir -p "$RUN/work/samples" 2>/dev/null || fail_control "closure command root" "cannot create $RUN/work"
-chmod 0700 "$RUN/work" 2>/dev/null || :
-cp -- "$RUN/samples/samples.jsonl" "$RUN/work/samples/samples.jsonl" || fail_control "closure command root" "cannot stage samples"
-chmod 0600 "$RUN/work/samples/samples.jsonl" 2>/dev/null || :
+_capture_image=$(jq -r '.capture_image // empty' "$PREPARED_INPUT_RUN/inputs.json")
+_capture_inputs=$(jq -r '.capture_inputs_sha256 // empty' "$PREPARED_INPUT_RUN/inputs.json")
+case $_capture_image in sha256:*) ;; *) fail_control "closure proof request" "inputs.json has no capture_image"; fail_verdict ;; esac
+lower_hex "$_capture_inputs" 64 || { fail_control "closure proof request" "inputs.json has no capture_inputs_sha256"; fail_verdict; }
 
-_selection_tests=$({ grep -c '^Test' "$TMP/list-ordinary" || :; } | tr -d ' ')
-_race_tests=$({ grep -c '^Test' "$TMP/list-race" || :; } | tr -d ' ')
-_fixture_tests=$(awk '/^FIXTURE-RECORD /{ for (i = 1; i <= NF; i++) if ($i ~ /^exchanges=/) { sub(/^exchanges=/, "", $i); print $i } }' "$TMP/record.log")
+_selection_tests=$({ grep -c '^Test' "$EVID/selection-ordinary.log" || :; } | tr -d ' ')
+_race_tests=$({ grep -c '^Test' "$EVID/selection-race.log" || :; } | tr -d ' ')
+_fixture_tests=$(awk '/^FIXTURE-RECORD /{ for (i = 1; i <= NF; i++) if ($i ~ /^exchanges=/) { sub(/^exchanges=/, "", $i); print $i } }' "$EVID/fixtures-record.log")
 : "${_fixture_tests:=1}"
+: "${BUN_TESTS:=1}"
 : >"$TMP/steps.jsonl"
 step_entry() {
 	id=$1 argv=$2 packages=$3 tests=$4 controls=$5 runner=$6
-	_sha=$(sha256sum "$EVID/$id.log" | cut -d' ' -f1)
+	_sha=$(sha "$EVID/$id.log")
 	_bytes=$(wc -c <"$EVID/$id.log" | tr -d ' ')
 	jq -cn --arg id "$id" --argjson argv "$argv" --argjson packages "$packages" \
 		--argjson tests "$tests" --argjson controls "$controls" --argjson runner "$runner" \
@@ -956,45 +1519,80 @@ step_entry() {
 		'{id:$id,argv:$argv,cwd:".",exit:0,producer_exit:0,sink_exit:0,output_leaf:$leaf,
 		  output_bytes:$bytes,output_sha256:$sha,runner_invocations:$runner,
 		  packages:$packages,tests:$tests,controls:$controls}' >>"$TMP/steps.jsonl" ||
-		fail_control "closure receipt" "cannot encode $id"
+		{ fail_control "closure receipt" "cannot encode $id"; fail_verdict; }
 }
-step_entry test "$(json_argv make test)" "$PACKAGES" "$PACKAGES" 0 3
+step_entry test "$(json_argv make test)" "$PACKAGES" "$BUN_TESTS" 0 3
 step_entry lint "$(json_argv make lint)" 1 1 0 1
 step_entry build "$(json_argv make build)" 1 1 0 1
 step_entry selection-ordinary "$(json_argv scripts/dev-run.sh -- env CGO_ENABLED=0 go test -count=1 -list '.*' ./internal/ingest ./internal/parse)" 2 "${_selection_tests:-1}" 0 1
 step_entry selection-race "$(json_argv scripts/dev-run.sh -- env CGO_ENABLED=1 go test -race -count=1 -list '.*' ./internal/ingest ./internal/parse)" 2 "${_race_tests:-1}" 0 1
 step_entry fixtures-record "$(json_argv make fixtures-record SET=outbound-contract)" 1 "${_fixture_tests:-1}" 0 1
-step_entry replay "$(json_argv scripts/dev-run.sh -- env CGO_ENABLED=0 go test -count=1 ./internal/fixture/... ./internal/outbound/...)" 2 "${_replayed:-1}" 0 1
+step_entry replay "$(json_argv scripts/dev-run.sh -- env CGO_ENABLED=0 go test -count=1 ./internal/fixture/... ./internal/outbound/...)" "${_replayed:-1}" "${_replayed:-1}" 0 1
 step_entry bench "$(json_argv make bench CPUSET="$CPUSET" RUN="$RUN" MODE=aa INPUT_RUN="$PREPARED_INPUT_RUN")" 1 20 1 1
 
-_header_sha=$(sha256sum "$EVID/header.json" | cut -d' ' -f1)
-_samples_sha=$(sha256sum "$RUN/work/samples/samples.jsonl" | cut -d' ' -f1)
-_command_sha=$(sha256sum "$EVID/command-inputs.json" | cut -d' ' -f1)
-jq -s --arg run "$_run_leaf" --arg input_run "$_input_leaf" --arg origin "$_origin" \
+_header_sha=$(sha "$EVID/header.json")
+_samples_sha=$(sha "$RUN/samples/samples.jsonl")
+_command_sha=$(sha "$EVID/command-inputs.json")
+jq -s --arg run "$_run_leaf" --arg input_run "$_input_leaf" --arg origin "$BOXSET_CLOSURE_COMMAND_ORIGIN" \
 	--arg source "$_source_inputs" --arg image "$_capture_image" --arg inputs "$_capture_inputs" \
 	--arg header "$_header_sha" --arg samples "$_samples_sha" --arg command "$_command_sha" '
 	{schema:1,kind:"closure-command-proof",run:$run,input_run:$input_run,origin:$origin,
 	 source_inputs:$source,capture_image:$image,capture_inputs_sha256:$inputs,
 	 header_sha256:$header,samples_sha256:$samples,command_inputs_sha256:$command,
 	 target_count:5,healthy_actions:1,inputs_initially_unexported:true,status:"complete",steps:.}
-' "$TMP/steps.jsonl" >"$EVID/receipt.json" || fail_control "closure receipt" "cannot encode the receipt"
-chmod 0600 "$EVID/receipt.json" 2>/dev/null || :
+' "$TMP/steps.jsonl" >"$EVID/receipt.json" ||
+	{ fail_control "closure receipt" "cannot encode the receipt"; fail_verdict; }
+chmod 0600 "$EVID/receipt.json"
+[ "$(wc -c <"$EVID/receipt.json" | tr -d ' ')" -le 65536 ] ||
+	{ fail_control "closure receipt" "the receipt exceeds 64 KiB"; fail_verdict; }
+sync -- "$EVID/receipt.json" ||
+	{ fail_control "closure receipt" "cannot sync the receipt"; fail_verdict; }
 
-_request=$(jq -cn --arg run "$_run_leaf" --arg input_run "$_input_leaf" --arg origin "$_origin" \
+# ---- publish through the 005 codec over the two exact binds --------------
+
+# The runner published RUN under its own umask; the command owner holds it at
+# 0700 for the rooted publisher and rechecks the held identity after transport.
+{ [ -d "$RUN" ] && [ ! -L "$RUN" ] && [ -O "$RUN" ]; } ||
+	{ fail_control "closure command root" "RUN is not an owned directory"; fail_verdict; }
+chmod 0700 "$RUN" ||
+	{ fail_control "closure command root" "cannot hold RUN at 0700"; fail_verdict; }
+_run_dev=$(stat -c '%d' "$RUN")
+_run_ino=$(stat -c '%i' "$RUN")
+[ "$(stat -c '%u' "$RUN/samples")" = "$(id -u)" ] ||
+	{ fail_control "closure command root" "the samples directory is not owned"; fail_verdict; }
+[ ! -e "$RUN/command-proof.json" ] && [ ! -e "$RUN/.command-proof.part" ] ||
+	{ fail_control "closure command root" "RUN already holds a receipt or part"; fail_verdict; }
+
+_request=$(jq -cn --arg run "$_run_leaf" --arg input_run "$_input_leaf" --arg origin "$BOXSET_CLOSURE_COMMAND_ORIGIN" \
 	--arg source "$_source_inputs" \
 	'{schema:1,operation:"publish",run:$run,input_run:$input_run,origin:$origin,source_inputs:$source}') ||
-	fail_control "closure receipt" "cannot encode the publish request"
-_status=0
-(
-	export BOXSET_CLOSURE_COMMAND_PROOF_ROOT=$EVID
-	export BOXSET_CLOSURE_COMMAND_RUN_ROOT=$RUN/work
-	printf '%s\n' "$_request" | closure_judge -closure-command-proof publish
-) >"$TMP/publish.out" 2>"$TMP/publish.err" || _status=$?
-_receipt_digest=$(awk '/^CLOSURE-COMMAND-PROOF-PUBLISHED sha256:[0-9a-f]+$/{ sub(/.*sha256:/, ""); print; exit }' "$TMP/publish.out")
-if [ "$_status" != 0 ] || [ -z "$_receipt_digest" ]; then
-	fail_control "closure publish" "exit $_status: $(awk 'END { print }' "$TMP/publish.err")"
+	{ fail_control "closure receipt" "cannot encode the publish request"; fail_verdict; }
+printf '%s\n' "$_request" >"$TMP/publish.request"
+_before_receipt=$(sha "$EVID/receipt.json")
+_run_abs=$(cd -- "$RUN" && pwd -P) ||
+	{ fail_control "closure command root" "cannot resolve RUN"; fail_verdict; }
+if ! proof_transport publish "$EVID" "$_run_abs" "$_capture_image" "$TMP/publish.request" rw "$TMP/publish"; then
+	fail_control "closure publish" "attach=$(cat "$TMP/publish.attach" 2>/dev/null || printf unavailable) terminal=$(cat "$TMP/publish.terminal" 2>/dev/null || printf unavailable) removal=$(cat "$TMP/publish.removal" 2>/dev/null || printf unavailable): $(awk 'END { print }' "$TMP/publish.err" 2>/dev/null)"
 	fail_verdict
 fi
+_receipt_digest=$(cat "$TMP/publish.digest")
+# Host rechecks after the checked transport and removal: the public receipt is
+# the original bytes at a single-link 0600 owned identity, the part is gone,
+# the staged receipt and the held RUN identity are unchanged.
+[ -f "$RUN/command-proof.json" ] && [ ! -L "$RUN/command-proof.json" ] ||
+	{ fail_control "closure publish" "no public receipt"; fail_verdict; }
+[ "$(stat -c '%a %h %u' "$RUN/command-proof.json")" = "600 1 $(id -u)" ] ||
+	{ fail_control "closure publish" "the public identity is not owned 0600 single-link"; fail_verdict; }
+cmp -s "$RUN/command-proof.json" "$EVID/receipt.json" ||
+	{ fail_control "closure publish" "the public bytes differ from the staged receipt"; fail_verdict; }
+[ "$(sha "$RUN/command-proof.json")" = "$_receipt_digest" ] ||
+	{ fail_control "closure publish" "the public digest differs"; fail_verdict; }
+[ ! -e "$RUN/.command-proof.part" ] ||
+	{ fail_control "closure publish" "the part survived publication"; fail_verdict; }
+[ "$(sha "$EVID/receipt.json")" = "$_before_receipt" ] ||
+	{ fail_control "closure publish" "the staged receipt changed under transport"; fail_verdict; }
+[ "$(stat -c '%d %i' "$RUN")" = "$_run_dev $_run_ino" ] ||
+	{ fail_control "closure publish" "the held RUN identity changed under transport"; fail_verdict; }
 pass "the run's receipt is published at sha256:$_receipt_digest"
 
 if [ "$FAILED" -ne 0 ]; then
