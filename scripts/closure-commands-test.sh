@@ -26,6 +26,11 @@
 # BOXSET_CLOSURE_INPUTS_SHA256 the retained READY digest. Without them the
 # bench branch is NOT-RUN, never success, and nothing is run.
 #
+# The execution-only declaration BOXSET_BENCH_EXECUTION_ONLY belongs to the
+# bench step alone: the owner holds it at entry, runs every other step with it
+# unset (the runner refuses a set value without --bench), and hands the exact
+# declared value to make bench -- never synthesized when absent, never coerced.
+#
 # The default invocation is read-only proof verification. It consumes the
 # retained expectations RUN, PREPARED_INPUT_RUN, BOXSET_CLOSURE_COMMAND_ORIGIN
 # and BOXSET_CLOSURE_INPUTS_SHA256 -- never values read from the receipt --
@@ -85,6 +90,12 @@ case $# in
 	;;
 *) fail "usage: $0 [--acquire|--self-check]" ;;
 esac
+# The execution-only opt-in belongs to the bench step alone: the six
+# dev-run.sh-backed non-bench steps refuse a set value, so the owner holds the
+# declaration here and hands the exact declared value to make bench -- never
+# synthesized when absent, never coerced. The default mode stays byte-identical.
+EXECUTION_ONLY_DECLARED=${BOXSET_BENCH_EXECUTION_ONLY:-}
+unset BOXSET_BENCH_EXECUTION_ONLY
 # The self-check exercises --acquire in a disposable tree through a physical
 # seam; production runs leave the hooks unset. INPUT_BASE names the repository
 # whose command inputs are inventoried when the execution tree is disposable.
@@ -752,6 +763,15 @@ default_verify() {
 
 self_check() {
 	command -v docker >/dev/null 2>&1 || { fail_control "closure self-check" "docker is unavailable"; fail_verdict; }
+	# The set-without-bench rule the scoping avoids, through the real runner
+	# before Docker: a declared opt-in on a non-bench invocation is exit 125.
+	_status=0
+	BOXSET_BENCH_EXECUTION_ONLY=1 scripts/dev-run.sh -- true >"$TMP/exec-only-host.out" 2>&1 || _status=$?
+	if [ "$_status" != 125 ] || ! grep -qx 'dev-run: bench_invalid side=execution_only' "$TMP/exec-only-host.out"; then
+		fail_control "execution-only host control" "exit $_status: $(awk 'END { print }' "$TMP/exec-only-host.out")"
+		fail_verdict
+	fi
+	pass "execution-only host control: BOXSET_BENCH_EXECUTION_ONLY=1 without --bench refuses exit 125 bench_invalid side=execution_only"
 	_seam=$TMP/self-check
 	_input_stamp=bench-19990101T000010Z
 	_run_stamp=bench-19990101T000011Z
@@ -904,6 +924,18 @@ WIREJQ
 #!/bin/sh
 set -eu
 printf '%s\n' "$*" >>"$CLOSURE_COMMANDS_TEST_COUNTER"
+printf '%s\n' "${BOXSET_BENCH_EXECUTION_ONLY-UNSET}" >>"${CLOSURE_COMMANDS_TEST_ENVLOG:-/dev/null}"
+# The runner refuses a set execution-only declaration on every non-bench
+# invocation; make build is raw docker build outside the runner.
+case "$*" in
+"make build" | "make bench "*) ;;
+*)
+	if [ -n "${BOXSET_BENCH_EXECUTION_ONLY:-}" ]; then
+		printf 'dev-run: bench_invalid side=execution_only\n' >&2
+		exit 125
+	fi
+	;;
+esac
 _identity() {
 	printf 'dev-run: image=%s inputs=%s timeout=600s container=boxset-dev-run-seam log=none\n' \
 		"$CLOSURE_COMMANDS_TEST_IMAGE" "$CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS"
@@ -940,6 +972,16 @@ case "$*" in
 	printf 'ok  \texample/fixture\t0.01s\nok  \texample/outbound\t0.01s\n'
 	;;
 "make bench "*)
+	case ${BOXSET_BENCH_EXECUTION_ONLY:-} in
+	'' | 1) ;;
+	*)
+		printf 'dev-run: bench_invalid side=execution_only\n' >&2
+		exit 125
+		;;
+	esac
+	if [ "${BOXSET_BENCH_EXECUTION_ONLY:-}" = 1 ]; then
+		printf 'dev-run: bench_mode execution-only window=non-reserved budget_valid=false\n' >&2
+	fi
 	_identity
 	_run= _input=
 	for _arg in "$@"; do
@@ -963,6 +1005,16 @@ case "$*" in
 		printf '{}\n' >"$_run/$_artifact.json"
 		chmod 0600 "$_run/$_artifact.json"
 	done
+	if [ "${BOXSET_BENCH_EXECUTION_ONLY:-}" = 1 ]; then
+		# The runner's leafless declaration seam: one private part, complete
+		# copy, mode, sync and atomic rename beside the stage records.
+		_eo_part=$(mktemp "$_run/.execution-only.json.part.XXXXXX")
+		printf '{"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run":"%s","image":"%s","inputs":"%s","protocol":"closure-v1"}\n' \
+			"${_run##*/}" "$CLOSURE_COMMANDS_TEST_IMAGE" "$CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS" >"$_eo_part"
+		chmod 0644 "$_eo_part"
+		sync -- "$_eo_part"
+		mv -f -T -- "$_eo_part" "$_run/execution-only.json"
+	fi
 	_diag=$CLOSURE_COMMANDS_TEST_EVIDENCE_BASE/${_run##*/}
 	mkdir -m 0700 "$_diag"
 	_proto=$(printf 'closure-v1' | sha256sum | cut -d' ' -f1)
@@ -993,21 +1045,33 @@ esac
 STUB
 	chmod 0755 "$_seam/physical"
 
+	# Each acquire world names its own evidence/data bases, env observation log
+	# and declared execution-only value; empty means the absent-declaration world.
+	_world_evid=$_evid_base
+	_world_data=$_data_base
+	_world_envlog=$_seam/envlog.absent
+	_world_exec=
 	_acquire() {
 		(
 			cd "$_repo" || exit 2
+			if [ -n "$_world_exec" ]; then
+				export BOXSET_BENCH_EXECUTION_ONLY="$_world_exec"
+			else
+				unset BOXSET_BENCH_EXECUTION_ONLY
+			fi
 			CLOSURE_COMMANDS_TEST_SEAM=$_seam \
 				CLOSURE_COMMANDS_TEST_COUNTER=$_counter \
-				CLOSURE_COMMANDS_TEST_EVIDENCE_BASE=$_evid_base \
-				CLOSURE_COMMANDS_TEST_DATA_BASE=$_data_base \
+				CLOSURE_COMMANDS_TEST_EVIDENCE_BASE=$_world_evid \
+				CLOSURE_COMMANDS_TEST_DATA_BASE=$_world_data \
 				CLOSURE_COMMANDS_TEST_INPUT_BASE=$REPO \
+				CLOSURE_COMMANDS_TEST_ENVLOG=$_world_envlog \
 				CLOSURE_COMMANDS_TEST_WIRE_JQ=$_seam/wire.jq \
 				CLOSURE_COMMANDS_TEST_ATTEMPT=$_attempt \
 				CLOSURE_COMMANDS_TEST_IMAGE=$_img \
 				CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS=$_ci \
 				CLOSURE_COMMANDS_TEST_MODULES_HASH=$_mh \
-				PREPARED_INPUT_RUN=$_data_base/$_input_stamp \
-				CPUSET=0 RUN=$_data_base/$_run_stamp BOXSET_BENCH_CONFIG=$_seam/bench.conf \
+				PREPARED_INPUT_RUN=$_world_data/$_input_stamp \
+				CPUSET=0 RUN=$_world_data/$_run_stamp BOXSET_BENCH_CONFIG=$_seam/bench.conf \
 				BOXSET_CLOSURE_COMMAND_ORIGIN=$_origin \
 				BOXSET_CLOSURE_INPUTS_SHA256=$_ready \
 				sh scripts/closure-commands-test.sh "$@"
@@ -1283,6 +1347,205 @@ STUB
 		fail_verdict
 	fi
 	pass "self-check survival: the original evidence is byte-identical and verifies again with zero action calls"
+
+	# ---- execution-only env scoping: absent, declared and non-1 worlds -----
+	# The healthy world above is the absent-declaration world; its non-bench
+	# receipts are the byte-identity baseline for the declared and non-1 worlds.
+	mkdir -p "$_seam/nonbench.absent"
+	for _id in test lint build selection-ordinary selection-race fixtures-record replay; do
+		cp "$_evid_base/commands-$_run_stamp/$_id.log" "$_seam/nonbench.absent/$_id.log"
+		cp "$_evid_base/commands-$_run_stamp/$_id.status.json" "$_seam/nonbench.absent/$_id.status.json"
+	done
+	jq '.steps[:7]' "$_evid_base/commands-$_run_stamp/receipt.json" >"$_seam/nonbench.absent/steps.json"
+	jq '.steps[7].argv' "$_evid_base/commands-$_run_stamp/receipt.json" | sed "s|$_data_base|DATA|g" >"$_seam/nonbench.absent/bench-argv.json"
+	if [ "$(wc -l <"$_seam/envlog.absent" | tr -d ' ')" != 8 ] ||
+		[ "$(grep -vc UNSET "$_seam/envlog.absent" || :)" != 0 ]; then
+		fail_control "execution-only absent world" "the absent world did not run every step with the declaration unset"
+		fail_verdict
+	fi
+	if [ -e "$_data_base/$_run_stamp/execution-only.json" ]; then
+		fail_control "execution-only absent world" "the absent world published an execution-only declaration"
+		fail_verdict
+	fi
+	pass "execution-only absent world: every step saw the declaration unset and no execution-only.json was published"
+
+	# expect_nonbench_identical EVID DATA: the seven non-bench logs, statuses and
+	# receipt entries must equal the absent world exactly; the bench argv must
+	# match once each world's data base is normalized to the same token.
+	expect_nonbench_identical() {
+		_eni=$1
+		for _id in test lint build selection-ordinary selection-race fixtures-record replay; do
+			cmp -s "$_eni/commands-$_run_stamp/$_id.log" "$_seam/nonbench.absent/$_id.log" ||
+				{ fail_control "execution-only receipts" "$_id.log differs from the absent world"; return 1; }
+			cmp -s "$_eni/commands-$_run_stamp/$_id.status.json" "$_seam/nonbench.absent/$_id.status.json" ||
+				{ fail_control "execution-only receipts" "$_id.status.json differs from the absent world"; return 1; }
+		done
+		jq '.steps[:7]' "$_eni/commands-$_run_stamp/receipt.json" >"$TMP/nonbench.steps"
+		cmp -s "$TMP/nonbench.steps" "$_seam/nonbench.absent/steps.json" ||
+			{ fail_control "execution-only receipts" "the non-bench receipt entries differ from the absent world"; return 1; }
+		jq '.steps[7].argv' "$_eni/commands-$_run_stamp/receipt.json" | sed "s|$2|DATA|g" >"$TMP/nonbench.bench-argv"
+		cmp -s "$TMP/nonbench.bench-argv" "$_seam/nonbench.absent/bench-argv.json" ||
+			{ fail_control "execution-only receipts" "the bench argv differs from the absent world"; return 1; }
+		return 0
+	}
+
+	# The declared (=1) world: only the bench step carries the declaration.
+	_world_evid=$_seam/world-declared/evidence
+	_world_data=$_seam/world-declared/data
+	_world_envlog=$_seam/envlog.declared
+	_world_exec=1
+	mkdir -p "$_world_evid" "$_world_data"
+	cp -a "$_data_base/$_input_stamp" "$_world_data/$_input_stamp"
+	: >"$_counter"
+	_status=0
+	_acquire --acquire >"$TMP/self-check-declared.out" 2>&1 || _status=$?
+	if [ "$_status" != 0 ] || ! grep -q '^CLOSURE-COMMANDS-PASS targets=5 ' "$TMP/self-check-declared.out"; then
+		grep '^FAIL:' "$TMP/self-check-declared.out" >&2 || :
+		fail_control "execution-only declared world" "exit $_status: $(awk 'END { print }' "$TMP/self-check-declared.out")"
+		fail_verdict
+	fi
+	if [ "$(wc -l <"$_seam/envlog.declared" | tr -d ' ')" != 8 ] ||
+		[ "$(head -n 7 "$_seam/envlog.declared" | grep -vc UNSET || :)" != 0 ] ||
+		[ "$(tail -n 1 "$_seam/envlog.declared")" != 1 ]; then
+		fail_control "execution-only declared world" "the declaration did not reach the bench step alone as exactly 1"
+		fail_verdict
+	fi
+	_eo=$_world_data/$_run_stamp/execution-only.json
+	if [ ! -f "$_eo" ] || [ "$(stat -c '%a' "$_eo")" != 644 ] ||
+		! jq -e --arg run "$_run_stamp" --arg image "$_img" --arg inputs "$_ci" '
+			.declaration == "execution-only" and .window == "non-reserved" and .budget_valid == false and
+			.run == $run and .image == $image and .inputs == $inputs and .protocol == "closure-v1"
+		' "$_eo" >/dev/null; then
+		fail_control "execution-only declared world" "the bench step did not publish the fixed execution-only declaration"
+		fail_verdict
+	fi
+	if [ "$(grep -c '^dev-run: bench_mode execution-only window=non-reserved budget_valid=false$' "$_world_evid/commands-$_run_stamp/bench.log" || :)" != 1 ]; then
+		fail_control "execution-only declared world" "the bench log does not carry the execution-only mode line"
+		fail_verdict
+	fi
+	expect_nonbench_identical "$_world_evid" "$_world_data" || fail_verdict
+	: >"$_counter"
+	_status=0
+	verify_world "$_world_evid" "$_world_data" >"$TMP/self-check-declared-verify.out" 2>&1 || _status=$?
+	if [ "$_status" != 0 ] || ! grep -q '^CLOSURE-COMMANDS-PASS targets=5 ' "$TMP/self-check-declared-verify.out" || [ -s "$_counter" ]; then
+		fail_control "execution-only declared world" "the default verifier did not consume the declared receipt read-only: exit $_status: $(awk '/^CLOSURE-COMMANDS-REFUSED/{print; exit}' "$TMP/self-check-declared-verify.out")"
+		fail_verdict
+	fi
+	pass "execution-only declared world: only the bench step saw exactly 1, published the declaration, and the non-bench receipts are byte-identical"
+
+	# The non-1 (=2) world: exact pass-through, runner refusal, no declaration.
+	_world_evid=$_seam/world-non1/evidence
+	_world_data=$_seam/world-non1/data
+	_world_envlog=$_seam/envlog.non1
+	_world_exec=2
+	mkdir -p "$_world_evid" "$_world_data"
+	cp -a "$_data_base/$_input_stamp" "$_world_data/$_input_stamp"
+	: >"$_counter"
+	_status=0
+	_acquire --acquire >"$TMP/self-check-non1.out" 2>&1 || _status=$?
+	if [ "$_status" != 1 ] || ! grep -q '^CLOSURE-COMMANDS-FAIL ' "$TMP/self-check-non1.out"; then
+		fail_control "execution-only non-1 world" "exit $_status: $(awk 'END { print }' "$TMP/self-check-non1.out")"
+		fail_verdict
+	fi
+	if [ "$(wc -l <"$_seam/envlog.non1" | tr -d ' ')" != 8 ] ||
+		[ "$(head -n 7 "$_seam/envlog.non1" | grep -vc UNSET || :)" != 0 ] ||
+		[ "$(tail -n 1 "$_seam/envlog.non1")" != 2 ]; then
+		fail_control "execution-only non-1 world" "the bench step did not see exactly 2 pass-through"
+		fail_verdict
+	fi
+	if ! grep -q '^dev-run: bench_invalid side=execution_only$' "$_world_evid/commands-$_run_stamp/bench.log" ||
+		[ "$(jq -r '.producer_exit' "$_world_evid/commands-$_run_stamp/bench.status.json")" != 125 ]; then
+		fail_control "execution-only non-1 world" "the bench step did not refuse the non-1 declaration at exit 125"
+		fail_verdict
+	fi
+	if [ -e "$_world_data/$_run_stamp/execution-only.json" ]; then
+		fail_control "execution-only non-1 world" "a refused non-1 declaration published execution-only.json"
+		fail_verdict
+	fi
+	for _id in test lint build selection-ordinary selection-race fixtures-record replay; do
+		cmp -s "$_world_evid/commands-$_run_stamp/$_id.log" "$_seam/nonbench.absent/$_id.log" ||
+			{ fail_control "execution-only non-1 world" "$_id.log differs from the absent world"; fail_verdict; }
+		cmp -s "$_world_evid/commands-$_run_stamp/$_id.status.json" "$_seam/nonbench.absent/$_id.status.json" ||
+			{ fail_control "execution-only non-1 world" "$_id.status.json differs from the absent world"; fail_verdict; }
+	done
+	pass "execution-only non-1 world: the bench step saw exactly 2, refused bench_invalid side=execution_only at exit 125 and published no declaration"
+
+	# ---- execution-only owner mutants: each must break its world's pin -----
+	cp "$_repo/scripts/closure-commands-test.sh" "$_seam/owner.pristine"
+	# owner_mutant NAME SED_EXPR: one perturbed owner copy swapped into the
+	# disposable repo; the caller restores the pristine owner after the run.
+	owner_mutant() {
+		sed "$2" "$_seam/owner.pristine" >"$_seam/mutant-owner.sh"
+		if cmp -s "$_seam/mutant-owner.sh" "$_seam/owner.pristine"; then
+			fail_control "execution-only mutant $1" "the perturbation did not apply"
+			fail_verdict
+		fi
+		cp "$_seam/mutant-owner.sh" "$_repo/scripts/closure-commands-test.sh"
+	}
+
+	# Synthesize-when-absent: an absent declaration becomes a fabricated 1.
+	owner_mutant synthesize-when-absent 's/EXECUTION_ONLY_DECLARED=${BOXSET_BENCH_EXECUTION_ONLY:-}/EXECUTION_ONLY_DECLARED=${BOXSET_BENCH_EXECUTION_ONLY:-1}/'
+	_world_evid=$_seam/mutant-synthesize/evidence
+	_world_data=$_seam/mutant-synthesize/data
+	_world_envlog=$_seam/envlog.mutant-synthesize
+	_world_exec=
+	mkdir -p "$_world_evid" "$_world_data"
+	cp -a "$_data_base/$_input_stamp" "$_world_data/$_input_stamp"
+	_status=0
+	_acquire --acquire >"$TMP/mutant-synthesize.out" 2>&1 || _status=$?
+	cp "$_seam/owner.pristine" "$_repo/scripts/closure-commands-test.sh"
+	if [ "$_status" != 0 ] || [ ! -f "$_world_data/$_run_stamp/execution-only.json" ] ||
+		[ "$(tail -n 1 "$_seam/envlog.mutant-synthesize")" != 1 ]; then
+		fail_control "execution-only mutant synthesize-when-absent" "the synthesizing owner did not reach the bench step with a fabricated 1"
+		fail_verdict
+	fi
+	pass "execution-only mutant synthesize-when-absent is RED: an absent declaration became a published execution-only.json with bench env 1"
+	_mutants=$((_mutants + 1))
+
+	# Coerce-to-1: a declared 2 becomes a published 1 with no refusal.
+	owner_mutant coerce-to-1 's/BOXSET_BENCH_EXECUTION_ONLY=$EXECUTION_ONLY_DECLARED/BOXSET_BENCH_EXECUTION_ONLY=1/'
+	_world_evid=$_seam/mutant-coerce/evidence
+	_world_data=$_seam/mutant-coerce/data
+	_world_envlog=$_seam/envlog.mutant-coerce
+	_world_exec=2
+	mkdir -p "$_world_evid" "$_world_data"
+	cp -a "$_data_base/$_input_stamp" "$_world_data/$_input_stamp"
+	_status=0
+	_acquire --acquire >"$TMP/mutant-coerce.out" 2>&1 || _status=$?
+	cp "$_seam/owner.pristine" "$_repo/scripts/closure-commands-test.sh"
+	if [ "$_status" != 0 ] || [ ! -f "$_world_data/$_run_stamp/execution-only.json" ] ||
+		[ "$(tail -n 1 "$_seam/envlog.mutant-coerce")" != 1 ] ||
+		grep -q '^dev-run: bench_invalid side=execution_only$' "$_world_evid/commands-$_run_stamp/bench.log"; then
+		fail_control "execution-only mutant coerce-to-1" "the coercing owner did not turn the non-1 world into a published 1"
+		fail_verdict
+	fi
+	pass "execution-only mutant coerce-to-1 is RED: a declared 2 became bench env 1 with a published declaration and no refusal"
+	_mutants=$((_mutants + 1))
+
+	# Non-bench leak: the declaration stays exported into the non-bench steps.
+	owner_mutant non-bench-leak '/^unset BOXSET_BENCH_EXECUTION_ONLY$/d'
+	_world_evid=$_seam/mutant-leak/evidence
+	_world_data=$_seam/mutant-leak/data
+	_world_envlog=$_seam/envlog.mutant-leak
+	_world_exec=1
+	mkdir -p "$_world_evid" "$_world_data"
+	cp -a "$_data_base/$_input_stamp" "$_world_data/$_input_stamp"
+	_status=0
+	_acquire --acquire >"$TMP/mutant-leak.out" 2>&1 || _status=$?
+	cp "$_seam/owner.pristine" "$_repo/scripts/closure-commands-test.sh"
+	if [ "$_status" != 1 ] || ! grep -q '^CLOSURE-COMMANDS-PARTIAL bench=skipped failed=6 ' "$TMP/mutant-leak.out"; then
+		fail_control "execution-only mutant non-bench-leak" "exit $_status: $(awk 'END { print }' "$TMP/mutant-leak.out")"
+		fail_verdict
+	fi
+	if [ "$(wc -l <"$_seam/envlog.mutant-leak" | tr -d ' ')" != 7 ] ||
+		[ "$(grep -vc 1 "$_seam/envlog.mutant-leak" || :)" != 0 ] ||
+		! grep -q '^dev-run: bench_invalid side=execution_only$' "$_world_evid/commands-$_run_stamp/test.log"; then
+		fail_control "execution-only mutant non-bench-leak" "the leak did not reach the non-bench steps before make bench"
+		fail_verdict
+	fi
+	pass "execution-only mutant non-bench-leak is RED: the leaked declaration refused six non-bench steps before make bench"
+	_mutants=$((_mutants + 1))
+	_world_exec=
 
 	# ---- the actual runner terminal sequence through forward_reason --------
 	# The seam terminal is a fixture; this probe drives the actual runner
@@ -1636,6 +1899,10 @@ bench_consumer() (
 	test -n "$INPUT_RUN" || exit 3
 	test -s "$INPUT_RUN/inputs.json" || exit 3
 	sh -c 'test "${INPUT_RUN+x}" != x' || exit 3
+	if [ -n "$EXECUTION_ONLY_DECLARED" ]; then
+		BOXSET_BENCH_EXECUTION_ONLY=$EXECUTION_ONLY_DECLARED
+		export BOXSET_BENCH_EXECUTION_ONLY
+	fi
 	target_run make bench CPUSET="$CPUSET" RUN="$RUN" MODE=aa INPUT_RUN="$INPUT_RUN"
 )
 

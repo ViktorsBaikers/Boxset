@@ -133,6 +133,64 @@ with no trailing slash, dot component or symlink. The owner reserves the CPUs; n
 agent changes host scheduling. A series that is not eligible, or that never ran,
 is not a passing measurement.
 
+### Execution-only opt-in
+
+`BOXSET_BENCH_EXECUTION_ONLY=1` is the owner-declared execution-only opt-in
+(DEC-RESUME-1117-RELAX-HZN002). It admits one measured series on the current
+non-reserved host and records every number explicitly as
+non-reserved-window/not-budget-valid. It is bench-only: exactly `1` opts in,
+unset or empty keeps the default reserved-window refusal byte-for-byte, and any
+other value, or a set value without `--bench`, refuses before Docker with
+`dev-run: bench_invalid side=execution_only`, exit 125. The opt-in never passes
+a budget gate, never establishes a baseline, and the ordinary judge and
+`establish` refuse a declared run with `CLOSURE-BENCH-INVALID
+reason=execution_only_run`; only the judge's own `-execution-only` mode
+verifies it.
+
+A declared bench run emits
+`dev-run: bench_mode execution-only window=non-reserved budget_valid=false`
+and publishes `RUN/execution-only.json`, the fixed-key declaration
+`{"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run","image","inputs","protocol":"closure-v1"}`,
+beside the three stage records through the same leafless publication seam.
+
+The prerequisites are the same as any series: the pinned image, the owner's
+`BOXSET_BENCH_CPUSET`, `BOXSET_BENCH_CONFIG` on local NVMe ext4, a prepared
+`INPUT_RUN`, and the retained READY digest exported as
+`BOXSET_CLOSURE_INPUTS_SHA256`. All Go/Bun/benchstat/build-info execution stays
+inside the pinned image; there is no host-runtime alternative. Declare the
+opt-in for the bench step only:
+
+```sh
+export BOXSET_BENCH_EXECUTION_ONLY=1
+run="docs/spikes/data/bench-$(date -u +%Y%m%dT%H%M%SZ)"
+make bench CPUSET="$BOXSET_BENCH_CPUSET" RUN="$run" MODE=aa INPUT_RUN="$inputs"
+```
+
+`scripts/closure-commands-test.sh --acquire` scopes the declaration for you:
+it holds the exported value at entry, runs every non-bench step with it unset
+(the six dev-run.sh-backed steps would refuse it), and hands the exact declared
+value to `make bench` alone. It never synthesizes the opt-in when the
+declaration is absent and never coerces a non-1 value.
+
+Verify a declared healthy series with the execution-only judge (the control
+series use `-expect-control query-slow` / `-expect-control write-block` with
+their own run):
+
+```sh
+scripts/dev-run.sh -- sh -euc 'bun --cwd=web run build; env CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o /tmp/closure-judge ./bench/effects; exec /tmp/closure-judge -closure-judge "$1" -query-run "$2" -block-run "$3" -execution-only' sh "$run" "$query" "$block"
+```
+
+The expected marker is
+`CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false`
+(`kind=query-slow` / `kind=write-block` for the controls). Budget-valid
+measurement still requires the owner's reserved window; `establish` remains the
+sole baseline publisher for that future path and needs `BOXSET_CLOSURE_IMAGE`
+pinned to the immutable image id:
+
+```sh
+sh scripts/bench-compare.sh establish --inputs "$inputs" --healthy "$run" --query "$query" --block "$block"
+```
+
 ## Reading a failure
 
 Every runner refusal names its reason and writes the child's bounded output. Start

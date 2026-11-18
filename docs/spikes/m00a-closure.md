@@ -10,7 +10,10 @@ power-loss proof.
 The machine audit is `sh scripts/closure-records-test.sh`; it recomputes the parser
 percentiles from the retained samples, reads the store baseline and the source
 constants, compares both principles copies byte for byte, audits the disposition
-and parity tables, and refuses a planted wrong number, owner, status or principle.
+and parity tables, resolves every measured-record `closure.*` key to its retained
+run under `docs/spikes/data/<run>`, reconciles the limitation section against the
+dated audit-entry ledger snapshot, and refuses a planted wrong number, owner,
+status or principle.
 
 ## Numeric records
 
@@ -128,13 +131,31 @@ audit normalizes only the source's underscore separators.
 - **Closure.** The closure-v1 protocol, judge and accepted population are
   implemented, so their constants are source facts. No eligible closure-v1 series
   is retained in this repository, so no closure number is published. The
-  measurement stays `not-run` with its owner and reason below.
+  measurement stays `not-run` with its owner and reason below. When the
+  owner-declared execution-only series (DEC-RESUME-1117-RELAX-HZN002) is retained,
+  the record adds exactly ten measured keys: `closure.list_p95_ns`,
+  `closure.fts_p95_ns` and `closure.start_p95_ns` are the nearest-rank p95
+  (ceil(95*N/100)-1 on the sorted values, the judge's own rule) over the pooled
+  raw samples of the retained run — list case ids below 24, fts case ids 24 and
+  above, and job `start_ns` respectively; `closure.run` names the run leaf;
+  `closure.candidate` is the head binary sha256 both aa arms carry in the wire
+  header; `closure.image_sha256`, `closure.inputs_sha256` and `closure.protocol`
+  bind the runner's `execution-only.json` declaration to the same wire header
+  fields; `closure.verdict` is the retained execution-only judge marker
+  `CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false` in
+  `docs/spikes/data/<run>/judge.log`; and `closure.evidence` names the retained
+  run directory. Every measured number is non-reserved-window/not-budget-valid:
+  execution-only evidence supplies no baseline, no establishment and no budget
+  verdict, and the disposition becomes `execution-only-not-budget-valid` only
+  after that judged verification; `measured-synthetic` remains reserved for a
+  future budget-valid judged PASS.
 
 ## Dispositions
 
 A status is one of `implemented`, `measured-historical`, `measured-synthetic`,
-`identical`, `not-run`, `unproven` or `not-proven`. `not-run`, `unproven` and
-`not-proven` rows state `reason=` and never render as a pass.
+`execution-only-not-budget-valid`, `identical`, `not-run`, `unproven` or
+`not-proven`. `not-run`, `unproven` and `not-proven` rows state `reason=` and
+never render as a pass.
 
 | Key | Status | Owner | Evidence | Basis |
 | --- | --- | --- | --- | --- |
@@ -144,7 +165,7 @@ A status is one of `implemented`, `measured-historical`, `measured-synthetic`,
 | bun.toolchain | measured-historical | M00a | docs/spikes/s5-bun-toolchain.md | Bun 1.4.3 on 2026-10-16, EVID-002 |
 | tools.pins | implemented | M00a | deploy/dev/Dockerfile | exact version and SHA-256/digest; benchstat h1 checked in the image |
 | closure.budgets | implemented | M00a | bench/effects/closure_protocol.go | protocol, population and judge implemented |
-| closure.measurement | not-run | root (action-gated) | bench/effects/closure_protocol.go | reason=no retained eligible closure-v1 series; needs the owner reservation and fresh action authority |
+| closure.measurement | not-run | root (action-gated) | bench/effects/closure_protocol.go | reason=no retained execution-only series yet; the declared opt-in (DEC-RESUME-1117-RELAX-HZN002) admits execution evidence only, never a budget verdict |
 | restore.minimal | implemented | M00a | cmd/boxset/restore_integration_test.go | restore, journal resume, key import and secret reenter |
 | access.handoff | unproven | M01b | docs/adr/0012-admission-probe-child-and-retention-boundaries.md | reason=a successful leader exit, process group, missing PID or parent-death signal alone does not prove descendant quiescence |
 | durability.power-loss | not-proven | none (hardware) | docs/portability.md | reason=process kill and application-crash tests are not power-loss proof; no hardware certification is claimed |
@@ -162,6 +183,21 @@ prepared bundle), AC-038-R2 (P7M healthy measurement series), AC-039-R2
 ABANDON rows stay in the archived ledger as records, not passes. The fresh
 owner-authorized series is not run on this host, and
 `CLOSURE-COMMANDS-PASS` has not been produced on this candidate.
+
+Under DEC-RESUME-1117-RELAX-HZN002 the fresh series is execution-only: every
+recorded number is explicitly non-reserved-window/not-budget-valid, the absolute
+and relative budget claims are NOT-RUN, no baseline is established, and closure
+seals under this declared performance-proof limitation. ADR 0010/0013
+reference-profile validity remains the standard for any future budget claim.
+
+The audit reconciles this section against root's dated immutable audit-entry
+ledger snapshot when `BOXSET_CLOSURE_AUDIT_LEDGER` names it, and against the live
+ledger otherwise. At audit entry the record binds the snapshot's path, sha256 and
+UTC and states exactly `At audit entry <UTC>, <N> of 18 ledger rows were met;
+AC-042 was pending.` and `The audit-entry unmet gates were <ID,...>; no unmet gate
+is described as never passes.` with the snapshot's complete sorted unmet list.
+The audit's own gate AC-042 is pending at audit entry; the final 18/18 accounting
+belongs to root's post-edit native status and transcript, never to this audit.
 
 ## Host observation diagnostics
 
@@ -193,6 +229,10 @@ change neither eligibility nor budgets and establish no measurement result.
 - No fresh parser, access, store or closure timing is published here. The parser
   number is historical; the store number is a synthetic surrogate; the closure
   series is not run.
+- No execution-only evidence is budget-valid. The declared opt-in
+  (DEC-RESUME-1117-RELAX-HZN002) records execution on the current non-reserved
+  host as non-reserved-window/not-budget-valid; it establishes no baseline,
+  passes no budget gate, and the budget claims remain NOT-RUN.
 - No power-loss durability is claimed from a process kill, a crash test or a
   journal test. ADR 0003 and `docs/portability.md` own that distinction.
 - The access handoff remains unproven. ADR 0012 assigns the artwork-worker
@@ -209,8 +249,16 @@ scripts/dev-run.sh -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=0 g
 ```
 
 The first command also runs the second, audits the numeric, disposition, parity and
-spike tables, and injects eleven refusal controls: a wrong number, a missing parity
-owner, a stale unproven status, a principle mismatch, a deleted numeric row, a
-truncated pin, a repointed pin evidence path, a changed owner, traversal evidence,
-a mutated spike line and repointed disposition evidence. It prints
-`CLOSURE-RECORDS-PASS` only when every check and all eleven controls passed.
+spike tables, reconciles the limitation section, and injects twenty-four planted
+controls: a wrong number, a missing parity owner, a stale unproven status, a
+principle mismatch, a deleted numeric row, a truncated pin, a repointed pin
+evidence path, a changed owner, traversal evidence, a mutated spike line,
+repointed disposition evidence, a fabricated measured number, missing measured
+evidence, an unmeasured status, audit self-credit, perturbed declaration image,
+inputs and protocol bindings (one control each), unequal candidate arms, a
+removed judge verdict marker, empty candidate arms, two case-id renumbers across
+the list/fts split, and a reordered samples file that must stay accepted.
+Disposable fixtures prove the ten-key measured-record schema, the
+17-met/AC-042-pending first completion and the failed-measurement snapshot
+branch. It prints `CLOSURE-RECORDS-PASS` only when every check and all
+twenty-four controls passed.

@@ -14,7 +14,13 @@
 # unproven status, a principle mismatch, a deleted row, a truncated pin, a changed
 # owner, traversal evidence, a mutated spike line and repointed pin or disposition
 # evidence; each must fail with its exact line before the production audit
-# continues.
+# continues. Disposable measured-record and audit-entry fixtures then prove the
+# ten-key closure schema, the 17-met/AC-042-pending first completion, the
+# failed-measurement branch, and refuse a fabricated number, missing evidence,
+# an unmeasured status, audit self-credit, perturbed declaration image/inputs/
+# protocol bindings, unequal or empty candidate arms, a removed judge verdict
+# marker and case-id renumbers across the list/fts split; a reordered samples
+# file must stay accepted because pooling selects execution records by type.
 #
 # Verdicts, printed once as the last line:
 #   CLOSURE-RECORDS-PASS   exit 0  every audit ran green with positive counts
@@ -68,6 +74,7 @@ CONTROLS=0
 NUMERIC=0
 DISPOSITIONS=0
 PARITY=0
+MEASURED_RUN=
 
 trim() {
 	printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
@@ -444,6 +451,15 @@ audit_numeric() {
 	numeric_manifest >"$TMP/numeric.want"
 	nrows "$file" '## Numeric records' >"$TMP/numeric.raw"
 	[ -s "$TMP/numeric.raw" ] || band_fail numeric_table_missing
+	MEASURED_RUN=
+	if grep -Eq '^\|[[:space:]]*closure\.(list_p95_ns|fts_p95_ns|start_p95_ns|run|candidate|image_sha256|inputs_sha256|protocol|verdict|evidence)[[:space:]]*\|' "$TMP/numeric.raw"; then
+		MEASURED_RUN=$(awk -F'|' '{ k = $2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); if (k == "closure.run") { v = $3; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); print v } }' "$TMP/numeric.raw" | sed -n '1p')
+		case $MEASURED_RUN in
+		bench-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
+		*) band_fail measured_run_shape ;;
+		esac
+		numeric_measured_manifest "$MEASURED_RUN" >>"$TMP/numeric.want"
+	fi
 	: >"$TMP/numeric.recorded"
 	while IFS= read -r row; do
 		IFS='|' read -r _ key value unit owner evidence _ <<EOF
@@ -689,6 +705,47 @@ EOF
 			grep -Fxq -- "$line" "$evidence" || band_fail "numeric_pin_mismatch key=$key"
 			NUMERIC=$((NUMERIC + 1))
 			;;
+		closure.list_p95_ns | closure.fts_p95_ns | closure.start_p95_ns)
+			case $key in
+			closure.list_p95_ns) got=$(closure_sample_p95 "$evidence" list) ;;
+			closure.fts_p95_ns) got=$(closure_sample_p95 "$evidence" fts) ;;
+			closure.start_p95_ns) got=$(closure_sample_p95 "$evidence" start) ;;
+			esac
+			expect_value "$key" "$value" "$evidence" "$got"
+			;;
+		closure.run)
+			[ "$(jq -r 'select(.type == "header") | .run' "$evidence" | sed -n '1p')" = "$MEASURED_RUN" ] ||
+				band_fail measured_header_run
+			expect_value "$key" "$value" "$evidence" "$MEASURED_RUN"
+			;;
+		closure.candidate)
+			_cand=$(jq -r 'select(.type == "header") | .arms[0].binary_sha256' "$evidence" | sed -n '1p')
+			_cand2=$(jq -r 'select(.type == "header") | .arms[1].binary_sha256' "$evidence" | sed -n '1p')
+			[ -n "$_cand" ] && [ "$_cand" != null ] && [ "$_cand" = "$_cand2" ] || band_fail measured_candidate_arms
+			expect_value "$key" "$value" "$evidence" "$_cand"
+			;;
+		closure.image_sha256 | closure.inputs_sha256 | closure.protocol)
+			case $key in
+			closure.image_sha256) field=image ;;
+			closure.inputs_sha256) field=inputs ;;
+			closure.protocol) field=protocol ;;
+			esac
+			_decl=$(jq -r ".$field" "$evidence")
+			_head=$(jq -r "select(.type == \"header\") | .$field" "docs/spikes/data/$MEASURED_RUN/samples/samples.jsonl" | sed -n '1p')
+			[ "$_decl" = "$_head" ] || band_fail "measured_declaration_mismatch key=$key"
+			expect_value "$key" "$value" "$evidence" "$_decl"
+			;;
+		closure.verdict)
+			[ "$(grep -c '^CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false$' "$evidence" || :)" = 1 ] ||
+				band_fail measured_verdict_missing
+			expect_value "$key" "$value" "$evidence" 'CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false'
+			;;
+		closure.evidence)
+			jq -e '.declaration == "execution-only" and .window == "non-reserved" and .budget_valid == false and .protocol == "closure-v1"' "$evidence" >/dev/null ||
+				band_fail measured_declaration_shape
+			[ "$(jq -r '.run' "$evidence")" = "$MEASURED_RUN" ] || band_fail measured_declaration_run
+			expect_value "$key" "$value" "$evidence" "docs/spikes/data/$MEASURED_RUN"
+			;;
 		*)
 			band_fail "numeric_key_unknown $key"
 			;;
@@ -703,6 +760,21 @@ EOF
 audit_dispositions() {
 	file=$1
 	disposition_manifest >"$TMP/disposition.want"
+	if [ -n "$MEASURED_RUN" ]; then
+		_jl=docs/spikes/data/$MEASURED_RUN/judge.log
+		if [ -f "$_jl" ] && grep -q '^CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false$' "$_jl"; then
+			_ms=execution-only-not-budget-valid
+			_me=docs/spikes/data/$MEASURED_RUN/execution-only.json
+		elif [ -f "$_jl" ] && grep -q '^CLOSURE-BENCH-PASS' "$_jl"; then
+			_ms=measured-synthetic
+			_me=$_jl
+		else
+			band_fail measured_verdict_unrecognized
+		fi
+		grep -v '^closure\.measurement|' "$TMP/disposition.want" >"$TMP/disposition.want.new"
+		printf 'closure.measurement|%s|root (action-gated)|%s\n' "$_ms" "$_me" >>"$TMP/disposition.want.new"
+		mv "$TMP/disposition.want.new" "$TMP/disposition.want"
+	fi
 	nrows "$file" '## Dispositions' >"$TMP/disposition.raw"
 	[ -s "$TMP/disposition.raw" ] || band_fail disposition_table_missing
 	: >"$TMP/disposition.recorded"
@@ -720,7 +792,7 @@ EOF
 		---*) continue ;;
 		esac
 		case $status in
-		implemented | measured-historical | measured-synthetic | identical | not-run | unproven | not-proven) ;;
+		implemented | measured-historical | measured-synthetic | execution-only-not-budget-valid | identical | not-run | unproven | not-proven) ;;
 		*) band_fail "disposition_status_unknown key=$key status=$status" ;;
 		esac
 		[ -n "$owner" ] || band_fail "disposition_owner_missing key=$key"
@@ -745,7 +817,23 @@ EOF
 			[ "$status" = measured-synthetic ] || band_fail "store_status_regressed $status"
 			;;
 		closure.measurement)
-			[ "$status" = not-run ] || band_fail "closure_status_regressed $status"
+			case $status in
+			not-run)
+				[ -z "$MEASURED_RUN" ] || band_fail "measured_rows_without_status status=$status"
+				;;
+			execution-only-not-budget-valid)
+				[ -n "$MEASURED_RUN" ] || band_fail "unmeasured_status status=$status"
+				case $basis in
+				*non-reserved-window*not-budget-valid*) ;;
+				*) band_fail closure_measurement_basis_missing ;;
+				esac
+				;;
+			measured-synthetic)
+				[ -n "$MEASURED_RUN" ] || band_fail "unmeasured_status status=$status"
+				grep -q '^CLOSURE-BENCH-PASS' "$evidence" || band_fail measured_budget_verdict_missing
+				;;
+			*) band_fail "closure_status_regressed $status" ;;
+			esac
 			;;
 		access.handoff)
 			[ "$status" = unproven ] || band_fail "access_handoff_status_regressed $status"
@@ -908,10 +996,14 @@ audit_development() {
 		grep -Fq "make $target" "$doc" || band_fail "development_target_documented_missing $target"
 	done
 	grep -Fq 'anonymous volume copied up from the image' "$doc" || band_fail development_volume_claim_missing
+	grep -Fq 'BOXSET_BENCH_EXECUTION_ONLY=1' "$doc" || band_fail development_execution_only_undocumented
+	grep -Fq 'bench_invalid side=execution_only' "$doc" || band_fail development_execution_only_refusal_undocumented
+	grep -Fq 'non-reserved-window/not-budget-valid' "$doc" || band_fail development_execution_only_limitation_undocumented
+	grep -Fq -- '-execution-only' "$doc" || band_fail development_execution_only_judge_undocumented
 	first=docs/user/first-access-recovery.md
 	grep -Fq 'import and secret reenter run with the server stopped' "$first" ||
 		band_fail first_access_lock_scope_missing
-	printf 'development targets=6 bench_examples=%d input_run=explicit\n' "$bench_examples"
+	printf 'development targets=6 bench_examples=%d input_run=explicit execution_only=declared\n' "$bench_examples"
 }
 
 # ---- spike reports -------------------------------------------------------
@@ -966,6 +1058,142 @@ audit_principles() { # source installed
 	principles_equal "$1" "$2" || band_fail principles_mismatch
 }
 
+
+# ---- measured closure records and audit-entry reconciliation -------------
+
+LEDGER_IDS='AC-004-R2 AC-038-R2 AC-039-R2 AC-039-BULK-R2 AC-042 TOOL-ADMISSION S5-ADMISSION RETENTION-UNIT RETENTION-LEAVES RUNNER-RETENTION LIST-ADOPTION LIST-RESULTS LIST-MIGRATION SCALE-FIXTURE SCALE-ORACLE JUDGE-INVALIDITY QUERY-CONTROL-BOTH TIMING-CLOCK'
+GATES_LEDGER=.devrites/work/boxset-m00a-closure/gates.md
+
+# closure_sample_p95 SAMPLES KIND: the nearest-rank p95 (ceil(95*N/100)-1 on the
+# sorted values, the judge's own rule) over the pooled raw samples of one kind
+# from the execution records: list = case ids below 24, fts = case ids 24 and
+# above, start = job start_ns.
+closure_sample_p95() {
+	jq -s --arg kind "$2" '
+		[ .[] | select(.type == "execution") |
+			(if $kind == "start" then .jobs[].start_ns
+			else (.workers[].queries[]
+				| select(if $kind == "fts" then .case.id >= 24 else .case.id < 24 end)
+				| .samples[].elapsed_ns)
+			end)
+		] |
+		if length == 0 then error("no samples") else . end |
+		sort | .[((95 * length + 99) / 100 | floor) - 1]
+	' "$1" || band_fail "measured_samples_unreadable kind=$2"
+}
+
+numeric_measured_manifest() { # run
+	cat <<EOF
+closure.list_p95_ns|ns|root (action-gated)|docs/spikes/data/$1/samples/samples.jsonl
+closure.fts_p95_ns|ns|root (action-gated)|docs/spikes/data/$1/samples/samples.jsonl
+closure.start_p95_ns|ns|root (action-gated)|docs/spikes/data/$1/samples/samples.jsonl
+closure.run|-|root (action-gated)|docs/spikes/data/$1/samples/samples.jsonl
+closure.candidate|-|root (action-gated)|docs/spikes/data/$1/samples/samples.jsonl
+closure.image_sha256|-|root (action-gated)|docs/spikes/data/$1/execution-only.json
+closure.inputs_sha256|-|root (action-gated)|docs/spikes/data/$1/execution-only.json
+closure.protocol|-|root (action-gated)|docs/spikes/data/$1/execution-only.json
+closure.verdict|-|root (action-gated)|docs/spikes/data/$1/judge.log
+closure.evidence|-|root (action-gated)|docs/spikes/data/$1/execution-only.json
+EOF
+}
+
+section_text() { # file header
+	awk -v h="$2" '
+		$0 == h { on = 1; next }
+		on && substr($0, 1, 3) == "## " { exit }
+		on { print }
+	' "$1"
+}
+
+# ledger_facts FILE: three lines -- the met count, the comma-separated unmet ids
+# in ledger order, and the AC-004-R2 EVIDENCE line. Every one of the eighteen
+# ledger ids must appear exactly once; anything else is a shape failure.
+ledger_facts() {
+	awk -v ids="$LEDGER_IDS" '
+		BEGIN { n = split(ids, want, " ") }
+		/^- \[[x ]\] / {
+			id = $0
+			sub(/^- \[[x ]\] /, "", id)
+			sub(/:.*/, "", id)
+			seen[id]++
+			if ($0 ~ /^- \[x\]/) met++
+			else unmet = unmet (unmet == "" ? "" : ",") id
+			cur = id
+		}
+		/^  EVIDENCE: / && cur == "AC-004-R2" { ev = substr($0, 12) }
+		END {
+			for (i = 1; i <= n; i++) if (seen[want[i]] != 1) exit 1
+			print met + 0
+			print unmet
+			print ev
+		}
+	' "$1" || band_fail "ledger_shape_invalid file=$1"
+}
+
+# audit_limitation FILE SNAPSHOT: reconciles the limitation section against the
+# dated immutable audit-entry snapshot when root exports one, else against the
+# live ledger. The audit's own gate AC-042 must be pending at audit entry; the
+# final 18/18 belongs to root's post-edit native status, never to this audit.
+audit_limitation() {
+	file=$1
+	snapshot=$2
+	section_text "$file" '## Closure limitation: pending measurement gates' >"$TMP/limitation.txt"
+	[ -s "$TMP/limitation.txt" ] || band_fail limitation_section_missing
+	if grep -Fq 'terminal ABANDON' "$TMP/limitation.txt" ||
+		grep -Fq 'they are never passes' "$TMP/limitation.txt" ||
+		grep -Fq 'remain unbuilt' "$TMP/limitation.txt"; then
+		band_fail limitation_forbidden_phrase
+	fi
+	grep -Fq 'ABANDON rows stay in the archived ledger' "$TMP/limitation.txt" ||
+		band_fail limitation_abandon_distinction_missing
+	if [ -n "$snapshot" ]; then
+		check_evidence "$snapshot"
+		ledger_facts "$snapshot" >"$TMP/ledger.facts"
+		_snap_utc=$(sed -n '1s/^audit-entry: //p' "$snapshot")
+		case $_snap_utc in
+		[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
+		*) band_fail ledger_snapshot_utc_missing ;;
+		esac
+		printf '%s\n' "$(sed -n '2p' "$TMP/ledger.facts")" | tr ',' '\n' | grep -qx 'AC-042' ||
+			band_fail audit_self_credit
+		[ "$(grep -c '^  EVIDENCE: ' "$snapshot")" = 18 ] || band_fail ledger_evidence_rows_missing
+	else
+		[ -f "$GATES_LEDGER" ] || band_fail ledger_live_missing
+		ledger_facts "$GATES_LEDGER" >"$TMP/ledger.facts"
+		_snap_utc=
+	fi
+	_met=$(sed -n '1p' "$TMP/ledger.facts")
+	_unmet=$(sed -n '2p' "$TMP/ledger.facts")
+	_ac004=$(sed -n '3p' "$TMP/ledger.facts")
+	grep -Eq "(^|[^0-9])$_met of 18 ledger rows (are|were) met" "$TMP/limitation.txt" ||
+		band_fail "limitation_met_count_mismatch ledger=$_met"
+	printf '%s\n' "$_unmet" | tr ',' '\n' >"$TMP/ledger.unmet"
+	while IFS= read -r _id; do
+		[ -n "$_id" ] || continue
+		grep -Fq "$_id" "$TMP/limitation.txt" || band_fail "limitation_unmet_gate_missing id=$_id"
+	done <"$TMP/ledger.unmet"
+	case $_ac004 in
+	*'exit=0; expect=matched'*) _cmd_produced=1 ;;
+	*) _cmd_produced=0 ;;
+	esac
+	if grep -Fq 'has not been produced' "$TMP/limitation.txt"; then
+		[ "$_cmd_produced" = 0 ] || band_fail limitation_command_claim_contradiction
+	else
+		[ "$_cmd_produced" = 1 ] || band_fail limitation_command_claim_unmet
+		grep -Fq 'CLOSURE-COMMANDS-PASS' "$TMP/limitation.txt" || band_fail limitation_command_claim_missing
+	fi
+	if [ -n "$snapshot" ]; then
+		grep -Fxq "At audit entry $_snap_utc, $_met of 18 ledger rows were met; AC-042 was pending." "$TMP/limitation.txt" ||
+			band_fail limitation_snapshot_sentence_missing
+		_unmet_csv=$(printf '%s\n' "$_unmet" | tr ',' '\n' | LC_ALL=C sort | awk 'NR > 1 { printf "," } { printf "%s", $0 } END { print "" }')
+		grep -Fxq "The audit-entry unmet gates were $_unmet_csv; no unmet gate is described as never passes." "$TMP/limitation.txt" ||
+			band_fail limitation_unmet_sentence_missing
+		grep -Fq "$(sha256sum "$snapshot" | cut -d' ' -f1)" "$TMP/limitation.txt" || band_fail limitation_snapshot_hash_missing
+		grep -Fq "$snapshot" "$TMP/limitation.txt" || band_fail limitation_snapshot_path_missing
+		grep -Fq "$_snap_utc" "$TMP/limitation.txt" || band_fail limitation_snapshot_utc_missing
+	fi
+	printf 'limitation met=%s unmet=%s snapshot=%s\n' "$_met" "${_unmet:-none}" "${snapshot:-live-ledger}"
+}
 # ---- fault self-check ----------------------------------------------------
 
 self_check() {
@@ -1087,7 +1315,299 @@ self_check() {
 		band_fail "selfcheck_repointed_evidence_line actual=$(planted_line "$TMP/repointed-evidence.err")"
 	printf 'ok: repointed disposition evidence refused\n'
 	CONTROLS=$((CONTROLS + 1))
+
+	# ---- measured-record and audit-entry fixtures --------------------------
+	# One synthetic retained run and two disposable ledger snapshots exercise the
+	# measured-record schema and both limitation branches. Every fixture number
+	# is independently derived from the fixture's raw samples, never a measurement.
+	_fx_run=bench-19990101T000020Z
+	_fx_utc=1999-01-01T00:00:20Z
+	_fx_dir=docs/spikes/data/$_fx_run
+	_fx_snap=docs/spikes/diagnostics/audit-entry-19990101T000020Z.md
+	_fx_snap14=docs/spikes/diagnostics/audit-entry-19990101T000021Z.md
+	_fx_snapsc=docs/spikes/diagnostics/audit-entry-19990101T000022Z.md
+	for _prior in "$_fx_dir" "$_fx_snap" "$_fx_snap14" "$_fx_snapsc"; do
+		[ -e "$_prior" ] && band_fail "fixture_prior_exists path=$_prior"
+	done
+	trap 'if [ -d "$TMP" ] && [ ! -L "$TMP" ] && [ -O "$TMP" ]; then rm -rf "$TMP"; fi; if [ "${_FX_STAGED:-}" = 1 ]; then rm -rf -- "docs/spikes/data/bench-19990101T000020Z" "docs/spikes/diagnostics/audit-entry-19990101T000020Z.md" "docs/spikes/diagnostics/audit-entry-19990101T000021Z.md" "docs/spikes/diagnostics/audit-entry-19990101T000022Z.md"; fi' EXIT
+	mkdir -p "$_fx_dir/samples" docs/spikes/diagnostics
+	_FX_STAGED=1
+	_d=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+	_e=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+	_f=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+	# Pooled list samples 1..20 (N=20, p95 rank 19 -> 19, max 20), fts 20,30,40
+	# (rank 3 -> 40), job starts 5,15,25,35,45 (rank 5 -> 45). Case 23 carries
+	# list value 19 and case 24 carries 20, so a split shift to 23 or 25 moves
+	# the list p95 off 19.
+	cat >"$_fx_dir/samples/samples.jsonl" <<EOF
+{"schema":1,"type":"header","run":"$_fx_run","attempt":"0123456789abcdef0123456789abcdef","purpose":"acquisition","mode":"aa","image":"sha256:$_d","inputs":"$_f","source_inputs":"$_d","protocol":"closure-v1","arms":[{"id":"a1","binary_sha256":"$_e"},{"id":"a2","binary_sha256":"$_e"}],"expected":{"executions":2}}
+{"schema":1,"type":"execution","arm":"a1","workers":[{"queries":[{"case":{"id":0},"cache":"cold","samples":[{"elapsed_ns":1},{"elapsed_ns":2},{"elapsed_ns":3},{"elapsed_ns":4},{"elapsed_ns":5},{"elapsed_ns":6},{"elapsed_ns":7},{"elapsed_ns":8},{"elapsed_ns":9},{"elapsed_ns":10}]},{"case":{"id":1},"cache":"warm","samples":[{"elapsed_ns":11},{"elapsed_ns":12},{"elapsed_ns":13},{"elapsed_ns":14},{"elapsed_ns":15},{"elapsed_ns":16},{"elapsed_ns":17},{"elapsed_ns":18},{"elapsed_ns":20}]},{"case":{"id":23},"cache":"cold","samples":[{"elapsed_ns":19}]},{"case":{"id":24},"cache":"cold","samples":[{"elapsed_ns":20}]}]}],"jobs":[{"start_ns":5},{"start_ns":15},{"start_ns":25}]}
+{"schema":1,"type":"execution","arm":"a2","workers":[{"queries":[{"case":{"id":25},"cache":"warm","samples":[{"elapsed_ns":30},{"elapsed_ns":40}]}]}],"jobs":[{"start_ns":35},{"start_ns":45}]}
+EOF
+	printf '{"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run":"%s","image":"sha256:%s","inputs":"%s","protocol":"closure-v1"}\n' \
+		"$_fx_run" "$_d" "$_f" >"$_fx_dir/execution-only.json"
+	printf 'CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false\n' >"$_fx_dir/judge.log"
+	cat >"$TMP/measured-rows.txt" <<EOF
+| closure.list_p95_ns | 19 | ns | root (action-gated) | docs/spikes/data/$_fx_run/samples/samples.jsonl |
+| closure.fts_p95_ns | 40 | ns | root (action-gated) | docs/spikes/data/$_fx_run/samples/samples.jsonl |
+| closure.start_p95_ns | 45 | ns | root (action-gated) | docs/spikes/data/$_fx_run/samples/samples.jsonl |
+| closure.run | $_fx_run | - | root (action-gated) | docs/spikes/data/$_fx_run/samples/samples.jsonl |
+| closure.candidate | $_e | - | root (action-gated) | docs/spikes/data/$_fx_run/samples/samples.jsonl |
+| closure.image_sha256 | sha256:$_d | - | root (action-gated) | docs/spikes/data/$_fx_run/execution-only.json |
+| closure.inputs_sha256 | $_f | - | root (action-gated) | docs/spikes/data/$_fx_run/execution-only.json |
+| closure.protocol | closure-v1 | - | root (action-gated) | docs/spikes/data/$_fx_run/execution-only.json |
+| closure.verdict | CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false | - | root (action-gated) | docs/spikes/data/$_fx_run/judge.log |
+| closure.evidence | docs/spikes/data/$_fx_run | - | root (action-gated) | docs/spikes/data/$_fx_run/execution-only.json |
+EOF
+
+	# fixture_snapshot OUT UNMET_CSV: the live ledger with exactly the named ids
+	# pending, every other row met with an executed-record origin, dated first line.
+	fixture_snapshot() {
+		{
+			printf 'audit-entry: %s\n' "$_fx_utc"
+			awk -v unmet="$2" -v d="$_d" '
+				BEGIN { n = split(unmet, u, ","); for (i = 1; i <= n; i++) drop[u[i]] = 1 }
+				/^- \[[x ]\] / {
+					id = $0
+					sub(/^- \[[x ]\] /, "", id)
+					sub(/:.*/, "", id)
+					if (id in drop) { sub(/^- \[x\]/, "- [ ]"); skip = 1 }
+					else { sub(/^- \[ \]/, "- [x]"); skip = 0 }
+					print
+					next
+				}
+				/^  EVIDENCE: / {
+					if (skip) print "  EVIDENCE: pending"
+					else if ($0 == "  EVIDENCE: pending")
+						print "  EVIDENCE: automatic-evidence=v1; def=" d "; exit=0; expect=matched; output-sha256=" d "; output-bytes=100; at=1999-01-01T00:00:20Z"
+					else print
+					next
+				}
+				{ print }
+			' "$GATES_LEDGER"
+		} >"$1"
+	}
+	fixture_limitation() { # record textfile
+		awk -v repl="$2" '
+			$0 == "## Closure limitation: pending measurement gates" {
+				on = 1
+				while ((getline line < repl) > 0) print line
+				close(repl)
+				next
+			}
+			on && substr($0, 1, 3) == "## " { on = 0 }
+			on { next }
+			{ print }
+		' "$1" >"$1.new" && mv "$1.new" "$1"
+	}
+	fixture_snapshot "$_fx_snap" "AC-042"
+	fixture_snapshot "$_fx_snap14" "AC-038-R2,AC-039-R2,AC-039-BULK-R2,AC-042"
+
+	# First completion: 17 met, AC-042 sole pending, measured rows resolved.
+	sed -e "/^| principles.sha256 |/r $TMP/measured-rows.txt" \
+		-e 's/^| closure\.measurement | not-run |.*/| closure.measurement | execution-only-not-budget-valid | root (action-gated) | docs\/spikes\/data\/bench-19990101T000020Z\/execution-only.json | non-reserved-window\/not-budget-valid execution-only series (DEC-RESUME-1117-RELAX-HZN002); no baseline, establishment or budget verdict |/' \
+		"$RECORDS" >"$TMP/fx-complete.md"
+	_sha17=$(sha256sum "$_fx_snap" | cut -d' ' -f1)
+	cat >"$TMP/fx-limitation-17.txt" <<EOF
+## Closure limitation: pending measurement gates
+
+At audit entry $_fx_utc, 17 of 18 ledger rows were met; AC-042 was pending.
+The audit-entry unmet gates were AC-042; no unmet gate is described as never passes.
+The retained execution-only series is non-reserved-window/not-budget-valid; no baseline,
+establishment or budget verdict is claimed. \`CLOSURE-COMMANDS-PASS\` was produced by the
+retained AC-004-R2 transcript. Their historical ABANDON rows stay in the archived ledger
+as records, not passes. The audit-entry snapshot is $_fx_snap (sha256 $_sha17, audit entry
+$_fx_utc).
+EOF
+	fixture_limitation "$TMP/fx-complete.md" "$TMP/fx-limitation-17.txt"
+	if (
+		MEASURED_RUN=
+		audit_numeric "$TMP/fx-complete.md"
+		audit_dispositions "$TMP/fx-complete.md"
+		audit_limitation "$TMP/fx-complete.md" "$_fx_snap"
+	) >"$TMP/fx-complete.out" 2>&1; then
+		printf 'ok: measured-record first completion (17 met, AC-042 pending) accepted\n'
+	else
+		band_fail "fixture_first_completion_refused $(grep '^CLOSURE-RECORDS-FAIL' "$TMP/fx-complete.out" | sed -n '1p')"
+	fi
+
+	# Join negatives and boundary discrimination: each declaration binding, the
+	# arm equality and the verdict marker must refuse their own perturbation;
+	# renumbering case 24 to 23 (split shift to 25) or case 23 to 24 (shift to
+	# 23) must move the list p95 off 19; reordered lines must stay accepted.
+	cp "$_fx_dir/samples/samples.jsonl" "$TMP/fx-samples.pristine"
+	cp "$_fx_dir/execution-only.json" "$TMP/fx-decl.pristine"
+	cp "$_fx_dir/judge.log" "$TMP/fx-judge.pristine"
+
+	jq --arg v "sha256:$_f" '.image = $v' "$TMP/fx-decl.pristine" >"$_fx_dir/execution-only.json"
+	cmp -s "$TMP/fx-decl.pristine" "$_fx_dir/execution-only.json" && band_fail selfcheck_declaration_image_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-complete.md") >/dev/null 2>"$TMP/fx-decl-image.err"; then
+		band_fail selfcheck_accepted_declaration_image_mismatch
+	fi
+	[ "$(planted_line "$TMP/fx-decl-image.err")" = 'CLOSURE-RECORDS-FAIL measured_declaration_mismatch key=closure.image_sha256' ] ||
+		band_fail "selfcheck_declaration_image_line actual=$(planted_line "$TMP/fx-decl-image.err")"
+	cp "$TMP/fx-decl.pristine" "$_fx_dir/execution-only.json"
+	printf 'ok: declaration image mismatch refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	jq --arg v "$_d" '.inputs = $v' "$TMP/fx-decl.pristine" >"$_fx_dir/execution-only.json"
+	cmp -s "$TMP/fx-decl.pristine" "$_fx_dir/execution-only.json" && band_fail selfcheck_declaration_inputs_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-complete.md") >/dev/null 2>"$TMP/fx-decl-inputs.err"; then
+		band_fail selfcheck_accepted_declaration_inputs_mismatch
+	fi
+	[ "$(planted_line "$TMP/fx-decl-inputs.err")" = 'CLOSURE-RECORDS-FAIL measured_declaration_mismatch key=closure.inputs_sha256' ] ||
+		band_fail "selfcheck_declaration_inputs_line actual=$(planted_line "$TMP/fx-decl-inputs.err")"
+	cp "$TMP/fx-decl.pristine" "$_fx_dir/execution-only.json"
+	printf 'ok: declaration inputs mismatch refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	jq '.protocol = "closure-v2"' "$TMP/fx-decl.pristine" >"$_fx_dir/execution-only.json"
+	cmp -s "$TMP/fx-decl.pristine" "$_fx_dir/execution-only.json" && band_fail selfcheck_declaration_protocol_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-complete.md") >/dev/null 2>"$TMP/fx-decl-protocol.err"; then
+		band_fail selfcheck_accepted_declaration_protocol_mismatch
+	fi
+	[ "$(planted_line "$TMP/fx-decl-protocol.err")" = 'CLOSURE-RECORDS-FAIL measured_declaration_mismatch key=closure.protocol' ] ||
+		band_fail "selfcheck_declaration_protocol_line actual=$(planted_line "$TMP/fx-decl-protocol.err")"
+	cp "$TMP/fx-decl.pristine" "$_fx_dir/execution-only.json"
+	printf 'ok: declaration protocol mismatch refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	jq -c --arg v "$_d" 'if .type == "header" then .arms[1].binary_sha256 = $v else . end' \
+		"$TMP/fx-samples.pristine" >"$_fx_dir/samples/samples.jsonl"
+	cmp -s "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl" && band_fail selfcheck_candidate_arms_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-complete.md") >/dev/null 2>"$TMP/fx-arms.err"; then
+		band_fail selfcheck_accepted_unequal_candidate_arms
+	fi
+	[ "$(planted_line "$TMP/fx-arms.err")" = 'CLOSURE-RECORDS-FAIL measured_candidate_arms' ] ||
+		band_fail "selfcheck_candidate_arms_line actual=$(planted_line "$TMP/fx-arms.err")"
+	cp "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl"
+	printf 'ok: unequal candidate arms refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	grep -v '^CLOSURE-EXECUTION-PASS' "$TMP/fx-judge.pristine" >"$_fx_dir/judge.log" || :
+	cmp -s "$TMP/fx-judge.pristine" "$_fx_dir/judge.log" && band_fail selfcheck_verdict_marker_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-complete.md") >/dev/null 2>"$TMP/fx-verdict.err"; then
+		band_fail selfcheck_accepted_missing_verdict_marker
+	fi
+	[ "$(planted_line "$TMP/fx-verdict.err")" = 'CLOSURE-RECORDS-FAIL measured_verdict_missing' ] ||
+		band_fail "selfcheck_verdict_marker_line actual=$(planted_line "$TMP/fx-verdict.err")"
+	cp "$TMP/fx-judge.pristine" "$_fx_dir/judge.log"
+	printf 'ok: removed judge verdict marker refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	jq -c 'if .type == "header" then .arms = [] else . end' "$TMP/fx-samples.pristine" >"$_fx_dir/samples/samples.jsonl"
+	cmp -s "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl" && band_fail selfcheck_empty_arms_not_planted
+	sed 's/^| closure\.candidate | '"$_e"' |/| closure.candidate | null |/' "$TMP/fx-complete.md" >"$TMP/fx-empty-arms.md"
+	cmp -s "$TMP/fx-complete.md" "$TMP/fx-empty-arms.md" && band_fail selfcheck_empty_arms_row_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-empty-arms.md") >/dev/null 2>"$TMP/fx-empty-arms.err"; then
+		band_fail selfcheck_accepted_empty_candidate_arms
+	fi
+	[ "$(planted_line "$TMP/fx-empty-arms.err")" = 'CLOSURE-RECORDS-FAIL measured_candidate_arms' ] ||
+		band_fail "selfcheck_empty_arms_line actual=$(planted_line "$TMP/fx-empty-arms.err")"
+	cp "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl"
+	printf 'ok: empty candidate arms refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	sed 's/"case":{"id":24}/"case":{"id":23}/' "$TMP/fx-samples.pristine" >"$_fx_dir/samples/samples.jsonl"
+	cmp -s "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl" && band_fail selfcheck_split25_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-complete.md") >/dev/null 2>"$TMP/fx-split25.err"; then
+		band_fail selfcheck_accepted_split25
+	fi
+	[ "$(planted_line "$TMP/fx-split25.err")" = 'CLOSURE-RECORDS-FAIL numeric_value_mismatch key=closure.list_p95_ns' ] ||
+		band_fail "selfcheck_split25_line actual=$(planted_line "$TMP/fx-split25.err")"
+	cp "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl"
+	printf 'ok: split shift to 25 renumber refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	sed 's/"case":{"id":23}/"case":{"id":24}/' "$TMP/fx-samples.pristine" >"$_fx_dir/samples/samples.jsonl"
+	cmp -s "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl" && band_fail selfcheck_split23_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-complete.md") >/dev/null 2>"$TMP/fx-split23.err"; then
+		band_fail selfcheck_accepted_split23
+	fi
+	[ "$(planted_line "$TMP/fx-split23.err")" = 'CLOSURE-RECORDS-FAIL numeric_value_mismatch key=closure.list_p95_ns' ] ||
+		band_fail "selfcheck_split23_line actual=$(planted_line "$TMP/fx-split23.err")"
+	cp "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl"
+	printf 'ok: split shift to 23 renumber refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	{ sed -n '2,$p' "$TMP/fx-samples.pristine"; sed -n '1p' "$TMP/fx-samples.pristine"; } >"$_fx_dir/samples/samples.jsonl"
+	cmp -s "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl" && band_fail selfcheck_reordered_samples_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-complete.md") >"$TMP/fx-reorder.out" 2>&1; then
+		printf 'ok: reordered samples pooled by type accepted\n'
+	else
+		band_fail "fixture_reordered_samples_refused $(grep '^CLOSURE-RECORDS-FAIL' "$TMP/fx-reorder.out" | sed -n '1p')"
+	fi
+	cp "$TMP/fx-samples.pristine" "$_fx_dir/samples/samples.jsonl"
+	CONTROLS=$((CONTROLS + 1))
+
+	sed 's/^| closure\.list_p95_ns | 19 |/| closure.list_p95_ns | 20 |/' "$TMP/fx-complete.md" >"$TMP/fx-fabricated.md"
+	cmp -s "$TMP/fx-complete.md" "$TMP/fx-fabricated.md" && band_fail selfcheck_fabricated_number_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-fabricated.md") >/dev/null 2>"$TMP/fx-fabricated.err"; then
+		band_fail selfcheck_accepted_fabricated_number
+	fi
+	[ "$(planted_line "$TMP/fx-fabricated.err")" = 'CLOSURE-RECORDS-FAIL numeric_value_mismatch key=closure.list_p95_ns' ] ||
+		band_fail "selfcheck_fabricated_number_line actual=$(planted_line "$TMP/fx-fabricated.err")"
+	printf 'ok: fabricated_number refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	sed 's/bench-19990101T000020Z/bench-19990101T000029Z/g' "$TMP/fx-complete.md" >"$TMP/fx-missing.md"
+	cmp -s "$TMP/fx-complete.md" "$TMP/fx-missing.md" && band_fail selfcheck_missing_evidence_not_planted
+	if (MEASURED_RUN=; audit_numeric "$TMP/fx-missing.md") >/dev/null 2>"$TMP/fx-missing.err"; then
+		band_fail selfcheck_accepted_missing_evidence
+	fi
+	[ "$(planted_line "$TMP/fx-missing.err")" = 'CLOSURE-RECORDS-FAIL evidence_path_invalid path=docs/spikes/data/bench-19990101T000029Z/samples/samples.jsonl' ] ||
+		band_fail "selfcheck_missing_evidence_line actual=$(planted_line "$TMP/fx-missing.err")"
+	printf 'ok: missing_evidence refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	grep -v '^| closure\.\(list_p95_ns\|fts_p95_ns\|start_p95_ns\|run\|candidate\|image_sha256\|inputs_sha256\|protocol\|verdict\|evidence\) |' \
+		"$TMP/fx-complete.md" >"$TMP/fx-unmeasured.md"
+	cmp -s "$TMP/fx-complete.md" "$TMP/fx-unmeasured.md" && band_fail selfcheck_unmeasured_status_not_planted
+	if (MEASURED_RUN=; audit_dispositions "$TMP/fx-unmeasured.md") >/dev/null 2>"$TMP/fx-unmeasured.err"; then
+		band_fail selfcheck_accepted_unmeasured_status
+	fi
+	[ "$(planted_line "$TMP/fx-unmeasured.err")" = 'CLOSURE-RECORDS-FAIL unmeasured_status status=execution-only-not-budget-valid' ] ||
+		band_fail "selfcheck_unmeasured_status_line actual=$(planted_line "$TMP/fx-unmeasured.err")"
+	printf 'ok: unmeasured_status refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	awk '{ sub(/^- \[ \] AC-042:/, "- [x] AC-042:"); print }' "$_fx_snap" >"$_fx_snapsc"
+	cmp -s "$_fx_snap" "$_fx_snapsc" && band_fail selfcheck_self_credit_not_planted
+	if (audit_limitation "$TMP/fx-complete.md" "$_fx_snapsc") >/dev/null 2>"$TMP/fx-selfcredit.err"; then
+		band_fail selfcheck_accepted_audit_self_credit
+	fi
+	[ "$(planted_line "$TMP/fx-selfcredit.err")" = 'CLOSURE-RECORDS-FAIL audit_self_credit' ] ||
+		band_fail "selfcheck_self_credit_line actual=$(planted_line "$TMP/fx-selfcredit.err")"
+	printf 'ok: failed-audit self-credit refused\n'
+	CONTROLS=$((CONTROLS + 1))
+
+	# Failed measurement: lower N, complete unmet list, no measured rows.
+	cp "$RECORDS" "$TMP/fx-failed.md"
+	_sha14=$(sha256sum "$_fx_snap14" | cut -d' ' -f1)
+	cat >"$TMP/fx-limitation-14.txt" <<EOF
+## Closure limitation: pending measurement gates
+
+At audit entry $_fx_utc, 14 of 18 ledger rows were met; AC-042 was pending.
+The audit-entry unmet gates were AC-038-R2,AC-039-BULK-R2,AC-039-R2,AC-042; no unmet gate is described as never passes.
+The execution-only series failed; no measured closure number is published and the
+measurement stays not-run. \`CLOSURE-COMMANDS-PASS\` was produced by the retained
+AC-004-R2 transcript. Their historical ABANDON rows stay in the archived ledger as
+records, not passes. The audit-entry snapshot is $_fx_snap14 (sha256 $_sha14, audit entry
+$_fx_utc).
+EOF
+	fixture_limitation "$TMP/fx-failed.md" "$TMP/fx-limitation-14.txt"
+	if (
+		MEASURED_RUN=
+		audit_numeric "$TMP/fx-failed.md"
+		audit_dispositions "$TMP/fx-failed.md"
+		audit_limitation "$TMP/fx-failed.md" "$_fx_snap14"
+	) >"$TMP/fx-failed.out" 2>&1; then
+		printf 'ok: failed-measurement snapshot branch (14 met, four unmet) reconciled\n'
+	else
+		band_fail "fixture_failed_measurement_refused $(grep '^CLOSURE-RECORDS-FAIL' "$TMP/fx-failed.out" | sed -n '1p')"
+	fi
 }
+
 
 # ---- run -----------------------------------------------------------------
 
@@ -1096,6 +1616,7 @@ audit_principles "$PRINCIPLES_SOURCE" "$PRINCIPLES_INSTALLED"
 printf 'principles identical sha256=%s\n' "$(sha256sum "$PRINCIPLES_SOURCE" | cut -d' ' -f1)"
 audit_numeric "$RECORDS"
 audit_dispositions "$RECORDS"
+audit_limitation "$RECORDS" "${BOXSET_CLOSURE_AUDIT_LEDGER:-}"
 audit_parity "$MATRIX"
 audit_spikes
 audit_development
@@ -1116,6 +1637,6 @@ grep -Fq -- 'USER-EXAMPLES-PASS commands=6' "$TMP/p9.log" || {
 }
 commands=$(sed -n 's/.*USER-EXAMPLES-PASS commands=\([0-9][0-9]*\).*/\1/p' "$TMP/p9.log" | sed -n '1p')
 printf 'user commands=%s\n' "$commands"
-[ "$CONTROLS" = 11 ] || band_fail "control_count=$CONTROLS"
+[ "$CONTROLS" = 24 ] || band_fail "control_count=$CONTROLS"
 printf 'CLOSURE-RECORDS-PASS numbers=%d dispositions=%d parity=%d commands=%s controls=%d\n' \
 	"$NUMERIC" "$DISPOSITIONS" "$PARITY" "$commands" "$CONTROLS"
