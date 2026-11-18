@@ -2734,7 +2734,9 @@ func TestClosureExecutionOnly(t *testing.T) {
 	})
 	t.Run("mismatched envelope refuses on every stage record", func(t *testing.T) {
 		for _, c := range []struct{ stage, field string }{
-			{"before", "image"}, {"during", "run"}, {"after", "inputs"},
+			{"before", "run"}, {"before", "image"}, {"before", "inputs"},
+			{"during", "run"}, {"during", "image"}, {"during", "inputs"},
+			{"after", "run"}, {"after", "image"}, {"after", "inputs"},
 		} {
 			t.Run(c.stage+" "+c.field, func(t *testing.T) {
 				mutate := func(r *benchprofile.Record) {

@@ -1481,8 +1481,9 @@ func loadClosureJudgeRunMode(im *benchprofile.Image, runDir string, executionOnl
 	}
 	if executionOnly {
 		// The skipped call's cross-envelope rule survives: every stage
-		// envelope joins the header, not just the first record's.
-		for i := 1; i < len(records); i++ {
+		// envelope joins the header, the first record's Run included —
+		// the header join above binds its Image and Inputs only.
+		for i := 0; i < len(records); i++ {
 			rec := &records[i]
 			if rec.Run != run || rec.Image != records[0].Image || rec.Inputs != records[0].Inputs {
 				return nil, benchprofile.Invalid("identity_mismatch")
