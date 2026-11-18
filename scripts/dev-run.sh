@@ -69,8 +69,8 @@
 # cannot be placed in system.slice or any other slice that holds more cores than the reservation. Any
 # other value, an absent or unreadable slice, a cpuset that differs, or a docker create that fails while a
 # placement is set is `dev-run: bench_invalid side=cgroup`, exit 125; unset passes no cgroup parent.
-# --timeout is whole seconds: above 600 s only together with --bench, and never above 3600; every other
-# form is `dev-run: timeout_invalid`.
+# --timeout is whole seconds: the default is 600 s and every run may ask up to the 1800 s ordinary ceiling;
+# above 1800 s only together with --bench, and never above 3600; every other form is `dev-run: timeout_invalid`.
 #
 # --bench-data PATH (PATH = exactly the work child of this invocation's own --write run,
 # docs/spikes/data/bench-<UTC>/work) is valid only with --bench; a missing --bench, an absolute path, a
@@ -763,14 +763,14 @@ if [ "$HAVE_BENCHINPUT" = 1 ] && [ "$HAVE_BENCH" = 0 ]; then die 'bench_invalid 
 # --bench is refused here before Docker, whatever else the invocation gets wrong.
 BENCH_EXEC_ONLY=${BOXSET_BENCH_EXECUTION_ONLY:-}
 if [ -n "$BENCH_EXEC_ONLY" ] && [ "$HAVE_BENCH" = 0 ]; then die 'bench_invalid side=execution_only'; fi
-# --timeout is whole seconds. Until 600 s every run may ask for it; above that only a benchmark run may,
-# and never above 3600 s. The rule is checked here, before the benchmark configuration, so an out-of-range
-# deadline is refused as timeout_invalid whatever else the invocation asks for.
+# --timeout is whole seconds. The default is 600 s and every run may ask up to the 1800 s ordinary ceiling;
+# above that only a benchmark run may, and never above 3600 s. The rule is checked here, before the benchmark
+# configuration, so an out-of-range deadline is refused as timeout_invalid whatever else the invocation asks for.
 case $TIMEOUT in
 '' | 0* | *[!0-9]*) die timeout_invalid ;;
 esac
-if [ "$TIMEOUT" -le 600 ]; then
-	[ "${#TIMEOUT}" -le 3 ] || die timeout_invalid
+if [ "$TIMEOUT" -le 1800 ]; then
+	[ "${#TIMEOUT}" -le 4 ] || die timeout_invalid
 else
 	{ [ "$HAVE_BENCH" = 1 ] && [ "${#TIMEOUT}" -le 4 ] && [ "$TIMEOUT" -le 3600 ]; } || die timeout_invalid
 fi
