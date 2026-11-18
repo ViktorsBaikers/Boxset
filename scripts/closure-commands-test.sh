@@ -433,6 +433,18 @@ step_run() {
 	fi
 }
 
+# step_deadlines ID DEADLINE...: the emitted runner identities must request exactly
+# these child deadlines in order; the recipe cmp and receipt argv pins never see them.
+step_deadlines() {
+	_sd_id=$1
+	shift
+	_sd_got=$(awk '/^dev-run: image=sha256:[0-9a-f]+ inputs=[0-9a-f]+ timeout=[0-9]+s container=boxset-dev-run-[[:alnum:]]+ log=none$/ { sub(/^timeout=/, "", $4); sub(/s$/, "", $4); print $4 }' "$EVID/$_sd_id.log" | tr '\n' ' ')
+	_sd_want=$(printf '%s ' "$@")
+	if [ "$_sd_got" != "$_sd_want" ]; then
+		fail_control "$_sd_id deadlines" "the identity lines requested '${_sd_got% }', want '${_sd_want% }'"
+	fi
+}
+
 # command_inputs_inventory BASE writes the canonical ordered path/mode/size/hash
 # inventory of the command surface: the frozen measured sources/locks, the
 # non-integration fixture/build/lint inputs and the exact command scripts. The
@@ -772,6 +784,16 @@ self_check() {
 		fail_verdict
 	fi
 	pass "execution-only host control: BOXSET_BENCH_EXECUTION_ONLY=1 without --bench refuses exit 125 bench_invalid side=execution_only"
+
+	# The seam bench identity mirrors the real producer's run deadline; extract
+	# it read-only so a producer edit cannot drift from the 3600 s pin unseen.
+	_producer_deadline=$(awk 'substr($0, 1, 1) == "\t" && substr($0, 2) ~ /^timeout=[0-9]+$/ { v = substr($0, 2); sub(/^timeout=/, "", v); print v }' scripts/bench-compare.sh)
+	if [ "$_producer_deadline" = 3600 ]; then
+		pass "the bench producer requests the 3600 s run deadline the seam bench identity mirrors"
+	else
+		fail_control "bench producer deadline" "scripts/bench-compare.sh requests '${_producer_deadline}', want exactly one 3600 s run deadline"
+	fi
+
 	_seam=$TMP/self-check
 	_input_stamp=bench-19990101T000010Z
 	_run_stamp=bench-19990101T000011Z
@@ -937,7 +959,8 @@ case "$*" in
 	;;
 esac
 # The identity mirrors each child's requested deadline: the ordinary, race and
-# lint children ask the 1800 s ceiling; every other child keeps the 600 s default.
+# lint children ask the 1800 s ceiling, the bench child asks 3600 s, and every
+# other child keeps the 600 s default.
 _identity() {
 	printf 'dev-run: image=%s inputs=%s timeout=%ss container=boxset-dev-run-seam log=none\n' \
 		"$CLOSURE_COMMANDS_TEST_IMAGE" "$CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS" "$1"
@@ -984,7 +1007,7 @@ case "$*" in
 	if [ "${BOXSET_BENCH_EXECUTION_ONLY:-}" = 1 ]; then
 		printf 'dev-run: bench_mode execution-only window=non-reserved budget_valid=false\n' >&2
 	fi
-	_identity 600
+	_identity 3600
 	_run= _input=
 	for _arg in "$@"; do
 		case $_arg in
@@ -1549,6 +1572,37 @@ STUB
 	_mutants=$((_mutants + 1))
 	_world_exec=
 
+	# Seam deadline revert: the ordinary test child's identity drops to the 600 s
+	# default; the per-child deadline control must refuse the acquire. The acquire
+	# worlds share the materialized stub, so perturb the seam bytes directly.
+	cp "$_seam/physical" "$_seam/physical.pristine"
+	sed '0,/^\t_identity 1800$/s//\t_identity 600/' "$_seam/physical.pristine" >"$_seam/physical"
+	if cmp -s "$_seam/physical" "$_seam/physical.pristine"; then
+		fail_control "seam mutant ordinary-deadline-revert" "the perturbation did not apply"
+		fail_verdict
+	fi
+	_world_evid=$_seam/mutant-deadline/evidence
+	_world_data=$_seam/mutant-deadline/data
+	_world_envlog=$_seam/envlog.mutant-deadline
+	_world_exec=
+	mkdir -p "$_world_evid" "$_world_data"
+	cp -a "$_data_base/$_input_stamp" "$_world_data/$_input_stamp"
+	_status=0
+	_acquire --acquire >"$TMP/mutant-deadline.out" 2>&1 || _status=$?
+	cp "$_seam/physical.pristine" "$_seam/physical"
+	if [ "$_status" != 1 ] || ! grep -q '^CLOSURE-COMMANDS-PARTIAL bench=skipped failed=1 ' "$TMP/mutant-deadline.out" ||
+		! grep -q '^FAIL: test deadlines: ' "$TMP/mutant-deadline.out"; then
+		fail_control "seam mutant ordinary-deadline-revert" "exit $_status: $(awk 'END { print }' "$TMP/mutant-deadline.out")"
+		fail_verdict
+	fi
+	_first=$(awk '/^dev-run: /{for (i = 1; i <= NF; i++) if ($i ~ /^timeout=/) { print $i; exit } }' "$_world_evid/commands-$_run_stamp/test.log")
+	if [ "$_first" != timeout=600s ]; then
+		fail_control "seam mutant ordinary-deadline-revert" "the reverted seam did not emit the 600 s ordinary identity"
+		fail_verdict
+	fi
+	pass "seam mutant ordinary-deadline-revert is RED: $(awk '/^FAIL: test deadlines: /{print; exit}' "$TMP/mutant-deadline.out")"
+	_mutants=$((_mutants + 1))
+
 	# ---- the actual runner terminal sequence through forward_reason --------
 	# The seam terminal is a fixture; this probe drives the actual runner
 	# producer functions against the real helper, so the generation expectation
@@ -1815,12 +1869,20 @@ if [ "$FAILED" -eq 0 ]; then
 	fi
 fi
 
+if [ "$FAILED" -eq 0 ]; then
+	step_deadlines test 1800 1800 600
+fi
+
 step_run lint target_run make lint
 emit_identities make-lint "$EVID/lint.log"
 if [ "$FAILED" -eq 0 ] && ! grep -Eq '^dev-run: image=sha256:[0-9a-f]+ inputs=' "$EVID/lint.log"; then
 	fail_control "make lint" "the pinned private runner did not run it"
 elif [ "$FAILED" -eq 0 ]; then
 	pass "make lint ran with explicit CGO_ENABLED=0"
+fi
+
+if [ "$FAILED" -eq 0 ]; then
+	step_deadlines lint 1800
 fi
 
 step_run build target_run make build
@@ -1860,6 +1922,11 @@ if [ "$FAILED" -eq 0 ]; then
 	fi
 fi
 
+if [ "$FAILED" -eq 0 ]; then
+	step_deadlines selection-ordinary 600
+	step_deadlines selection-race 600
+fi
+
 cp internal/outbound/testdata/fixtures/outbound-contract/exchanges.json "$TMP/exchanges.before"
 step_run fixtures-record target_run make fixtures-record SET=outbound-contract
 emit_identities make-fixtures-record "$EVID/fixtures-record.log"
@@ -1873,6 +1940,10 @@ if [ "$FAILED" -eq 0 ]; then
 	fi
 fi
 
+if [ "$FAILED" -eq 0 ]; then
+	step_deadlines fixtures-record 600
+fi
+
 step_run replay target_run scripts/dev-run.sh -- env CGO_ENABLED=0 go test -count=1 ./internal/fixture/... ./internal/outbound/...
 emit_identities offline-replay "$EVID/replay.log"
 _replayed=$(grep -c '^ok[[:space:]]' "$EVID/replay.log" || :)
@@ -1884,6 +1955,10 @@ if [ "$FAILED" -eq 0 ]; then
 	else
 		pass "the committed fixture set replays offline in $_replayed packages"
 	fi
+fi
+
+if [ "$FAILED" -eq 0 ]; then
+	step_deadlines replay 600
 fi
 
 # A failed target makes the measurement branch meaningless; report the partial
@@ -1930,6 +2005,10 @@ if [ "$FAILED" -eq 0 ]; then
 	else
 		pass "make bench ran the prepared bundle unchanged: $RUN bound to sha256=$_before_inputs"
 	fi
+fi
+
+if [ "$FAILED" -eq 0 ]; then
+	step_deadlines bench 3600
 fi
 
 if [ "$FAILED" -ne 0 ]; then
