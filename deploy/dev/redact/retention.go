@@ -715,9 +715,6 @@ type retainIdentity struct {
 
 var (
 	retainIdentityKeys = []string{"schema", "run", "attempt", "image", "inputs", "protocol", "fixture", "build"}
-	retainEventKeys    = []string{"schema", "attempt", "seq", "boundary_id", "stage", "resource", "emitter", "predicate",
-		"check", "family", "outcome", "original_exit", "producer_exit", "sink_exit", "observation", "operation",
-		"completed", "reason"}
 	retainTerminalKeys = []string{"schema", "attempt", "generation", "state", "primary", "cleanup", "last_stage",
 		"last_operation", "child_exit", "artifact_state", "work_state", "published", "event_count"}
 )
@@ -1088,7 +1085,6 @@ type retainOps struct {
 	personality func(uintptr) (uintptr, error)
 	nativeWrite func(int, []byte) (int, error)
 	startClient func(*exec.Cmd) (int, error)
-	waitClient func(*exec.Cmd) error
 	waitid func(int, *retainRunnerSiginfo) error
 	signalClient func(int, syscall.Signal) error
 	close    func(*os.File) error
@@ -2370,12 +2366,12 @@ func runRetainWithOps(args []string, environ []string, stdin io.Reader, stdout i
 		return retainQWriteAction(args[1:], environ, stdin, stdout, stderr, ops, expected)
 	case "launch":
 		if len(args) < 6 || args[4] != "--" {
-			reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", errRetainIdentity))
+			_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", errRetainIdentity)) // the exit status is the report
 			return 1
 		}
 		budget, err := newRetainBudget(args[1], args[2], clockGettime)
 		if err != nil {
-			reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", err))
+			_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", err)) // the exit status is the report
 			return 1
 		}
 		held := &retainHeldInput{ops: ops, stdin: stdin, stdout: stdout, stderr: stderr}
@@ -2398,7 +2394,7 @@ func runRetainWithOps(args []string, environ []string, stdin io.Reader, stdout i
 		held := &retainHeldInput{ops: ops, borrowed: true, stdout: stdout, stderr: stderr}
 		budget, disposition, err := retainHelperInput(held, args[1:], environ, expected)
 		if budget == nil {
-			reportRetainFailure(stderr, err)
+			_ = reportRetainFailure(stderr, err) // the exit status is the report
 			return 1
 		}
 		if err != nil || disposition != retainSettled {
@@ -2412,12 +2408,12 @@ func runRetainWithOps(args []string, environ []string, stdin io.Reader, stdout i
 		return held.finish(disposition, budget, output.err)
 	case "owner-input":
 		if len(args) != 3 {
-			reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", errRetainIdentity))
+			_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", errRetainIdentity)) // the exit status is the report
 			return exitUsage
 		}
 		budget, err := newRetainBudget(args[1], args[2], clockGettime)
 		if err != nil {
-			reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", err))
+			_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", err)) // the exit status is the report
 			return 1
 		}
 		held := &retainHeldInput{ops: ops, stdin: stdin, stdout: stdout, stderr: stderr}
@@ -2439,12 +2435,12 @@ func runRetainWithOps(args []string, environ []string, stdin io.Reader, stdout i
 		return held.finish(disposition, budget, output.err)
 	case "context":
 		if len(args) != 6 {
-			reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:budget:validate:helper_pair:shape", errRetainIdentity))
+			_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:budget:validate:helper_pair:shape", errRetainIdentity)) // the exit status is the report
 			return 1
 		}
 		budget, err := newRetainBudget(args[1], args[2], clockGettime)
 		if err != nil {
-			reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:budget:validate:helper_pair:shape", err))
+			_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:budget:validate:helper_pair:shape", err)) // the exit status is the report
 			return 1
 		}
 		held := &retainHeldInput{ops: ops, borrowed: true, stderr: stderr}
@@ -2817,9 +2813,10 @@ func retainOwnerToken(s string) bool {
 	}
 	for i := range len(s) {
 		c := s[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
-			return false
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' {
+			continue
 		}
+		return false
 	}
 	return true
 }
@@ -3792,9 +3789,10 @@ func retainNativeObject(role int, scratch []byte, ops retainOps) (syscall.Stat_t
 			return st, digest, false, retainNativeError{token: base+"l", errno: retainNativeErrno(err)}
 		}
 		name := retainSelfNames[role]
-		if name == "pid_for_children" {
+		switch name {
+		case "pid_for_children":
 			name = "pid"
-		} else if name == "time_for_children" {
+		case "time_for_children":
 			name = "time"
 		}
 		prefix := name+":["
@@ -5161,7 +5159,7 @@ func decodeRetainQCall(raw string) (retainQCall, error) {
 		}
 		encodedOperands = [3]any{call.stage, call.facts, end}
 	} else {
-		size := 0
+		var size int
 		switch call.operation {
 		case "attach":
 			size = 5
@@ -5235,32 +5233,6 @@ func decodeRetainQCall(raw string) (retainQCall, error) {
 	return call, nil
 }
 
-func retainCPUList(value string) bool {
-	if value == "" {
-		return false
-	}
-	count := uint64(0)
-	for _, group := range strings.Split(value, ",") {
-		first, last, ranged := strings.Cut(group, "-")
-		start, err := retainUnsigned(first)
-		if err != nil || len(first) > 4 {
-			return false
-		}
-		end := start
-		if ranged {
-			end, err = retainUnsigned(last)
-			if err != nil || len(last) > 4 || end < start {
-				return false
-			}
-		}
-		count += end-start+1
-		if count > 1024 {
-			return false
-		}
-	}
-	return true
-}
-
 func retainCPUIndices(value string) bool {
 	if strings.Trim(value, " 0123456789") != "" {
 		return false
@@ -5308,17 +5280,6 @@ func retainRoleKey(key string) bool {
 		return true
 	}
 	return false
-}
-
-func retainCleanRoleEnvironment(base []string) []string {
-	result := make([]string, 0, len(base))
-	for _, entry := range base {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok && !retainRoleKey(key) && key != "BOXSET_BENCH_ORIGINAL_CONTEXT7" {
-			result = append(result, entry)
-		}
-	}
-	return result
 }
 
 type retainRoleBinding struct {
@@ -5606,7 +5567,7 @@ func (h *retainHeldInput) validateQNamespace(limits [19]int64, budget *retainBud
 		if limits[i] == 0 {
 			continue
 		}
-		if limits[i] != slot.cap && !(i == 18 && limits[i] == 974847) {
+		if limits[i] != slot.cap && (i != 18 || limits[i] != 974847) {
 			return retainQFailure("validate", "retained_bytes", "bounds", errRetainCap)
 		}
 		if err := h.releaseReady(budget); err != nil {
@@ -7455,13 +7416,13 @@ func retainPlacementValue(held *retainHeldInput, workFD int, budget *retainBudge
 
 func retainPlacementAction(args, environ []string, stdout, stderr io.Writer, ops retainOps, expected retainExpectedPublication) int {
 	if len(args) != 5 {
-		reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:budget:validate:helper_pair:shape", errRetainIdentity))
+		_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:budget:validate:helper_pair:shape", errRetainIdentity)) // the exit status is the report
 		return 1
 	}
 	held := &retainHeldInput{ops: ops, borrowed: true, stdout: stdout, stderr: stderr}
 	budget, disposition, err := retainHelperInput(held, args[:3], environ, expected)
 	if budget == nil {
-		reportRetainFailure(stderr, err)
+		_ = reportRetainFailure(stderr, err) // the exit status is the report
 		return 1
 	}
 	if err != nil || disposition != retainSettled {
@@ -7765,7 +7726,7 @@ func retainCustodyAction(args, environ []string, stdin io.Reader, stderr io.Writ
 	held := &retainHeldInput{ops: ops, borrowed: true, stdin: stdin, stderr: stderr}
 	budget, disposition, err := retainHelperInput(held, args, environ, expected)
 	if budget == nil {
-		reportRetainFailure(stderr, err)
+		_ = reportRetainFailure(stderr, err) // the exit status is the report
 		return 1
 	}
 	if err != nil || disposition != retainSettled {
@@ -8600,12 +8561,12 @@ func retainPurgeAcknowledgement(held *retainHeldInput, request retainPurgeReques
 
 func retainPurge(args []string, stdin io.Reader, stderr io.Writer, ops retainOps, expected retainExpectedPublication) int {
 	if len(args) != 3 {
-		reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", errRetainIdentity))
+		_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", errRetainIdentity)) // the exit status is the report
 		return 1
 	}
 	budget, err := newRetainBudget(args[0], args[1], clockGettime)
 	if err != nil {
-		reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", err))
+		_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", err)) // the exit status is the report
 		return 1
 	}
 	held := &retainHeldInput{ops: ops, stdin: stdin, stderr: stderr}
@@ -8693,12 +8654,12 @@ func retainPurge(args []string, stdin io.Reader, stderr io.Writer, ops retainOps
 
 func retainInventory(args []string, stdin io.Reader, stdout, stderr io.Writer, ops retainOps, expected retainExpectedPublication) int {
 	if len(args) != 3 {
-		reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", errRetainIdentity))
+		_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", errRetainIdentity)) // the exit status is the report
 		return 1
 	}
 	budget, err := newRetainBudget(args[0], args[1], clockGettime)
 	if err != nil {
-		reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", err))
+		_ = reportRetainFailure(stderr, retainLeaf("BD-AUTHORITY:prepare:owner_input:validate:canonical:shape", err)) // the exit status is the report
 		return 1
 	}
 	held := &retainHeldInput{ops: ops, stdin: stdin, stdout: stdout, stderr: stderr}

@@ -134,7 +134,7 @@ func retentionHeldFixture(t *testing.T) (*retainHeldInput, [14]*os.File, *os.Fil
 			t.Fatal(err)
 		}
 		h.files[i], originals[i] = file, file
-		t.Cleanup(func() { file.Close() })
+		t.Cleanup(func() { _ = file.Close() }) // fixture cleanup
 	}
 	path := filepath.Join(dir, "checker")
 	if err := os.WriteFile(path, []byte("owned checker reference"), 0500); err != nil {
@@ -144,14 +144,14 @@ func retentionHeldFixture(t *testing.T) (*retainHeldInput, [14]*os.File, *os.Fil
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { caller.Close() })
+	t.Cleanup(func() { _ = caller.Close() }) // fixture cleanup
 	fd, err := retainFcntl(caller.Fd(), syscall.F_DUPFD_CLOEXEC, 0, h.ops)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.checker = os.NewFile(fd, "checker-copy")
 	originals[13] = h.checker
-	t.Cleanup(func() { originals[13].Close() })
+	t.Cleanup(func() { _ = originals[13].Close() }) // fixture cleanup
 	return h, originals, caller
 }
 
@@ -253,7 +253,7 @@ func TestBenchRetentionQMetadataFinalAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer directory.Close()
+	defer func() { _ = directory.Close() }() // read-only cleanup
 	now := int64(0)
 	budget, err := newRetainBudget("10000", "5000", func() (int64, int64, error) {
 		return now/100, now%100*10000000, nil
@@ -987,7 +987,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer caller.Close()
+		defer func() { _ = caller.Close() }() // read-only cleanup
 		ops := realRetainOps()
 		ops.fcntl = func(fd uintptr, operation, value int) (uintptr, error) {
 			if fd != caller.Fd() || operation != syscall.F_DUPFD_CLOEXEC || value != 0 {
@@ -1078,7 +1078,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer holder.Close()
+		defer func() { _ = holder.Close() }() // lease cleanup
 		if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 			t.Fatal(err)
 		}
@@ -1154,7 +1154,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer work.Close()
+		defer func() { _ = work.Close() }() // read-only cleanup
 		if err := syscall.Flock(int(work.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
 			t.Fatal(err)
 		}
@@ -1185,7 +1185,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer independent.Close()
+		defer func() { _ = independent.Close() }() // read-only cleanup
 		if err := syscall.Flock(int(independent.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
 			t.Fatalf("relay release unlocked original shared description: %v", err)
 		}
@@ -1215,8 +1215,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	t.Run("pending original read keeps every input through frozen completion", func(t *testing.T) {
 		h, originals, caller := retentionHeldFixture(t)
 		reader, writer := io.Pipe()
-		defer reader.Close()
-		defer writer.Close()
+		defer func() { _ = reader.Close() }() // io.Pipe Close never fails
+		defer func() { _ = writer.Close() }() // io.Pipe Close never fails
 		entered := make(chan struct{})
 		now := int64(0)
 		budget, err := newRetainBudget("100", "100", func() (int64, int64, error) { return now, 0, nil })
@@ -1279,8 +1279,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer read.Close()
-		defer write.Close()
+		defer func() { _ = read.Close() }() // already closed on the success path
+		defer func() { _ = write.Close() }() // cleanup after the child exited
 		var stdout, stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, os.Args[0], "-bench-retain", "owner-input", deadline, "10")
 		cmd.Env = []string{"PATH=/bin", "LC_ALL=C"}
@@ -1309,8 +1309,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		waited := false
 		defer func() {
 			if !waited {
-				cmd.Process.Kill()
-				cmd.Wait()
+				_ = cmd.Process.Kill() // the child may have exited already
+				_ = cmd.Wait() // reap only; the test already failed
 			}
 		}()
 		for {
@@ -1354,8 +1354,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer read.Close()
-		defer write.Close()
+		defer func() { _ = read.Close() }() // already closed on the success path
+		defer func() { _ = write.Close() }() // cleanup; the sink assertions already ran
 		sink := retainDiagnosticSink{writer: write}
 		if n, err := sink.Write([]byte("diagnostic")); err != nil || n != 10 || sink.err != nil {
 			t.Fatalf("healthy original sink = %d, %v/%v", n, err, sink.err)
@@ -3206,7 +3206,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 					t.Fatalf("host root = %v, registration %+v/%v; want %s/%s", err, leaf, known, tc.want, tc.decision)
 				}
 				var stderr bytes.Buffer
-				reportRetainFailure(&stderr, err)
+				_ = reportRetainFailure(&stderr, err) // bytes.Buffer write cannot fail; the report bytes are asserted below
 				if stderr.String() != "retention: "+tc.want+"\n" {
 					t.Fatalf("early source report = %q", stderr.String())
 				}
@@ -3265,9 +3265,10 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				root := t.TempDir()
 				boot := "00000000-0000-0000-0000-000000000001\n"
-				if tc.name == "boot shape" {
+				switch tc.name {
+				case "boot shape":
 					boot = "not-a-uuid\n"
-				} else if tc.name == "boot opposition" {
+				case "boot opposition":
 					boot = "00000000-0000-0000-0000-000000000002\n"
 				}
 				if err := os.WriteFile(filepath.Join(root, "boot"), []byte(boot), 0600); err != nil {
@@ -4569,7 +4570,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		"-original-exit", "1", "-reason", "df_read_failed"); status == 0 {
 		t.Fatal("a second writer acquired a busy lock")
 	}
-	held.close()
+	_ = held.close() // best-effort store release
 
 	// Bounded counts: the 257th event is refused and the committed prefix stays.
 	capDir := filepath.Join(t.TempDir(), "diag")
@@ -5402,7 +5403,7 @@ func TestBenchRetentionRootedWriter(t *testing.T) {
 		Reason: "df_read_failed"}); err == nil {
 		t.Fatal("a hardlinked event file was appended through")
 	}
-	store.close()
+	_ = store.close() // best-effort store release
 }
 
 // TestBenchRetentionDurabilityLeaves reaches every helper-owned leaf through
@@ -5566,7 +5567,7 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 	check(artifactTerminalWrite, s.replace("terminal.json", encodeJSON(terminal), retainLeaves{
 		create: partCreate, write: artifactTerminalWrite, identity: partIdentity,
 		sync: terminalSync, rename: artifactTerminalWrite}))
-	s.close()
+	_ = s.close() // best-effort store release
 	check(terminalSync, retentionActionFixture(t, failingSync("terminal.json.part"), expectedPublication).initRetention(newDir(), id))
 
 	// Retained writer: lock, held root and the event tuple/bounds.
@@ -5577,7 +5578,7 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(lockLeaf, retentionActionFixture(t, realOps, expectedPublication).appendRetention(lockDir, event, nil))
-	held.close()
+	_ = held.close() // best-effort store release
 	check(openRead, retentionActionFixture(t, realOps, expectedPublication).appendRetention(filepath.Join(t.TempDir(), "missing"), event, nil))
 	rootDir := newDir()
 	if err := os.Chmod(rootDir, 0755); err != nil {
@@ -5651,7 +5652,7 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 	appendEventWithAttempt := event
 	appendEventWithAttempt.Attempt = attempt
 	check(appendWrite, as.appendEvent(appendEventWithAttempt))
-	as.close()
+	_ = as.close() // best-effort store release
 	deadlineDir := newDir()
 	initReal(deadlineDir)
 	ds, err := retentionActionFixture(t, failingWrite(errRetainDeadline), expectedPublication).openRetainStore(deadlineDir)
@@ -5659,7 +5660,7 @@ func TestBenchRetentionDurabilityLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(appendStatus, ds.appendEvent(appendEventWithAttempt))
-	ds.close()
+	_ = ds.close() // best-effort store release
 	dir := newDir()
 	initReal(dir)
 	check(eventsSync, retentionActionFixture(t, failingSync("events.jsonl"), expectedPublication).appendRetention(dir, event, nil))
@@ -6841,7 +6842,7 @@ func TestBenchRetentionQBound(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer held.Close()
+				defer func() { _ = held.Close() }() // lease cleanup
 				if err := syscall.Flock(int(held.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 					t.Fatal(err)
 				}
