@@ -362,23 +362,32 @@ func TestBenchRetentionQSlotLease(t *testing.T) {
 }
 
 func TestBenchRetentionObservationOutcome(t *testing.T) {
-	for _, test := range []struct{ check, selected, want string }{
-		{"read", "failed", "unavailable"},
-		{"sync", "failed", "unavailable"},
-		{"status", "unavailable", "failed"},
-		{"shape", "failed", "failed"},
-		{"read", "ineligible", "ineligible"},
-		{"sync", "ineligible", "ineligible"},
-		{"status", "ineligible", "ineligible"},
+	for _, test := range []struct{ boundary, check, selected, want string }{
+		{"BD-AUTHORITY:prepare:budget:read:monotonic_clock:read", "read", "failed", "unavailable"},
+		{"BD-PUBLISH:publish:run:sync:published_directory:sync", "sync", "failed", "unavailable"},
+		{"BD-AUTHORITY:prepare:budget:check:original_lifetime:status", "status", "unavailable", "failed"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:tar:single_regular:shape", "shape", "failed", "failed"},
+		{"BD-AUTHORITY:prepare:budget:read:monotonic_clock:read", "read", "ineligible", "ineligible"},
+		{"BD-PUBLISH:publish:run:sync:published_directory:sync", "sync", "ineligible", "ineligible"},
+		{"BD-AUTHORITY:prepare:budget:check:original_lifetime:status", "status", "ineligible", "ineligible"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status", "status", "unavailable", "unavailable"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status", "status", "failed", "failed"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status", "status", "ineligible", "ineligible"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:read", "read", "failed", "unavailable"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:redact:stream:status", "status", "unavailable", "failed"},
 	} {
-		if got := retainObservationOutcome(test.check, test.selected); got != test.want {
-			t.Fatalf("%s/%s outcome = %s; want %s", test.check, test.selected, got, test.want)
+		if got := retainObservationOutcome(test.boundary, test.check, test.selected); got != test.want {
+			t.Fatalf("%s %s/%s outcome = %s; want %s", test.boundary, test.check, test.selected, got, test.want)
 		}
 	}
 	for _, test := range []struct{ boundary, selected, want string }{
 		{"BD-AUTHORITY:prepare:budget:read:monotonic_clock:read", "failed", "unavailable"},
 		{"BD-AUTHORITY:prepare:budget:read:monotonic_clock:read", "ineligible", "ineligible"},
 		{"BD-AUTHORITY:prepare:budget:check:original_lifetime:status", "unavailable", "failed"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status", "unavailable", "unavailable"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status", "failed", "failed"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:read", "failed", "unavailable"},
+		{"BD-CHILD-DIAG:diagnostic:child_envelope:redact:stream:status", "unavailable", "failed"},
 	} {
 		t.Run(test.want, func(t *testing.T) {
 			dir := t.TempDir()
@@ -410,6 +419,107 @@ func TestBenchRetentionObservationOutcome(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBenchRetentionChildDiagUnavailableRelation(t *testing.T) {
+	const childDiagTransfer = "BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status"
+	t.Run("unavailable is non-actionable and completes with primary none", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		identity := retentionIdentityFixture(strings.Repeat("1", 32))
+		expected := retentionExpectedFixture(t, identity)
+		if status, output := retentionRun(t, nil, expected, retentionIdentityArgs(dir, identity.Attempt)...); status != 0 {
+			t.Fatalf("init = %d, %q", status, output)
+		}
+		if status, output := retentionRun(t, nil, expected, "event", "-dir", dir,
+			"-boundary", childDiagTransfer, "-family", "observation_auto", "-outcome", "unavailable",
+			"-reason", "observation_failed"); status != 0 {
+			t.Fatalf("unavailable event = %d, %q", status, output)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, sourceOrder, err := decodeEvent(bytes.TrimSuffix(raw, []byte{'\n'}), identity, expected)
+		if err != nil || sourceOrder != 0 || event.BoundaryID != childDiagTransfer ||
+			event.Family != "observation" || event.Outcome != "unavailable" || event.Check != "status" ||
+			event.Reason != "observation_failed" {
+			t.Fatalf("retained unavailable event = %#v, source=%d, %v", event, sourceOrder, err)
+		}
+		if status, output := retentionRun(t, nil, expected, "recount", "-dir", dir); status != 0 || output != "1 none diagnostic\n" {
+			t.Fatalf("recount = %d, %q; want 1 none diagnostic", status, output)
+		}
+		if status, output := retentionRun(t, nil, expected, "terminal", "-dir", dir,
+			"-state", "complete", "-generation", "1", "-primary", "none",
+			"-last-stage", "diagnostic", "-last-operation", "1", "-child-exit", "0",
+			"-artifact-state", "durable", "-work-state", "private_retained",
+			"-published=true", "-event-count", "1"); status != 0 {
+			t.Fatalf("complete terminal with primary none = %d, %q", status, output)
+		}
+		term, err := decodeTerminal(readTerminalBytes(t, dir), identity, expected)
+		if err != nil || term.State != "complete" || string(term.Primary) != `"none"` {
+			t.Fatalf("complete terminal = %+v, %v", term, err)
+		}
+	})
+	t.Run("failed child-diag stays actionable and rejects complete", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		identity := retentionIdentityFixture(strings.Repeat("2", 32))
+		expected := retentionExpectedFixture(t, identity)
+		if status, output := retentionRun(t, nil, expected, retentionIdentityArgs(dir, identity.Attempt)...); status != 0 {
+			t.Fatalf("init = %d, %q", status, output)
+		}
+		if status, output := retentionRun(t, nil, expected, "event", "-dir", dir,
+			"-boundary", childDiagTransfer, "-family", "observation_auto", "-outcome", "failed",
+			"-reason", "observation_failed"); status != 0 {
+			t.Fatalf("failed event = %d, %q", status, output)
+		}
+		if status, output := retentionRun(t, nil, expected, "recount", "-dir", dir); status != 0 || output != "1 1 diagnostic\n" {
+			t.Fatalf("recount = %d, %q; want 1 1 diagnostic", status, output)
+		}
+		before := readTerminalBytes(t, dir)
+		if status, _ := retentionRun(t, nil, expected, "terminal", "-dir", dir,
+			"-state", "complete", "-generation", "1", "-primary", "1",
+			"-last-stage", "diagnostic", "-last-operation", "1", "-child-exit", "0",
+			"-artifact-state", "durable", "-work-state", "private_retained",
+			"-published=true", "-event-count", "1"); status == 0 {
+			t.Fatal("complete terminal with an actionable child-diag primary was accepted")
+		}
+		if !bytes.Equal(before, readTerminalBytes(t, dir)) {
+			t.Fatal("rejected complete terminal changed the previous terminal")
+		}
+		if status, output := retentionRun(t, nil, expected, "terminal", "-dir", dir,
+			"-state", "failed", "-generation", "1", "-primary", "1",
+			"-last-stage", "diagnostic", "-last-operation", "1", "-child-exit", "0",
+			"-artifact-state", "durable", "-work-state", "private_retained",
+			"-published=false", "-event-count", "1"); status != 0 {
+			t.Fatalf("failed terminal = %d, %q", status, output)
+		}
+	})
+	t.Run("unavailable on another boundary stays actionable", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		identity := retentionIdentityFixture(strings.Repeat("3", 32))
+		expected := retentionExpectedFixture(t, identity)
+		if status, output := retentionRun(t, nil, expected, retentionIdentityArgs(dir, identity.Attempt)...); status != 0 {
+			t.Fatalf("init = %d, %q", status, output)
+		}
+		if status, output := retentionRun(t, nil, expected, "event", "-dir", dir,
+			"-boundary", "BD-AUTHORITY:prepare:budget:read:monotonic_clock:read",
+			"-family", "observation_auto", "-outcome", "failed",
+			"-reason", "observation_failed"); status != 0 {
+			t.Fatalf("read observation event = %d, %q", status, output)
+		}
+		if status, output := retentionRun(t, nil, expected, "recount", "-dir", dir); status != 0 || output != "1 1 prepare\n" {
+			t.Fatalf("recount = %d, %q; want 1 1 prepare", status, output)
+		}
+	})
 }
 
 func TestBenchRetentionProtocol(t *testing.T) {

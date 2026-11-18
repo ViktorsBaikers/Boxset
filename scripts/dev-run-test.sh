@@ -65,7 +65,7 @@ case "${1:-}" in
 	;;
 esac
 
-for t in sh docker tar cp cmp mktemp sleep kill base64 comm sort find grep od tr sha256sum wc date head tail id cat timeout ln mv rm mkdir sed cut awk setsid env; do
+for t in sh docker tar cp cmp mktemp sleep kill base64 comm sort find grep od tr sha256sum wc date head tail id cat timeout ln mv rm mkdir dd sed cut awk setsid env; do
 	command -v "$t" >/dev/null 2>&1 || {
 		printf 'dev-run-test: host tool %s missing\n' "$t" >&2
 		exit 125
@@ -5390,6 +5390,82 @@ bench_data_obs')
 		bench_cleanup_allowed || exit 1
 		exit 0
 	) || _br_bad "cleanup survival" complete-terminal
+	# The child-diag missing-envelope branch through the real cp_out pipeline:
+	# a zero-exit child without the deferred envelope writer has nothing to
+	# transfer, so the fake daemon's missing-file stderr must persist the exempt
+	# transfer:status leaf as unavailable, keep it non-actionable (recount
+	# primary none), and let the complete terminal validate. The diag-time
+	# cp_out leaves survive the later export reuse as d-prefixed copies. A
+	# nonzero child keeps the same leaf failed and actionable: complete refuses.
+	_cda=$_br/child-diag-unavailable
+	rm -rf "$_cda"
+	_br_sandbox "$_cda" || exit 125
+	mkdir -p "$_cda/fd" "$_cda/scratch" || exit 125
+	_br_fake_docker "$_cda"
+	: >"$_cda/fd/no_payload"
+	_cda_out=$(
+		cd "$_cda" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_cda/bin:$PATH" R=$R T=$_cda/scratch FD=$_cda/fd
+		CTR=boxset-dev-run-0123456789abcdef
+		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+		HAVE_BENCHDATA=1 CHILD=0
+		_br_export_pub || exit 1
+		export PATH R T FD CTR RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_TERMINAL HAVE_BENCHDATA CHILD
+		bench_child_diag
+		_cdr=$?
+		_cdn=0
+		for _cdf in dsp dmis dcperr ddd dhs dcs dds; do
+			[ -e "$T/$_cdf" ] && _cdn=$((_cdn + 1))
+		done
+		printf 'rc=%s outcome=%s recount=%s dsp=%s dmis=%s dcopies=%s\n' "$_cdr" \
+			"$(sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p' "$RET_DIR/events.jsonl")" \
+			"$(timeout 5 "$R" -bench-retain recount -dir "$RET_DIR")" \
+			"$(cat "$T/dsp" 2>/dev/null)" "$(cat "$T/dmis" 2>/dev/null)" "$_cdn"
+		bench_retain_terminal complete private_retained true
+		printf 'complete=%s state=%s primary=%s\n' "$?" \
+			"$(sed -n 's/.*"state":"\([^"]*\)".*/\1/p' "$RET_DIR/terminal.json")" \
+			"$(sed -n 's/.*"primary":\("[^"]*"\).*/\1/p' "$RET_DIR/terminal.json")"
+		rm -f "$FD/no_payload"
+		printf 'payload' >"$FD/payload"
+		cp_out "/src/docs/spikes/issue-drafts/s5-admission.md" >/dev/null
+		printf 'reuse_sp=%s reuse_dsp=%s reuse_dmis=%s\n' "$(cat "$T/sp")" "$(cat "$T/dsp")" "$(cat "$T/dmis")"
+	)
+	[ "$_cda_out" = "rc=0 outcome=unavailable recount=1 none diagnostic dsp=1 dmis=M dcopies=7
+complete=0 state=complete primary=\"none\"
+reuse_sp=0 reuse_dsp=1 reuse_dmis=M" ] ||
+		_br_bad "child-diag unavailable branch" "$_cda_out"
+	_cdb=$_br/child-diag-failed
+	rm -rf "$_cdb"
+	_br_sandbox "$_cdb" || exit 125
+	mkdir -p "$_cdb/fd" "$_cdb/scratch" || exit 125
+	_br_fake_docker "$_cdb"
+	: >"$_cdb/fd/no_payload"
+	_cdb_out=$(
+		cd "$_cdb" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_cdb/bin:$PATH" R=$R T=$_cdb/scratch FD=$_cdb/fd
+		CTR=boxset-dev-run-0123456789abcdef
+		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+		HAVE_BENCHDATA=1 CHILD=1
+		_br_export_pub || exit 1
+		export PATH R T FD CTR RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_TERMINAL HAVE_BENCHDATA CHILD
+		bench_child_diag
+		printf 'rc=%s outcome=%s recount=%s\n' "$?" \
+			"$(sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p' "$RET_DIR/events.jsonl")" \
+			"$(timeout 5 "$R" -bench-retain recount -dir "$RET_DIR")"
+		bench_retain_terminal complete private_retained true 2>/dev/null
+		printf 'complete=%s failed_flag=%s\n' "$?" "${RET_FAILED:-0}"
+		bench_retain_terminal failed private_retained false
+		printf 'failed=%s state=%s\n' "$?" \
+			"$(sed -n 's/.*"state":"\([^"]*\)".*/\1/p' "$RET_DIR/terminal.json")"
+	)
+	[ "$_cdb_out" = "rc=1 outcome=failed recount=1 1 diagnostic
+complete=1 failed_flag=1
+failed=0 state=failed" ] ||
+		_br_bad "child-diag failed branch" "$_cdb_out"
 
 	_ob_event_start=$_br_fail
 	for _ob_event_case in foreign_allowed foreign_runnable sibling_runnable mounted_identity_shape; do

@@ -2880,11 +2880,17 @@ bench_child_diag() {
 		bench_leaf "BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status"
 		return 1
 	}
-	rm -f -- "$T/dwhy" "$T/dseen" "$T/dts" "$T/drs" "$T/derr" "$T/diag/envelope"
+	rm -f -- "$T/dwhy" "$T/dseen" "$T/dts" "$T/drs" "$T/derr" "$T/diag/envelope" \
+		"$T/dsp" "$T/dmis" "$T/dcperr" "$T/ddd" "$T/dhs" "$T/dcs" "$T/dds"
 	cp_out "/bench-data/closure-diagnostic.json" | head -c 8193 |
 		{ env DR_NAME=closure-diagnostic.json DR_CAP=8192 DR_R="$R" DR_WHY="$T/dwhy" DR_SEEN="$T/dseen" DR_RS="$T/drs" DR_OUT="$T/diag/envelope" \
 			tar -C "$T/diag" -x -f - -v --to-command="$EXPORT_CMD" 2>/dev/null; printf '%s' "$?" >"$T/dts"; } |
 		head -c 4096 | list_one closure-diagnostic.json
+	# export_one reuses cp_out and overwrites its status leaves; keep this
+	# copy's own diag-time bytes for any later transport diagnosis.
+	for _dl in sp mis cperr dd hs cs ds; do
+		cat -- "$T/$_dl" >"$T/d$_dl" 2>/dev/null || :
+	done
 	case $(cat "$T/dwhy" 2>/dev/null) in
 	'') ;;
 	size)

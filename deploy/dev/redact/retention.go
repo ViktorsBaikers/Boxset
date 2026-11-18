@@ -533,9 +533,14 @@ var (
 )
 
 // observation_auto is a private input spelling; retained events use observation.
-func retainObservationOutcome(check, selected string) string {
+func retainObservationOutcome(boundaryID, check, selected string) string {
 	if selected == "ineligible" {
 		return "ineligible"
+	}
+	// Matches the ID-specific non-actionable exemption in retainEventActionable:
+	// a zero-exit child without the deferred envelope writer has nothing to transfer.
+	if selected == "unavailable" && boundaryID == "BD-CHILD-DIAG:diagnostic:child_envelope:docker_cp:transfer:status" {
+		return "unavailable"
 	}
 	if check == "read" || check == "sync" {
 		return "unavailable"
@@ -2539,7 +2544,7 @@ func runRetainWithOps(args []string, environ []string, stdin io.Reader, stdout i
 			Operation: *operation, Completed: *completed, Reason: *reason}
 		if e.Family == "observation_auto" {
 			e.Family = "observation"
-			e.Outcome = retainObservationOutcome(e.Check, e.Outcome)
+			e.Outcome = retainObservationOutcome(e.BoundaryID, e.Check, e.Outcome)
 		}
 		return record.recordAction(func() error { return record.appendRetention(*dir, e, environ) })
 	case "recount":
@@ -6021,7 +6026,7 @@ func (h *retainHeldInput) recordQFailure(failure error, environ []string, budget
 	event := retainEvent{Schema: retainSchema, Attempt: identity.Attempt, Seq: ordinal,
 		BoundaryID: leaf.ID(), Stage: leaf.Stage, Resource: leaf.Resource, Emitter: leaf.Emitter,
 		Predicate: leaf.Predicate, Check: leaf.Check, Family: "observation",
-		Outcome: retainObservationOutcome(leaf.Check, selected), OriginalExit: exitValue{Value: 0},
+		Outcome: retainObservationOutcome(leaf.ID(), leaf.Check, selected), OriginalExit: exitValue{Value: 0},
 		ProducerExit: exitValue{Unavailable: true}, SinkExit: exitValue{Unavailable: true},
 		Observation: ordinal, Operation: ordinal, Completed: ordinal, Reason: safeRetainReason(reason, environ)}
 	return store.appendEventAfter(event, identity, &journal)
