@@ -7657,7 +7657,7 @@ bench_data_refusal() {
 		fail "$1" "status $RS, $(head -c 200 "$TMP/rerr")"
 	fi
 }
-# --timeout is whole seconds: up to 600 s on every run, above that only with --bench and never above 3600. The deadline rule is decided
+# --timeout is whole seconds: up to 1800 s on every run, above that only with --bench and never above 3600. The deadline rule is decided
 # before the benchmark block whatever else the invocation asks for, so a malformed form is refused even inside a well-formed benchmark
 # invocation. An accepted deadline is proved by the next stage's own word, never by a pass.
 rr -w write_path_invalid --write testdata/parser --timeout 600 -- true
@@ -7666,17 +7666,23 @@ if [ "$RS" = 125 ] && grep -Fq 'dev-run: write_path_invalid' "$TMP/rerr" && ! gr
 else
 	fail "--timeout 600 without --bench" "status $RS, $(head -c 200 "$TMP/rerr")"
 fi
+rr -w write_path_invalid --write testdata/parser --timeout 1800 -- true
+if [ "$RS" = 125 ] && grep -Fq 'dev-run: write_path_invalid' "$TMP/rerr" && ! grep -Fq 'dev-run: timeout_invalid' "$TMP/rerr"; then
+	pass "--timeout 1800 is accepted without --bench (the later write path is the refusal)"
+else
+	fail "--timeout 1800 without --bench" "status $RS, $(head -c 200 "$TMP/rerr")"
+fi
 bench_run -w bench_unavailable --bench 0 --write docs/spikes/data/bench-20260101T000000Z/samples --timeout 3600 -- true
 if [ "$RS" = 125 ] && grep -Fq 'dev-run: bench_unavailable side=config' "$TMP/rerr" && ! grep -Fq 'dev-run: timeout_invalid' "$TMP/rerr"; then
 	pass "--timeout 3600 is accepted with --bench (the next stage is the benchmark configuration)"
 else
 	fail "--timeout 3600 with --bench" "status $RS, $(head -c 200 "$TMP/rerr")"
 fi
-rr -w timeout_invalid --write testdata/parser --timeout 601 -- true
+rr -w timeout_invalid --write testdata/parser --timeout 1801 -- true
 if [ "$RS" = 125 ] && grep -Fq 'dev-run: timeout_invalid' "$TMP/rerr" && ! grep -Eq "$RUNNER_STARTED_RE" "$TMP/rerr"; then
-	pass "--timeout 601 is refused without --bench"
+	pass "--timeout 1801 is refused without --bench"
 else
-	fail "--timeout 601 without --bench" "status $RS, $(head -c 200 "$TMP/rerr")"
+	fail "--timeout 1801 without --bench" "status $RS, $(head -c 200 "$TMP/rerr")"
 fi
 for t in '' 0 007 0600 60a 3601; do
 	bench_run -w timeout_invalid --bench 0 --write docs/spikes/data/bench-20260101T000000Z/samples --timeout "$t" -- true
@@ -7686,6 +7692,17 @@ for t in '' 0 007 0600 60a 3601; do
 		fail "--timeout '$t'" "status $RS, $(head -c 200 "$TMP/rerr")"
 	fi
 done
+# The ordinary ceiling is load-bearing: a copy that lowers it back to 600 s refuses the 1800 s ordinary deadline
+# as timeout_invalid, while the original admits it (the later write path is the refusal). The target is the
+# deadline decision itself, reached on either word, so the regression is an attributable RED, not an unreached case.
+a_ordinary_ceiling() { # holds when 1800 s is admitted without --bench (the later write path is the refusal)
+	rrx "$ISO" "$1" --write testdata/parser --timeout 1800 -- true
+	OBS="status $RS, $(head -c 120 "$TMP/rerr" | tr '\n' ' ')"
+	{ [ "$RS" = 125 ] && ! grep -Eq "$RUNNER_STARTED_RE" "$TMP/rerr" && grep -Eq 'dev-run: (write_path_invalid|timeout_invalid)' "$TMP/rerr"; } && reached
+	[ "$RS" = 125 ] && grep -Fq 'dev-run: write_path_invalid' "$TMP/rerr" && ! grep -Fq 'dev-run: timeout_invalid' "$TMP/rerr"
+}
+variant mut-ordinary-ceiling '[ "$TIMEOUT" -le 1800 ]' '[ "$TIMEOUT" -le 600 ]'
+redgreen "ordinary --timeout ceiling admits 1800 without --bench" a_ordinary_ceiling "$MUT/mut-ordinary-ceiling.sh" "$RUNNER"
 # --bench-data is exactly the work child of this invocation's own --write run: refused before Docker as bench_invalid side=data — never
 # side=write — and refused without --bench whatever else the invocation gets wrong. The link form points at the canary, so the canary's
 # own listing is compared with the checkout's: the refusals change nothing on either.
