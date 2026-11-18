@@ -204,12 +204,12 @@ valid_run_leaf() {
 # ---- recipes are their documented concrete commands ----------------------
 
 cat >"$TMP/want-test" <<'EOF'
-scripts/dev-run.sh -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=0 go test -count=1 ./...'
-scripts/dev-run.sh -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=1 go test -race -p 2 -count=1 ./internal/... ./cmd/... ./deploy/dev/redact/...'
+scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=0 go test -count=1 ./...'
+scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=1 go test -race -p 2 -count=1 ./internal/... ./cmd/... ./deploy/dev/redact/...'
 scripts/dev-run.sh -- bun --cwd=web run test
 EOF
 cat >"$TMP/want-lint" <<'EOF'
-scripts/dev-run.sh -- sh -euc 'env CGO_ENABLED=0 go vet ./...; env CGO_ENABLED=0 golangci-lint run; bun --cwd=web run check; exec bun --cwd=web run check:api'
+scripts/dev-run.sh --timeout 1800 -- sh -euc 'env CGO_ENABLED=0 go vet ./...; env CGO_ENABLED=0 golangci-lint run; bun --cwd=web run check; exec bun --cwd=web run check:api'
 EOF
 cat >"$TMP/want-build" <<'EOF'
 docker build -f deploy/dev/Dockerfile --target binary --output type=local,dest=bin .
@@ -936,27 +936,29 @@ case "$*" in
 	fi
 	;;
 esac
+# The identity mirrors each child's requested deadline: the ordinary, race and
+# lint children ask the 1800 s ceiling; every other child keeps the 600 s default.
 _identity() {
-	printf 'dev-run: image=%s inputs=%s timeout=600s container=boxset-dev-run-seam log=none\n' \
-		"$CLOSURE_COMMANDS_TEST_IMAGE" "$CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS"
+	printf 'dev-run: image=%s inputs=%s timeout=%ss container=boxset-dev-run-seam log=none\n' \
+		"$CLOSURE_COMMANDS_TEST_IMAGE" "$CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS" "$1"
 }
 case "$*" in
 "make test")
-	_identity
-	_identity
-	_identity
+	_identity 1800
+	_identity 1800
+	_identity 600
 	printf 'ok  \texample/one\t0.01s\nok  \texample/two\t0.01s\nok  \texample/three\t0.01s\n'
 	printf 'Tests 42 passed\n'
 	;;
 "make lint")
-	_identity
+	_identity 1800
 	;;
 "make build")
 	mkdir -p bin
 	printf '\177ELF seam CGO_ENABLED=0\n' >bin/boxset
 	;;
 *"-list"*)
-	_identity
+	_identity 600
 	if [ "${*#*-race}" != "$*" ]; then
 		printf 'TestInputLimits\n'
 	else
@@ -964,11 +966,11 @@ case "$*" in
 	fi
 	;;
 "make fixtures-record SET=outbound-contract")
-	_identity
+	_identity 600
 	printf 'FIXTURE-RECORD set=outbound-contract exchanges=12 provenance=synthetic redistribution=repository-tests-only\n'
 	;;
 *"go test -count=1 ./internal/fixture/..."*)
-	_identity
+	_identity 600
 	printf 'ok  \texample/fixture\t0.01s\nok  \texample/outbound\t0.01s\n'
 	;;
 "make bench "*)
@@ -982,7 +984,7 @@ case "$*" in
 	if [ "${BOXSET_BENCH_EXECUTION_ONLY:-}" = 1 ]; then
 		printf 'dev-run: bench_mode execution-only window=non-reserved budget_valid=false\n' >&2
 	fi
-	_identity
+	_identity 600
 	_run= _input=
 	for _arg in "$@"; do
 		case $_arg in

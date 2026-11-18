@@ -321,7 +321,7 @@ func artworkTerminalCases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer read.Close()
+		defer func() { _ = read.Close() }() // test cleanup; subsequent assertions catch real failures
 		if err := pipeFrame(write, frame); err != nil {
 			t.Fatal(err)
 		}
@@ -533,7 +533,7 @@ func artworkGuardCases(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = read.Close()
-			defer write.Close()
+			defer func() { _ = write.Close() }() // test cleanup; subsequent assertions catch real failures
 			return socketWait(t.Context(), fd, unix.POLLIN)
 		}},
 		{"send_unnamed", "BC-ART-SRC:execution:child:send:unnamed_before:identity", "child", ErrJobUnavailable, func(t *testing.T) error { return sendBootstrap(t.Context(), -1, childFrame{}, nil) }},
@@ -576,7 +576,7 @@ func artworkGuardCases(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer read.Close()
+			defer func() { _ = read.Close() }() // test cleanup; subsequent assertions catch real failures
 			_ = write.Close()
 			return pipeFrame(write, childFrame{})
 		}},
@@ -655,8 +655,8 @@ func artworkGuardCases(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer read.Close()
-				defer write.Close()
+				defer func() { _ = read.Close() }() // test cleanup; subsequent assertions catch real failures
+				defer func() { _ = write.Close() }() // test cleanup; subsequent assertions catch real failures
 				fd, err := fileDescriptor(read)
 				if err != nil {
 					t.Fatal(err)
@@ -736,7 +736,7 @@ func artworkRightsCases(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer unix.Close(fd)
+				defer func() { _ = unix.Close(fd) }() // test cleanup; subsequent assertions catch real failures
 				fds[0] = fd
 			case "fifo":
 				file, err := os.Open(os.DevNull)
@@ -864,7 +864,7 @@ func artworkFixtureExecutable(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer source.Close()
+	defer func() { _ = source.Close() }() // test cleanup; subsequent assertions catch real failures
 	copy, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
 	if err != nil {
 		t.Fatal(err)
@@ -927,7 +927,7 @@ func artworkLaunchCases(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer input.Close()
+				defer func() { _ = input.Close() }() // test cleanup; subsequent assertions catch real failures
 				if tc.name == "input_descriptor" {
 					_ = input.Close()
 				}
@@ -1001,7 +1001,7 @@ func artworkLaunchCases(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					defer unix.Close(fd)
+					defer func() { _ = unix.Close(fd) }() // test cleanup; subsequent assertions catch real failures
 					if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil {
 						t.Fatal(err)
 					}

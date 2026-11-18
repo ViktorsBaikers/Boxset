@@ -2173,7 +2173,7 @@ func artworkFrameCaps(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer read.Close()
+			defer func() { _ = read.Close() }() // test cleanup; subsequent assertions catch real failures
 			err = pipeFrame(write, oversized)
 			_ = write.Close()
 			got, readErr := io.ReadAll(read)
