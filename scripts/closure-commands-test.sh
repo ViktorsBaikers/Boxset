@@ -204,7 +204,7 @@ valid_run_leaf() {
 # ---- recipes are their documented concrete commands ----------------------
 
 cat >"$TMP/want-test" <<'EOF'
-scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=0 go test -count=1 -timeout 1770s ./...'
+scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=0 go test -count=1 -p 1 -timeout 1770s ./...'
 scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=1 go test -race -p 2 -count=1 ./internal/... ./cmd/... ./deploy/dev/redact/...'
 scripts/dev-run.sh -- bun --cwd=web run test
 EOF
