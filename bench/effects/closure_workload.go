@@ -8,7 +8,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -72,7 +71,8 @@ type closureAcquisition struct {
 
 	// placement binds the held assigned work root; workFD stays open for the
 	// whole acquisition and reaches every worker as fd4. identityPath is the
-	// existing seven-key transport the literal's run/attempt must equal.
+	// existing seven-key transport whose attempt the header echoes and whose
+	// run/attempt the literal must equal.
 	placement    *closurePlacement
 	workFD       int
 	workRoot     string
@@ -176,7 +176,8 @@ func closurePreparedReader(dirfd int, digest string, hooks *closurePreparedReade
 }
 
 // closureIdentity is the existing seven-key acquisition context the runner
-// copies into the child; the placement literal must name the same run/attempt.
+// copies into the child; the header echoes its attempt and the placement
+// literal must name the same run/attempt.
 type closureIdentity struct {
 	Run      string `json:"run"`
 	Attempt  string `json:"attempt"`
@@ -203,18 +204,14 @@ func readClosureIdentity(path string) (closureIdentity, error) {
 }
 
 // closureAcquirePlacement consumes the runner-injected literal once, binds it
-// to the independent identity and holds the validated work root. Every refusal
+// to the caller-read identity and holds the validated work root. Every refusal
 // precedes seed, copy, DB open and worker composition.
-func closureAcquirePlacement(a *closureAcquisition) error {
+func closureAcquirePlacement(a *closureAcquisition, id closureIdentity) error {
 	literal := os.Getenv("BOXSET_CLOSURE_PLACEMENT")
 	if literal == "" {
 		return nil
 	}
 	p, err := decodeClosurePlacement([]byte(literal))
-	if err != nil {
-		return err
-	}
-	id, err := readClosureIdentity(a.identityPath)
 	if err != nil {
 		return err
 	}
@@ -321,7 +318,12 @@ func acquireClosure(ctx context.Context, a closureAcquisition, stdout, stderr io
 	a.inputs, a.inputsRaw = inputs, raw
 	a.inputDir = filepath.Dir(a.inputsPath)
 	a.planSHA256 = sha256Hex(raw)
-	if err := closureAcquirePlacement(&a); err != nil {
+	id, err := readClosureIdentity(a.identityPath)
+	if err != nil {
+		say(stderr, "bencheffects: closure %v\n", err)
+		return exitFail
+	}
+	if err := closureAcquirePlacement(&a, id); err != nil {
 		say(stderr, "bencheffects: closure %v\n", err)
 		return exitFail
 	}
@@ -374,13 +376,8 @@ func acquireClosure(ctx context.Context, a closureAcquisition, stdout, stderr io
 		return exitFail
 	}
 	a.oracle = oracle
-	attempt, err := closureAttempt()
-	if err != nil {
-		say(stderr, "bencheffects: closure attempt\n")
-		return exitFail
-	}
 	header := closureHeader{
-		Schema: closureWireSchema, Type: "header", Run: a.run, Attempt: attempt,
+		Schema: closureWireSchema, Type: "header", Run: a.run, Attempt: id.Attempt,
 		Purpose: a.purpose, Mode: a.mode, Image: inputs.CaptureImage,
 		Inputs: inputs.CaptureInputsSHA256, SourceInputs: sha256Hex(a.inputsRaw),
 		Protocol: closureProtocol, ProtocolSHA256: inputs.ProtocolSHA256,
@@ -2143,14 +2140,6 @@ func closureBuildDigest(b benchprofile.Build) string {
 }
 
 // ---- small helpers --------------------------------------------------------
-
-func closureAttempt() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
-}
 
 func readClosureFixtureManifest(dir string) (closureFixtureManifest, error) {
 	data, err := readBounded(filepath.Join(dir, closureManifest), 1<<20)

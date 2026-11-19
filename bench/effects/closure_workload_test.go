@@ -890,11 +890,147 @@ func TestClosureIdentityDecoderRefusals(t *testing.T) {
 	// The healthy identity binds the same held work root through the same seam:
 	// the refusals above are the decoder's, not a broken fixture's.
 	bound := a
-	if err := closureAcquirePlacement(&bound); err != nil {
+	if err := closureAcquirePlacement(&bound, got); err != nil {
 		t.Fatalf("healthy identity placement: %v", err)
 	}
 	if bound.placement == nil || bound.workFD < 0 {
 		t.Fatal("healthy identity bound no work root")
 	}
 	_ = syscall.Close(bound.workFD)
+}
+
+// TestClosureHeaderAttemptEcho proves the acquisition header echoes the
+// runner-injected identity attempt: the published wire carries that attempt
+// with the run/image/inputs identities unchanged, and a missing or bad-shape
+// identity refuses before any seed or DB open even without a placement
+// literal.
+func TestClosureHeaderAttemptEcho(t *testing.T) {
+	base := t.TempDir()
+	prepared := filepath.Join(base, "prepared")
+	public := filepath.Join(base, "public")
+	if err := os.Mkdir(prepared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := "bench-20261031T120000Z"
+	source, files := testSourceSHA(t)
+	inputs := testClosureInputs(t, run, source, files)
+	data, err := json.Marshal(&inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prepared, "inputs.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOXSET_CLOSURE_PLACEMENT", "")
+	attempt := strings.Repeat("d", 32)
+	healthy := closureWriteIdentity(t, base, run, attempt)
+	out := filepath.Join(public, run, "samples", "samples.jsonl")
+	fixtureDir := filepath.Join(public, run, "fixture")
+	template := testSet("aa", false)
+	var firstCall time.Time
+	a := closureAcquisition{
+		inputsPath: filepath.Join(prepared, "inputs.json"), planSHA256: sha256Hex(data),
+		mode: "aa", run: run, purpose: "rehearsal", rehearse: true, arm: "a1",
+		out: out, identityPath: healthy,
+		testNow: func() time.Time {
+			if firstCall.IsZero() {
+				firstCall = time.Now().Add(time.Second)
+				return firstCall
+			}
+			return firstCall.Add(time.Second)
+		},
+		testExecution: func(_ *closureAcquisition, arm closureArm, pair, slot, start, end int64) (*closureExecution, error) {
+			manifest, err := readClosureFixtureManifest(fixtureDir)
+			if err != nil {
+				return nil, err
+			}
+			exec := testExecution(template, pair, slot, arm.ID, end)
+			exec.FixtureLogicalSHA256 = manifest.Digest
+			exec.StartNS, exec.EndNS, exec.ElapsedNS = start, end, end-start
+			for i := range exec.Workers {
+				w := &exec.Workers[i]
+				w.BinarySHA256, w.BuildSHA256 = arm.BinarySHA256, closureBuildDigest(arm.Build)
+				w.LaunchNS, w.ExitNS, w.LocalElapsedNS = start, end, end-start
+			}
+			exec.Parent.LocalStartNS, exec.Parent.LocalEndNS = start, end
+			return &exec, nil
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	if code := acquireClosure(t.Context(), a, &stdout, &stderr); code != exitPass || stderr.Len() != 0 {
+		t.Fatalf("rehearsal code=%d stderr=%q, want a clean publication", code, stderr.String())
+	}
+	if !strings.HasPrefix(stdout.String(), "CLOSURE-ACQUISITION-COMPLETE run="+run+" mode=aa purpose=rehearsal executions=1 ") {
+		t.Fatalf("rehearsal stdout = %q", stdout.String())
+	}
+	wire, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("published wire: %v", err)
+	}
+	got, err := decodeClosureRecordSet(wire)
+	if err != nil {
+		t.Fatalf("decode published wire: %v", err)
+	}
+	if got.Header.Attempt != attempt {
+		t.Fatalf("header attempt = %q, want the injected identity attempt %q", got.Header.Attempt, attempt)
+	}
+	if got.Header.Run != run || got.Header.Image != inputs.CaptureImage ||
+		got.Header.Inputs != inputs.CaptureInputsSHA256 || got.Header.SourceInputs != sha256Hex(data) {
+		t.Fatalf("header identities drifted: %+v", got.Header)
+	}
+	if len(got.Executions) != 1 {
+		t.Fatalf("rehearsal executions = %d, want 1", len(got.Executions))
+	}
+	// Without a placement literal the identity is still mandatory: a missing
+	// or bad-shape file refuses before any fixture directory, DB open or
+	// execution, each under its own run root.
+	writeVariant := func(name, runName, attempt string) string {
+		v := closureIdentity{Run: runName, Attempt: attempt, Image: "sha256:" + closureTestDigest,
+			Inputs: closureTestDigest, Protocol: closureTestDigest, Fixture: closureTestDigest, Build: closureTestDigest}
+		raw, err := json.Marshal(&v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(base, name)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	badAttempt := writeVariant("echo-bad-attempt.json", run, "zz")
+	upperAttempt := writeVariant("echo-upper-attempt.json", run, strings.Repeat("D", 32))
+	badRun := writeVariant("echo-bad-run.json", "not-a-run", attempt)
+	executions := 0
+	for _, tc := range []struct{ name, run, identityPath, want string }{
+		{"absent", "bench-20261031T120001Z", filepath.Join(base, "absent.json"), "identity_unavailable"},
+		{"bad attempt shape", "bench-20261031T120002Z", badAttempt, "identity_shape"},
+		{"uppercase attempt", "bench-20261031T120003Z", upperAttempt, "identity_shape"},
+		{"bad run shape", "bench-20261031T120004Z", badRun, "identity_shape"},
+	} {
+		b := closureAcquisition{
+			inputsPath: filepath.Join(prepared, "inputs.json"), planSHA256: sha256Hex(data),
+			mode: "aa", run: tc.run, purpose: "acquisition",
+			out:          filepath.Join(public, tc.run, "samples", "samples.jsonl"),
+			identityPath: tc.identityPath,
+			testExecution: func(*closureAcquisition, closureArm, int64, int64, int64, int64) (*closureExecution, error) {
+				executions++
+				return nil, errors.New("execution seam reached")
+			},
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := acquireClosure(t.Context(), b, &stdout, &stderr); code != exitFail ||
+			stderr.String() != "bencheffects: closure "+tc.want+"\n" {
+			t.Fatalf("%s: code=%d stderr=%q, want the exact %s refusal", tc.name, code, stderr.String(), tc.want)
+		}
+		if executions != 0 {
+			t.Fatalf("%s reached %d executions", tc.name, executions)
+		}
+		if _, err := os.Stat(filepath.Join(public, tc.run, "fixture")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s seeded a fixture: %v", tc.name, err)
+		}
+		if _, err := os.Stat(b.out); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s published samples: %v", tc.name, err)
+		}
+	}
 }
