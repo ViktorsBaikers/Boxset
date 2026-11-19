@@ -2885,6 +2885,64 @@ esac
 EOF
 	chmod 0755 "$1/bin/docker"
 }
+# A fake daemon for the measured work-bind stderr face: create records the exact child argv (one
+# argument per line, so quoting survives) beside the joined call line, and start executes the recorded
+# container CMD with the rw work bind emulated by mapping /bench-data to the host work directory. The
+# orchestrator's own exit code passes through exec unchanged; logs stays the log-driver=none refusal.
+_br_childlog_docker() {
+	cat >"$1/bin/docker" <<'EOF'
+#!/bin/sh
+op=$1
+shift
+case $op in
+create)
+	printf '%s\n' "$*" >>"$FD/ops"
+	_prev=
+	_img=0
+	: >"$FD/cmd"
+	for _a in "$@"; do
+		[ "$_prev" = --name ] && printf '%s\n' "$_a" >"$FD/name"
+		if [ "$_img" = 1 ]; then printf '%s\n' "$_a" >>"$FD/cmd"; fi
+		[ "$_a" = "$IMG" ] && _img=1
+		_prev=$_a
+	done
+	printf 'created 0\n' >"$FD/state"
+	printf '%064d\n' 1
+	;;
+inspect)
+	fmt=$2
+	case $fmt in
+	'{{.Id}}') printf '%064d\n' 1 ;;
+	'{{.Id}} '*) printf '%s /%s %s %s\n' "$(printf '%064d' 1)" "$(cat "$FD/name")" "$RUNID" "$IMG" ;;
+	'{{.State.Status}}'*) cat "$FD/state" ;;
+	'{{.HostConfig.LogConfig.Type}}') printf 'none\n' ;;
+	*'{{range .Mounts}}'*) cat "$FD/mounts" ;;
+	*) exit 1 ;;
+	esac
+	;;
+start)
+	set --
+	while IFS= read -r _l; do set -- "$@" "$_l"; done <"$FD/cmd"
+	_script=$(printf '%s\n' "$3" | sed "s|/bench-data|$WORKSRC|g")
+	shift 3
+	sh -c "$_script" "$@"
+	_s=$?
+	printf 'exited %s\n' "$_s" >"$FD/state"
+	exit "$_s"
+	;;
+logs)
+	printf 'Error grabbing logs: configured logging driver does not support reading\n' >&2
+	exit 1
+	;;
+kill) : ;;
+wait) printf '0\n' ;;
+rm) printf 'removed 0\n' >"$FD/state" ;;
+ps) exit 0 ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod 0755 "$1/bin/docker"
+}
 _brd_prep() { # STAGE
 	CTR=boxset-dev-run-0123456789abcdef
 	RUNID=0123456789abcdef
@@ -5598,6 +5656,156 @@ failed=0 state=failed" ] ||
 	)
 	[ "$_ceo_out" = "rc=0 events=1 outcome=failed bytes=4074 fixture=0 raw=0" ] ||
 		_br_bad "child-err cap overflow" "$_ceo_out"
+
+	# The measured work-bind stderr face: the data-mode child's CMD is wrapped so the orchestrator's
+	# stderr lands in the retained rw work bind (log-driver=none makes docker logs unusable). The fake
+	# daemon executes the recorded CMD, so the redirect, exec exit-code preservation and arg quoting are
+	# proved by the orchestrator's own behavior, and the wrapped shape is asserted from the create argv.
+	_br_childlog_setup() { # DIR: sandbox, fake daemon, orchestrator fixture and the rw work-bind mount set
+		_br_sandbox "$1" || return 1
+		mkdir -p "$1/fd" "$1/scratch" "$1/run/work" "$1/bin" || return 1
+		_br_childlog_docker "$1"
+		printf 'bind %s/cfg /config false\nbind %s/run/work /bench-data true\n' "$1" "$1" >"$1/fd/mounts"
+		cat >"$1/bin/orch" <<'ORCH'
+#!/bin/sh
+printf 'progress: stage=fixture_copy\n' >&2
+printf 'fixture_copy: execution 8: open /bench-data/fixture: permission denied\n' >&2
+for _a in "$@"; do printf 'arg:%s\n' "$_a" >&2; done
+exit "${ORCH_EXIT:-0}"
+ORCH
+		chmod 0755 "$1/bin/orch"
+	}
+	# A nonzero child leaves child.err in the retained work bind with the fixture stderr text, the
+	# orchestrator's exit code passes through exec unchanged, and cleanup keeps the work byte-for-byte.
+	_cln=$_br/childlog-nonzero
+	rm -rf "$_cln"
+	_br_childlog_setup "$_cln" || exit 125
+	_cln_out=$(
+		cd "$_cln" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_cln/bin:$PATH" R=$R T=$_cln/scratch FD=$_cln/fd
+		CTR=boxset-dev-run-0123456789abcdef RUNID=0123456789abcdef IMG=sha256:$(printf '%064d' 3)
+		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+		HAVE_BENCH=1 HAVE_BENCHDATA=1 HAVE_BENCHINPUT=0 BENCHCG= BENCHCPU=0
+		BENCHCFG=$_cln/cfg WORKSRC=$_cln/run/work BENCHRUN=$_cln/run INSRC= BENCHINPUT=
+		DATAMADE=1 OWN=1 COMPLETE=0 CLEANFAIL=0 PENDING= BOUND= REMOVED= REMOVING= CAPMADE=0 SIGNALLED=0
+		ORCH_EXIT=7
+		_br_export_pub || exit 1
+		export PATH R T FD CTR RUNID IMG RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
+		export HAVE_BENCH HAVE_BENCHDATA HAVE_BENCHINPUT BENCHCG BENCHCPU BENCHCFG WORKSRC BENCHRUN INSRC BENCHINPUT
+		export DATAMADE OWN COMPLETE CLEANFAIL PENDING BOUND REMOVED REMOVING CAPMADE SIGNALLED ORCH_EXIT
+		bench_create_container "$_cln/bin/orch" 'arg with spaces' 'arg"quote'
+		docker start -a "$CTR" >/dev/null 2>&1
+		_clchild=$?
+		printf 'child=%s present=%s fixture=%s progress=%s spaces=%s quote=%s\n' "$_clchild" \
+			"$([ -f "$WORKSRC/child.err" ] && printf present || printf absent)" \
+			"$(grep -Fc 'fixture_copy: execution 8' "$WORKSRC/child.err")" \
+			"$(grep -Fc 'progress: stage=fixture_copy' "$WORKSRC/child.err")" \
+			"$(grep -Fc 'arg:arg with spaces' "$WORKSRC/child.err")" \
+			"$(grep -Fc 'arg:arg"quote' "$WORKSRC/child.err")"
+		(exit "$_clchild")
+		cleanup
+	) 2>"$_cln/err"
+	_cln_rc=$?
+	[ "$_cln_rc" = 7 ] &&
+		[ "$_cln_out" = "child=7 present=present fixture=1 progress=1 spaces=1 quote=1" ] &&
+		[ -f "$_cln/run/work/child.err" ] &&
+		grep -Fq "dev-run: private_work_retained=$_cln/run" "$_cln/err" &&
+		grep -Fq -- 'sh -c exec "$0" "$@" 2>/bench-data/child.err' "$_cln/fd/ops" &&
+		grep -Fq -- '--log-driver=none' "$_cln/fd/ops" &&
+		grep -Fq -- '--network none' "$_cln/fd/ops" &&
+		grep -Fq -- '--cap-drop ALL' "$_cln/fd/ops" &&
+		[ "$(sed -n 1p "$_cln/fd/cmd")" = sh ] &&
+		[ "$(sed -n 3p "$_cln/fd/cmd")" = 'exec "$0" "$@" 2>/bench-data/child.err' ] &&
+		[ "$(sed -n 5p "$_cln/fd/cmd")" = 'arg with spaces' ] &&
+		[ "$(sed -n 6p "$_cln/fd/cmd")" = 'arg"quote' ] ||
+		_br_bad "childlog nonzero work-bind" "rc=$_cln_rc out=$_cln_out err=$(tr '\n' ' ' <"$_cln/err")"
+	# A zero child also leaves child.err (progress text) in the work bind and the wrap keeps the
+	# orchestrator's success code; the retained work survives cleanup unchanged.
+	_clz=$_br/childlog-zero
+	rm -rf "$_clz"
+	_br_childlog_setup "$_clz" || exit 125
+	_clz_out=$(
+		cd "$_clz" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_clz/bin:$PATH" R=$R T=$_clz/scratch FD=$_clz/fd
+		CTR=boxset-dev-run-0123456789abcdef RUNID=0123456789abcdef IMG=sha256:$(printf '%064d' 3)
+		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+		HAVE_BENCH=1 HAVE_BENCHDATA=1 HAVE_BENCHINPUT=0 BENCHCG= BENCHCPU=0
+		BENCHCFG=$_clz/cfg WORKSRC=$_clz/run/work BENCHRUN=$_clz/run INSRC= BENCHINPUT=
+		DATAMADE=1 OWN=1 COMPLETE=0 CLEANFAIL=0 PENDING= BOUND= REMOVED= REMOVING= CAPMADE=0 SIGNALLED=0
+		ORCH_EXIT=0
+		_br_export_pub || exit 1
+		export PATH R T FD CTR RUNID IMG RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
+		export HAVE_BENCH HAVE_BENCHDATA HAVE_BENCHINPUT BENCHCG BENCHCPU BENCHCFG WORKSRC BENCHRUN INSRC BENCHINPUT
+		export DATAMADE OWN COMPLETE CLEANFAIL PENDING BOUND REMOVED REMOVING CAPMADE SIGNALLED ORCH_EXIT
+		bench_create_container "$_clz/bin/orch" 'arg with spaces' 'arg"quote'
+		docker start -a "$CTR" >/dev/null 2>&1
+		_clchild=$?
+		printf 'child=%s present=%s progress=%s spaces=%s quote=%s\n' "$_clchild" \
+			"$([ -f "$WORKSRC/child.err" ] && printf present || printf absent)" \
+			"$(grep -Fc 'progress: stage=fixture_copy' "$WORKSRC/child.err")" \
+			"$(grep -Fc 'arg:arg with spaces' "$WORKSRC/child.err")" \
+			"$(grep -Fc 'arg:arg"quote' "$WORKSRC/child.err")"
+		(exit "$_clchild")
+		cleanup
+	) 2>"$_clz/err"
+	_clz_rc=$?
+	[ "$_clz_rc" = 0 ] &&
+		[ "$_clz_out" = "child=0 present=present progress=1 spaces=1 quote=1" ] &&
+		[ -f "$_clz/run/work/child.err" ] &&
+		grep -Fq -- 'sh -c exec "$0" "$@" 2>/bench-data/child.err' "$_clz/fd/ops" ||
+		_br_bad "childlog zero work-bind" "rc=$_clz_rc out=$_clz_out err=$(tr '\n' ' ' <"$_clz/err")"
+	# Without the work bind the measured CMD stays the byte-exact orchestrator argv: the wrap belongs
+	# to the data mode alone and never reaches a V1 bench, ordinary or capture container.
+	_clp=$_br/childlog-plain
+	rm -rf "$_clp"
+	_br_childlog_setup "$_clp" || exit 125
+	_clp_out=$(
+		cd "$_clp" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_clp/bin:$PATH" R=$R T=$_clp/scratch FD=$_clp/fd
+		CTR=boxset-dev-run-0123456789abcdef RUNID=0123456789abcdef IMG=sha256:$(printf '%064d' 3)
+		HAVE_BENCH=1 HAVE_BENCHDATA=0 HAVE_BENCHINPUT=0 BENCHCG= BENCHCPU=0
+		BENCHCFG=$_clp/cfg WORKSRC=$_clp/run/work BENCHRUN=$_clp/run INSRC= BENCHINPUT=
+		PENDING= BOUND= REMOVED=
+		export PATH R T FD CTR RUNID IMG HAVE_BENCH HAVE_BENCHDATA HAVE_BENCHINPUT BENCHCG BENCHCPU
+		export BENCHCFG WORKSRC BENCHRUN INSRC BENCHINPUT PENDING BOUND REMOVED
+		bench_create_container "$_clp/bin/orch" 'arg with spaces'
+		printf 'rc=%s first=%s wrapped=%s\n' "$?" "$(sed -n 1p "$FD/cmd")" \
+			"$(grep -Fc 'sh -c exec' "$FD/ops")"
+	) 2>"$_clp/err"
+	[ "$_clp_out" = "rc=0 first=$_clp/bin/orch wrapped=0" ] ||
+		_br_bad "childlog plain unwrapped" "$_clp_out err=$(tr '\n' ' ' <"$_clp/err")"
+	# Redirect-failure path: a read-only work bind is the existing pre-start mount refusal, unchanged by
+	# the wrap. The bind is verified writable before start, so the redirect open is never a started-child
+	# failure: the sole reached leaf is the mount-set identity refusal and no child.err is created.
+	_clr=$_br/childlog-readonly
+	rm -rf "$_clr"
+	_br_sandbox "$_clr" || exit 125
+	mkdir -p "$_clr/fd" "$_clr/scratch" "$_clr/run/work" || exit 125
+	_br_fake_docker "$_clr"
+	printf 'bind %s/cfg /config false\nbind %s/run/work /bench-data false\n' "$_clr" "$_clr" >"$_clr/fd/mounts"
+	_clr_out=$(
+		cd "$_clr" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_clr/bin:$PATH" FD=$_clr/fd CTR=boxset-dev-run-0123456789abcdef
+		HAVE_BENCH=1 HAVE_BENCHDATA=1 HAVE_BENCHINPUT=0
+		BENCHCFG=$_clr/cfg WORKSRC=$_clr/run/work INSRC= BENCHINPUT=
+		bench_ineligible() { printf '%s\n' "$1" >>"$FD/leaves"; }
+		bench_retain_fault() { printf '%s\n' "$1" >>"$FD/leaves"; }
+		export PATH FD CTR HAVE_BENCH HAVE_BENCHDATA HAVE_BENCHINPUT BENCHCFG WORKSRC INSRC BENCHINPUT
+		bench_mounts prepare
+		printf 'dmnt=%s rw=%s leaves=%s childerr=%s\n' "$DMNT" "$MOUNT_RW" \
+			"$(tr '\n' ' ' <"$FD/leaves")" \
+			"$([ -e "$WORKSRC/child.err" ] && printf present || printf absent)"
+	) 2>"$_clr/err"
+	[ "$_clr_out" = "dmnt=0 rw=0 leaves=BD-MOUNTS:prepare:measured:inspect:mount_set:identity  childerr=absent" ] ||
+		_br_bad "childlog read-only pre-start refusal" "$_clr_out err=$(tr '\n' ' ' <"$_clr/err")"
 
 	_ob_event_start=$_br_fail
 	for _ob_event_case in foreign_allowed foreign_runnable sibling_runnable mounted_identity_shape; do
