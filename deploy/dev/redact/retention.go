@@ -8923,8 +8923,7 @@ func retainInventoryPass(root *os.File, launch string, budget *retainBudget, ent
 					walkErr = retainInventoryFailure("enumerate", "bounded_tree", "read", errRetainIdentity)
 					break
 				}
-				d := (*syscall.Dirent)(unsafe.Pointer(&buffer[offset]))
-				length := int(d.Reclen)
+				length := int(binary.LittleEndian.Uint16(buffer[offset+16 : offset+18]))
 				if length < 20 || length > n-offset {
 					walkErr = retainInventoryFailure("enumerate", "bounded_tree", "read", errRetainIdentity)
 					break
@@ -9199,8 +9198,7 @@ func retainParentNamespace(parent *os.File, path string, entries []retainInvento
 			if n-offset < 20 {
 				return retainInventoryFailure("enumerate", "bounded_tree", "read", errRetainIdentity)
 			}
-			entry := (*syscall.Dirent)(unsafe.Pointer(&buffer[offset]))
-			length := int(entry.Reclen)
+			length := int(binary.LittleEndian.Uint16(buffer[offset+16 : offset+18]))
 			if length < 20 || length > n-offset {
 				return retainInventoryFailure("enumerate", "bounded_tree", "read", errRetainIdentity)
 			}

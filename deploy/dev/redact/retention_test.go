@@ -2121,6 +2121,118 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			})
 		}
 	})
+	t.Run("inventory synthetic dirent offsets", func(t *testing.T) {
+		path := t.TempDir()
+		workPath := filepath.Join(path, "work")
+		if err := os.MkdirAll(workPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"alpha", "beta"} {
+			if err := os.WriteFile(filepath.Join(workPath, name), []byte("payload"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		root, err := os.Open(workPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := root.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		zero := strings.Repeat("0", 64)
+		launch := strings.Join([]string{"launch1", "acquire", zero, zero, zero, "fixture", "owner",
+			zero, zero, zero, zero, "W1", "i1", "bench-20261031T120000Z",
+			strings.Repeat("1", 32), strings.Repeat("2", 32)}, ":")
+		budget, err := newRetainBudget("500", "500", func() (int64, int64, error) { return 0, 0, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Odd record lengths leave every follower at an unaligned offset>0,
+		// the layout the interior-pointer Reclen conversion straddled under checkptr.
+		record := func(name string, kind byte, reclen int) []byte {
+			rec := make([]byte, reclen)
+			binary.LittleEndian.PutUint16(rec[16:18], uint16(reclen))
+			rec[18] = kind
+			copy(rec[19:], name)
+			return rec
+		}
+		var buffer []byte
+		for _, rec := range [][]byte{
+			record(".", syscall.DT_DIR, 21),
+			record("beta", syscall.DT_REG, 25),
+			record("..", syscall.DT_DIR, 22),
+			record("alpha", syscall.DT_REG, 26),
+		} {
+			buffer = append(buffer, rec...)
+		}
+		syntheticOps := func(data []byte) retainOps {
+			ops := realRetainOps()
+			calls := 0
+			ops.dirent = func(fd int, out []byte) (int, error) {
+				calls++
+				if calls > 1 {
+					return 0, nil
+				}
+				return copy(out, data), nil
+			}
+			return ops
+		}
+		want, err := retainInventoryPass(root, launch, budget, nil, false, realRetainOps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := retainInventoryPass(root, launch, budget, nil, false, syntheticOps(buffer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) || len(got) != 3 || got[1].path != "alpha" || got[2].path != "beta" {
+			t.Fatalf("synthetic inventory = %+v; want %+v", got, want)
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("synthetic entry %d = %+v; want %+v", i, got[i], want[i])
+			}
+		}
+		if _, err := retainInventoryPass(root, launch, budget, got, true, syntheticOps(buffer)); err != nil {
+			t.Fatalf("synthetic recheck = %v", err)
+		}
+		gotDigest, err := retainInventoryDigest(launch, got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDigest, err := retainInventoryDigest(launch, want)
+		if err != nil || gotDigest != wantDigest {
+			t.Fatalf("synthetic digest = %q/%v; want %q", gotDigest, err, wantDigest)
+		}
+		if err := retainParentNamespace(root, "", want, make([]bool, len(want)), budget, syntheticOps(buffer)); err != nil {
+			t.Fatalf("synthetic parent namespace = %v", err)
+		}
+		patched := func(reclen uint16) []byte {
+			out := append([]byte{}, buffer...)
+			binary.LittleEndian.PutUint16(out[21+16:21+18], reclen)
+			return out
+		}
+		for _, tc := range []struct {
+			name string
+			data []byte
+		}{
+			{"reclen below minimum", patched(19)},
+			{"reclen beyond remainder", patched(4096)},
+			{"truncated final record", buffer[:68+19]},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const leaf = "BD-PURGE:purge:work:enumerate:bounded_tree:read"
+				if _, err := retainInventoryPass(root, launch, budget, nil, false, syntheticOps(tc.data)); retainReachedLeaf(err) != leaf || !errors.Is(err, errRetainIdentity) {
+					t.Fatalf("synthetic inventory refusal = %v; want %s", err, leaf)
+				}
+				if err := retainParentNamespace(root, "", want, make([]bool, len(want)), budget, syntheticOps(tc.data)); retainReachedLeaf(err) != leaf || !errors.Is(err, errRetainIdentity) {
+					t.Fatalf("synthetic namespace refusal = %v; want %s", err, leaf)
+				}
+			})
+		}
+	})
 
 	t.Run("inventory literal binary preimages", func(t *testing.T) {
 		const zero = "0000000000000000000000000000000000000000000000000000000000000000"
