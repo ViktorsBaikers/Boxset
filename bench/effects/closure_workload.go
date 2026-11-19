@@ -92,6 +92,12 @@ type closureAcquisition struct {
 	// testPreparedHooks injects the prepared-reader's read/re-fstat seam;
 	// production leaves it nil.
 	testPreparedHooks *closurePreparedReaderHooks
+
+	// testReadProcess and testReadContainer inject the execution's resource
+	// readers; production leaves both nil and reads the real process/cgroup
+	// windows.
+	testReadProcess   func(int64) (closureProcess, error)
+	testReadContainer func() (closureContainer, error)
 }
 
 // readClosureInputs strictly decodes the immutable input bundle.
@@ -490,6 +496,15 @@ func closureExecutionOnce(ctx context.Context, a closureAcquisition, arm closure
 		testEnd := now().Sub(runStart).Nanoseconds()
 		return a.testExecution(&a, arm, pair, slot, testStart, testEnd)
 	}
+	position := 2*(pair-1) + slot
+	readProcess := closureReadProcess
+	if a.testReadProcess != nil {
+		readProcess = a.testReadProcess
+	}
+	readContainer := closureReadContainer
+	if a.testReadContainer != nil {
+		readContainer = a.testReadContainer
+	}
 	workRoot := filepath.Join(filepath.Dir(filepath.Dir(a.out)), "work")
 	fixtureBase := filepath.Join(filepath.Dir(filepath.Dir(a.out)), "fixture")
 	if a.workRoot != "" {
@@ -507,13 +522,13 @@ func closureExecutionOnce(ctx context.Context, a closureAcquisition, arm closure
 	}
 	snapshot := filepath.Join(fixtureBase, closureSnapshotDB)
 	if err := copyClosureFile(snapshot, filepath.Join(dir, "boxset.db")); err != nil {
-		return nil, errors.New("fixture_copy")
+		return nil, fmt.Errorf("fixture_copy: execution %d: %w", position, err)
 	}
 	execCtx, cancel := context.WithTimeout(ctx, closureWorkerBound)
 	defer cancel()
 	start := time.Since(runStart).Nanoseconds()
 	exec := &closureExecution{
-		Schema: closureWireSchema, Type: "execution", Position: 2*(pair-1) + slot,
+		Schema: closureWireSchema, Type: "execution", Position: position,
 		Pair: pair, Slot: slot, Arm: arm.ID, StartNS: start,
 		FixtureLogicalSHA256: fixtureDigest,
 	}
@@ -521,13 +536,13 @@ func closureExecutionOnce(ctx context.Context, a closureAcquisition, arm closure
 	if err := closureVerifyBinary(binary, arm.BinarySHA256); err != nil {
 		return nil, err
 	}
-	parentStart, err := closureReadProcess(start)
+	parentStart, err := readProcess(start)
 	if err != nil {
-		return nil, errors.New("parent_resources")
+		return nil, fmt.Errorf("parent_resources: execution %d: %w", position, err)
 	}
-	containerStart, err := closureReadContainer()
+	containerStart, err := readContainer()
 	if err != nil {
-		return nil, errors.New("container_resources")
+		return nil, fmt.Errorf("container_resources: execution %d: %w", position, err)
 	}
 	for id := int64(1); id <= 130; id++ {
 		worker, _, err := closureRunWorker(execCtx, a, arm, binary, dir, id, false, a.mode == "write-block" && arm.Control != "none", runStart)
@@ -549,9 +564,9 @@ func closureExecutionOnce(ctx context.Context, a closureAcquisition, arm closure
 	}
 	exec.EndNS = time.Since(runStart).Nanoseconds()
 	exec.ElapsedNS = exec.EndNS - exec.StartNS
-	parentEnd, err := closureReadProcess(exec.EndNS)
+	parentEnd, err := readProcess(exec.EndNS)
 	if err != nil {
-		return nil, errors.New("parent_resources")
+		return nil, fmt.Errorf("parent_resources: execution %d: %w", position, err)
 	}
 	exec.Parent = parentEnd
 	exec.Parent.RSSStartBytes = parentStart.RSSStartBytes
@@ -563,9 +578,9 @@ func closureExecutionOnce(ctx context.Context, a closureAcquisition, arm closure
 	exec.Parent.WriteBytesStart = parentStart.WriteBytesStart
 	exec.Parent.LocalStartNS = start
 	exec.Parent.Operations = 131
-	containerEnd, err := closureReadContainer()
+	containerEnd, err := readContainer()
 	if err != nil {
-		return nil, errors.New("container_resources")
+		return nil, fmt.Errorf("container_resources: execution %d: %w", position, err)
 	}
 	exec.Container = containerEnd
 	exec.Container.CurrentStartBytes = containerStart.CurrentStartBytes

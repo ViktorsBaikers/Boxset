@@ -767,6 +767,168 @@ func TestClosureExecutionRefusesPreExistingWork(t *testing.T) {
 	}
 }
 
+// closureRefusalWorld holds a work root whose fixture copy and arm binary
+// verify, with stub workers that report their own id/kind and no queries, so
+// an execution reaches the resource readers and the late windows without a
+// real fixture or composition.
+func closureRefusalWorld(t *testing.T) (closureAcquisition, closureArm, map[string]string) {
+	t.Helper()
+	base := t.TempDir()
+	workRoot := filepath.Join(base, "work")
+	fixtureDir := filepath.Join(workRoot, "fixture")
+	if err := os.MkdirAll(fixtureDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixtureDir, closureSnapshotDB), []byte("closure fixture bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	planPath := filepath.Join(base, "inputs.json")
+	if err := os.WriteFile(planPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reports := filepath.Join(base, "reports")
+	if err := os.Mkdir(reports, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for id := int64(1); id <= 131; id++ {
+		kind := "cold"
+		if id == 131 {
+			kind = "warm"
+		}
+		report := closureWorkerReport{Worker: closureWorker{ID: id, Kind: kind}}
+		canonicalizeWorkerReport(&report)
+		data, err := json.Marshal(&report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(reports, fmt.Sprintf("%d-%s.json", id, kind)), append(data, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binary := filepath.Join(base, "arm.sh")
+	script := "#!/bin/sh\n" +
+		"id=; kind=\n" +
+		"while [ $# -gt 0 ]; do\n" +
+		"  case \"$1\" in\n" +
+		"    -worker-id) id=$2; shift 2 ;;\n" +
+		"    -worker-kind) kind=$2; shift 2 ;;\n" +
+		"    *) shift ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"cat '" + reports + "'/\"$id-$kind.json\"\n"
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := closureAcquisition{inputsPath: planPath, mode: "aa", workRoot: workRoot, oracle: &closureOracle{}}
+	return a, closureArm{ID: "a1", BinarySHA256: sha256Hex([]byte(script))}, map[string]string{"a1": binary}
+}
+
+// TestClosureExecutionRefusalReasonParameters proves the acquisition refusals
+// carry the wire execution position and the inner cause: each forced failure
+// keeps its token prefix for the grep controls, names 2*(pair-1)+slot, and
+// wraps the reader's own error. The nil seams keep the real readers, so a
+// healthy execution still records positive process and container windows.
+func TestClosureExecutionRefusalReasonParameters(t *testing.T) {
+	t.Run("fixture_copy", func(t *testing.T) {
+		a, arm, binaries := closureRefusalWorld(t)
+		if err := os.Remove(filepath.Join(a.workRoot, "fixture", closureSnapshotDB)); err != nil {
+			t.Fatal(err)
+		}
+		_, err := closureExecutionOnce(t.Context(), a, arm, binaries, 1, 1, "", time.Now())
+		if err == nil || !strings.HasPrefix(err.Error(), "fixture_copy: execution 1: ") {
+			t.Fatalf("fixture_copy refusal = %v, want the token and execution 1 prefix", err)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("fixture_copy refusal = %v, want the inner not-exist cause", err)
+		}
+	})
+	t.Run("parent_resources before the workers", func(t *testing.T) {
+		a, arm, binaries := closureRefusalWorld(t)
+		inner := errors.New("proc_io")
+		a.testReadProcess = func(int64) (closureProcess, error) { return closureProcess{}, inner }
+		_, err := closureExecutionOnce(t.Context(), a, arm, binaries, 1, 2, "", time.Now())
+		if err == nil || err.Error() != "parent_resources: execution 2: proc_io" {
+			t.Fatalf("parent_resources refusal = %v, want execution 2 naming proc_io", err)
+		}
+		if !errors.Is(err, inner) {
+			t.Fatalf("parent_resources lost the inner cause: %v", err)
+		}
+	})
+	t.Run("container_resources before the workers", func(t *testing.T) {
+		a, arm, binaries := closureRefusalWorld(t)
+		inner := errors.New("memory_current")
+		// testReadProcess stays nil: the real process reader runs first and
+		// succeeds, so the refusal below is the container's, not the process's.
+		a.testReadContainer = func() (closureContainer, error) { return closureContainer{}, inner }
+		_, err := closureExecutionOnce(t.Context(), a, arm, binaries, 4, 2, "", time.Now())
+		if err == nil || err.Error() != "container_resources: execution 8: memory_current" {
+			t.Fatalf("container_resources refusal = %v, want execution 8 naming memory_current", err)
+		}
+		if !errors.Is(err, inner) {
+			t.Fatalf("container_resources lost the inner cause: %v", err)
+		}
+	})
+	t.Run("parent_resources after the workers", func(t *testing.T) {
+		a, arm, binaries := closureRefusalWorld(t)
+		inner := errors.New("proc_io_shape")
+		calls := 0
+		a.testReadProcess = func(int64) (closureProcess, error) {
+			calls++
+			if calls == 1 {
+				return closureProcess{RSSEndBytes: 1}, nil
+			}
+			return closureProcess{}, inner
+		}
+		a.testReadContainer = func() (closureContainer, error) { return closureContainer{CurrentEndBytes: 1}, nil }
+		_, err := closureExecutionOnce(t.Context(), a, arm, binaries, 2, 1, "", time.Now())
+		if err == nil || err.Error() != "parent_resources: execution 3: proc_io_shape" {
+			t.Fatalf("late parent_resources refusal = %v, want execution 3 naming proc_io_shape", err)
+		}
+		if !errors.Is(err, inner) {
+			t.Fatalf("late parent_resources lost the inner cause: %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("process reader called %d times, want the early and late windows", calls)
+		}
+	})
+	t.Run("container_resources after the workers", func(t *testing.T) {
+		a, arm, binaries := closureRefusalWorld(t)
+		inner := errors.New("memory_events")
+		a.testReadProcess = func(int64) (closureProcess, error) { return closureProcess{RSSEndBytes: 1}, nil }
+		calls := 0
+		a.testReadContainer = func() (closureContainer, error) {
+			calls++
+			if calls == 1 {
+				return closureContainer{CurrentEndBytes: 1}, nil
+			}
+			return closureContainer{}, inner
+		}
+		_, err := closureExecutionOnce(t.Context(), a, arm, binaries, 3, 2, "", time.Now())
+		if err == nil || err.Error() != "container_resources: execution 6: memory_events" {
+			t.Fatalf("late container_resources refusal = %v, want execution 6 naming memory_events", err)
+		}
+		if !errors.Is(err, inner) {
+			t.Fatalf("late container_resources lost the inner cause: %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("container reader called %d times, want the early and late windows", calls)
+		}
+	})
+	t.Run("nil seams read the real windows", func(t *testing.T) {
+		a, arm, binaries := closureRefusalWorld(t)
+		exec, err := closureExecutionOnce(t.Context(), a, arm, binaries, 1, 1, "", time.Now())
+		if err != nil {
+			t.Fatalf("nil-seam execution: %v", err)
+		}
+		if exec.Position != 1 || exec.Pair != 1 || exec.Slot != 1 {
+			t.Fatalf("execution position = %d pair %d slot %d, want 1/1/1", exec.Position, exec.Pair, exec.Slot)
+		}
+		if exec.Parent.RSSEndBytes <= 0 || exec.Container.CurrentEndBytes <= 0 {
+			t.Fatalf("nil seams skipped the real readers: parent=%+v container=%+v", exec.Parent, exec.Container)
+		}
+	})
+}
+
 // TestClosureIdentityDecoderRefusals proves the live file-based identity
 // transport refuses before seed, DB open and execution: an absent, malformed,
 // duplicate-key or bad-shape identity file each names its exact token, and a
