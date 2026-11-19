@@ -49,9 +49,12 @@ make test
 This is three pinned invocations, each in its own child: the ordinary, race and
 lint children request the 1800 s runner deadline, the bench child requests
 3600 s, and every other child keeps the 600 s default.
+The ordinary child also passes an inner `-timeout 1770s` to go test, below the
+runner ceiling, so Go's default 10 m binary timeout cannot cut the long ordinary
+cohort short.
 
 ```sh
-scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=0 go test -count=1 ./...'
+scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=0 go test -count=1 -timeout 1770s ./...'
 scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=1 go test -race -p 2 -count=1 ./internal/... ./cmd/... ./deploy/dev/redact/...'
 scripts/dev-run.sh -- bun --cwd=web run test
 ```
