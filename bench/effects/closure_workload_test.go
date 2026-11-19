@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -914,6 +915,24 @@ func TestClosureExecutionRefusalReasonParameters(t *testing.T) {
 			t.Fatalf("container reader called %d times, want the early and late windows", calls)
 		}
 	})
+	t.Run("worker_exit cause through the cold wrap", func(t *testing.T) {
+		a, arm, binaries := closureRefusalWorld(t)
+		script := "#!/bin/sh\nexit 3\n"
+		binary := filepath.Join(t.TempDir(), "exit-arm.sh")
+		if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		arm.BinarySHA256 = sha256Hex([]byte(script))
+		binaries["a1"] = binary
+		_, err := closureExecutionOnce(t.Context(), a, arm, binaries, 1, 1, "", time.Now())
+		if err == nil || err.Error() != "cold=1 worker_exit: exit status 3" {
+			t.Fatalf("cold worker_exit refusal = %v, want cold=1 worker_exit: exit status 3", err)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+			t.Fatalf("cold wrap lost the exit status: %v", err)
+		}
+	})
 	t.Run("nil seams read the real windows", func(t *testing.T) {
 		a, arm, binaries := closureRefusalWorld(t)
 		exec, err := closureExecutionOnce(t.Context(), a, arm, binaries, 1, 1, "", time.Now())
@@ -1336,8 +1355,61 @@ func TestClosureWorkerFDOwnership(t *testing.T) {
 		binary := stub("exit-refusal", "exit 1\n")
 		want := nextFreeFD(t)
 		_, _, err := closureRunWorker(t.Context(), acquisition(), closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
-		if err == nil || err.Error() != "worker_exit" {
-			t.Fatalf("failed worker = %v, want worker_exit", err)
+		if err == nil || err.Error() != "worker_exit: exit status 1" {
+			t.Fatalf("failed worker = %v, want worker_exit: exit status 1", err)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("failed worker lost the exit status: %v", err)
+		}
+		assertFreed(t, want)
+	})
+
+	t.Run("worker_exit signal", func(t *testing.T) {
+		binary := stub("kill-refusal", "kill -9 $$\n")
+		want := nextFreeFD(t)
+		_, _, err := closureRunWorker(t.Context(), acquisition(), closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
+		if err == nil || err.Error() != "worker_exit: signal: killed" {
+			t.Fatalf("self-killed worker = %v, want worker_exit: signal: killed", err)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != -1 {
+			t.Fatalf("self-killed worker lost the signal: %v", err)
+		}
+		assertFreed(t, want)
+	})
+
+	t.Run("worker_exit context cancel", func(t *testing.T) {
+		witness := filepath.Join(base, "cancel-witness")
+		binary := stub("cancel-refusal", ": > '"+witness+"'\nexec sleep 30\n")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		want := nextFreeFD(t)
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, err := closureRunWorker(ctx, acquisition(), closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
+			errCh <- err
+		}()
+		// Cancel only after the stub proves it started: a cancel before
+		// Start yields context.Canceled, not the kill's ExitError.
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if _, err := os.Stat(witness); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("cancel stub never started")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+		err := <-errCh
+		if err == nil || err.Error() != "worker_exit: signal: killed" {
+			t.Fatalf("cancelled worker = %v, want worker_exit: signal: killed", err)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != -1 {
+			t.Fatalf("cancelled worker lost the kill signal: %v", err)
 		}
 		assertFreed(t, want)
 	})

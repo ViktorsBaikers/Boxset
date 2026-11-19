@@ -693,7 +693,7 @@ func closureRunWorker(ctx context.Context, a closureAcquisition, arm closureArm,
 	launch := time.Since(runStart).Nanoseconds()
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, nil, errors.New("worker_exit")
+		return nil, nil, fmt.Errorf("worker_exit: %w", err)
 	}
 	var report closureWorkerReport
 	if err := closureDecodeJSON(out, &report, reflect.TypeFor[closureWorkerReport](), 4<<20, "worker_report"); err != nil {
