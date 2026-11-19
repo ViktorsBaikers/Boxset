@@ -95,7 +95,20 @@ func artworkResultCases(t *testing.T) {
 		})
 	}
 	t.Run("target_start_unknown", func(t *testing.T) {
-		r, err := Run(t.Context(), Spec{Path: filepath.Join(t.TempDir(), "absent"), Timeout: time.Second, AttemptID: AttemptID{61}})
+		// Join the guardian and cancel at terminal so a load-spent deadline cannot flip the timeout flags.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		childExited := make(chan struct{})
+		fixture := launchFixture{
+			wait: func(cmd *exec.Cmd) error { err := cmd.Wait(); close(childExited); return err },
+			observe: func(phase string, _ int, _ context.Context) {
+				if phase == "terminal" {
+					<-childExited
+					cancel()
+				}
+			},
+		}
+		r, err := Run(context.WithValue(ctx, launchFixtureKey{}, fixture), Spec{Path: filepath.Join(t.TempDir(), "absent"), Timeout: 30 * time.Second, AttemptID: AttemptID{61}})
 		if !errors.Is(err, ErrCompletionUnknown) || r.Completion.State != CompletionUnknown {
 			t.Fatalf("start failure=%+v %v", r, err)
 		}
@@ -356,7 +369,9 @@ func (c artworkDeadlineContext) Err() error {
 func artworkObserverCases(t *testing.T) {
 	for n, name := range []string{"none", "known_false_timeout", "known_true_timeout", "unknown_timeout", "trailing", "retained_origin_trailing", "guardian_status", "guardian_wait", "output_join", "guardian_status_output_join", "true_timeout_trailing", "true_timeout_guardian_status", "true_timeout_guardian_wait", "true_timeout_output_join", "true_timeout_guardian_status_output_join", "exit_negative2", "exit_255", "exit_256", "invalid_deadline", "invalid_completion", "owner_deadline", "nonquiescent_none"} {
 		t.Run(name, func(t *testing.T) {
-			frame := childFrame{Version: 1, Role: "managed", Phase: "terminal", AttemptID: AttemptID{byte(100 + n)}, Exit: -1, Completion: TreeQuiescent, CleanupDeadlineUnixNano: time.Now().Add(waitDelay).UnixNano(), exitKnown: true, timeoutKnown: true}
+			// Non-binding: production arms the cleanup bound at finish, after launch
+			// costs, so the trailing-frame check cannot race a setup-spent deadline.
+			frame := childFrame{Version: 1, Role: "managed", Phase: "terminal", AttemptID: AttemptID{byte(100 + n)}, Exit: -1, Completion: TreeQuiescent, CleanupDeadlineUnixNano: time.Now().Add(3 * waitDelay).UnixNano(), exitKnown: true, timeoutKnown: true}
 			boundary := "none"
 			exitKnown, timedOut, timeoutKnown := true, false, true
 			exit := -1
@@ -372,6 +387,12 @@ func artworkObserverCases(t *testing.T) {
 					close(release)
 				}
 			}()
+			childExited := make(chan struct{})
+			fixture.wait = func(cmd *exec.Cmd) error {
+				err := cmd.Wait()
+				close(childExited)
+				return err
+			}
 			fault := strings.TrimPrefix(name, "true_timeout_")
 			if fault != name {
 				frame.TimedOut, timedOut = true, true
@@ -392,11 +413,9 @@ func artworkObserverCases(t *testing.T) {
 				status = 7
 				boundary = "BC-ART-SRC:execution:child:finish:guardian_status:status"
 			case "guardian_wait":
-				frame.CleanupDeadlineUnixNano = time.Now().Add(300 * time.Millisecond).UnixNano()
-				fixture.wait = func(cmd *exec.Cmd) error { err := cmd.Wait(); <-release; return err }
+				fixture.wait = func(cmd *exec.Cmd) error { err := cmd.Wait(); close(childExited); <-release; return err }
 				boundary = "BC-ART-SRC:execution:child:finish:guardian_wait:status"
 			case "output_join", "guardian_status_output_join":
-				frame.CleanupDeadlineUnixNano = time.Now().Add(300 * time.Millisecond).UnixNano()
 				fixture.drain = func() { <-release }
 				fixture.observe = func(phase string, _ int, _ context.Context) {
 					if phase == "output-join" {
@@ -443,6 +462,10 @@ func artworkObserverCases(t *testing.T) {
 			}
 			observe := fixture.observe
 			fixture.observe = func(phase string, pid int, owner context.Context) {
+				if phase == "terminal" {
+					// Pending EOF, not the cleanup deadline, must decide the trailing-frame check.
+					<-childExited
+				}
 				if name != "owner_deadline" && owner.Err() != nil {
 					t.Errorf("observer phase=%s has expired enclosing context: %v", phase, owner.Err())
 				}
