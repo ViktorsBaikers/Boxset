@@ -142,7 +142,11 @@
 # its terminal (`failed`, or `interrupted` for HUP/INT/TERM) and leaves the private work and the
 # run in place,
 # reporting `dev-run: private_work_retained=RUN`; success records a complete durable
-# terminal and keeps the work. `dev-run: retention_failed` means the evidence itself could not be persisted:
+# terminal and keeps the work. A nonzero measured child without its own accepted leaf also
+# keeps a best-effort stderr tail: before the measured removal, `docker logs --tail 128` streams
+# through the capped redactor (4096 bytes, pipe-only) into the retained scratch's child.err; a
+# refused or overflowing capture changes no status, leaf or identity line, and a zero-exit child
+# writes no child.err. `dev-run: retention_failed` means the evidence itself could not be persisted:
 # the last synced artifact and the private work both stay. No SIGKILL is promised and no unknown
 # path is traversed.
 # Bootstrap before the redactor exists prints only a fixed reason word; recovery:
@@ -3045,6 +3049,11 @@ bench_child_exit() {
 	[ "$CHILD" != 0 ] || return 0
 	[ -z "${CHILD_LEAF:-}" ] || return 0
 	bench_leaf "BD-CHILD:terminal:measured:exit:nonzero:status"
+	_bl=$?
+	# Best-effort and pipe-only through the capped redactor (P-03): a refused or
+	# overflowing capture never changes the exit status, the leaves or log=none.
+	timeout 30 docker logs --tail 128 "$CTR" 2>&1 | "$R" -cap 4096 >"$T/child.err" || :
+	return "$_bl"
 }
 bench_child_exit
 

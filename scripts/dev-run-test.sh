@@ -2869,6 +2869,12 @@ start)
 	[ ! -e "$FD/start.status" ] || _s=$(cat "$FD/start.status")
 	exit "$_s"
 	;;
+logs)
+	[ ! -e "$FD/logs.fail" ] || { printf 'Error grabbing logs: configured logging driver does not support reading\n' >&2; exit 1; }
+	[ ! -e "$FD/logs.big" ] || awk 'BEGIN { for (i = 0; i < 128; i++) printf "%064d\n", i }'
+	printf 'fixture_copy: execution 8: open /bench-data/fixture: permission denied\n' >&2
+	printf 'authorization: Bearer %s\n' "${BOXSET_TEST_SECRET:-fixture-token}" >&2
+	;;
 kill) [ ! -e "$FD/kill.fail" ] || exit 1 ;;
 wait) [ ! -e "$FD/wait.fail" ] || exit 1; [ ! -e "$FD/wait" ] || cat "$FD/wait" ;;
 rm) [ ! -e "$FD/rm.fail" ] || exit 1 ;;
@@ -5466,6 +5472,132 @@ reuse_sp=0 reuse_dsp=1 reuse_dmis=M" ] ||
 complete=1 failed_flag=1
 failed=0 state=failed" ] ||
 		_br_bad "child-diag failed branch" "$_cdb_out"
+	# The failed child's stderr tail: bench_child_exit streams docker logs through
+	# the capped redactor into the scratch, and the exit cleanup retains that
+	# scratch as diagnostics with the child's own status. The selected token never
+	# lands raw; the fixture_copy death line survives.
+	_cec=$_br/child-err-capture
+	rm -rf "$_cec"
+	_br_sandbox "$_cec" || exit 125
+	mkdir -p "$_cec/fd" "$_cec/scratch" "$_cec/run/work" || exit 125
+	_br_fake_docker "$_cec"
+	_cec_out=$(
+		cd "$_cec" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_cec/bin:$PATH" R=$R T=$_cec/scratch FD=$_cec/fd
+		CTR=boxset-dev-run-0123456789abcdef
+		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+		HAVE_BENCHDATA=1 CHILD=1 CHILD_LEAF= DATAMADE=1 BENCHRUN=$_cec/run
+		OWN=1 COMPLETE=0 CLEANFAIL=0 PENDING= BOUND= REMOVED= REMOVING= CAPMADE=0 SIGNALLED=0
+		BOXSET_TEST_SECRET=child-log-fixture-token
+		_br_export_pub || exit 1
+		export PATH R T FD CTR RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_TERMINAL HAVE_BENCHDATA CHILD
+		export BOXSET_TEST_SECRET
+		bench_child_exit
+		printf 'rc=%s events=%s outcome=%s bytes=%s redacted=%s raw=%s fixture=%s\n' "$?" \
+			"$(grep -c '"boundary_id":"BD-CHILD:terminal:measured:exit:nonzero:status"' "$RET_DIR/events.jsonl")" \
+			"$(sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p' "$RET_DIR/events.jsonl")" \
+			"$(wc -c <"$T/child.err" | tr -d ' ')" \
+			"$(grep -Fc 'authorization: Bearer [REDACTED]' "$T/child.err")" \
+			"$(grep -Fc "$BOXSET_TEST_SECRET" "$T/child.err")" \
+			"$(grep -Fc 'fixture_copy: execution 8' "$T/child.err")"
+		(exit "$CHILD")
+		cleanup
+	) 2>"$_cec/err"
+	_cec_rc=$?
+	[ "$_cec_rc" = 1 ] &&
+		[ "$_cec_out" = "rc=0 events=1 outcome=failed bytes=104 redacted=1 raw=0 fixture=1" ] &&
+		grep -Fq "dev-run: private_work_retained=$_cec/run" "$_cec/err" &&
+		grep -Fq "dev-run: diagnostics_retained=$_cec/scratch" "$_cec/err" &&
+		! grep -Fq 'bench_evidence_failed' "$_cec/err" &&
+		grep -Fq '"state":"failed"' "$_cec/docs/spikes/diagnostics/d/terminal.json" &&
+		[ -f "$_cec/scratch/child.err" ] ||
+		_br_bad "child-err capture" "rc=$_cec_rc out=$_cec_out err=$(tr '\n' ' ' <"$_cec/err")"
+	# A zero-exit child writes no child.err: the capture belongs to the nonzero
+	# failure face alone and never runs on the success path.
+	_cez=$_br/child-err-zero
+	rm -rf "$_cez"
+	_br_sandbox "$_cez" || exit 125
+	mkdir -p "$_cez/fd" "$_cez/scratch" || exit 125
+	_br_fake_docker "$_cez"
+	_cez_out=$(
+		cd "$_cez" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_cez/bin:$PATH" R=$R T=$_cez/scratch FD=$_cez/fd
+		CTR=boxset-dev-run-0123456789abcdef
+		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0
+		HAVE_BENCHDATA=1 CHILD=0 CHILD_LEAF=
+		BOXSET_TEST_SECRET=child-log-fixture-token
+		_br_export_pub || exit 1
+		export PATH R T FD CTR RET_PROTECT RET_DIR RET_EVENTS HAVE_BENCHDATA CHILD BOXSET_TEST_SECRET
+		bench_child_exit
+		printf 'rc=%s child_err=%s events=%s\n' "$?" \
+			"$([ -e "$T/child.err" ] && printf present || printf absent)" \
+			"$(cat "$RET_DIR/events.jsonl" 2>/dev/null | grep -c '"boundary_id":"BD-CHILD')"
+	)
+	[ "$_cez_out" = "rc=0 child_err=absent events=0" ] ||
+		_br_bad "child-err zero exit" "$_cez_out"
+	# A refused docker logs leaves the failure semantics unchanged: the same sole
+	# BD-CHILD leaf, the child's status, and only the redacted daemon error text.
+	_cef=$_br/child-err-refused
+	rm -rf "$_cef"
+	_br_sandbox "$_cef" || exit 125
+	mkdir -p "$_cef/fd" "$_cef/scratch" || exit 125
+	_br_fake_docker "$_cef"
+	: >"$_cef/fd/logs.fail"
+	_cef_out=$(
+		cd "$_cef" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_cef/bin:$PATH" R=$R T=$_cef/scratch FD=$_cef/fd
+		CTR=boxset-dev-run-0123456789abcdef
+		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0
+		HAVE_BENCHDATA=1 CHILD=1 CHILD_LEAF=
+		BOXSET_TEST_SECRET=child-log-fixture-token
+		_br_export_pub || exit 1
+		export PATH R T FD CTR RET_PROTECT RET_DIR RET_EVENTS HAVE_BENCHDATA CHILD BOXSET_TEST_SECRET
+		bench_child_exit
+		printf 'rc=%s events=%s outcome=%s bytes=%s refused=%s fixture=%s\n' "$?" \
+			"$(cat "$RET_DIR/events.jsonl" | grep -c '"boundary_id"')" \
+			"$(sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p' "$RET_DIR/events.jsonl")" \
+			"$(wc -c <"$T/child.err" | tr -d ' ')" \
+			"$(grep -Fc 'Error grabbing logs' "$T/child.err")" \
+			"$(grep -Fc 'fixture_copy' "$T/child.err")"
+	)
+	[ "$_cef_out" = "rc=0 events=1 outcome=failed bytes=72 refused=1 fixture=0" ] ||
+		_br_bad "child-err refused capture" "$_cef_out"
+	# Overflow truncates at the cap: the redactor emits the first 4096 raw bytes
+	# minus its holdback (one less than the 23-byte selected token), and the later
+	# fixture lines never land; the leaf and status stay unchanged.
+	_ceo=$_br/child-err-overflow
+	rm -rf "$_ceo"
+	_br_sandbox "$_ceo" || exit 125
+	mkdir -p "$_ceo/fd" "$_ceo/scratch" || exit 125
+	_br_fake_docker "$_ceo"
+	: >"$_ceo/fd/logs.big"
+	_ceo_out=$(
+		cd "$_ceo" || exit 1
+		set +u
+		. "$_br/functions.sh"
+		PATH="$_ceo/bin:$PATH" R=$R T=$_ceo/scratch FD=$_ceo/fd
+		CTR=boxset-dev-run-0123456789abcdef
+		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0
+		HAVE_BENCHDATA=1 CHILD=1 CHILD_LEAF=
+		BOXSET_TEST_SECRET=child-log-fixture-token
+		_br_export_pub || exit 1
+		export PATH R T FD CTR RET_PROTECT RET_DIR RET_EVENTS HAVE_BENCHDATA CHILD BOXSET_TEST_SECRET
+		bench_child_exit
+		printf 'rc=%s events=%s outcome=%s bytes=%s fixture=%s raw=%s\n' "$?" \
+			"$(cat "$RET_DIR/events.jsonl" | grep -c '"boundary_id"')" \
+			"$(sed -n 's/.*"outcome":"\([^"]*\)".*/\1/p' "$RET_DIR/events.jsonl")" \
+			"$(wc -c <"$T/child.err" | tr -d ' ')" \
+			"$(grep -Fc 'fixture_copy' "$T/child.err")" \
+			"$(grep -Fc "$BOXSET_TEST_SECRET" "$T/child.err")"
+	)
+	[ "$_ceo_out" = "rc=0 events=1 outcome=failed bytes=4074 fixture=0 raw=0" ] ||
+		_br_bad "child-err cap overflow" "$_ceo_out"
 
 	_ob_event_start=$_br_fail
 	for _ob_event_case in foreign_allowed foreign_runnable sibling_runnable mounted_identity_shape; do
