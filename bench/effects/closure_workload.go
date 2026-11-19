@@ -657,20 +657,23 @@ func closureRunWorker(ctx context.Context, a closureAcquisition, arm closureArm,
 	cmd.Env = append(os.Environ(), "GOMAXPROCS=4", "CGO_ENABLED=0", "GOTOOLCHAIN=local")
 	cmd.Stderr = os.Stderr
 	// fd3 is the read-only prepared plan; fd4 duplicates the held work root.
-	// The parent keeps both roots until the worker completes.
+	// The parent keeps both roots until the worker completes, closing only
+	// through the os.File owners so no finalizer outlives its fd number.
 	planFD, err := syscall.Open(a.inputsPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, errors.New("worker_plan")
 	}
-	defer func() { _ = syscall.Close(planFD) }()
-	cmd.ExtraFiles = []*os.File{os.NewFile(uintptr(planFD), "prepared-plan")}
+	planFile := os.NewFile(uintptr(planFD), "prepared-plan")
+	defer func() { _ = planFile.Close() }()
+	cmd.ExtraFiles = []*os.File{planFile}
 	if a.placement != nil {
 		workFD, dupErr := syscall.Dup(a.workFD)
 		if dupErr != nil {
 			return nil, nil, errors.New("worker_root")
 		}
-		defer func() { _ = syscall.Close(workFD) }()
-		cmd.ExtraFiles = append(cmd.ExtraFiles, os.NewFile(uintptr(workFD), "held-work"))
+		workFile := os.NewFile(uintptr(workFD), "held-work")
+		defer func() { _ = workFile.Close() }()
+		cmd.ExtraFiles = append(cmd.ExtraFiles, workFile)
 	}
 	launch := time.Since(runStart).Nanoseconds()
 	out, err := cmd.Output()

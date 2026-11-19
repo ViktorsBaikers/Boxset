@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -1033,4 +1034,159 @@ func TestClosureHeaderAttemptEcho(t *testing.T) {
 			t.Fatalf("%s published samples: %v", tc.name, err)
 		}
 	}
+}
+
+// TestClosureWorkerFDOwnership proves the prepared-plan and held-work
+// descriptors belong to their os.File wrappers alone: every return path
+// closes each number exactly once, the freed numbers are reusable at once,
+// and a forced GC cannot close a sentinel that reused them through a stale
+// finalizer. The report decode and identity checks stay unchanged.
+func TestClosureWorkerFDOwnership(t *testing.T) {
+	base := t.TempDir()
+	planPath := filepath.Join(base, "inputs.json")
+	if err := os.WriteFile(planPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(base, "work")
+	if err := os.Mkdir(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	heldFD, err := syscall.Open(workDir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(heldFD) })
+
+	stub := func(name, body string) string {
+		path := filepath.Join(base, name)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	reportStub := func(name string, workerID int64) string {
+		report := closureWorkerReport{Worker: closureWorker{ID: workerID, Kind: "cold"}}
+		canonicalizeWorkerReport(&report)
+		data, err := json.Marshal(&report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reportPath := filepath.Join(base, name+".json")
+		if err := os.WriteFile(reportPath, append(data, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return stub(name, "cat '"+reportPath+"'\n")
+	}
+	acquisition := func() closureAcquisition {
+		return closureAcquisition{inputsPath: planPath, mode: "aa", placement: &closurePlacement{}, workFD: heldFD}
+	}
+	// nextFreeFD is the number the next open receives: the worker's plan
+	// open takes it, the held-work dup takes the one after it.
+	nextFreeFD := func(t *testing.T) int {
+		f, err := os.OpenFile(planPath, os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := int(f.Fd())
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// assertFreed proves both worker numbers were closed exactly once at
+	// return: two sentinels land on them and survive a forced finalizer GC.
+	assertFreed := func(t *testing.T, want int) {
+		t.Helper()
+		first, err := os.OpenFile(planPath, os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := os.OpenFile(planPath, os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = first.Close(); _ = second.Close() })
+		if int(first.Fd()) != want || int(second.Fd()) != want+1 {
+			t.Fatalf("worker fds not closed at return: got %d/%d, want %d/%d",
+				first.Fd(), second.Fd(), want, want+1)
+		}
+		// The probe shares the finalizer queue with the os.File owners under
+		// test, so its completion proves that queue drained.
+		for range 3 {
+			done := make(chan struct{})
+			// 16 bytes stays out of the tiny allocator's shared block, so the
+			// probe becomes garbage on its own.
+			probe := new([16]byte)
+			runtime.SetFinalizer(probe, func(*[16]byte) { close(done) })
+			runtime.GC()
+			<-done
+		}
+		buf := make([]byte, 2)
+		if _, err := first.Read(buf); err != nil || string(buf) != "{}" {
+			t.Fatalf("sentinel on reused plan fd broken after GC: %q/%v", buf, err)
+		}
+		if _, err := second.Read(buf); err != nil || string(buf) != "{}" {
+			t.Fatalf("sentinel on reused work fd broken after GC: %q/%v", buf, err)
+		}
+	}
+
+	t.Run("healthy", func(t *testing.T) {
+		binary := reportStub("healthy", 7)
+		want := nextFreeFD(t)
+		worker, jobs, err := closureRunWorker(t.Context(), acquisition(), closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
+		if err != nil {
+			t.Fatalf("healthy worker: %v", err)
+		}
+		if worker.ID != 7 || worker.Kind != "cold" || len(jobs) != 0 {
+			t.Fatalf("worker report decode changed: id=%d kind=%s jobs=%d", worker.ID, worker.Kind, len(jobs))
+		}
+		if worker.ExitNS <= 0 || worker.ExitNS < worker.LaunchNS || worker.LocalElapsedNS != worker.ExitNS-worker.LaunchNS {
+			t.Fatalf("worker timing changed: launch=%d exit=%d elapsed=%d", worker.LaunchNS, worker.ExitNS, worker.LocalElapsedNS)
+		}
+		assertFreed(t, want)
+	})
+
+	t.Run("worker_plan", func(t *testing.T) {
+		a := acquisition()
+		a.inputsPath = filepath.Join(base, "absent.json")
+		binary := reportStub("plan-refusal", 7)
+		want := nextFreeFD(t)
+		_, _, err := closureRunWorker(t.Context(), a, closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
+		if err == nil || err.Error() != "worker_plan" {
+			t.Fatalf("absent plan = %v, want worker_plan", err)
+		}
+		assertFreed(t, want)
+	})
+
+	t.Run("worker_root", func(t *testing.T) {
+		a := acquisition()
+		a.workFD = -1
+		binary := reportStub("root-refusal", 7)
+		want := nextFreeFD(t)
+		_, _, err := closureRunWorker(t.Context(), a, closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
+		if err == nil || err.Error() != "worker_root" {
+			t.Fatalf("bad held root = %v, want worker_root", err)
+		}
+		assertFreed(t, want)
+	})
+
+	t.Run("worker_exit", func(t *testing.T) {
+		binary := stub("exit-refusal", "exit 1\n")
+		want := nextFreeFD(t)
+		_, _, err := closureRunWorker(t.Context(), acquisition(), closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
+		if err == nil || err.Error() != "worker_exit" {
+			t.Fatalf("failed worker = %v, want worker_exit", err)
+		}
+		assertFreed(t, want)
+	})
+
+	t.Run("worker_identity", func(t *testing.T) {
+		binary := reportStub("identity-refusal", 999)
+		want := nextFreeFD(t)
+		_, _, err := closureRunWorker(t.Context(), acquisition(), closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
+		if closureReason(err) != "worker_identity" {
+			t.Fatalf("mismatched identity = %v, want worker_identity", err)
+		}
+		assertFreed(t, want)
+	})
 }
