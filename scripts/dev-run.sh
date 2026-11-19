@@ -1524,12 +1524,12 @@ create_ctr() {
 		--env-file "$T/lit" "$IMG" "$@" >"$T/create.id" 2>/dev/null
 }
 bench_create_container() {
-	# The measured data-mode child's stderr lands in the retained rw work bind: log-driver=none makes
-	# docker logs unusable, so the work bind is the only retained stderr surface. exec keeps the
-	# orchestrator's exit code and the redirect applies to the exec'd process; the bind is verified
-	# writable before start, so the redirect open is not a new failure path.
+	# The measured data-mode child's stdout and stderr land in the retained rw work bind: log-driver=none
+	# makes docker logs unusable, so the work bind is the only retained child output surface. exec keeps
+	# the orchestrator's exit code and the redirects apply to the exec'd process; the bind is verified
+	# writable before start, so the redirect opens are not a new failure path.
 	if [ "$HAVE_BENCHDATA" = 1 ]; then
-		set -- sh -c 'exec "$0" "$@" 2>/bench-data/child.err' "$@"
+		set -- sh -c 'exec "$0" "$@" >/bench-data/child.out 2>/bench-data/child.err' "$@"
 	fi
 	if ! create_ctr "$@"; then
 		# A create that fails while a placement is set is the placement's own refusal (the slice may have
