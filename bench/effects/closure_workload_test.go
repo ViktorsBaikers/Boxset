@@ -1,4 +1,10 @@
+//go:build !race
+
 package main
+
+// The header-echo rehearsal reuses the shared full fixture snapshot, so this
+// file joins closure_fixture_test.go's !race build: bench work is excluded
+// from the race gates and the full seed is a scale witness, not a race subject.
 
 import (
 	"bytes"
@@ -787,25 +793,17 @@ func closureRefusalWorld(t *testing.T) (closureAcquisition, closureArm, map[stri
 	if err := os.WriteFile(planPath, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reports := filepath.Join(base, "reports")
-	if err := os.Mkdir(reports, 0o700); err != nil {
+	// One canonical empty report seeds every worker: the stub formats the
+	// requested id/kind into it, so the fixed 131-worker execution needs no
+	// per-id report files and no cat child.
+	report := closureWorkerReport{Worker: closureWorker{Kind: "cold"}}
+	canonicalizeWorkerReport(&report)
+	data, err := json.Marshal(&report)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for id := int64(1); id <= 131; id++ {
-		kind := "cold"
-		if id == 131 {
-			kind = "warm"
-		}
-		report := closureWorkerReport{Worker: closureWorker{ID: id, Kind: kind}}
-		canonicalizeWorkerReport(&report)
-		data, err := json.Marshal(&report)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(reports, fmt.Sprintf("%d-%s.json", id, kind)), append(data, '\n'), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	format := strings.Replace(string(data), `"id":0`, `"id":%s`, 1)
+	format = strings.Replace(format, `"kind":"cold"`, `"kind":"%s"`, 1)
 	binary := filepath.Join(base, "arm.sh")
 	script := "#!/bin/sh\n" +
 		"id=; kind=\n" +
@@ -816,7 +814,7 @@ func closureRefusalWorld(t *testing.T) (closureAcquisition, closureArm, map[stri
 		"    *) shift ;;\n" +
 		"  esac\n" +
 		"done\n" +
-		"cat '" + reports + "'/\"$id-$kind.json\"\n"
+		"printf '" + format + "\\n' \"$id\" \"$kind\"\n"
 	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1108,6 +1106,22 @@ func TestClosureHeaderAttemptEcho(t *testing.T) {
 	healthy := closureWriteIdentity(t, base, run, attempt)
 	out := filepath.Join(public, run, "samples", "samples.jsonl")
 	fixtureDir := filepath.Join(public, run, "fixture")
+	// The wire identities are population-independent: reuse the package's one
+	// verified snapshot through the copied-fixture idiom, never a second seed.
+	f := sharedClosureFixture(t)
+	if err := os.MkdirAll(fixtureDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyClosureFile(filepath.Join(f.Dir, closureSnapshotDB), filepath.Join(fixtureDir, closureSnapshotDB)); err != nil {
+		t.Fatal(err)
+	}
+	manifestData, err := os.ReadFile(filepath.Join(f.Dir, closureManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixtureDir, closureManifest), manifestData, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	template := testSet("aa", false)
 	var firstCall time.Time
 	a := closureAcquisition{

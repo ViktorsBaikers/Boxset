@@ -46,6 +46,7 @@ docs/spikes/data/bench-*/samples/*
 !docs/spikes/data/bench-*/before.json
 !docs/spikes/data/bench-*/during.json
 !docs/spikes/data/bench-*/after.json
+!docs/spikes/data/bench-*/execution-only.json
 !docs/spikes/data/closure-baselines
 docs/spikes/data/closure-baselines/*
 !docs/spikes/data/closure-baselines/foundation.json

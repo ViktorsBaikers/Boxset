@@ -204,8 +204,8 @@ valid_run_leaf() {
 # ---- recipes are their documented concrete commands ----------------------
 
 cat >"$TMP/want-test" <<'EOF'
-scripts/dev-run.sh --timeout 2700 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=0 go test -count=1 -p 1 -timeout 2670s ./...'
-scripts/dev-run.sh --timeout 2700 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=1 go test -race -p 2 -count=1 ./internal/... ./cmd/... ./deploy/dev/redact/...'
+scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=0 go test -count=1 -p 1 -timeout 1770s ./...'
+scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=1 go test -race -p 2 -count=1 ./internal/... ./cmd/... ./deploy/dev/redact/...'
 scripts/dev-run.sh -- bun --cwd=web run test
 EOF
 cat >"$TMP/want-lint" <<'EOF'
@@ -958,17 +958,17 @@ case "$*" in
 	fi
 	;;
 esac
-# The identity mirrors each child's requested deadline: the ordinary and race
-# children ask the 2700 s ceiling, the lint child asks 1800 s, the bench child
-# asks 3600 s, and every other child keeps the 600 s default.
+# The identity mirrors each child's requested deadline: the ordinary, race and
+# lint children ask the 1800 s ceiling, the bench child asks 3600 s, and every
+# other child keeps the 600 s default.
 _identity() {
 	printf 'dev-run: image=%s inputs=%s timeout=%ss container=boxset-dev-run-seam log=none\n' \
 		"$CLOSURE_COMMANDS_TEST_IMAGE" "$CLOSURE_COMMANDS_TEST_CAPTURE_INPUTS" "$1"
 }
 case "$*" in
 "make test")
-	_identity 2700
-	_identity 2700
+	_identity 1800
+	_identity 1800
 	_identity 600
 	printf 'ok  \texample/one\t0.01s\nok  \texample/two\t0.01s\nok  \texample/three\t0.01s\n'
 	printf 'Tests 42 passed\n'
@@ -1576,7 +1576,7 @@ STUB
 	# default; the per-child deadline control must refuse the acquire. The acquire
 	# worlds share the materialized stub, so perturb the seam bytes directly.
 	cp "$_seam/physical" "$_seam/physical.pristine"
-	sed '0,/^\t_identity 2700$/s//\t_identity 600/' "$_seam/physical.pristine" >"$_seam/physical"
+	sed '0,/^\t_identity 1800$/s//\t_identity 600/' "$_seam/physical.pristine" >"$_seam/physical"
 	if cmp -s "$_seam/physical" "$_seam/physical.pristine"; then
 		fail_control "seam mutant ordinary-deadline-revert" "the perturbation did not apply"
 		fail_verdict
@@ -1870,7 +1870,7 @@ if [ "$FAILED" -eq 0 ]; then
 fi
 
 if [ "$FAILED" -eq 0 ]; then
-	step_deadlines test 2700 2700 600
+	step_deadlines test 1800 1800 600
 fi
 
 step_run lint target_run make lint
