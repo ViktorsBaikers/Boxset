@@ -188,10 +188,11 @@ never render as a pass.
 
 At audit entry 2026-11-20T07:56:50Z, 17 of 18 ledger rows were met; AC-042 was pending.
 The audit-entry unmet gates were AC-042; no unmet gate is described as never passes.
-The snapshot source is the live ledger `.devrites/work/boxset-m00a-closure/gates.md`
-(sha256 dafdbbd57d9c57ec89a08a147ab68ed6e29dc8a49a20857aa812dda3995326bf, audit entry
-2026-11-20T07:56:50Z); `BOXSET_CLOSURE_AUDIT_LEDGER` named no exported snapshot at this
-entry. The four `-R2` gates are met on this candidate: AC-004-R2 (the five-target
+The snapshot source is the exported immutable ledger
+`.devrites/work/boxset-m00a-closure/references/audit-entry-ledger-20261120T075650Z.md`
+(sha256 a8548d3fe217e6ee7f06fb72bb594169f6bb90cc90deb03c816aa0fd9abca7c0, audit entry
+2026-11-20T07:56:50Z); `BOXSET_CLOSURE_AUDIT_LEDGER` names this exported snapshot at the
+final audit. The four `-R2` gates are met on this candidate: AC-004-R2 (the five-target
 command consumer with a prepared bundle), AC-038-R2 (healthy aa measurement series),
 AC-039-R2 (query-slow control) and AC-039-BULK-R2 (write-block control). Their
 historical ABANDON rows stay in the archived ledger as records, not passes.
