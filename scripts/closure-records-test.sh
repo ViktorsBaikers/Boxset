@@ -1225,7 +1225,7 @@ self_check() {
 
 	sed 's/^| access\.handoff | unproven |/| access.handoff | implemented |/' "$RECORDS" >"$TMP/stale-status.md"
 	cmp -s "$RECORDS" "$TMP/stale-status.md" && band_fail selfcheck_status_not_planted
-	if (audit_dispositions "$TMP/stale-status.md") >/dev/null 2>"$TMP/stale-status.err"; then
+	if (audit_numeric "$TMP/stale-status.md" && audit_dispositions "$TMP/stale-status.md") >/dev/null 2>"$TMP/stale-status.err"; then
 		band_fail selfcheck_accepted_stale_status
 	fi
 	[ "$(planted_line "$TMP/stale-status.err")" = 'CLOSURE-RECORDS-FAIL access_handoff_status_regressed implemented' ] ||
@@ -1308,7 +1308,7 @@ self_check() {
 
 	sed 's/^| base.url | implemented | M00a | internal\/server\/base.go |/| base.url | implemented | M00a | internal\/server\/shell.go |/' "$RECORDS" >"$TMP/repointed-evidence.md"
 	cmp -s "$RECORDS" "$TMP/repointed-evidence.md" && band_fail selfcheck_evidence_not_planted
-	if (audit_dispositions "$TMP/repointed-evidence.md") >/dev/null 2>"$TMP/repointed-evidence.err"; then
+	if (audit_numeric "$TMP/repointed-evidence.md" && audit_dispositions "$TMP/repointed-evidence.md") >/dev/null 2>"$TMP/repointed-evidence.err"; then
 		band_fail selfcheck_accepted_repointed_evidence
 	fi
 	[ "$(planted_line "$TMP/repointed-evidence.err")" = 'CLOSURE-RECORDS-FAIL disposition_set_missing base.url|implemented|M00a|internal/server/base.go' ] ||
@@ -1403,10 +1403,15 @@ EOF
 	fixture_snapshot "$_fx_snap" "AC-042"
 	fixture_snapshot "$_fx_snap14" "AC-038-R2,AC-039-R2,AC-039-BULK-R2,AC-042"
 
+	# Fixtures start from the not-run baseline even when the production record already carries the retained measured rows.
+	grep -v '^| closure\.\(list_p95_ns\|fts_p95_ns\|start_p95_ns\|run\|candidate\|image_sha256\|inputs_sha256\|protocol\|verdict\|evidence\) |' "$RECORDS" \
+		| sed 's/^| closure\.measurement |.*/| closure.measurement | not-run | root (action-gated) | bench\/effects\/closure_protocol.go | reason=fixture baseline |/' \
+		>"$TMP/fx-base.md"
+
 	# First completion: 17 met, AC-042 sole pending, measured rows resolved.
 	sed -e "/^| principles.sha256 |/r $TMP/measured-rows.txt" \
 		-e 's/^| closure\.measurement | not-run |.*/| closure.measurement | execution-only-not-budget-valid | root (action-gated) | docs\/spikes\/data\/bench-19990101T000020Z\/execution-only.json | non-reserved-window\/not-budget-valid execution-only series (DEC-RESUME-1117-RELAX-HZN002); no baseline, establishment or budget verdict |/' \
-		"$RECORDS" >"$TMP/fx-complete.md"
+		"$TMP/fx-base.md" >"$TMP/fx-complete.md"
 	_sha17=$(sha256sum "$_fx_snap" | cut -d' ' -f1)
 	cat >"$TMP/fx-limitation-17.txt" <<EOF
 ## Closure limitation: pending measurement gates
@@ -1582,7 +1587,7 @@ EOF
 	CONTROLS=$((CONTROLS + 1))
 
 	# Failed measurement: lower N, complete unmet list, no measured rows.
-	cp "$RECORDS" "$TMP/fx-failed.md"
+	cp "$TMP/fx-base.md" "$TMP/fx-failed.md"
 	_sha14=$(sha256sum "$_fx_snap14" | cut -d' ' -f1)
 	cat >"$TMP/fx-limitation-14.txt" <<EOF
 ## Closure limitation: pending measurement gates

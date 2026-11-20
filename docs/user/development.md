@@ -160,6 +160,19 @@ and publishes `RUN/execution-only.json`, the fixed-key declaration
 `{"declaration":"execution-only","window":"non-reserved","budget_valid":false,"run","image","inputs","protocol":"closure-v1"}`,
 beside the three stage records through the same leafless publication seam.
 
+`prepare --first` refuses `prepare_benchstat_unavailable` unless the pinned benchstat
+is on the host PATH, and `prepare_image_unavailable` unless `BOXSET_CLOSURE_IMAGE`
+names the immutable work image. The retained series used `/home/brooke/go/bin` and
+`sha256:e28ceb60089dd89e8fd2910c855ab4173aba090807146e2375aa9f2fff47aa30`:
+
+```sh
+export PATH="/home/brooke/go/bin:$PATH"
+export BOXSET_CLOSURE_IMAGE=sha256:e28ceb60089dd89e8fd2910c855ab4173aba090807146e2375aa9f2fff47aa30
+inputs="docs/spikes/data/bench-$(date -u +%Y%m%dT%H%M%SZ)"
+sh scripts/bench-compare.sh prepare --first --out "$inputs"
+export BOXSET_CLOSURE_INPUTS_SHA256="$(sha256sum "$inputs/inputs.json" | cut -d' ' -f1)"
+```
+
 The prerequisites are the same as any series: the pinned image, the owner's
 `BOXSET_BENCH_CPUSET`, `BOXSET_BENCH_CONFIG` on local NVMe ext4, a prepared
 `INPUT_RUN`, and the retained READY digest exported as
@@ -184,6 +197,7 @@ series use `-expect-control query-slow` / `-expect-control write-block` with
 their own run):
 
 ```sh
+unset BOXSET_BENCH_EXECUTION_ONLY
 scripts/dev-run.sh -- sh -euc 'bun --cwd=web run build; env CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o /tmp/closure-judge ./bench/effects; exec /tmp/closure-judge -closure-judge "$1" -query-run "$2" -block-run "$3" -execution-only' sh "$run" "$query" "$block"
 ```
 

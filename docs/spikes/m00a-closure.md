@@ -107,6 +107,16 @@ audit normalizes only the source's underscore separators.
 | closure.seed_seconds | 480 | seconds | M00a | bench/effects/closure_fixture.go |
 | closure.seed_memory_bytes | 2147483648 | bytes | M00a | bench/effects/closure_fixture.go |
 | principles.sha256 | f9be518fdf3b98dc3fe073384ad25b2e8c0974446c9ab7b964f7fafde903c2a3 | - | M00a | docs/devrites/principles.md |
+| closure.list_p95_ns | 4283611 | ns | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/samples/samples.jsonl |
+| closure.fts_p95_ns | 1932116 | ns | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/samples/samples.jsonl |
+| closure.start_p95_ns | 23933467 | ns | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/samples/samples.jsonl |
+| closure.run | bench-20261120T055043Z | - | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/samples/samples.jsonl |
+| closure.candidate | 98f627f8935937562c76cc97697771426e5b59db63a44a8f20d60c37f2658253 | - | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/samples/samples.jsonl |
+| closure.image_sha256 | sha256:e28ceb60089dd89e8fd2910c855ab4173aba090807146e2375aa9f2fff47aa30 | - | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/execution-only.json |
+| closure.inputs_sha256 | 54455834b9127a17e0a3d9ea2b703bd894bcb11ef61109bc0d556d473c3afcb8 | - | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/execution-only.json |
+| closure.protocol | closure-v1 | - | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/execution-only.json |
+| closure.verdict | CLOSURE-EXECUTION-PASS mode=aa window=non-reserved budget_valid=false | - | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/judge.log |
+| closure.evidence | docs/spikes/data/bench-20261120T055043Z | - | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/execution-only.json |
 
 ## What each family means
 
@@ -129,10 +139,11 @@ audit normalizes only the source's underscore separators.
   `work` image: component tests 2/2, Playwright 5/5, zero axe violations, the
   generated-message compile, four validators and four captures.
 - **Closure.** The closure-v1 protocol, judge and accepted population are
-  implemented, so their constants are source facts. No eligible closure-v1 series
-  is retained in this repository, so no closure number is published. The
-  measurement stays `not-run` with its owner and reason below. When the
-  owner-declared execution-only series (DEC-RESUME-1117-RELAX-HZN002) is retained,
+  implemented, so their constants are source facts. No budget-eligible closure-v1
+  series is retained in this repository. The retained owner-declared execution-only
+  series (DEC-RESUME-1117-RELAX-HZN002) is non-reserved-window/not-budget-valid;
+  the measurement disposition is `execution-only-not-budget-valid` with its owner
+  and reason below. For that series,
   the record adds exactly ten measured keys: `closure.list_p95_ns`,
   `closure.fts_p95_ns` and `closure.start_p95_ns` are the nearest-rank p95
   (ceil(95*N/100)-1 on the sorted values, the judge's own rule) over the pooled
@@ -165,7 +176,7 @@ never render as a pass.
 | bun.toolchain | measured-historical | M00a | docs/spikes/s5-bun-toolchain.md | Bun 1.4.3 on 2026-10-16, EVID-002 |
 | tools.pins | implemented | M00a | deploy/dev/Dockerfile | exact version and SHA-256/digest; benchstat h1 checked in the image |
 | closure.budgets | implemented | M00a | bench/effects/closure_protocol.go | protocol, population and judge implemented |
-| closure.measurement | not-run | root (action-gated) | bench/effects/closure_protocol.go | reason=no retained execution-only series yet; the declared opt-in (DEC-RESUME-1117-RELAX-HZN002) admits execution evidence only, never a budget verdict |
+| closure.measurement | execution-only-not-budget-valid | root (action-gated) | docs/spikes/data/bench-20261120T055043Z/execution-only.json | non-reserved-window/not-budget-valid execution-only series (DEC-RESUME-1117-RELAX-HZN002); no baseline, establishment or budget verdict |
 | restore.minimal | implemented | M00a | cmd/boxset/restore_integration_test.go | restore, journal resume, key import and secret reenter |
 | access.handoff | unproven | M01b | docs/adr/0012-admission-probe-child-and-retention-boundaries.md | reason=a successful leader exit, process group, missing PID or parent-death signal alone does not prove descendant quiescence |
 | durability.power-loss | not-proven | none (hardware) | docs/portability.md | reason=process kill and application-crash tests are not power-loss proof; no hardware certification is claimed |
@@ -175,29 +186,39 @@ never render as a pass.
 
 ## Closure limitation: pending measurement gates
 
-This closure is not a full pass. 14 of 18 ledger rows are met on this candidate.
-Owner decision q-2026-11-02-001 (DEC-036) re-opens the four measurement outcomes
-as pending `-R2` gates: AC-004-R2 (the five-target command consumer with a
-prepared bundle), AC-038-R2 (P7M healthy measurement series), AC-039-R2
-(query-slow control) and AC-039-BULK-R2 (write-block control). Their historical
-ABANDON rows stay in the archived ledger as records, not passes. The fresh
-owner-authorized series is not run on this host, and
-`CLOSURE-COMMANDS-PASS` has not been produced on this candidate.
+At audit entry 2026-11-20T07:56:50Z, 17 of 18 ledger rows were met; AC-042 was pending.
+The audit-entry unmet gates were AC-042; no unmet gate is described as never passes.
+The snapshot source is the live ledger `.devrites/work/boxset-m00a-closure/gates.md`
+(sha256 dafdbbd57d9c57ec89a08a147ab68ed6e29dc8a49a20857aa812dda3995326bf, audit entry
+2026-11-20T07:56:50Z); `BOXSET_CLOSURE_AUDIT_LEDGER` named no exported snapshot at this
+entry. The four `-R2` gates are met on this candidate: AC-004-R2 (the five-target
+command consumer with a prepared bundle), AC-038-R2 (healthy aa measurement series),
+AC-039-R2 (query-slow control) and AC-039-BULK-R2 (write-block control). Their
+historical ABANDON rows stay in the archived ledger as records, not passes.
+`CLOSURE-COMMANDS-PASS` was produced by the retained AC-004-R2 transcript.
 
-Under DEC-RESUME-1117-RELAX-HZN002 the fresh series is execution-only: every
-recorded number is explicitly non-reserved-window/not-budget-valid, the absolute
-and relative budget claims are NOT-RUN, no baseline is established, and closure
-seals under this declared performance-proof limitation. ADR 0010/0013
-reference-profile validity remains the standard for any future budget claim.
+The retained owner-authorized series (DEC-RESUME-1117-RELAX-HZN002) is: prepare
+bench-20261120T055010Z (READY e382c372d1a8577c33f477239e2cdb569992a64fda97b4101c05da7575bb4c4b,
+ORIGIN 43da0ee6b83e7de4b4ae0fa3e246552d); aa run bench-20261120T055043Z with
+command-proof.json receipt sha256:d4b6b27d49ddab46d6c66b0d3854244fe7f53d1861f9e5a446499be057b538a7
+and judge.log; query-slow bench-20261120T055044Z and write-block bench-20261120T055045Z,
+each with judge.log; work image sha256:e28ceb60089dd89e8fd2910c855ab4173aba090807146e2375aa9f2fff47aa30;
+header inputs 54455834b9127a17e0a3d9ea2b703bd894bcb11ef61109bc0d556d473c3afcb8; protocol
+closure-v1. The judges printed `CLOSURE-EXECUTION-PASS mode=aa`,
+`CLOSURE-EXECUTION-PASS kind=query-slow` and `CLOSURE-EXECUTION-PASS kind=write-block`,
+all `window=non-reserved budget_valid=false`.
 
-The audit reconciles this section against root's dated immutable audit-entry
-ledger snapshot when `BOXSET_CLOSURE_AUDIT_LEDGER` names it, and against the live
-ledger otherwise. At audit entry the record binds the snapshot's path, sha256 and
-UTC and states exactly `At audit entry <UTC>, <N> of 18 ledger rows were met;
-AC-042 was pending.` and `The audit-entry unmet gates were <ID,...>; no unmet gate
-is described as never passes.` with the snapshot's complete sorted unmet list.
-The audit's own gate AC-042 is pending at audit entry; the final 18/18 accounting
-belongs to root's post-edit native status and transcript, never to this audit.
+Every recorded number is non-reserved-window/not-budget-valid. The absolute budgets
+(list-50 p95≤20 ms, FTS p95≤10 ms, job-start≤100 ms) and the relative regression
+predicates are NOT-RUN; no baseline, establishment or budget verdict is claimed from
+execution-only evidence. ADR 0010/0013 reference-profile validity remains the standard
+for any future budget claim.
+
+The audit reconciles this section against root's dated immutable audit-entry ledger
+snapshot when `BOXSET_CLOSURE_AUDIT_LEDGER` names it, and against the live ledger
+otherwise. The audit's own gate AC-042 is pending at audit entry; the final 18/18
+accounting belongs to root's post-edit native status and transcript, never to this
+audit.
 
 ## Host observation diagnostics
 
@@ -226,9 +247,9 @@ change neither eligibility nor budgets and establish no measurement result.
 
 ## What is deliberately not claimed
 
-- No fresh parser, access, store or closure timing is published here. The parser
+- No fresh parser, access or store timing is published here. The parser
   number is historical; the store number is a synthetic surrogate; the closure
-  series is not run.
+  series is retained execution-only, non-reserved-window/not-budget-valid.
 - No execution-only evidence is budget-valid. The declared opt-in
   (DEC-RESUME-1117-RELAX-HZN002) records execution on the current non-reserved
   host as non-reserved-window/not-budget-valid; it establishes no baseline,
