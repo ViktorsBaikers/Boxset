@@ -3,9 +3,10 @@
 This page covers the two operator journeys that do not need the API: creating the
 first administrator, and getting a stopped installation usable again. Restore, key
 import and secret reenter run with the server stopped, take the data directory's
-lifetime lock, and print a fixed reason code on failure. `setup-token` and
-`healthcheck` do not take the lock. The state layout and the full refusal table are
-in `docs/operations.md`.
+lifetime lock, and print a fixed reason code when an operational refusal stops
+them. Usage errors, such as an unknown flag or a missing argument, exit 2
+without a reason line. `setup-token` and `healthcheck` do not take the lock.
+The state layout and the full refusal table are in `docs/operations.md`.
 
 ## First access
 

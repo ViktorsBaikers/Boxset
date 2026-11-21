@@ -1,7 +1,10 @@
 # Developing Boxset
 
 Boxset runs on the development server inside containers. The host needs Docker,
-Docker Compose and git; it never needs Go, Bun, Node or a compiler. Every target in
+Docker Compose and git. The five container targets `make dev`, `make test`,
+`make lint`, `make build` and `make bench` run inside the pinned image and need
+no host Go, Bun, Node or compiler. The measurement flow around them also needs
+host tools; Measurements names each one and its refusal. Every target in
 this page runs from the repository root and uses the same pinned image as the
 gates, so a result on the host's own toolchain is not a result for this project.
 
@@ -100,6 +103,14 @@ Replay is the default in tests; a test that reaches the network fails.
 owner's reserved CPUs in `CPUSET`, a fresh `RUN` directory, a `MODE` and an
 explicit `INPUT_RUN` produced by `prepare`. The recipe refuses a missing or
 malformed `INPUT_RUN` before it reaches Docker.
+
+The measurement flow also needs host tools. `prepare` refuses a missing built
+SPA shell in `internal/server/dist` with `prepare_shell_unavailable`, missing
+`jq` with `prepare_jq_unavailable`, a missing or failing host `go version` with
+`prepare_toolchain_unavailable`, and a missing pinned `benchstat` on the host
+PATH with `prepare_benchstat_unavailable`; it also needs `BOXSET_CLOSURE_IMAGE`
+naming the immutable work image (`prepare_image_unavailable`). A series refuses
+missing `jq` with `run_jq_unavailable` before it reaches Docker.
 
 Prepare one input run, then use it for each series:
 
