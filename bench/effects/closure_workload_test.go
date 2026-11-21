@@ -1325,6 +1325,18 @@ func TestClosureWorkerFDOwnership(t *testing.T) {
 		}
 	}
 
+	assertExit := func(t *testing.T, err error, wantMsg string, wantCode, wantFD int) {
+		t.Helper()
+		if err == nil || err.Error() != wantMsg {
+			t.Fatalf("worker refusal = %v, want %s", err, wantMsg)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != wantCode {
+			t.Fatalf("worker refusal lost the exit status %d: %v", wantCode, err)
+		}
+		assertFreed(t, wantFD)
+	}
+
 	t.Run("healthy", func(t *testing.T) {
 		binary := reportStub("healthy", 7)
 		want := nextFreeFD(t)
@@ -1369,28 +1381,14 @@ func TestClosureWorkerFDOwnership(t *testing.T) {
 		binary := stub("exit-refusal", "exit 1\n")
 		want := nextFreeFD(t)
 		_, _, err := closureRunWorker(t.Context(), acquisition(), closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
-		if err == nil || err.Error() != "worker_exit: exit status 1" {
-			t.Fatalf("failed worker = %v, want worker_exit: exit status 1", err)
-		}
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-			t.Fatalf("failed worker lost the exit status: %v", err)
-		}
-		assertFreed(t, want)
+		assertExit(t, err, "worker_exit: exit status 1", 1, want)
 	})
 
 	t.Run("worker_exit signal", func(t *testing.T) {
 		binary := stub("kill-refusal", "kill -9 $$\n")
 		want := nextFreeFD(t)
 		_, _, err := closureRunWorker(t.Context(), acquisition(), closureArm{ID: "a1"}, binary, workDir, 7, false, false, time.Now())
-		if err == nil || err.Error() != "worker_exit: signal: killed" {
-			t.Fatalf("self-killed worker = %v, want worker_exit: signal: killed", err)
-		}
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != -1 {
-			t.Fatalf("self-killed worker lost the signal: %v", err)
-		}
-		assertFreed(t, want)
+		assertExit(t, err, "worker_exit: signal: killed", -1, want)
 	})
 
 	t.Run("worker_exit context cancel", func(t *testing.T) {
@@ -1418,14 +1416,7 @@ func TestClosureWorkerFDOwnership(t *testing.T) {
 		}
 		cancel()
 		err := <-errCh
-		if err == nil || err.Error() != "worker_exit: signal: killed" {
-			t.Fatalf("cancelled worker = %v, want worker_exit: signal: killed", err)
-		}
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != -1 {
-			t.Fatalf("cancelled worker lost the kill signal: %v", err)
-		}
-		assertFreed(t, want)
+		assertExit(t, err, "worker_exit: signal: killed", -1, want)
 	})
 
 	t.Run("worker_identity", func(t *testing.T) {

@@ -1198,6 +1198,7 @@ audit_limitation() {
 
 self_check() {
 	planted_line() { sed -n '1p' "$1"; }
+	_measured_key_re='^| closure\.\(list_p95_ns\|fts_p95_ns\|start_p95_ns\|run\|candidate\|image_sha256\|inputs_sha256\|protocol\|verdict\|evidence\) |'
 
 	sed 's/^| parser\.p50_ns | 83215 |/| parser.p50_ns | 83216 |/' "$RECORDS" >"$TMP/wrong-number.md"
 	cmp -s "$RECORDS" "$TMP/wrong-number.md" && band_fail selfcheck_wrong_number_not_planted
@@ -1404,7 +1405,7 @@ EOF
 	fixture_snapshot "$_fx_snap14" "AC-038-R2,AC-039-R2,AC-039-BULK-R2,AC-042"
 
 	# Fixtures start from the not-run baseline even when the production record already carries the retained measured rows.
-	grep -v '^| closure\.\(list_p95_ns\|fts_p95_ns\|start_p95_ns\|run\|candidate\|image_sha256\|inputs_sha256\|protocol\|verdict\|evidence\) |' "$RECORDS" \
+	grep -v "$_measured_key_re" "$RECORDS" \
 		| sed 's/^| closure\.measurement |.*/| closure.measurement | not-run | root (action-gated) | bench\/effects\/closure_protocol.go | reason=fixture baseline |/' \
 		>"$TMP/fx-base.md"
 
@@ -1565,7 +1566,7 @@ EOF
 	printf 'ok: missing_evidence refused\n'
 	CONTROLS=$((CONTROLS + 1))
 
-	grep -v '^| closure\.\(list_p95_ns\|fts_p95_ns\|start_p95_ns\|run\|candidate\|image_sha256\|inputs_sha256\|protocol\|verdict\|evidence\) |' \
+	grep -v "$_measured_key_re" \
 		"$TMP/fx-complete.md" >"$TMP/fx-unmeasured.md"
 	cmp -s "$TMP/fx-complete.md" "$TMP/fx-unmeasured.md" && band_fail selfcheck_unmeasured_status_not_planted
 	if (MEASURED_RUN=; audit_dispositions "$TMP/fx-unmeasured.md") >/dev/null 2>"$TMP/fx-unmeasured.err"; then

@@ -5678,42 +5678,45 @@ exit "${ORCH_EXIT:-0}"
 ORCH
 		chmod 0755 "$1/bin/orch"
 	}
+	_br_childlog_run() { # DIR ORCH_EXIT: the wrapped child run, its union witness printf, then cleanup
+		(
+			cd "$1" || exit 1
+			set +u
+			. "$_br/functions.sh"
+			PATH="$1/bin:$PATH" R=$R T=$1/scratch FD=$1/fd
+			CTR=boxset-dev-run-0123456789abcdef RUNID=0123456789abcdef IMG=sha256:$(printf '%064d' 3)
+			RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
+			HAVE_BENCH=1 HAVE_BENCHDATA=1 HAVE_BENCHINPUT=0 BENCHCG= BENCHCPU=0
+			BENCHCFG=$1/cfg WORKSRC=$1/run/work BENCHRUN=$1/run INSRC= BENCHINPUT=
+			DATAMADE=1 OWN=1 COMPLETE=0 CLEANFAIL=0 PENDING= BOUND= REMOVED= REMOVING= CAPMADE=0 SIGNALLED=0
+			ORCH_EXIT=$2
+			_br_export_pub || exit 1
+			export PATH R T FD CTR RUNID IMG RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
+			export HAVE_BENCH HAVE_BENCHDATA HAVE_BENCHINPUT BENCHCG BENCHCPU BENCHCFG WORKSRC BENCHRUN INSRC BENCHINPUT
+			export DATAMADE OWN COMPLETE CLEANFAIL PENDING BOUND REMOVED REMOVING CAPMADE SIGNALLED ORCH_EXIT
+			bench_create_container "$1/bin/orch" 'arg with spaces' 'arg"quote'
+			docker start -a "$CTR" >/dev/null 2>&1
+			_clchild=$?
+			printf 'child=%s out=%s err=%s fixture=%s progress=%s spaces=%s quote=%s stderr=%s leak=%s\n' "$_clchild" \
+				"$([ -f "$WORKSRC/child.out" ] && printf present || printf absent)" \
+				"$([ -f "$WORKSRC/child.err" ] && printf present || printf absent)" \
+				"$(grep -Fc 'fixture_copy: execution 8' "$WORKSRC/child.out")" \
+				"$(grep -Fc 'progress: stage=fixture_copy' "$WORKSRC/child.out")" \
+				"$(grep -Fc 'arg:arg with spaces' "$WORKSRC/child.out")" \
+				"$(grep -Fc 'arg:arg"quote' "$WORKSRC/child.out")" \
+				"$(grep -Fc 'fixture stderr: stage=fixture_copy' "$WORKSRC/child.err")" \
+				"$(grep -Fc 'progress: stage=fixture_copy' "$WORKSRC/child.err")"
+			(exit "$_clchild")
+			cleanup
+		) 2>"$1/err"
+	}
 	# A nonzero child leaves child.out (fixture error text) and child.err (fixture stderr) in the
 	# retained work bind, the orchestrator's exit code passes through exec unchanged, and cleanup keeps
 	# the work byte-for-byte.
 	_cln=$_br/childlog-nonzero
 	rm -rf "$_cln"
 	_br_childlog_setup "$_cln" || exit 125
-	_cln_out=$(
-		cd "$_cln" || exit 1
-		set +u
-		. "$_br/functions.sh"
-		PATH="$_cln/bin:$PATH" R=$R T=$_cln/scratch FD=$_cln/fd
-		CTR=boxset-dev-run-0123456789abcdef RUNID=0123456789abcdef IMG=sha256:$(printf '%064d' 3)
-		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
-		HAVE_BENCH=1 HAVE_BENCHDATA=1 HAVE_BENCHINPUT=0 BENCHCG= BENCHCPU=0
-		BENCHCFG=$_cln/cfg WORKSRC=$_cln/run/work BENCHRUN=$_cln/run INSRC= BENCHINPUT=
-		DATAMADE=1 OWN=1 COMPLETE=0 CLEANFAIL=0 PENDING= BOUND= REMOVED= REMOVING= CAPMADE=0 SIGNALLED=0
-		ORCH_EXIT=7
-		_br_export_pub || exit 1
-		export PATH R T FD CTR RUNID IMG RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
-		export HAVE_BENCH HAVE_BENCHDATA HAVE_BENCHINPUT BENCHCG BENCHCPU BENCHCFG WORKSRC BENCHRUN INSRC BENCHINPUT
-		export DATAMADE OWN COMPLETE CLEANFAIL PENDING BOUND REMOVED REMOVING CAPMADE SIGNALLED ORCH_EXIT
-		bench_create_container "$_cln/bin/orch" 'arg with spaces' 'arg"quote'
-		docker start -a "$CTR" >/dev/null 2>&1
-		_clchild=$?
-		printf 'child=%s out=%s err=%s fixture=%s progress=%s spaces=%s quote=%s stderr=%s leak=%s\n' "$_clchild" \
-			"$([ -f "$WORKSRC/child.out" ] && printf present || printf absent)" \
-			"$([ -f "$WORKSRC/child.err" ] && printf present || printf absent)" \
-			"$(grep -Fc 'fixture_copy: execution 8' "$WORKSRC/child.out")" \
-			"$(grep -Fc 'progress: stage=fixture_copy' "$WORKSRC/child.out")" \
-			"$(grep -Fc 'arg:arg with spaces' "$WORKSRC/child.out")" \
-			"$(grep -Fc 'arg:arg"quote' "$WORKSRC/child.out")" \
-			"$(grep -Fc 'fixture stderr: stage=fixture_copy' "$WORKSRC/child.err")" \
-			"$(grep -Fc 'progress: stage=fixture_copy' "$WORKSRC/child.err")"
-		(exit "$_clchild")
-		cleanup
-	) 2>"$_cln/err"
+	_cln_out=$(_br_childlog_run "$_cln" 7)
 	_cln_rc=$?
 	[ "$_cln_rc" = 7 ] &&
 		[ "$_cln_out" = "child=7 out=present err=present fixture=1 progress=1 spaces=1 quote=1 stderr=1 leak=0" ] &&
@@ -5734,38 +5737,10 @@ ORCH
 	_clz=$_br/childlog-zero
 	rm -rf "$_clz"
 	_br_childlog_setup "$_clz" || exit 125
-	_clz_out=$(
-		cd "$_clz" || exit 1
-		set +u
-		. "$_br/functions.sh"
-		PATH="$_clz/bin:$PATH" R=$R T=$_clz/scratch FD=$_clz/fd
-		CTR=boxset-dev-run-0123456789abcdef RUNID=0123456789abcdef IMG=sha256:$(printf '%064d' 3)
-		RET_PROTECT=1 RET_DIR=docs/spikes/diagnostics/d RET_EVENTS=0 RET_GEN=0 RET_TERMINAL=0
-		HAVE_BENCH=1 HAVE_BENCHDATA=1 HAVE_BENCHINPUT=0 BENCHCG= BENCHCPU=0
-		BENCHCFG=$_clz/cfg WORKSRC=$_clz/run/work BENCHRUN=$_clz/run INSRC= BENCHINPUT=
-		DATAMADE=1 OWN=1 COMPLETE=0 CLEANFAIL=0 PENDING= BOUND= REMOVED= REMOVING= CAPMADE=0 SIGNALLED=0
-		ORCH_EXIT=0
-		_br_export_pub || exit 1
-		export PATH R T FD CTR RUNID IMG RET_PROTECT RET_DIR RET_EVENTS RET_GEN RET_TERMINAL
-		export HAVE_BENCH HAVE_BENCHDATA HAVE_BENCHINPUT BENCHCG BENCHCPU BENCHCFG WORKSRC BENCHRUN INSRC BENCHINPUT
-		export DATAMADE OWN COMPLETE CLEANFAIL PENDING BOUND REMOVED REMOVING CAPMADE SIGNALLED ORCH_EXIT
-		bench_create_container "$_clz/bin/orch" 'arg with spaces' 'arg"quote'
-		docker start -a "$CTR" >/dev/null 2>&1
-		_clchild=$?
-		printf 'child=%s out=%s err=%s progress=%s spaces=%s quote=%s stderr=%s fixture=%s\n' "$_clchild" \
-			"$([ -f "$WORKSRC/child.out" ] && printf present || printf absent)" \
-			"$([ -f "$WORKSRC/child.err" ] && printf present || printf absent)" \
-			"$(grep -Fc 'progress: stage=fixture_copy' "$WORKSRC/child.out")" \
-			"$(grep -Fc 'arg:arg with spaces' "$WORKSRC/child.out")" \
-			"$(grep -Fc 'arg:arg"quote' "$WORKSRC/child.out")" \
-			"$(grep -Fc 'fixture stderr: stage=fixture_copy' "$WORKSRC/child.err")" \
-			"$(grep -Fc 'fixture_copy: execution 8' "$WORKSRC/child.out")"
-		(exit "$_clchild")
-		cleanup
-	) 2>"$_clz/err"
+	_clz_out=$(_br_childlog_run "$_clz" 0)
 	_clz_rc=$?
 	[ "$_clz_rc" = 0 ] &&
-		[ "$_clz_out" = "child=0 out=present err=present progress=1 spaces=1 quote=1 stderr=1 fixture=0" ] &&
+		[ "$_clz_out" = "child=0 out=present err=present fixture=0 progress=1 spaces=1 quote=1 stderr=1 leak=0" ] &&
 		[ -f "$_clz/run/work/child.out" ] &&
 		[ -f "$_clz/run/work/child.err" ] &&
 		grep -Fq -- 'sh -c exec "$0" "$@" >/bench-data/child.out 2>/bench-data/child.err' "$_clz/fd/ops" ||

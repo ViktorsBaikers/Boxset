@@ -399,10 +399,11 @@ func acquireClosure(ctx context.Context, a closureAcquisition, stdout, stderr io
 		say(stderr, "bencheffects: closure header %v\n", err)
 		return exitFail
 	}
-	positions := []struct {
+	type closurePosition struct {
 		pair, slot int64
 		arm        string
-	}{}
+	}
+	positions := []closurePosition{}
 	if a.rehearse {
 		idx := 0
 		for i := range arms {
@@ -410,10 +411,7 @@ func acquireClosure(ctx context.Context, a closureAcquisition, stdout, stderr io
 				idx = i
 			}
 		}
-		positions = append(positions, struct {
-			pair, slot int64
-			arm        string
-		}{1, int64(idx + 1), a.arm})
+		positions = append(positions, closurePosition{1, int64(idx + 1), a.arm})
 	} else {
 		for pair := int64(1); pair <= header.Expected.Pairs; pair++ {
 			first, second := arms[0].ID, arms[1].ID
@@ -421,14 +419,8 @@ func acquireClosure(ctx context.Context, a closureAcquisition, stdout, stderr io
 				first, second = second, first
 			}
 			positions = append(positions,
-				struct {
-					pair, slot int64
-					arm        string
-				}{pair, 1, first},
-				struct {
-					pair, slot int64
-					arm        string
-				}{pair, 2, second})
+				closurePosition{pair, 1, first},
+				closurePosition{pair, 2, second})
 		}
 	}
 	parentStart := time.Now()
