@@ -1300,3 +1300,120 @@ func TestTitleSearchDocWriteAccounting(t *testing.T) {
 	step("unused staging aliases", false, func() error { return w.lib.SetAliases(ctx, a, &unused, []string{"hidden three", "hidden four"}) })
 	purge(unused)
 }
+
+// TestSearchAliasSetCap: a set holds at most 128 distinct aliases, manual or
+// staging; the cap applies after dedup, and a refused set writes nothing.
+func TestSearchAliasSetCap(t *testing.T) {
+	aliasSet := func(prefix string, n int) []string {
+		set := make([]string, n)
+		for i := range set {
+			set[i] = fmt.Sprintf("%s %02d", prefix, i)
+		}
+		return set
+	}
+	docTerm := func(t *testing.T, w *searchWorld, id TitleID) string {
+		t.Helper()
+		var term string
+		if err := w.db.Read(t.Context(), func(tx *sql.Tx) error {
+			return tx.QueryRow(`SELECT term FROM title_search_doc WHERE title_id = ?`, int64(id)).Scan(&term)
+		}); err != nil {
+			t.Fatalf("title_search_doc term: %v", err)
+		}
+		return term
+	}
+	aliasRows := func(t *testing.T, w *searchWorld, id TitleID) []string {
+		t.Helper()
+		return dump(t, w.db, `SELECT id, alias FROM title_alias WHERE title_id = ? ORDER BY id`, int64(id))
+	}
+	refused := func(t *testing.T, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "at most 128") {
+			t.Fatalf("SetAliases over the cap = %v, want ErrInvalidInput naming the 128 cap", err)
+		}
+	}
+
+	t.Run("manual", func(t *testing.T) {
+		w := newSearchWorld(t)
+		ctx := t.Context()
+		a := w.addTitle("Cap Film")
+		w.aliases(a, nil, "old one", "old two")
+
+		full := aliasSet("cap alias", 128)
+		w.aliases(a, nil, full...)
+		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE title_id = ?`, int64(a)); n != 128 {
+			t.Fatalf("%d aliases stored, want 128", n)
+		}
+		wantTerm := "Cap Film\x01" + strings.Join(full, "\x01")
+		if got := docTerm(t, w, a); got != wantTerm {
+			t.Fatalf("doc term = %q, want %q", got, wantTerm)
+		}
+		var exprTerm string
+		if err := w.db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRow(`SELECT t.name || char(1) || group_concat(a.alias, char(1) ORDER BY a.id)
+				FROM title t JOIN title_alias a ON a.title_id = t.id WHERE t.id = ?`, int64(a)).Scan(&exprTerm)
+		}); err != nil {
+			t.Fatalf("doc expression: %v", err)
+		}
+		if exprTerm != wantTerm {
+			t.Fatalf("name || char(1) || group_concat(aliases ORDER BY id) = %q, want %q", exprTerm, wantTerm)
+		}
+		w.want("cap alias 00", a)
+		w.want("cap alias 127", a)
+		w.want("old one")
+		w.integrity()
+
+		rows, doc := aliasRows(t, w, a), docTerm(t, w, a)
+		refused(t, w.lib.SetAliases(ctx, a, nil, aliasSet("over alias", 129)))
+		if after := aliasRows(t, w, a); !slices.Equal(after, rows) {
+			t.Fatalf("alias rows after the refusal = %v, want %v", after, rows)
+		}
+		if after := docTerm(t, w, a); after != doc {
+			t.Fatalf("doc term after the refusal = %q, want %q", after, doc)
+		}
+		w.want("cap alias 00", a)
+		w.want("over alias")
+		w.integrity()
+
+		w.aliases(a, nil, append(aliasSet("dedup alias", 128), "dedup alias 00")...) // 129 raw, 128 distinct
+		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE title_id = ?`, int64(a)); n != 128 {
+			t.Fatalf("%d aliases after dedup, want 128", n)
+		}
+		if got, want := docTerm(t, w, a), "Cap Film\x01"+strings.Join(aliasSet("dedup alias", 128), "\x01"); got != want {
+			t.Fatalf("doc term after dedup = %q, want %q", got, want)
+		}
+		w.aliases(a, nil, slices.Repeat([]string{"same alias"}, 129)...) // 129 raw, 1 distinct
+		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE title_id = ?`, int64(a)); n != 1 {
+			t.Fatalf("%d aliases after full dedup, want 1", n)
+		}
+		w.want("same alias", a)
+		w.integrity()
+	})
+
+	t.Run("staging", func(t *testing.T) {
+		w := newSearchWorld(t)
+		ctx := t.Context()
+		a := w.addTitle("Cap Film")
+		g := w.stage("cap")
+		w.aliases(a, &g, "staged one", "staged two")
+		rows, doc := aliasRows(t, w, a), docTerm(t, w, a)
+		refused(t, w.lib.SetAliases(ctx, a, &g, aliasSet("over alias", 129)))
+		if after := aliasRows(t, w, a); !slices.Equal(after, rows) {
+			t.Fatalf("staging alias rows after the refusal = %v, want %v", after, rows)
+		}
+		if after := docTerm(t, w, a); after != doc {
+			t.Fatalf("doc term after the staging refusal = %q, want %q", after, doc)
+		}
+		w.want("over alias")
+		w.integrity()
+
+		w.aliases(a, &g, aliasSet("cap alias", 128)...)
+		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE generation_id = ?`, int64(g)); n != 128 {
+			t.Fatalf("%d staging aliases stored, want 128", n)
+		}
+		if got := docTerm(t, w, a); got != "Cap Film" {
+			t.Fatalf("doc term with 128 staging aliases = %q, want the name alone", got)
+		}
+		w.want("cap alias")
+		w.integrity()
+	})
+}

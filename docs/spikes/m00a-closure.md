@@ -215,6 +215,13 @@ predicates are NOT-RUN; no baseline, establishment or budget verdict is claimed 
 execution-only evidence. ADR 0010/0013 reference-profile validity remains the standard
 for any future budget claim.
 
+Manual and staging alias sets are capped at 128 per set (`maxAliasesPerSet` in
+`internal/library/search.go`), so the per-row document rebuild cost is bounded.
+`title_search_doc_generation_au` is one set-based statement inside the activation
+writer transaction, bounded by the generation's title span; its writer-hold
+before/after measurement is `cannot_verify` until a reserved-window budget series
+exists (budgets NOT-RUN per DEC-RESUME-1117-RELAX-HZN002).
+
 The audit reconciles this section against root's dated immutable audit-entry ledger
 snapshot when `BOXSET_CLOSURE_AUDIT_LEDGER` names it, and against the live ledger
 otherwise. The audit's own gate AC-042 is pending at audit entry; the final 18/18

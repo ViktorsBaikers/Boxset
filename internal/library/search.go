@@ -30,6 +30,9 @@ const (
 	minTerm  = 3
 	maxTerm  = 128
 	maxAlias = 128
+
+	// One document row concatenates a whole set, so the set size is bounded.
+	maxAliasesPerSet = 128
 )
 
 // qSearch reads one FTS document per title in rowid order, without dedup or a sort.
@@ -48,7 +51,8 @@ func (l *Library) RenameTitle(ctx context.Context, id TitleID, name string) erro
 
 // SetAliases replaces the title's aliases of one set: the manual set when gen
 // is nil, else the set of a staging generation, which a search does not see
-// until the generation is activated. Duplicates collapse.
+// until the generation is activated. Duplicates collapse; a set holds at most
+// maxAliasesPerSet aliases.
 func (l *Library) SetAliases(ctx context.Context, id TitleID, gen *GenerationID, aliases []string) error {
 	seen := make(map[string]bool, len(aliases))
 	var uniq []string
@@ -63,6 +67,9 @@ func (l *Library) SetAliases(ctx context.Context, id TitleID, gen *GenerationID,
 			seen[a] = true
 			uniq = append(uniq, a)
 		}
+	}
+	if len(uniq) > maxAliasesPerSet {
+		return invalid("aliases", fmt.Sprintf("must be at most %d per set", maxAliasesPerSet))
 	}
 	return l.db.Write(ctx, func(tx *sql.Tx) error {
 		var one int
