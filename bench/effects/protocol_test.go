@@ -1543,8 +1543,8 @@ func TestMeasureRefusesIneligibleInputs(t *testing.T) {
 	if _, err := parseSize(childHoldSize); err != nil {
 		t.Fatalf("the recorded child size: %v", err)
 	}
-	// A measurement whose output does not name a run directory is refused before
-	// any store, port or composition exists.
+	// The retired -order dispatch refuses before any store, port or composition
+	// exists, so its legacy refusal precedes this output's run_invalid case.
 	if code := run([]string{"-out", filepath.Join(t.TempDir(), "notarun", "samples"), "-order", orderAB}, io.Discard, io.Discard); code != exitFail {
 		t.Fatalf("exit %d, want a refusal for a run directory that is not one", code)
 	}
