@@ -196,6 +196,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return exitPass
 	}
+	if *order != "" {
+		// The legacy -order measurement is retired: the closure acquisition
+		// path (DEC-036) supersedes it, and its 200000-alias single-set seed
+		// is the unbounded work the named per-set alias bound forbids. Refuse
+		// before any seed or output directory exists.
+		say(stderr, "bencheffects: legacy_order_mode_retired\n")
+		return exitFail
+	}
 	return measureTo(*root, *inputs, *out, *order, *position, stdout, stderr)
 }
 

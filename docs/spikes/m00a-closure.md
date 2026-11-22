@@ -217,6 +217,11 @@ for any future budget claim.
 
 Manual and staging alias sets are capped at 128 per set (`maxAliasesPerSet` in
 `internal/library/search.go`), so the per-row document rebuild cost is bounded.
+The byte ceiling is derived, not measured: an alias contributes at most 128 B
+plus its 1 B U+0001 separator to the document, so one full set adds at most
+16,512 B; each per-row rebuild rewrites the growing document, about 1 MiB
+cumulative over one full set and about 2 MiB worst case across the manual and
+active sets of one title.
 `title_search_doc_generation_au` is one set-based statement inside the activation
 writer transaction, bounded by the generation's title span; its writer-hold
 before/after measurement is `cannot_verify` until a reserved-window budget series

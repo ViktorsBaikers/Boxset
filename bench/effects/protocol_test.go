@@ -351,6 +351,33 @@ func TestCommandUsageExitCode(t *testing.T) {
 	}
 }
 
+// TestLegacyOrderModeRetired: the -order AB|BA measurement dispatch refuses
+// fail-closed before any seed or output directory. The closure acquisition
+// path (DEC-036) supersedes the mode, and its 200000-alias single-set seed
+// is the unbounded work the named per-set alias bound forbids.
+func TestLegacyOrderModeRetired(t *testing.T) {
+	t.Setenv("BOXSET_DATA_DIR", "")
+	for _, order := range []string{orderAB, orderBA} {
+		out := filepath.Join(t.TempDir(), testRun(1), "samples")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-out", out, "-order", order}, &stdout, &stderr)
+		if code != exitFail {
+			t.Fatalf("order %s: exit %d, want %d", order, code, exitFail)
+		}
+		if got := stderr.String(); got != "bencheffects: legacy_order_mode_retired\n" {
+			t.Fatalf("order %s: stderr = %q, want the named retirement reason", order, got)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("order %s: stdout = %q, want nothing before the refusal", order, stdout.String())
+		}
+		for _, dir := range []string{out, filepath.Dir(out)} {
+			if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("order %s: %s exists after the refusal (err %v)", order, dir, err)
+			}
+		}
+	}
+}
+
 // TestHarnessServeComposition proves the step main runs after its data-dir device
 // and eligibility gate: the harness starts through server.Start, reaches ready,
 // probes through that composition's store, accepts a job through its runtime and

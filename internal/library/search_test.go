@@ -1302,7 +1302,9 @@ func TestTitleSearchDocWriteAccounting(t *testing.T) {
 }
 
 // TestSearchAliasSetCap: a set holds at most 128 distinct aliases, manual or
-// staging; the cap applies after dedup, and a refused set writes nothing.
+// staging; the cap applies after dedup, and a refused set writes nothing. The
+// cap counts each set on its own: one title may hold a full manual set and a
+// full staging set at once.
 func TestSearchAliasSetCap(t *testing.T) {
 	aliasSet := func(prefix string, n int) []string {
 		set := make([]string, n)
@@ -1414,6 +1416,30 @@ func TestSearchAliasSetCap(t *testing.T) {
 			t.Fatalf("doc term with 128 staging aliases = %q, want the name alone", got)
 		}
 		w.want("cap alias")
+		w.integrity()
+	})
+
+	t.Run("manual and staging", func(t *testing.T) {
+		w := newSearchWorld(t)
+		a := w.addTitle("Cap Film")
+		g := w.stage("cap")
+		manual := aliasSet("manual alias", 128)
+		staged := aliasSet("staging alias", 128)
+		w.aliases(a, nil, manual...)
+		w.aliases(a, &g, staged...)
+		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE title_id = ? AND generation_id IS NULL`, int64(a)); n != 128 {
+			t.Fatalf("%d manual aliases stored, want 128", n)
+		}
+		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE generation_id = ?`, int64(g)); n != 128 {
+			t.Fatalf("%d staging aliases stored, want 128", n)
+		}
+		wantTerm := "Cap Film\x01" + strings.Join(manual, "\x01")
+		if got := docTerm(t, w, a); got != wantTerm {
+			t.Fatalf("doc term = %q, want %q", got, wantTerm)
+		}
+		w.want("manual alias 00", a)
+		w.want("manual alias 127", a)
+		w.want("staging alias")
 		w.integrity()
 	})
 }
