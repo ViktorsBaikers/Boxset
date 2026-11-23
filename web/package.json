@@ -8,7 +8,11 @@
 		"check:api": "bun scripts/check-api.ts",
 		"test": "bun --bun vitest run"
 	},
-	"dependencies": {},
+	"dependencies": {
+		"@internationalized/date": "3.12.4",
+		"bits-ui": "2.20.2",
+		"virtua": "0.54.0"
+	},
 	"devDependencies": {
 		"@axe-core/playwright": "4.13.0",
 		"@eslint/js": "10.0.1",
