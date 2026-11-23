@@ -19,11 +19,37 @@ internal/server/dist/*
 !internal/server/dist/.keep
 !bench
 !testdata
+# Public documentation and the exact generated evidence leaves. Each parent is
+# reopened before its leaf, so a nested owner file or diagnostic directory is
+# still excluded; only these names enter the context.
+!docs
+docs/*
+!docs/user
+docs/user/*
+!docs/user/development.md
+!docs/user/first-access-recovery.md
+!docs/parity-matrix.md
+!docs/spikes
+docs/spikes/*
 !docs/spikes/*.md
+!docs/spikes/data
+docs/spikes/data/*
+!docs/spikes/data/bench-*
+docs/spikes/data/bench-*/*
+!docs/spikes/data/bench-*/samples
+docs/spikes/data/bench-*/samples/*
 !docs/spikes/data/bench-*/samples/samples.jsonl
+!docs/spikes/data/bench-*/samples/head.bin
+!docs/spikes/data/bench-*/samples/query.bin
+!docs/spikes/data/bench-*/samples/base.bin
+!docs/spikes/data/bench-*/inputs.json
 !docs/spikes/data/bench-*/before.json
 !docs/spikes/data/bench-*/during.json
 !docs/spikes/data/bench-*/after.json
+!docs/spikes/data/bench-*/execution-only.json
+!docs/spikes/data/closure-baselines
+docs/spikes/data/closure-baselines/*
+!docs/spikes/data/closure-baselines/foundation.json
 !scripts/*.sh
 scripts/dev-run.sh
 scripts/dev-run-smoke.sh

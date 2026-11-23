@@ -34,7 +34,7 @@ func TestCompressionVaryAndSSE(t *testing.T) {
 				}
 				_, _ = w.Write([]byte(body[512:]))
 			}))
-			r := httptest.NewRequest("GET", "/", nil)
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			r.Header.Set("Accept-Encoding", tc.accept)
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)

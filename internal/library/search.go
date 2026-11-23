@@ -13,12 +13,10 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
-// Title and alias search. The FTS5 trigram index (schema 60_search.sql) holds
-// one row per title name and per alias and changes by trigger in the
-// transaction that changes its source row. An alias is manual (no generation)
-// or belongs to a generation of a dataset. A search sees manual aliases and
-// those of the active generation: activation flips two states and rewrites no
-// index row, and a purge deletes retired aliases in bounded batches.
+// Title and alias search. The FTS5 trigram index holds one document per title,
+// maintained with its name and visible aliases in the source transaction.
+// Manual aliases and active-generation aliases are visible; activation rebuilds
+// affected documents, while staging, retired and purge writes leave them alone.
 
 // GenerationID names one alias_generation row.
 type GenerationID int64
@@ -32,16 +30,13 @@ const (
 	minTerm  = 3
 	maxTerm  = 128
 	maxAlias = 128
+
+	// One document row concatenates a whole set, so the set size is bounded.
+	maxAliasesPerSet = 128
 )
 
-// qSearch reads through the FTS index: a title is the row -id, an alias its
-// own id. UNION removes a title reached twice and sorts by id.
-const qSearch = `SELECT -rowid FROM title_search WHERE title_search MATCH ?1 AND rowid < 0
-	UNION
-	SELECT a.title_id FROM title_search JOIN title_alias a ON a.id = title_search.rowid
-		LEFT JOIN alias_generation g ON g.id = a.generation_id
-		WHERE title_search MATCH ?1 AND title_search.rowid > 0 AND (a.generation_id IS NULL OR g.state = 'active')
-	ORDER BY 1 LIMIT ?2`
+// qSearch reads one FTS document per title in rowid order, without dedup or a sort.
+const qSearch = `SELECT rowid FROM title_search_title WHERE title_search_title MATCH ?1 ORDER BY rowid LIMIT ?2`
 
 // RenameTitle changes the title's name; the index follows in the same transaction.
 func (l *Library) RenameTitle(ctx context.Context, id TitleID, name string) error {
@@ -56,7 +51,8 @@ func (l *Library) RenameTitle(ctx context.Context, id TitleID, name string) erro
 
 // SetAliases replaces the title's aliases of one set: the manual set when gen
 // is nil, else the set of a staging generation, which a search does not see
-// until the generation is activated. Duplicates collapse.
+// until the generation is activated. Duplicates collapse; a set holds at most
+// maxAliasesPerSet aliases.
 func (l *Library) SetAliases(ctx context.Context, id TitleID, gen *GenerationID, aliases []string) error {
 	seen := make(map[string]bool, len(aliases))
 	var uniq []string
@@ -71,6 +67,9 @@ func (l *Library) SetAliases(ctx context.Context, id TitleID, gen *GenerationID,
 			seen[a] = true
 			uniq = append(uniq, a)
 		}
+	}
+	if len(uniq) > maxAliasesPerSet {
+		return invalid("aliases", fmt.Sprintf("must be at most %d per set", maxAliasesPerSet))
 	}
 	return l.db.Write(ctx, func(tx *sql.Tx) error {
 		var one int
@@ -131,7 +130,8 @@ func (l *Library) StageGeneration(ctx context.Context, dataset string) (Generati
 // and retires the one it replaces, in one transaction: a search sees either
 // the old set or the new one. The retire and the required job that deletes the
 // retired generation's aliases commit together, so a crash leaves both or
-// neither; a dataset with no active generation enqueues nothing.
+// neither; a dataset with no active generation enqueues nothing. The state
+// changes rebuild the retiring and activated generations' title documents.
 func (l *Library) ActivateGeneration(ctx context.Context, id GenerationID) error {
 	return l.db.Write(ctx, func(tx *sql.Tx) error { return activateGeneration(ctx, tx, id) })
 }
@@ -217,12 +217,12 @@ func (l *Library) PurgeGeneration(ctx context.Context, id GenerationID, batch in
 // Search returns the ids, ascending and at most limit, of the titles whose
 // name or visible alias contains term, ignoring case. The term is one
 // quoted FTS5 string, so query syntax in it is matched as text. A term must be
-// 3-128 bytes of valid UTF-8 without NUL.
+// 3-128 bytes of valid UTF-8 without NUL or the document separator U+0001.
 func (l *Library) Search(ctx context.Context, term string, limit int) ([]TitleID, error) {
 	if len(term) < minTerm || len(term) > maxTerm {
 		return nil, invalid("term", fmt.Sprintf("must be %d-%d bytes", minTerm, maxTerm))
 	}
-	if !utf8.ValidString(term) || strings.IndexByte(term, 0) >= 0 {
+	if !utf8.ValidString(term) || strings.IndexByte(term, 0) >= 0 || strings.IndexByte(term, 1) >= 0 {
 		return nil, invalid("term", "is not valid text")
 	}
 	if limit < 1 {
@@ -245,5 +245,15 @@ func (l *Library) Search(ctx context.Context, term string, limit int) ([]TitleID
 		}
 		return rows.Err()
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	// The query control seam: a benchqueryslow build declares this method on
+	// *Library; an ordinary build declares none and pays one interface check.
+	if d, ok := any(l).(interface{ benchQueryDelay(context.Context) error }); ok {
+		if err := d.benchQueryDelay(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

@@ -26,6 +26,10 @@ import (
 // attempt is still running when the test signals the process.
 const purgeAliases = 120_000
 
+// purgeSeedBatch is the raw seed INSERT's row count: 3000 bind variables per
+// statement, under SQLite's 32766-variable ceiling.
+const purgeSeedBatch = 1000
+
 // seedRetiredPurge leaves a data directory whose alias generation was retired
 // with purgeAliases aliases, so the required purge it enqueued in the same Write
 // is the only work the binary has to do. It returns the retired generation id.
@@ -47,15 +51,34 @@ func seedRetiredPurge(t *testing.T, dir string) int64 {
 	}); err != nil {
 		t.Fatalf("seed title: %v", err)
 	}
-	aliases := make([]string, 0, purgeAliases)
-	for i := range purgeAliases {
-		aliases = append(aliases, fmt.Sprintf("alias %06d", i))
-	}
 	retired, err := lib.StageGeneration(ctx, "dataset-a")
 	if err != nil {
 		t.Fatalf("stage: %v", err)
 	}
-	if err := lib.SetAliases(ctx, 1, &retired, aliases); err != nil {
+	// Raw batched INSERTs, not SetAliases: the named per-set bound
+	// (maxAliasesPerSet) forbids purgeAliases aliases through SetAliases, and
+	// staging inserts need no doc maintenance — the alias triggers rebuild
+	// only manual or active sets, so the activation below does the one
+	// set-based rebuild.
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		for start := 0; start < purgeAliases; start += purgeSeedBatch {
+			end := min(start+purgeSeedBatch, purgeAliases)
+			var values strings.Builder
+			values.WriteString("INSERT INTO title_alias (title_id, generation_id, alias) VALUES ")
+			args := make([]any, 0, (end-start)*3)
+			for i := start; i < end; i++ {
+				if i > start {
+					values.WriteString(", ")
+				}
+				values.WriteString("(?, ?, ?)")
+				args = append(args, 1, int64(retired), fmt.Sprintf("alias %06d", i))
+			}
+			if _, err := tx.ExecContext(ctx, values.String(), args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		t.Fatalf("seed aliases: %v", err)
 	}
 	if err := lib.ActivateGeneration(ctx, retired); err != nil {

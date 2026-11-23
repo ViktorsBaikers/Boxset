@@ -368,7 +368,7 @@ func TestReadCapOverHTTP(t *testing.T) {
 	held.Add(8)
 	for i := 0; i < 8; i++ {
 		go func() {
-			req, err := http.NewRequest("GET", srv.URL+"/api/v1/users", nil)
+			req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/users", nil)
 			if err != nil {
 				return
 			}
@@ -379,7 +379,7 @@ func TestReadCapOverHTTP(t *testing.T) {
 		}()
 	}
 	held.Wait()
-	req, err := http.NewRequest("GET", srv.URL+"/api/v1/users", nil)
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/users", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

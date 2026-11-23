@@ -351,6 +351,33 @@ func TestCommandUsageExitCode(t *testing.T) {
 	}
 }
 
+// TestLegacyOrderModeRetired: the -order AB|BA measurement dispatch refuses
+// fail-closed before any seed or output directory. The closure acquisition
+// path (DEC-036) supersedes the mode, and its 200000-alias single-set seed
+// is the unbounded work the named per-set alias bound forbids.
+func TestLegacyOrderModeRetired(t *testing.T) {
+	t.Setenv("BOXSET_DATA_DIR", "")
+	for _, order := range []string{orderAB, orderBA} {
+		out := filepath.Join(t.TempDir(), testRun(1), "samples")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-out", out, "-order", order}, &stdout, &stderr)
+		if code != exitFail {
+			t.Fatalf("order %s: exit %d, want %d", order, code, exitFail)
+		}
+		if got := stderr.String(); got != "bencheffects: legacy_order_mode_retired\n" {
+			t.Fatalf("order %s: stderr = %q, want the named retirement reason", order, got)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("order %s: stdout = %q, want nothing before the refusal", order, stdout.String())
+		}
+		for _, dir := range []string{out, filepath.Dir(out)} {
+			if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("order %s: %s exists after the refusal (err %v)", order, dir, err)
+			}
+		}
+	}
+}
+
 // TestHarnessServeComposition proves the step main runs after its data-dir device
 // and eligibility gate: the harness starts through server.Start, reaches ready,
 // probes through that composition's store, accepts a job through its runtime and
@@ -591,9 +618,11 @@ func TestSlowStreamStallsPastTheQueueAndDrainsToResync(t *testing.T) {
 	defer func() { _ = reader.Close() }()
 	go func() {
 		defer func() { _ = writer.Close() }()
-		fmt.Fprint(writer, "id: 1.b.0\nevent: hello\ndata: {\"watermark\":0}\n\n")
-		fmt.Fprint(writer, "id: 1.b.1\nevent: users\ndata: {\"revision\":1}\n\n")
-		fmt.Fprint(writer, "id: 1.b.1\nevent: resync\ndata: {\"reason\":\"overflow\"}\n\n")
+		// The stream's own assertions report a failed write: a closed pipe ends the
+		// frame series the reader is checked against.
+		_, _ = fmt.Fprint(writer, "id: 1.b.0\nevent: hello\ndata: {\"watermark\":0}\n\n")
+		_, _ = fmt.Fprint(writer, "id: 1.b.1\nevent: users\ndata: {\"revision\":1}\n\n")
+		_, _ = fmt.Fprint(writer, "id: 1.b.1\nevent: resync\ndata: {\"reason\":\"overflow\"}\n\n")
 	}()
 	done := make(chan struct{})
 	go func() {
@@ -1514,8 +1543,8 @@ func TestMeasureRefusesIneligibleInputs(t *testing.T) {
 	if _, err := parseSize(childHoldSize); err != nil {
 		t.Fatalf("the recorded child size: %v", err)
 	}
-	// A measurement whose output does not name a run directory is refused before
-	// any store, port or composition exists.
+	// The retired -order dispatch refuses before any store, port or composition
+	// exists, so its legacy refusal precedes this output's run_invalid case.
 	if code := run([]string{"-out", filepath.Join(t.TempDir(), "notarun", "samples"), "-order", orderAB}, io.Discard, io.Discard); code != exitFail {
 		t.Fatalf("exit %d, want a refusal for a run directory that is not one", code)
 	}

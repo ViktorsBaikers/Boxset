@@ -1,7 +1,8 @@
 # Boxset dev toolchain images: dev, lock, work (plus the host redactor and
 # capture validator build stages). Every direct artifact below is pinned by
-# exact version and SHA-256/digest; docs/spikes/s5-version-admission.md lists
-# the same pins and `scripts/s5-toolchain.sh --admission` cross-checks both.
+# exact version and SHA-256/digest; the benchstat module is additionally pinned
+# by its normalized h1. docs/spikes/s5-version-admission.md lists the same pins
+# and `scripts/s5-toolchain.sh --admission` cross-checks both.
 # No Node and no alternative JS package manager is installed anywhere, and no
 # full Chrome archive: every accepted browser proof is headless with no
 # channel, which resolves to Playwright's chromium-headless-shell.
@@ -33,7 +34,10 @@ RUN set -eu; \
 FROM base AS fetch
 ARG TARGETARCH
 RUN test "$TARGETARCH" = amd64 || { echo "dev image admits linux/amd64 only" >&2; exit 1; }
+# ca-certificates is the already-admitted os-data pin (ADM-010); the fetch stage
+# needs it for the TLS Go module proxy/checksum-database download below.
 ARG APT_FETCH_PACKAGES="\
+    ca-certificates=20250419 \
     unzip=6.0-29+deb13u1 \
 "
 RUN apt-get update \
@@ -71,12 +75,34 @@ RUN set -eu; \
     cp /usr/share/doc/unzip/copyright /out/evidence/apt-fetch/unzip.copyright; \
     chmod 0755 /out/bin/bun /out/bin/golangci-lint /out/bin/sqlc
 
-# dev: Go, Bun, golangci-lint, sqlc, C compiler, CA/timezone data, QEMU user
-# emulation and Playwright's pinned chromium-headless-shell. Host runner/driver
-# and the Docker CLI/socket are never copied in. The proof child is the fixed
-# unprivileged user boxset 1000:1000 whatever the host UID. Everything under
-# /usr and /etc, the toolchain trees and the input manifest are normalized to
-# root without group/other write below.
+# benchstat: the official x/perf comparison tool, installed from the exact
+# module pseudo-version with checksum-database verification. The proxy ZIP and
+# the normalized module h1 are different digests and both are verified here.
+# Dev-only: the product go.mod/go.sum are never touched and the release export
+# below still carries only /boxset.
+FROM fetch AS benchstat
+ARG BENCHSTAT_VERSION=v0.0.0-20261009192801-be2c69fb417e
+ARG BENCHSTAT_SHA256=42b000aca577aab5c6c125216511bb253deb7f82c111f657386743959bbd8a0a
+ARG BENCHSTAT_H1=IB9P+pA897fozv0n9ldn+jTDNWtEMfbomaXXa4dKr74=
+RUN set -eu; \
+    export PATH=/out/go/bin:$PATH GOROOT=/out/go GOPATH=/tmp/go GOBIN=/out/bin \
+      GOCACHE=/tmp/go-cache GOTOOLCHAIN=local GOENV=off GOFLAGS= \
+      GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org CGO_ENABLED=0; \
+    go install "golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}"; \
+    zip="$(go env GOMODCACHE)/cache/download/golang.org/x/perf/@v/${BENCHSTAT_VERSION}.zip"; \
+    [ "$(sha256sum "$zip" | cut -d' ' -f1)" = "$BENCHSTAT_SHA256" ]; \
+    info=$(go version -m /out/bin/benchstat); \
+    printf '%s\n' "$info" | grep -Fxq "	mod	golang.org/x/perf	${BENCHSTAT_VERSION}	h1:${BENCHSTAT_H1}"; \
+    printf '%s\n' "$info" | grep -Fxq "	dep	github.com/aclements/go-moremath	v0.0.0-20210112150236-f10218a38794	h1:xlwdaKcTNVW4PtpQb8aKA4Pjy0CdJHEqvFbAnvR5m2g="; \
+    printf '%s\n' "$info" | grep -Fxq "	build	CGO_ENABLED=0"; \
+    chmod 0755 /out/bin/benchstat
+
+# dev: Go, Bun, golangci-lint, sqlc, benchstat, C compiler, CA/timezone data,
+# QEMU user emulation and Playwright's pinned chromium-headless-shell. Host
+# runner/driver and the Docker CLI/socket are never copied in. The proof child
+# is the fixed unprivileged user boxset 1000:1000 whatever the host UID.
+# Everything under /usr and /etc, the toolchain trees and the input manifest
+# are normalized to root without group/other write below.
 FROM base AS dev
 ARG APT_PACKAGES="\
     ca-certificates=20250419 \
@@ -117,6 +143,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=fetch /out/go /usr/local/go
 COPY --from=fetch /out/bin/ /usr/local/bin/
+COPY --from=benchstat /out/bin/benchstat /usr/local/bin/benchstat
 COPY --from=fetch /out/ms-playwright /ms-playwright
 COPY --from=fetch /out/evidence /usr/local/share/boxset/evidence
 ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -164,10 +191,11 @@ COPY deploy/dev/capture-check/ /src/deploy/dev/capture-check/
 RUN GOCACHE=/var/cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=off GOENV=off \
     CGO_ENABLED=0 go build -trimpath -o /capture-check ./deploy/dev/capture-check
 
-# redact-build / host-redact: the stdlib-only output redactor. It is exported
-# to the runner's private temp directory (`--output type=local`) and runs on
-# the host, so owner values never enter Docker; it is never installed in a
-# proof image.
+# redact-build / host-redact: the stdlib-only output redactor and native
+# lifecycle helper. Host redaction and owner-value capture run on the host from
+# the runner's private temp export (`--output type=local`), so owner values
+# never enter Docker. The SAME qualified binary is also installed in the work
+# image below as the guarded native PID1 helper (root:root 0555).
 FROM dev AS redact-build
 WORKDIR /src
 COPY go.mod /src/
@@ -179,21 +207,30 @@ COPY --from=redact-build /redact /redact
 
 # work: allowlisted current inputs plus frozen dependencies. Rebuilt from the
 # current context on every runner invocation; dependency layers are cached by
-# their manifests/locks and never regenerate a lock. /src and the existing
-# ancestors of the issue-draft root stay root:root 1777, so the child can
-# create its own entries there but cannot replace a root-owned one; everything
-# else under /src belongs to the child, except the benchmark records the
-# context may carry under docs/spikes/data (a run's before/during/after.json and
-# samples/samples.jsonl): those files and every directory below data are
-# root:root read-only (0444/0555), so the child can overwrite, unlink or replace
-# none of them. `/capture` (1000:1000, 0700) is the
-# child's own private browser-capture directory, exported only after the
-# container stopped; it is never mounted.
+# their manifests/locks and never regenerate a lock. The measured child runs as
+# boxset 1000:1000; the image's records are root's because the image build wrote
+# them, and the judge's CheckParents proves owner equality against uid 0 up to
+# the image root. /src and the existing ancestors of the issue-draft root stay
+# root:root 1777, so the child can create its own entries there but cannot
+# replace a root-owned one; everything else under /src belongs to the child,
+# except the benchmark records the context may carry under docs/spikes/data (a
+# run's before/during/after.json and samples/samples.jsonl): those files, the
+# prepared samples/*.bin and every directory below data are root:root read-only
+# (0555 directories, 0444 files, 0555 bins), so no write bit ever makes a record
+# mutable. `/capture` (1000:1000, 0700) is the child's own private
+# browser-capture directory, exported only after the container stopped; it is
+# never mounted.
 FROM dev AS work
 WORKDIR /src
 COPY --from=capture-check-build /capture-check /usr/local/libexec/boxset/capture-check
 RUN chown root:root /usr/local/libexec/boxset/capture-check \
     && chmod 0555 /usr/local/libexec/boxset/capture-check
+COPY --from=redact-build /redact /usr/local/libexec/boxset/redact
+RUN chown root:root /usr/local/libexec/boxset/redact \
+    && chmod 0555 /usr/local/libexec/boxset/redact \
+    && mkdir /usr/local/libexec/boxset/exec-error \
+    && chown root:root /usr/local/libexec/boxset/exec-error \
+    && chmod 0555 /usr/local/libexec/boxset/exec-error
 COPY web/package.json web/bun.lock /src/web/
 RUN cd /src/web && HOME=/home/boxset bun install --frozen-lockfile --ignore-scripts
 COPY go.mod go.sum* /src/
@@ -211,6 +248,19 @@ RUN set -eu; \
     GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go mod download all; \
     rm -rf /tmp/dl
 COPY . /src/
+# The image-owner regression reads a record the build itself wrote. The native
+# isolated candidate carries no historical captures, so seed one explicitly
+# synthetic run whose manifest and root ownership are sealed by the normal rules
+# below; its {} records reach a deterministic record_incomplete refusal. This is
+# fixture evidence, never a measurement.
+RUN set -eu; \
+    run=/src/docs/spikes/data/bench-20000101T000000Z; \
+    mkdir -p "$run/samples"; \
+    printf '{}\n' > "$run/before.json"; \
+    printf '{}\n' > "$run/during.json"; \
+    printf '{}\n' > "$run/after.json"; \
+    printf '{}\n' > "$run/samples/samples.jsonl"
+# The measured container execs the prepared orchestrator from the read-only source tree.
 RUN set -eu; \
     find /src -path /src/web/node_modules -prune -o -type f -print0 \
       | LC_ALL=C sort -z | xargs -0 sha256sum > /usr/local/share/boxset/inputs.sha256; \
@@ -224,6 +274,7 @@ RUN set -eu; \
       find /src/docs/spikes/data -mindepth 1 -exec chown -h root:root {} +; \
       find /src/docs/spikes/data -mindepth 1 -type d -exec chmod 0555 {} +; \
       find /src/docs/spikes/data -mindepth 1 -type f -exec chmod 0444 {} +; \
+      find /src/docs/spikes/data -mindepth 3 -maxdepth 3 -type f -path '*/samples/*.bin' -exec chmod 0555 {} +; \
     fi; \
     install -d -o 1000 -g 1000 -m 0700 /capture; \
     find /usr /etc -xtype l -delete; \

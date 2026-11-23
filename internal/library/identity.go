@@ -148,6 +148,50 @@ type Slot struct {
 	SizeBytes      int64
 }
 
+// ListQuery selects one page of canonical titles. A zero value means 50 rows,
+// every library, both kinds, sorted by id. Sort is "id" or "kind"; the empty
+// sort is "id". Name is never a sort key.
+type ListQuery struct {
+	Limit     int
+	LibraryID LibraryID
+	Kind      string
+	Sort      string
+	Desc      bool
+	After     *ListCursor
+}
+
+// ListItem is one canonical title of a page. Overlapping memberships, repeated
+// names and aliases never make a second row.
+type ListItem struct {
+	ID         TitleID
+	MetadataID string
+	Kind       string
+	Name       string
+}
+
+// ListPage is one page and the snapshot it came from. Total counts the current
+// filter, not the page. Next is nil on the last page, including an empty one.
+// Changed reports that the collection moved after the cursor's page, so a
+// consumer continues the keyset walk and refreshes when it likes.
+type ListPage struct {
+	Items              []ListItem
+	Total              int64
+	Next               *ListCursor
+	CollectionRevision int64
+	Changed            bool
+}
+
+// ListCursor is the opaque continuation of a page. Only the value a page
+// returned is usable; the zero value and any other token are refused.
+type ListCursor struct{ token string }
+
+// ListCursorStale is returned for a cursor of another installation, restore
+// epoch or schema, or one issued under another cursor contract or projection.
+// Reason is the fixed cause; the caller restarts the list.
+type ListCursorStale struct{ Reason string }
+
+func (e ListCursorStale) Error() string { return "library: cursor stale: " + e.Reason }
+
 // AddLibrary creates a library with its template.
 func (l *Library) AddLibrary(ctx context.Context, spec LibrarySpec) (LibraryID, error) {
 	tpl, err := spec.validate()

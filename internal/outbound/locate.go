@@ -59,10 +59,10 @@ func Locate(ctx context.Context, fetch func(context.Context, string) (Page, erro
 			}
 		}
 		if page.Next == "" {
-			switch {
-			case found == 0:
+			switch found {
+			case 0:
 				return PresenceAbsent, nil
-			case found == 1:
+			case 1:
 				return PresencePresent, nil
 			}
 			return PresenceAmbiguous, nil

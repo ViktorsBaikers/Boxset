@@ -84,7 +84,7 @@ func readPair(t *testing.T, build func(srv *httptest.Server) [2]Op) ([2]Op, [2]R
 		asked = append(asked, r.URL.RawQuery)
 		mu.Unlock()
 		<-gate
-		fmt.Fprint(w, r.URL.RawQuery)
+		_, _ = fmt.Fprint(w, r.URL.RawQuery) // the caller's own assertion reports a failed write
 	}))
 	defer srv.Close()
 	// A failed assertion releases the peer before the server waits for it.
@@ -193,7 +193,7 @@ func TestRetrySpendsOneBudget(t *testing.T) {
 				w.WriteHeader(http.StatusTooManyRequests)
 				return
 			}
-			fmt.Fprint(w, "ok")
+			_, _ = fmt.Fprint(w, "ok") // the test's body assertion reports a failed write
 		}))
 		defer srv.Close()
 		clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
@@ -222,7 +222,7 @@ func TestRetrySpendsOneBudget(t *testing.T) {
 				return
 			}
 			hop.Add(1)
-			fmt.Fprint(w, "hop")
+			_, _ = fmt.Fprint(w, "hop") // the test's body assertion reports a failed write
 		}))
 		defer srv.Close()
 		port = portOf(t, srv)
@@ -289,7 +289,7 @@ func TestSingleFlightOriginScope(t *testing.T) {
 			default:
 			}
 			<-gate
-			fmt.Fprint(w, r.Host)
+			_, _ = fmt.Fprint(w, r.Host) // the caller's own assertion reports a failed write
 		}))
 		defer srv.Close()
 		port := portOf(t, srv)
@@ -652,7 +652,7 @@ func TestSingleFlightCancellation(t *testing.T) {
 			default:
 			}
 			<-gate
-			fmt.Fprint(w, "ok")
+			_, _ = fmt.Fprint(w, "ok") // the test's body assertion reports a failed write
 		}))
 		defer srv.Close()
 		clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
@@ -720,7 +720,7 @@ func TestSingleFlightCancellation(t *testing.T) {
 			default:
 			}
 			<-release
-			fmt.Fprint(w, "held")
+			_, _ = fmt.Fprint(w, "held") // the test's body assertion reports a failed write
 		}))
 		defer srv.Close()
 		clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
@@ -978,7 +978,7 @@ func TestFlightKeepsNoSecretAndClosesBodies(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			fmt.Fprint(w, "ok")
+			_, _ = fmt.Fprint(w, "ok") // the test's body assertion reports a failed write
 		}))
 		defer srv.Close()
 		clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))

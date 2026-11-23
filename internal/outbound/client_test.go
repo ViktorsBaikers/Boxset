@@ -54,7 +54,7 @@ func TestOutboundDestinations(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			served++
 			agent = r.Header.Get("User-Agent")
-			fmt.Fprint(w, "ok")
+			_, _ = fmt.Fprint(w, "ok") // the test's body assertion reports a failed write
 		}))
 		defer srv.Close()
 		client, slot := newTestClient(loopbackResolver(), nil)
@@ -211,7 +211,7 @@ func TestOutboundDestinations(t *testing.T) {
 	t.Run("an unsupported encoding is the ingest owner's refusal", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Encoding", "br")
-			fmt.Fprint(w, "hello")
+			_, _ = fmt.Fprint(w, "hello") // the test's body or status assertion reports a failed write
 		}))
 		defer srv.Close()
 		client, _ := newTestClient(loopbackResolver(), nil)
@@ -253,7 +253,7 @@ func TestOutboundDestinations(t *testing.T) {
 	t.Run("a mutation's unusable 2xx body keeps its status and unknown outcome", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Encoding", "br")
-			fmt.Fprint(w, "hello")
+			_, _ = fmt.Fprint(w, "hello") // the test's body or status assertion reports a failed write
 		}))
 		defer srv.Close()
 		client, _ := newTestClient(loopbackResolver(), nil)
@@ -414,7 +414,7 @@ func TestStalledBodyReleasesSlot(t *testing.T) {
 	release := make(chan struct{})
 	stalling := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "64")
-		fmt.Fprint(w, "half")
+		_, _ = fmt.Fprint(w, "half") // the stall is the subject; a failed write still stalls
 		w.(http.Flusher).Flush()
 		<-release
 	}))
@@ -706,7 +706,7 @@ func TestCredentialsStayOnApprovedOrigin(t *testing.T) {
 			URL:    mustURL(t, "http://127.0.0.1\u3002:"+strconv.Itoa(port)+"/items"),
 			Safe:   true,
 		}, nil)
-		wantError(t, err, ReasonDialDenied)
+		_ = wantError(t, err, ReasonDialDenied) // the helper fails the test itself
 		if served != 0 {
 			t.Fatalf("the approved origin served %d requests, want 0: a homograph is not approved", served)
 		}

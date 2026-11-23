@@ -6,8 +6,9 @@ implemented. Quality and title parsing are checked against the complete frozen f
 episode title cases (daily, absolute, anime, multi-episode, season pack, special, Unicode, title-only) in
 `internal/parse/title_series.go`, `language_series.go` and `releasegroup_series.go`. The production latency benchmark and its
 eligibility judge are implemented (see "Production latency benchmark"), together with the access series' timing and memory
-protocol, its data-mode (V2) record rules and both final judges; no eligible measurement has been run here, so nothing in
-this report is a performance claim, and no ARM latency claim is made.
+protocol, its data-mode (V2) record rules and both final judges. One eligible historical run is recorded under "Proof status"
+for its original candidate and date; it is not a fresh assembled pass of the current tree, nothing in this report is a current
+performance claim, and no ARM latency claim is made.
 
 ## What exists
 
@@ -454,6 +455,15 @@ substituted path never traversed, emptied or removed, the run left as the report
 
 Proof status. The deterministic eligibility, verdict and provenance checks (`TestEligibility…`, `TestLatencyGate…`) and the full
 corpus measurement with its write-failure control (`TestBenchmarkCorpus`, excluded under `-race`) are unit tests and make no
-performance claim; their durations are synthetic or diagnostic. NOT-RUN here: the eligible measurement itself, which needs the
-owner's reservation and `BOXSET_BENCH_CONFIG`; until a run of the command above is judged PASS, AC-021 stays open and an INVALID
-or FAIL run never closes it.
+performance claim; their durations are synthetic or diagnostic.
+
+The historical AC-021-LATENCY gate ran the command above three times on 2026-10-19 for candidate digest prefix `0d51cdce` and
+published `docs/spikes/data/bench-20261019T140736Z`. Attempt 1 was INVALID `reason=overlap`; attempt 2 passed on superseded
+image inputs; attempt 3 is the retained record. Its judge line was
+`PARSER-LATENCY-PASS eligible=VALID p50_ns=83215 p99_ns=516380 samples=52410 rounds=30 base=none`. The published
+`samples/samples.jsonl` header names that run, linux/amd64, `CGO_ENABLED=0`, 30 rounds, 1,747 items and the UTC dates
+20261019, and its raw `ns` values recompute by nearest rank to exactly those p50 and p99 values over 52,410 samples. That is a
+dated historical result for its own candidate and image inputs, not a fresh assembled pass of the current tree: the current
+sources, corpora or inputs manifest may differ, and no current AC-021 timing claim follows from it. A new eligible measurement
+still needs the owner's reservation and `BOXSET_BENCH_CONFIG`; an INVALID or FAIL run never becomes a pass by comparison with
+this record.

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -158,17 +159,23 @@ func TestArmOpensEveryStreamWithinTheAdmissionGate(t *testing.T) {
 }
 
 // TestRunnerRefusesAMeasurementItCannotRun drives the runner's refusal mapping:
-// a measure that ends at its own ineligible inputs answers exitFail with the
-// measurement's reason, so the error-to-FAIL path is exercised.
+// a closure acquisition whose output does not name a run directory answers
+// exitFail with the acquisition's own reason before any store or output exists,
+// so the error-to-FAIL path is exercised.
 func TestRunnerRefusesAMeasurementItCannotRun(t *testing.T) {
 	t.Setenv("BOXSET_DATA_DIR", "")
-	out := filepath.Join(t.TempDir(), testRun(2), "samples")
+	base := t.TempDir()
+	out := filepath.Join(base, "notarun", "samples", "samples.jsonl")
 	var stderr bytes.Buffer
-	if code := run([]string{"-out", out, "-order", orderAB}, io.Discard, &stderr); code != exitFail {
+	args := []string{"-closure", "aa", "-arm-plan", filepath.Join(base, "inputs.json"), "-arm-plan-sha256", testDigest, "-out", out}
+	if code := run(args, io.Discard, &stderr); code != exitFail {
 		t.Fatalf("exit %d, want the measurement's refusal mapped to FAIL: %s", code, stderr.String())
 	}
-	if got := stderr.String(); got != "bencheffects: data_dir\n" {
-		t.Fatalf("stderr = %q, want the measurement's own data_dir refusal", got)
+	if got := stderr.String(); got != "bencheffects: closure run_invalid\n" {
+		t.Fatalf("stderr = %q, want the acquisition's own run_invalid refusal", got)
+	}
+	if _, err := os.Stat(filepath.Join(base, "notarun")); !os.IsNotExist(err) {
+		t.Fatalf("the refused run directory was created: %v", err)
 	}
 }
 

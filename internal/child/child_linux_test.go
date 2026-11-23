@@ -128,6 +128,13 @@ func TestMain(m *testing.M) {
 					if _, err := os.Stat(self + ".retain_writer"); err == nil {
 						time.Sleep(time.Minute)
 					}
+					if raw, err := os.ReadFile(self + ".terminal_exit"); err == nil {
+						status, err := strconv.Atoi(string(raw))
+						if err != nil {
+							os.Exit(3)
+						}
+						os.Exit(status)
+					}
 					os.Exit(0)
 				}
 			}
@@ -1000,6 +1007,9 @@ func TestChildStartupCancellationAfterRelease(t *testing.T) {
 }
 
 func TestChildBootstrapProtocol(t *testing.T) {
+	t.Run("terminal_metadata", artworkTerminalCases)
+	t.Run("terminal_raw_caps", artworkFrameCaps)
+	t.Run("configuration_caps", artworkConfigCaps)
 	for _, creator := range []bool{false, true} {
 		t.Run(fmt.Sprintf("socket_creator_substitution_%v", creator), func(t *testing.T) {
 			pair, err := privatePair()
@@ -1753,6 +1763,8 @@ func TestChildConcurrentWaitStop(t *testing.T) {
 }
 
 func TestChildObservationFailure(t *testing.T) {
+	t.Run("original_stored_and_discarded", artworkSupervisionCases)
+	t.Run("original_observer_precedence", artworkObserverCases)
 	path := filepath.Join(t.TempDir(), "unknown-heartbeat")
 	p, err := Start(t.Context(), Spec{Path: os.Args[0], Args: []string{"-test.run=^TestManagedDescendantFixture$", "--", "held_exit_tree", path}, Timeout: 30 * time.Second, AttemptID: AttemptID{5}}, nil)
 	if err != nil {
@@ -1881,7 +1893,7 @@ func TestChildObservationFailure(t *testing.T) {
 			assertHandleReaped(t, fd)
 		})
 	}
-	for _, fault := range []string{"helper_zero", "truncated", "malformed", "foreign_attempt", "foreign_role", "unknown_completion", "extra_frame", "retained_writer"} {
+	for _, fault := range []string{"helper_zero", "truncated", "malformed", "foreign_attempt", "foreign_role", "unknown_completion", "extra_frame", "retained_writer", "missing_exit_value", "null_exit_value", "missing_timeout_value", "null_timeout_value", "short_attempt", "long_attempt"} {
 		t.Run(fault, func(t *testing.T) {
 			dir := t.TempDir()
 			copyPath := filepath.Join(dir, "fixture-child.test")
@@ -1898,7 +1910,7 @@ func TestChildObservationFailure(t *testing.T) {
 			}
 			_ = copy.Close()
 			_ = source.Close()
-			frame := childFrame{Version: 1, Role: "managed", Phase: "terminal", AttemptID: AttemptID{5}, Completion: TreeQuiescent, CleanupDeadlineUnixNano: time.Now().Add(waitDelay).UnixNano()}
+			frame := childFrame{Version: 1, Role: "managed", Phase: "terminal", AttemptID: AttemptID{5}, Exit: -1, Completion: TreeQuiescent, CleanupDeadlineUnixNano: time.Now().Add(waitDelay).UnixNano(), exitKnown: true, timeoutKnown: true, boundary: "BC-ART-SRC:execution:child:tree:group_signal:status"}
 			if fault == "foreign_attempt" {
 				frame.AttemptID = AttemptID{99}
 			}
@@ -1925,6 +1937,18 @@ func TestChildObservationFailure(t *testing.T) {
 				raw = []byte("not-json\n")
 			case "extra_frame":
 				raw = append(raw, raw...)
+			case "missing_exit_value":
+				raw = bytes.Replace(raw, []byte(`,"Exit":-1`), nil, 1)
+			case "null_exit_value":
+				raw = bytes.Replace(raw, []byte(`"Exit":-1`), []byte(`"Exit":null`), 1)
+			case "missing_timeout_value":
+				raw = bytes.Replace(raw, []byte(`,"TimedOut":false`), nil, 1)
+			case "null_timeout_value":
+				raw = bytes.Replace(raw, []byte(`"TimedOut":false`), []byte(`"TimedOut":null`), 1)
+			case "short_attempt":
+				raw = bytes.Replace(raw, []byte(`"AttemptID":[5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]`), []byte(`"AttemptID":[5]`), 1)
+			case "long_attempt":
+				raw = bytes.Replace(raw, []byte(`"AttemptID":[5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]`), []byte(`"AttemptID":[5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,99]`), 1)
 			}
 			if err := writeFixtureFile(copyPath+".terminal_payload", raw, 0o600); err != nil {
 				t.Fatal(err)
@@ -1939,6 +1963,14 @@ func TestChildObservationFailure(t *testing.T) {
 			if !errors.Is(err, ErrCompletionUnknown) || res.Completion.State != CompletionUnknown || res.Completion.AttemptID != (AttemptID{5}) {
 				t.Fatalf("terminal fault %s manufactured completion: %+v %v", fault, res, err)
 			}
+			wantExit, exitKnown, timeoutKnown, boundary := 0, false, false, "BC-ART-SRC:execution:child:frame:decode:shape"
+			switch fault {
+			case "foreign_attempt":
+				wantExit, boundary = -1, "BC-ART-SRC:execution:child:frame:identity:identity"
+			case "unknown_completion", "extra_frame", "retained_writer":
+				wantExit, exitKnown, timeoutKnown, boundary = -1, true, true, "BC-ART-SRC:execution:child:tree:group_signal:status"
+			}
+			assertArtworkResult(t, res, err, wantExit, exitKnown, false, timeoutKnown, boundary)
 			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("faulted helper executed an unvalidated target")
 			}
@@ -1947,6 +1979,7 @@ func TestChildObservationFailure(t *testing.T) {
 }
 
 func TestChildManagedCompletion(t *testing.T) {
+	t.Run("original_result_observations", artworkResultCases)
 	for _, mode := range []string{"normal_exit_tree", "detached_exit_tree", "double_fork_tree", "nonzero_tree"} {
 		t.Run(mode, func(t *testing.T) { assertManagedCompletion(t, mode) })
 	}
@@ -2017,6 +2050,7 @@ func assertManagedCompletion(t *testing.T, mode string) {
 	if res.Exit != wantExit {
 		t.Fatalf("acknowledged leader exit=%d output=%s", res.Exit, res.Output)
 	}
+	assertArtworkResult(t, res, nil, wantExit, true, false, true, "none")
 	if res.Completion.AttemptID != spec.AttemptID || res.Completion.State != TreeQuiescent {
 		t.Fatalf("tree completion=%+v", res.Completion)
 	}
@@ -2029,4 +2063,289 @@ func assertManagedCompletion(t *testing.T, mode string) {
 	}
 	assertHandleReaped(t, leader)
 	assertHandleReaped(t, descendant)
+}
+
+func artworkConfigCaps(t *testing.T) {
+	for _, name := range []string{"producer_65536", "producer_65537", "guardian_65537"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "executed")
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			spec := Spec{Path: os.Args[0], Args: []string{"-test.run=^TestManagedDescendantFixture$", "--", "marker"}, Timeout: 30 * time.Second, AttemptID: AttemptID{84}}
+			for range 16 {
+				spec.Args = append(spec.Args, strings.Repeat("x", 4000))
+			}
+			spec.Args = append(spec.Args, "", path)
+			config := childConfig{Version: 1, Role: "managed", Spec: spec, Deadline: deadline.UnixNano()}
+			raw, err := json.Marshal(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			size := 65536
+			if name == "producer_65537" {
+				size = 65537
+			}
+			config.Spec.Args[len(spec.Args)-2] = strings.Repeat("x", size-len(raw))
+			raw, err = json.Marshal(config)
+			if err != nil || len(raw) != size || validateSpec(config.Spec) != nil {
+				t.Fatalf("encoded config bytes=%d want=%d err=%v", len(raw), size, err)
+			}
+			if name == "guardian_65537" {
+				calls := 0
+				var configWrite *os.File
+				fixture := launchFixture{
+					pipe: func() (*os.File, *os.File, error) {
+						calls++
+						read, write, err := os.Pipe()
+						if calls == 2 {
+							configWrite = write
+						}
+						return read, write, err
+					},
+					observe: func(phase string, _ int, _ context.Context) {
+						if phase == "handoff" {
+							// Valid JSON whitespace crosses only the guardian's admission cap.
+							if n, err := configWrite.Write([]byte(" ")); err != nil || n != 1 {
+								t.Fatalf("configuration prefix bytes=%d err=%v", n, err)
+							}
+						}
+					},
+				}
+				ctx = context.WithValue(ctx, launchFixtureKey{}, fixture)
+			}
+			p, err := launchGuardian(ctx, cancel, config, nil)
+			if name == "producer_65537" {
+				if p != nil || !errors.Is(err, ErrJobUnavailable) || sourceBoundary(err) != "BC-ART-SRC:execution:child:launch:config_size:bounds" {
+					t.Fatalf("over-cap producer=%v %v", p, err)
+				}
+			} else {
+				if err != nil || p == nil {
+					t.Fatalf("configuration launch=%v %v", p, err)
+				}
+				result, err := p.Wait()
+				again, againErr := p.Wait()
+				if again != result || !errors.Is(againErr, err) || result.Completion.AttemptID != spec.AttemptID {
+					t.Fatalf("configuration snapshot changed: %+v %v", again, againErr)
+				}
+				if name == "producer_65536" {
+					if err != nil || result.Completion.State != TreeQuiescent || string(fixtureFile(t, path)) != "executed" {
+						t.Fatalf("at-cap configuration refused: %+v %v", result, err)
+					}
+					assertArtworkResult(t, result, err, 0, true, false, true, "none")
+				} else {
+					if !errors.Is(err, ErrCompletionUnknown) || result.Completion.State != CompletionUnknown {
+						t.Fatalf("over-cap guardian manufactured completion: %+v %v", result, err)
+					}
+					assertArtworkResult(t, result, err, -1, false, false, false, "BC-ART-SRC:execution:child:launch:configured_ready:identity")
+				}
+			}
+			if name != "producer_65536" {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("over-cap configuration executed target")
+				}
+			}
+			t.Log("selected=1 reached=1 asserted=1")
+		})
+	}
+}
+
+func artworkFrameCaps(t *testing.T) {
+	frame := childFrame{Version: 1, Role: "managed", Phase: "terminal", AttemptID: AttemptID{81}, Completion: CompletionUnknown}
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Raw cap witnesses do not claim schema-reachable maximum size.
+	for _, size := range []int{1024, 1025} {
+		t.Run(fmt.Sprintf("raw_reader_%d_with_LF", size), func(t *testing.T) {
+			input := append(append([]byte(nil), raw...), bytes.Repeat([]byte{' '}, size-len(raw)-1)...)
+			input = append(input, '\n')
+			_, err := readFrame(bufio.NewReaderSize(bytes.NewReader(input), 1026), "managed", "terminal", AttemptID{81})
+			if size == 1024 && err != nil || size == 1025 && !errors.Is(err, ErrCompletionUnknown) {
+				t.Fatalf("raw reader bytes=%d err=%v", len(input), err)
+			}
+		})
+		t.Run(fmt.Sprintf("raw_writer_%d_with_LF", size), func(t *testing.T) {
+			oversized := frame
+			oversized.Role = strings.Repeat("x", size-1-len(raw)+len("managed"))
+			read, write, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = read.Close() }() // test cleanup; subsequent assertions catch real failures
+			err = pipeFrame(write, oversized)
+			_ = write.Close()
+			got, readErr := io.ReadAll(read)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if size == 1024 && (err != nil || len(got) != 1024) || size == 1025 && (!errors.Is(err, ErrCompletionUnknown) || len(got) != 0) {
+				t.Fatalf("raw writer bytes=%d err=%v", len(got), err)
+			}
+		})
+	}
+	if frameLimit != 1024 || configLimit != 65536 {
+		t.Fatal("frame/config bounds changed")
+	}
+}
+
+func fixtureTerminalResult(t *testing.T, ctx context.Context, frame childFrame, suffix []byte, guardianExit int, fixture launchFixture) (Result, error) {
+	t.Helper()
+	dir := t.TempDir()
+	copyPath := filepath.Join(dir, "fixture-child.test")
+	source, err := os.Open(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy, err := os.OpenFile(copyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(copy, source); err != nil {
+		t.Fatal(err)
+	}
+	_ = copy.Close()
+	_ = source.Close()
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, '\n')
+	raw = append(raw, suffix...)
+	if err := writeFixtureFile(copyPath+".terminal_payload", raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if guardianExit != 0 {
+		if err := writeFixtureFile(copyPath+".terminal_exit", []byte(strconv.Itoa(guardianExit)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixture.executable = copyPath
+	ctx = context.WithValue(ctx, launchFixtureKey{}, fixture)
+	spec := Spec{Path: os.Args[0], Args: []string{"-test.run=^TestHelperProcess$", "--", "env"}, Timeout: 10 * time.Second, AttemptID: frame.AttemptID}
+	if spec.AttemptID == (AttemptID{}) {
+		spec.AttemptID = AttemptID{82}
+	}
+	p, err := Start(ctx, spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := p.Wait()
+	again, againErr := p.Wait()
+	if again != result || !errors.Is(againErr, err) {
+		t.Fatalf("repeated Wait changed snapshot: %+v %v", again, againErr)
+	}
+	return result, err
+}
+
+func artworkSupervisionCases(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, boundary    string
+		exit                    int
+		exitKnown, timeoutKnown bool
+	}{
+		{"discarded_nil", "env", "BC-ART-SRC:execution:child:tree:target_pidfd:status", -1, false, false},
+		{"discarded_nonzero", "exit7", "BC-ART-SRC:execution:child:tree:target_pidfd:status", -1, false, false},
+		{"discarded_expired", "env", "BC-ART-SRC:execution:child:tree:target_pidfd:status", -1, false, false},
+		{"stored_signal_cleanup", "signal", "BC-ART-SRC:execution:child:reap:wait_any:status", -1, true, true},
+		{"non_exit_wait_invariant", "env", "BC-ART-SRC:execution:child:tree:target_wait:status", -1, false, true},
+		{"group_signal", "env", "BC-ART-SRC:execution:child:tree:group_signal:status", 0, true, true},
+		{"group_signal_reap", "env", "BC-ART-SRC:execution:child:tree:group_signal:status", 0, true, true},
+		{"non_exit_wait_reap", "env", "BC-ART-SRC:execution:child:tree:target_wait:status", -1, false, true},
+		{"cleanup_poll", "env", "BC-ART-SRC:execution:child:poll:syscall:status", -1, false, true},
+		{"cleanup_wait_invariant", "env", "BC-ART-SRC:execution:child:tree:cleanup_wait:status", -1, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observation := nativeTreeObservation()
+			spec := self(tc.mode)
+			spec.AttemptID = AttemptID{83}
+			waited := make(chan error, 1)
+			release := make(chan struct{})
+			defer close(release)
+			if strings.HasPrefix(tc.name, "discarded_") {
+				observation.pin = func(pid, _ int) (int, error) {
+					fd, err := unix.PidfdOpen(pid, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := socketWait(t.Context(), fd, unix.POLLIN); err != nil {
+						t.Fatal(err)
+					}
+					_ = unix.Close(fd)
+					return -1, unix.EMFILE
+				}
+				observation.targetWait = func(cmd *exec.Cmd) error {
+					err := cmd.Wait()
+					waited <- err
+					if tc.name == "discarded_expired" {
+						<-release
+					}
+					return err
+				}
+			}
+			if tc.name == "stored_signal_cleanup" || tc.name == "group_signal_reap" || tc.name == "non_exit_wait_reap" {
+				observation.wait = func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error) { return 0, unix.EIO }
+			}
+			if tc.name == "non_exit_wait_invariant" || tc.name == "non_exit_wait_reap" {
+				observation.targetWait = func(cmd *exec.Cmd) error {
+					if err := cmd.Wait(); err != nil {
+						return err
+					}
+					return cmd.Wait()
+				}
+			}
+			if tc.name == "group_signal" || tc.name == "group_signal_reap" {
+				observation.groupSignal = func(int, unix.Signal) error { return unix.EPERM }
+			}
+			if strings.HasPrefix(tc.name, "cleanup_") {
+				var target *exec.Cmd
+				observation.start = func(cmd *exec.Cmd) error {
+					target = cmd
+					return cmd.Start()
+				}
+				defer func() {
+					if target != nil && target.Process != nil {
+						_ = target.Process.Kill()
+						_ = target.Wait()
+					}
+				}()
+				calls := 0
+				observation.poll = func(ctx context.Context, fd int, event int16) error {
+					calls++
+					if calls == 1 {
+						return socketWait(ctx, fd, event)
+					}
+					if tc.name == "cleanup_wait_invariant" {
+						// Only this invariant fixture supplies an unidentified wait error.
+						return io.ErrUnexpectedEOF
+					}
+					return socketWaitWith(ctx, fd, event, func([]unix.PollFd, int) (int, error) { return 0, unix.EIO })
+				}
+			}
+			r, err := superviseObservedTree(t.Context(), spec, nil, nil, observation)
+			if !errors.Is(err, ErrCompletionUnknown) {
+				t.Fatalf("supervision error=%v", err)
+			}
+			assertArtworkResult(t, r, err, tc.exit, tc.exitKnown, false, tc.timeoutKnown, tc.boundary)
+			if strings.HasPrefix(tc.name, "discarded_") {
+				waitErr := <-waited
+				if tc.name == "discarded_nonzero" {
+					var exited *exec.ExitError
+					if !errors.As(waitErr, &exited) || exited.ExitCode() != 7 {
+						t.Fatalf("actual discarded Wait was not exit7: %v", waitErr)
+					}
+				} else if waitErr != nil {
+					t.Fatalf("actual discarded Wait was not nil: %v", waitErr)
+				}
+			}
+			frame := childFrame{Version: 1, Role: "managed", Phase: "terminal", AttemptID: spec.AttemptID, Exit: r.Exit, TimedOut: r.TimedOut, Completion: CompletionUnknown, CleanupDeadlineUnixNano: r.cleanupDeadline.UnixNano(), exitKnown: r.exitKnown, timeoutKnown: r.timeoutKnown, boundary: r.boundary}
+			returned, controlErr := fixtureTerminalResult(t, t.Context(), frame, nil, 0, launchFixture{})
+			if !errors.Is(controlErr, ErrCompletionUnknown) || returned.Completion.State != CompletionUnknown {
+				t.Fatalf("authenticated unknown=%+v %v", returned, controlErr)
+			}
+			assertArtworkResult(t, returned, controlErr, tc.exit, tc.exitKnown, false, tc.timeoutKnown, tc.boundary)
+			t.Logf("selected=1 reached=1 asserted=1 source=%s decision=child", tc.boundary)
+		})
+	}
 }

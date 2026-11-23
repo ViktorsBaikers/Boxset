@@ -435,7 +435,7 @@ func TestProxyCannotBypass(t *testing.T) {
 		peer   string
 		status int
 	}{{"127.0.0.1:1", 401}, {"[::1]:1", 401}, {"[::ffff:127.0.0.1]:1", 401}, {"192.0.2.1:1", 401}, {"127.0.0.2:1", 200}} {
-		r := httptest.NewRequest("GET", "http://localhost/api/v1/system/status", nil)
+		r := httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/system/status", nil)
 		r.RemoteAddr = tc.peer
 		r.Header.Set("Forwarded", "for=127.0.0.2")
 		r.Header.Set("X-Forwarded-For", "127.0.0.2")
@@ -445,7 +445,7 @@ func TestProxyCannotBypass(t *testing.T) {
 			t.Fatalf("peer=%s status=%d want=%d", tc.peer, w.Code, tc.status)
 		}
 	}
-	r := httptest.NewRequest("GET", "http://evil.example/api/v1/system/status", nil)
+	r := httptest.NewRequest(http.MethodGet, "http://evil.example/api/v1/system/status", nil)
 	r.RemoteAddr = "127.0.0.2:1"
 	w := httptest.NewRecorder()
 	in.h.ServeHTTP(w, r)
@@ -672,7 +672,7 @@ func TestCookieAttributesTLSAndHTTP(t *testing.T) {
 		{"127.0.0.1:1", "https", false, true}, {"[::1]:1", "https", false, true}, {"[::ffff:127.0.0.1]:1", "https", false, true},
 		{"192.0.2.1:1", "https", false, false}, {"127.0.0.1:1", "https,http", false, false}, {"127.0.0.1:1", "https, https", false, false}, {"127.0.0.1:1", "HTTPS", false, false}, {"127.0.0.1:1", "http", false, false}, {"192.0.2.1:1", "http", true, true},
 	} {
-		r := httptest.NewRequest("POST", "http://localhost/media/api/v1/session", strings.NewReader(credentials("owner")))
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/media/api/v1/session", strings.NewReader(credentials("owner")))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-Forwarded-Proto", tc.scheme)
 		r.RemoteAddr = tc.peer
@@ -692,7 +692,7 @@ func TestCookieAttributesTLSAndHTTP(t *testing.T) {
 			t.Fatal("TLS host cookie scope")
 		}
 	}
-	r := httptest.NewRequest("POST", "http://localhost/", nil)
+	r := httptest.NewRequest(http.MethodPost, "http://localhost/", nil)
 	r.RemoteAddr = "127.0.0.1:1"
 	r.Header.Add("X-Forwarded-Proto", "https")
 	r.Header.Add("X-Forwarded-Proto", "http")
@@ -1097,7 +1097,7 @@ func TestSetupThrottled(t *testing.T) {
 		t.Fatalf("11th attempt within 5 min: %d %q Retry-After %q, want 429 setup_throttled", w.Code, w.Body.String(), w.Header().Get("Retry-After"))
 	}
 	// Another peer is not throttled.
-	r := httptest.NewRequest("POST", "/api/v1/setup", strings.NewReader(credentials("admin")))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/setup", strings.NewReader(credentials("admin")))
 	r.Host = "127.0.0.1:8484"
 	r.RemoteAddr = "192.0.2.7:4000"
 	r.Header.Set("Authorization", "Bearer "+in.token)
@@ -1218,7 +1218,7 @@ func TestSetupRaceOneAdmin(t *testing.T) {
 	for i := range n {
 		wg.Go(func() {
 			<-start
-			req, err := http.NewRequest("POST", ts.URL+"/api/v1/setup", strings.NewReader(credentials("admin")))
+			req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/setup", strings.NewReader(credentials("admin")))
 			if err != nil {
 				t.Error(err)
 				return
@@ -1397,7 +1397,7 @@ func TestBypassSessionProjection(t *testing.T) {
 	// elsewhere serves the session from a peer outside the configured ranges,
 	// where the presented cookie is what gets authenticated.
 	elsewhere := func() *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", "/api/v1/session", nil)
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/session", nil)
 		r.Host = "127.0.0.1:8484"
 		r.RemoteAddr = "192.0.2.9:50000"
 		r.Header.Set("Cookie", cookie.Name+"="+cookie.Value)

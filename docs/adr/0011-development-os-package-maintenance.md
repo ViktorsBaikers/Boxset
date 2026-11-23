@@ -3,6 +3,8 @@
 - **Status:** Accepted, 2026-10-15. Owner decision (q-2026-10-15-001): "Distro support for OS packages: use recorded supported-Debian/security-maintenance status for dev-image OS libraries, fonts and data; retain exact pins, licences/copyright hashes and actual compatibility; retain the twelve-month release/substantive-work rule for Go/npm dependencies, direct tools and base-image admission. No other safety, stack, Git or host-resource approval."
 - **Supersedes in part:** AC-001's twelve-month release or substantive-commit test, only for the development image's Debian OS library, font and data rows defined below. Nothing else in AC-001 changes.
 - **Amended:** 2026-10-21. Owner decision (q-2026-10-20-002, option 1): a narrow sqlc tool-admission extension of the closed direct-tool list, keeping the exact pin, publisher/source/licence, integrity, maintenance and actual-compatibility checks. sqlc is admitted as the `archive` row `sqlc` only; no other direct tool is added and no other category changes.
+- **Amended:** 2026-10-31. Owner decision (DEC-005, q-2026-10-29-004, superseding q-2026-10-29-003 only as to benchstat): a narrow benchstat tool-admission extension of the same list, keeping the exact pin, publisher/source/licence, integrity, maintenance and actual-compatibility checks. The official `golang.org/x/perf/cmd/benchstat` is admitted as the `archive` row `benchstat` only, installed from the exact module pseudo-version with checksum-database verification and never into the product module. Its proxy ZIP SHA-256 and normalized module h1 are different digests and both are pinned. No other direct tool is added, no other category changes, and every other archive row keeps the dotted numeric version grammar and its rejection controls.
+- **Amended:** 2026-11-06. Owner decision (M01a q-2026-11-02-002, option 1 selected live): add only the `ffprobe` media-inspection executable to the closed development-image direct-tool set. Its exact packaged build/version, official publisher/source, integrity, licence, annual maintenance, supported targets and actual compatibility remain required. K02 rooted seekable input, protocol/secondary-open restrictions and H09 execution-tree containment must be proven before use. This admits no broader toolkit or additional executable and grants no installation, execution, Build, resource, Git or Ship action.
 
 ## Decision
 
@@ -12,12 +14,14 @@ The S5 admission report (`docs/spikes/s5-version-admission.md`) holds one row pe
 | --- | --- | --- |
 | `base-image` | image | annual: `release\|upload\|commit <immutable id> <YYYY-MM-DD> <https URL> work=<subject>/<version>` |
 | `archive-snapshot` | snapshot | provenance only: `identity <timestamp> <URL>`; never maintenance evidence |
-| `direct-tool` | archive, apt, apt-fetch: Go, Bun, golangci-lint, sqlc, chrome-headless-shell, the compiler packages `gcc` and `libc6-dev`, `qemu-user`, `unzip` | annual, as above |
+| `direct-tool` | archive, apt, apt-fetch: Go, Bun, golangci-lint, sqlc, benchstat, ffprobe (executable only, subject to the 2026-11-06 amendment), chrome-headless-shell, the compiler packages `gcc` and `libc6-dev`, `qemu-user`, `unzip` | annual, as above |
 | `go-dependency` | go | annual, as above |
 | `npm-dependency` | npm | annual, as above |
 | `os-library` | apt whose installed `Section` is `libs` | distro support |
 | `os-font` | apt whose installed `Section` is `fonts` | distro support |
 | `os-data` | apt, the closed set `ca-certificates` and `tzdata` | distro support |
+
+**Version grammar.** Archive rows carry an exact dotted numeric version. `benchstat` is the sole exception: x/perf publishes no release tag, so its `archive` row carries the exact Go pseudo-version `vX.Y.Z-yyyymmddhhmmss-<12 hex>` whose 12 hex are the prefix of the source commit. Its `pin` is the official proxy ZIP SHA-256 and `ARG BENCHSTAT_H1` holds the normalized module h1 `IB9P+pA897fozv0n9ldn+jTDNWtEMfbomaXXa4dKr74=`; the two digests are never compared with each other. No other direct tool or category may use that form.
 
 **Annual evidence.** `work=<subject>/<version>` names actual attributable release or substantive work on the dependency, dated within 365 days before the run date. The subject (split at the last `/`) is the row's Debian source package for apt and apt-fetch rows and the row's name otherwise. The work may be a newer release of the same source package or project than the installed pin; the version, pin and source cells keep the exact installed pin and the report never presents that pin as released on the evidence date. A snapshot or archive-index URL, identifier or date is never maintenance evidence.
 

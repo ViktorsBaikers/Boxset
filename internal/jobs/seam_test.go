@@ -87,6 +87,11 @@ func TestClaimPublishesTheCommittedStart(t *testing.T) {
 		claimed <- row.Revision
 		return Outcome{Result: Succeeded, Reason: "done"}
 	})
+	// stir advances the fake clock by sweepEvery (30 s) per wall millisecond until
+	// the row succeeds, so a 30 s attempt deadline can be swept overdue between the
+	// claim's running frame and this handler's read. Outlive the whole stir range:
+	// its 10 s wall bound is at most 10,000 advances, or about 83 h of fake time.
+	work.Deadline = 100 * time.Hour
 	rt, err := New(db, Config{
 		Now: clock.Now, After: clock.After, Boot: "boot", BackgroundSlots: 1,
 		Log: func(string, ...any) {},

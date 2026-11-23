@@ -43,7 +43,7 @@ func catalog(t *testing.T, db *sql.DB) []catalogObject {
 
 // versionOneCatalog applies the canonical internal/store/migrations/00001_library.sql
 // alone (goose UpTo 1) to a scratch file and returns its application objects.
-func versionOneCatalog(t *testing.T) []catalogObject {
+func versionOneCatalog(t *testing.T) ([]catalogObject, map[string]bool) {
 	t.Helper()
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "v1.db"))
 	if err != nil {
@@ -58,7 +58,23 @@ func versionOneCatalog(t *testing.T) []catalogObject {
 	if _, err := p.UpTo(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	return catalog(t, db)
+	return catalog(t, db), shadowTables(t, db)
+}
+
+func shadowTables(t *testing.T, db *sql.DB) map[string]bool {
+	t.Helper()
+	out := map[string]bool{}
+	if err := oracleCollect(t.Context(), db, `SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'`, func(rows *sql.Rows) error {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		out[name] = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // The first migration adopts a populated predecessor file in place. These
@@ -198,19 +214,77 @@ func TestAdoptedPredecessorPassesCanonicalOracles(t *testing.T) {
 	if err := source.db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	keep := versionOneCatalog(t)
+	keep, keepShadows := versionOneCatalog(t)
 	legacy, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	legacy.SetMaxOpenConns(1)
-	var drops []string
+	// SQLite drops shadow tables with their virtual table; never drop them directly.
+	byName := make(map[string]catalogObject, len(keep))
+	for _, o := range keep {
+		byName[o.typ+" "+o.name] = o
+	}
+	shadows := shadowTables(t, legacy)
+	if len(shadows) == 0 || len(keepShadows) == 0 {
+		t.Fatal("fixture has no FTS shadow tables")
+	}
+	var triggers, indexes, tables []string
 	for _, o := range catalog(t, legacy) {
-		if !slices.Contains(keep, o) && o.typ == "table" {
-			drops = append(drops, "DROP TABLE "+strconv.Quote(o.name))
+		if want, ok := byName[o.typ+" "+o.name]; ok {
+			if want != o {
+				t.Fatalf("the legacy fixture's %s %s differs from the first migration's: %+v, want %+v", o.typ, o.name, o, want)
+			}
+			continue
+		}
+		if shadows[o.table] {
+			continue
+		}
+		switch o.typ {
+		case "trigger":
+			triggers = append(triggers, "DROP TRIGGER "+strconv.Quote(o.name))
+		case "index":
+			if o.sql == "" {
+				continue
+			}
+			indexes = append(indexes, "DROP INDEX "+strconv.Quote(o.name))
+		case "table":
+			tables = append(tables, "DROP TABLE "+strconv.Quote(o.name))
+		default:
+			t.Fatalf("the legacy fixture holds an object of an unsupported kind: %+v", o)
 		}
 	}
-	for _, stmt := range append(drops, "DROP TABLE boxset_schema_hash", "DROP TABLE goose_db_version", "PRAGMA user_version=1") {
+	drops := slices.Concat(triggers, indexes, tables)
+	shadowDrops := 0
+	for _, stmt := range drops {
+		for name := range shadows {
+			if stmt == "DROP TABLE "+strconv.Quote(name) {
+				shadowDrops++
+			}
+		}
+		if _, err := legacy.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if shadowDrops != 0 {
+		t.Fatalf("legacy reduction directly dropped %d shadow tables, want zero", shadowDrops)
+	}
+	for _, typ := range []string{"table", "index", "view", "trigger"} {
+		present := map[string]bool{}
+		for _, o := range catalog(t, legacy) {
+			present[o.typ+" "+o.name] = true
+		}
+		for _, o := range keep {
+			if o.typ != typ || present[o.typ+" "+o.name] || keepShadows[o.table] || o.sql == "" {
+				continue
+			}
+			if _, err := legacy.ExecContext(ctx, o.sql); err != nil {
+				t.Fatalf("restore version-one %s %s: %v", o.typ, o.name, err)
+			}
+		}
+	}
+	t.Logf("legacy reduction: shadow_tables=%d shadow_drops=%d", len(shadows), shadowDrops)
+	for _, stmt := range []string{"DROP TABLE boxset_schema_hash", "DROP TABLE goose_db_version", "PRAGMA user_version=1"} {
 		if _, err := legacy.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}

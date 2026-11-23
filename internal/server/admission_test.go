@@ -144,7 +144,7 @@ func TestPasswordStageHTTP(t *testing.T) {
 				if guard {
 					block()
 				}
-				r := httptest.NewRequest("POST", path, nil)
+				r := httptest.NewRequest(http.MethodPost, path, nil)
 				r.Host = "127.0.0.1:8484"
 				r.RemoteAddr = "192.0.2.10:1234"
 				r.Header.Set("Content-Type", "application/json")
@@ -260,7 +260,7 @@ func TestPasswordAdmissionBeforeWork(t *testing.T) {
 					if cohort == "setup" || cohort == "mixed" && i%2 == 0 {
 						path = "/api/v1/setup"
 					}
-					r := httptest.NewRequest("POST", path, nil)
+					r := httptest.NewRequest(http.MethodPost, path, nil)
 					r.Host = "127.0.0.1:8484"
 					r.RemoteAddr = fmt.Sprintf("192.0.%d.%d:1234", i/250, i%250+1)
 					r.Header.Set("Content-Type", "application/json")

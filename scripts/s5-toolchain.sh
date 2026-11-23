@@ -22,6 +22,11 @@
 # the real root also needs a clean `go mod tidy -diff` and a go.sum that regenerates byte for
 # byte under GOSUMDB=sum.golang.org.
 #
+# The direct-tool set also admits the official pinned benchstat (DEC-005). Its archive row is
+# the only one allowed an exact Go pseudo-version, its ZIP SHA-256 and module h1 are distinct
+# pins, and the real root checks the module, compiled go-moremath closure and cgo-free build
+# info while the product go.mod/go.sum stay free of x/perf.
+#
 # `--tools` runs the eight web tools (vite-build, svelte-check, eslint, prettier,
 # vitest-browser, vite-dev, playwright-axe, sv) with Bun against the public shell
 # page in /src/web, in that order, and stops at the first failing tool (nothing after
@@ -547,11 +552,13 @@ done
 [ "$BLOCKED" -eq 0 ] || fail_out
 
 SNAPSHOT=$(grep '^ARG DEBIAN_SNAPSHOT=' "$DOCKERFILE") && SNAPSHOT=${SNAPSHOT#ARG DEBIAN_SNAPSHOT=}
+BENCHSTAT_H1=$(sed -n 's/^ARG BENCHSTAT_H1=//p' "$DOCKERFILE")
 GO_V=
 BUN_V=
 LINT_V=
 SQLC_V=
 CHROME_SHELL_V=
+BENCHSTAT_V=
 
 grep '^| ADM-' "$REPORT" >"$T/rows"
 grep '^| CMT-' "$REPORT" >"$T/cmts"
@@ -781,7 +788,7 @@ while IFS='|' read -r _ id kind category name version pin source publisher licen
 	archive-snapshot) [ "$kind" = snapshot ] || cat_ok=0 ;;
 	direct-tool)
 		case $kind:$name in
-		archive:go | archive:bun | archive:golangci-lint | archive:sqlc | archive:chrome-headless-shell | apt:gcc | apt:libc6-dev | apt:qemu-user | apt-fetch:unzip) ;;
+		archive:go | archive:bun | archive:golangci-lint | archive:sqlc | archive:benchstat | archive:chrome-headless-shell | apt:gcc | apt:libc6-dev | apt:qemu-user | apt-fetch:unzip) ;;
 		*) cat_ok=0 ;;
 		esac
 		;;
@@ -826,12 +833,40 @@ while IFS='|' read -r _ id kind category name version pin source publisher licen
 		*[!0-9a-f]* | '') block "$id" "pin is not a lowercase SHA-256" ;;
 		*) [ "${#pin}" -eq 64 ] || block "$id" "pin is not a SHA-256" ;;
 		esac
-		case $version in *[!0-9.]* | .* | *..* | *.) block "$id" "archive version $version is not exact dotted" ;; esac
+		if [ "$name" = benchstat ]; then
+			# x/perf publishes no release tag: this is the only archive row allowed
+			# an exact pseudo-version. The ZIP SHA-256 above and the module h1 in
+			# BENCHSTAT_H1 are different digests; the 12-hex suffix abbreviates the
+			# source commit recorded in the source cell.
+			printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]{14}-[0-9a-f]{12}$' ||
+				block "$id" "benchstat version $version is not an exact pseudo-version"
+			printf '%s' "$BENCHSTAT_H1" | grep -Eq '^[A-Za-z0-9+/]{43}=$' ||
+				block "$id" "Dockerfile BENCHSTAT_H1 is not a module h1: hash"
+			report_h1=$(sed -n 's/.*normalized module h1 `\([^`]*\)`.*/\1/p' "$REPORT")
+			{ [ -n "$report_h1" ] && [ "$BENCHSTAT_H1" = "$report_h1" ]; } ||
+				block "$id" "Dockerfile BENCHSTAT_H1 is not the report's documented normalized module h1"
+			set -- $source
+			s3=${3:-}
+			s4=${4:-}
+			bench_commit=${s4#commit=}
+			{ [ $# = 4 ] && [ "${1:-}" = go-proxy ] && [ "${2:-}" = https://proxy.golang.org ] &&
+				case $s3 in origin=https://?*) true ;; *) false ;; esac &&
+				printf '%s' "$bench_commit" | grep -Eq '^[0-9a-f]{40}$' &&
+				case $bench_commit in "${version##*-}"*) true ;; *) false ;; esac; } ||
+				block "$id" "source_mismatch: source cell '$source' is not go-proxy https://proxy.golang.org origin=<https URL> commit=<40 hex starting ${version##*-}>"
+			grep -Fq 'go install "golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}"' "$DOCKERFILE" ||
+				block "$id" "Dockerfile does not install the pinned benchstat module"
+			grep -Eq '^[[:space:]]*\[ "[$][(]sha256sum "[$]zip" [|] cut -d'"'"' '"'"' -f1[)]" = "[$]BENCHSTAT_SHA256" \]' "$DOCKERFILE" ||
+				block "$id" "Dockerfile does not verify the proxy ZIP SHA-256"
+		else
+			case $version in *[!0-9.]* | .* | *..* | *.) block "$id" "archive version $version is not exact dotted" ;; esac
+		fi
 		case $name in
 		go) GO_V=$version ;;
 		bun) BUN_V=$version ;;
 		golangci-lint) LINT_V=$version ;;
 		sqlc) SQLC_V=$version ;;
+		benchstat) BENCHSTAT_V=$version ;;
 		chrome-headless-shell) CHROME_SHELL_V=$version ;;
 		esac
 		;;
@@ -1094,8 +1129,15 @@ done <"$T/apt"
 adds=$(grep -c '^ADD ' "$DOCKERFILE")
 sums=$(grep -c '^ADD --checksum=sha256:' "$DOCKERFILE")
 archives=$(grep -c '^| ADM-[0-9]* | archive |' "$T/rows")
+benchstat_rows=$(grep -c '^| ADM-[0-9]* | archive | direct-tool | benchstat |' "$T/rows")
 [ "$adds" = "$sums" ] || unlisted dockerfile "ADD without --checksum"
-[ "$adds" = "$archives" ] || unlisted dockerfile "$adds ADD instructions but $archives archive rows"
+# benchstat is installed by the checksum-verified Go toolchain instead of ADD;
+# every other archive row still needs exactly one checksum-verified ADD.
+[ "$adds" = "$((archives - benchstat_rows))" ] || unlisted dockerfile "$adds ADD instructions but $((archives - benchstat_rows)) checksum-archive rows"
+installs=$(grep -c 'go install ' "$DOCKERFILE")
+[ "$installs" = "$benchstat_rows" ] || unlisted dockerfile "$installs go install lines but $benchstat_rows benchstat archive rows"
+[ "$(grep 'go install ' "$DOCKERFILE" | grep -vcF 'go install "golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}"')" = 0 ] ||
+	unlisted dockerfile "go install other than the pinned benchstat"
 grep '^FROM ' "$DOCKERFILE" >"$T/froms"
 while IFS= read -r line; do
 	ref=${line#FROM }
@@ -1304,6 +1346,23 @@ fi
 # sqlc: the admitted release runs from the image and reports exactly that version.
 sqv=$(sqlc version 2>&1)
 if [ -n "$SQLC_V" ] && [ "$sqv" = "v$SQLC_V" ]; then ok "sqlc $SQLC_V"; else block sqlc "version output '$sqv' is not v${SQLC_V:-?}"; fi
+
+# benchstat: the exact x/perf module build recorded in the archive row, linked
+# only to its own module closure, and never required by the product module.
+bs=
+binfo=
+if bs=$(command -v benchstat 2>/dev/null) && binfo=$(go version -m "$bs" 2>&1) &&
+	printf '%s\n' "$binfo" | grep -Fxq "	path	golang.org/x/perf/cmd/benchstat" &&
+	printf '%s\n' "$binfo" | grep -Fxq "	mod	golang.org/x/perf	$BENCHSTAT_V	h1:$BENCHSTAT_H1" &&
+	printf '%s\n' "$binfo" | grep -Fxq "	dep	github.com/aclements/go-moremath	v0.0.0-20210112150236-f10218a38794	h1:xlwdaKcTNVW4PtpQb8aKA4Pjy0CdJHEqvFbAnvR5m2g=" &&
+	printf '%s\n' "$binfo" | grep -Fxq "	build	CGO_ENABLED=0" &&
+	! grep -Fq 'golang.org/x/perf' "$ROOT/go.mod" "$ROOT/go.sum"; then
+	ok "benchstat $BENCHSTAT_V"
+elif [ -z "$bs" ]; then
+	block benchstat "benchstat is not installed"
+else
+	block benchstat "installed tool is not the pinned x/perf build: $binfo"
+fi
 
 # Browser: only Playwright's chromium-headless-shell, resolvable and launching.
 rev=$(grep '^ARG PLAYWRIGHT_CHROMIUM_REVISION=' "$DOCKERFILE") && rev=${rev#ARG PLAYWRIGHT_CHROMIUM_REVISION=}

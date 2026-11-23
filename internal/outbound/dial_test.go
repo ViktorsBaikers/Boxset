@@ -28,7 +28,7 @@ func TestDialDeniesForbiddenAddresses(t *testing.T) {
 	var served int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served++
-		fmt.Fprint(w, "ok")
+		_, _ = fmt.Fprint(w, "ok") // the test's body assertion reports a failed write
 	}))
 	defer srv.Close()
 	port, err := strconv.Atoi(mustURL(t, srv.URL).Port())
@@ -127,7 +127,7 @@ func TestDialDeniesForbiddenAddresses(t *testing.T) {
 					URL:    mustURL(t, "http://approved.test:"+strconv.Itoa(port)+"/items"),
 					Safe:   true,
 				}, nil)
-				wantError(t, err, ReasonDialDenied)
+				_ = wantError(t, err, ReasonDialDenied) // the helper fails the test itself
 			})
 		}
 	})
@@ -142,7 +142,7 @@ func TestDialDeniesForbiddenAddresses(t *testing.T) {
 			URL:    mustURL(t, "http://private.test:"+counter.port(t)+"/items"),
 			Safe:   true,
 		}, nil)
-		wantError(t, err, ReasonDialDenied)
+		_ = wantError(t, err, ReasonDialDenied) // the helper fails the test itself
 		if accepted := counter.count(); accepted != 0 {
 			t.Fatalf("the listener accepted %d connections, want 0", accepted)
 		}
@@ -159,7 +159,7 @@ func TestDialDeniesForbiddenAddresses(t *testing.T) {
 			URL:    mustURL(t, "http://mixed.test/items"),
 			Safe:   true,
 		}, nil)
-		wantError(t, err, ReasonDialDenied)
+		_ = wantError(t, err, ReasonDialDenied) // the helper fails the test itself
 	})
 
 	t.Run("a flip between a request and its hop is refused", func(t *testing.T) {
@@ -172,7 +172,7 @@ func TestDialDeniesForbiddenAddresses(t *testing.T) {
 				http.Redirect(w, r, "/next", http.StatusTemporaryRedirect)
 				return
 			}
-			fmt.Fprint(w, "rebound")
+			_, _ = fmt.Fprint(w, "rebound") // the test's refusal assertion reports a failed write
 		}))
 		defer flipped.Close()
 		client, _ := newTestClient(resolver, nil)
@@ -182,7 +182,7 @@ func TestDialDeniesForbiddenAddresses(t *testing.T) {
 			URL:    mustURL(t, flipped.URL+"/start"),
 			Safe:   true,
 		}, nil)
-		wantError(t, err, ReasonDialDenied)
+		_ = wantError(t, err, ReasonDialDenied) // the helper fails the test itself
 		if hops != 1 {
 			t.Fatalf("the origin served %d requests, want one: the hop was resolved again and refused", hops)
 		}
@@ -196,7 +196,7 @@ func TestDialVerifiesTLSHostname(t *testing.T) {
 	var served int
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served++
-		fmt.Fprint(w, "secure")
+		_, _ = fmt.Fprint(w, "secure") // the test's body assertion reports a failed write
 	}))
 	defer srv.Close()
 	srv.Config.ErrorLog = quietLog
@@ -341,7 +341,7 @@ func verifyCertificateProof(t *testing.T) {
 	var served int
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served++
-		fmt.Fprint(w, "secure")
+		_, _ = fmt.Fprint(w, "secure") // the test's body assertion reports a failed write
 	}))
 	defer srv.Close()
 	srv.Config.ErrorLog = quietLog
