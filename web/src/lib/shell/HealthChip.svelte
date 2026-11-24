@@ -108,7 +108,7 @@
 	role="group"
 	aria-label={m.shell_health_label()}
 	class={[
-		'health-chip flex items-center gap-2 rounded-control bg-rail-well px-3 py-2 text-control font-medium',
+		'health-chip flex items-center gap-2 rounded-control bg-rail-well px-3 py-2 text-control font-medium motion-reduce:transition-none',
 		compact && 'justify-center',
 		faulty ? 'text-fault-on-rail' : 'text-rail-ink'
 	]}
