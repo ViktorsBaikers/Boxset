@@ -819,6 +819,8 @@ async function acquireScreenshot(outPath: string): Promise<void> {
 	);
 	if (!runMatch) throw new Error('out_path');
 	const run = runMatch[1];
+	// A bench publishes into a precreated root; a fresh smoke path may not exist.
+	mkdirSync(path.dirname(outPath), { recursive: true });
 	const prototype = path.join(ROOT, 'design', 'prototype');
 	if (!existsSync(path.join(prototype, 'library.html'))) throw new Error('prototype_missing');
 	const p = await loadProtocol(ROOT);
@@ -864,6 +866,15 @@ async function acquireScreenshot(outPath: string): Promise<void> {
 				deviceScaleFactor: 1,
 				colorScheme: 'dark',
 				reducedMotion: 'reduce'
+			});
+			// The network-none dev container reports the tab offline and hidden,
+			// so the page would render its offline notice instead of the shell.
+			await context.addInitScript(() => {
+				Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+				Object.defineProperty(document, 'visibilityState', {
+					configurable: true,
+					get: () => 'visible'
+				});
 			});
 			await context.route('**/*', (route) => {
 				const host = new URL(route.request().url()).hostname;
