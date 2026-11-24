@@ -2,9 +2,10 @@
 	import { QueryClient, QueryClientProvider } from '@tanstack/svelte-query';
 	import { onMount, type Snippet } from 'svelte';
 	import '../app.css';
-	import { ApiError, type EventsIdentity } from '../lib/api';
+	import { ApiError, type EventsIdentity, type Session } from '../lib/api';
 	import { leaveEvents, startEvents, stopEvents } from '../lib/events/client';
 	import type { Access } from '../lib/session';
+	import Shell from '../lib/shell/Shell.svelte';
 
 	let { children }: { children: Snippet } = $props();
 
@@ -14,24 +15,30 @@
 		defaultOptions: { queries: { retry: 1, gcTime: 0 }, mutations: { retry: false, gcTime: 0 } }
 	});
 
+	let readySession = $state<Session | undefined>(undefined);
+
 	// The stream belongs to the app, not to a route. This tab confirms only with the
 	// values its own session response carries, and the client invalidates through this
 	// one QueryClient, never a second instance.
 	onMount(() => {
 		const projection = () => {
 			const queries = queryClient.getQueryCache().findAll({ queryKey: ['access'] });
+			let confirmed: Session | undefined;
 			for (const query of queries) {
 				const data = query.state.data as Access | undefined;
 				const session = data?.state === 'ready' ? data.session : undefined;
 				if (!session?.installId) continue;
+				confirmed = session;
 				const identity: EventsIdentity = {
 					installId: session.installId,
 					userId: session.user?.id ?? 0,
 					restoreEpoch: session.restoreEpoch
 				};
 				startEvents(identity, queryClient);
-				return;
+				break;
 			}
+			readySession = confirmed;
+			if (confirmed) return;
 			// A confirmation in flight is not a lost identity: the stream waits for the
 			// authoritative answer instead of being ended by every refetch it starts.
 			if (queries.some((query) => query.state.fetchStatus === 'fetching')) return;
@@ -60,5 +67,5 @@
 </script>
 
 <QueryClientProvider client={queryClient}>
-	{@render children()}
+	<Shell open={readySession !== undefined}>{@render children()}</Shell>
 </QueryClientProvider>
