@@ -375,8 +375,9 @@ async function selfCheck(): Promise<number> {
 		// CPU throttle readback: the same busy work must slow under rate 4.
 		const busy = () => {
 			const t = performance.now();
-			let x = 0;
-			while (performance.now() - t < 20) x += 1;
+			while (performance.now() - t < 20) {
+				/* busy-wait */
+			}
 			return performance.now() - t;
 		};
 		const baseline = await page.evaluate(busy);
