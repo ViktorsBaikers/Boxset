@@ -96,6 +96,7 @@
 		>
 			<button
 				type="button"
+				data-boxset-region="rail-lockup"
 				aria-label={m.shell_lockup_label()}
 				onclick={() => (destination = 'home')}
 				class="flex items-center gap-2 rounded-control px-2 text-rail-ink"
@@ -130,7 +131,7 @@
 					</button>
 				{/each}
 			</nav>
-			<div class="mt-auto">
+			<div class="mt-auto" data-boxset-region="health-chip">
 				<HealthChip {compact} />
 			</div>
 		</aside>
@@ -138,13 +139,16 @@
 	<div class={open ? 'flex min-w-0 flex-1 flex-col' : undefined}>
 		{#if open}
 			<header
+				data-boxset-region="top-bar"
 				class={[
 					'sticky z-10 flex items-center gap-4 border-b border-rule bg-ground py-3',
 					phone ? 'px-4' : 'px-7'
 				]}
 				style:top="calc(var(--spacing-1) * 0)"
 			>
-				<SearchStub icon={searchIcon} />
+				<div class="flex min-w-0 flex-1" data-boxset-region="search-stub">
+					<SearchStub icon={searchIcon} />
+				</div>
 				<ThemeControl />
 			</header>
 		{/if}
@@ -162,6 +166,7 @@
 		{/if}
 		{#if open}
 			<nav
+				data-boxset-region="phone-tabs"
 				aria-label={m.shell_sections_label()}
 				class={[
 					'sticky mt-auto z-10 grid-cols-5 bg-rail px-1 pt-1.5 text-rail-muted',
