@@ -88,6 +88,7 @@
 	--radius-panel: 8px;
 	--radius-round: 999px;
 
+	--spacing-0: 0rem;
 	--spacing-1: 0.25rem;
 	--spacing-1.5: 0.375rem;
 	--spacing-1.75: 0.4375rem;
@@ -103,6 +104,9 @@
 	--spacing-8.5: 2.125rem;
 	--spacing-10: 2.5rem;
 	--spacing-19: 4.75rem;
+
+	/* DESIGN.md names no prose measure; 65ch is the conventional reading width. */
+	--container-prose: 65ch;
 
 	--ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 	--default-transition-duration: 150ms;
