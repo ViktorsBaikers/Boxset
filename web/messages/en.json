@@ -69,5 +69,11 @@
 	"shell_theme_label": "Theme",
 	"shell_theme_dark": "Dark",
 	"shell_theme_light": "Light",
-	"shell_theme_system": "Follow system"
+	"shell_theme_system": "Follow system",
+	"shell_health_label": "System health",
+	"shell_health_starting": "starting",
+	"shell_health_recovering": "recovering",
+	"shell_health_ready": "ready",
+	"shell_health_draining": "draining",
+	"shell_health_fault": "unavailable"
 }

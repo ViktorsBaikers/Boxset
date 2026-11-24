@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
+	import HealthChip from './HealthChip.svelte';
 	import SearchStub from './SearchStub.svelte';
 	import ThemeControl from './ThemeControl.svelte';
 
@@ -129,6 +130,9 @@
 					</button>
 				{/each}
 			</nav>
+			<div class="mt-auto">
+				<HealthChip {compact} />
+			</div>
 		</aside>
 	{/if}
 	<div class={open ? 'flex min-w-0 flex-1 flex-col' : undefined}>
