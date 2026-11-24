@@ -65,5 +65,9 @@
 	"shell_stub_message": "Search is not part of this version of Boxset.",
 	"shell_stub_close": "Close",
 	"shell_unavailable_title": "{destination} is not part of this version",
-	"shell_unavailable_message": "Only Home is available in this version of Boxset."
+	"shell_unavailable_message": "Only Home is available in this version of Boxset.",
+	"shell_theme_label": "Theme",
+	"shell_theme_dark": "Dark",
+	"shell_theme_light": "Light",
+	"shell_theme_system": "Follow system"
 }

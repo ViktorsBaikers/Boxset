@@ -2,6 +2,7 @@
 	import type { Snippet } from 'svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import SearchStub from './SearchStub.svelte';
+	import ThemeControl from './ThemeControl.svelte';
 
 	let { open, children }: { open: boolean; children: Snippet } = $props();
 
@@ -140,6 +141,7 @@
 				style:top="calc(var(--spacing-1) * 0)"
 			>
 				<SearchStub icon={searchIcon} />
+				<ThemeControl />
 			</header>
 		{/if}
 		<div hidden={open && destination !== 'home'}>{@render children()}</div>
