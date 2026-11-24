@@ -82,7 +82,7 @@ test('Tailwind resolves the new tokens and keeps the default palette unloaded', 
 		base: WEB,
 		loadStylesheet: async (id, base) => {
 			const path = id.startsWith('.') ? join(base, id) : join(WEB, 'node_modules', id);
-			return { base: dirname(path), content: await Bun.file(path).text() };
+			return { path, base: dirname(path), content: await Bun.file(path).text() };
 		}
 	});
 	const built = compiler.build([
