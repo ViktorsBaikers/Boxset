@@ -41,9 +41,7 @@
 		refetches += 1;
 		// Laboratory instrumentation: the sampler records the coalesced refetch
 		// times from the scheduler's single clock read, never one per event.
-		window.dispatchEvent(
-			new CustomEvent('boxset-spike-refetch', { detail: { key, at } })
-		);
+		window.dispatchEvent(new CustomEvent('boxset-spike-refetch', { detail: { key, at } }));
 		void labClient.invalidateQueries({ queryKey: ['spike', key] });
 	});
 

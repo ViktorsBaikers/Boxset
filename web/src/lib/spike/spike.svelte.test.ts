@@ -219,7 +219,8 @@ test('a 1000-event burst on the route refetches at most once per key per window'
 		// key's trailing window-edge refetch, never a guessed duration.
 		await expect
 			.poll(
-				() => ACTIVE_KEYS.every((key) => refetched.filter((entry) => entry.key === key).length >= 2),
+				() =>
+					ACTIVE_KEYS.every((key) => refetched.filter((entry) => entry.key === key).length >= 2),
 				{ timeout: 2000 }
 			)
 			.toBe(true);

@@ -73,12 +73,15 @@ export function createRefetchScheduler(clock: Clock, refetch: (key: number, at: 
 				// Ceil the delay: the platform truncates it to integer ms, and a
 				// truncated trailing edge fires up to 1 ms before the window boundary;
 				// the wire rounds to integer ms and the judge fails gaps under 250.
-				const id = clock.setTimeout(() => {
-					const at = clock.now();
-					pending.delete(key);
-					last.set(key, at);
-					refetch(key, at);
-				}, Math.ceil(REFETCH_WINDOW_MS - (now - prev)));
+				const id = clock.setTimeout(
+					() => {
+						const at = clock.now();
+						pending.delete(key);
+						last.set(key, at);
+						refetch(key, at);
+					},
+					Math.ceil(REFETCH_WINDOW_MS - (now - prev))
+				);
 				pending.set(key, id);
 			}
 		},

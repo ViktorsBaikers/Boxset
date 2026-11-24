@@ -191,8 +191,7 @@ export function collectGeometry(spec: {
 	const [width, height] = size;
 	const regions: Region[] = [];
 	for (const id of REGION_IDS) {
-		const selector =
-			mode === 'reference' ? REFERENCE_ORIGINS[id] : `[data-boxset-region="${id}"]`;
+		const selector = mode === 'reference' ? REFERENCE_ORIGINS[id] : `[data-boxset-region="${id}"]`;
 		const matches = document.querySelectorAll(selector);
 		if (matches.length !== 1) {
 			throw new Error(`geometry: ${id} origin count ${matches.length}`);
@@ -232,11 +231,7 @@ export function collectGeometry(spec: {
 
 // M is the set union of visible reference-owned rectangles: nested and
 // overlapping pixels count once, areas are never summed.
-export function unionMembership(
-	regions: Region[],
-	width: number,
-	height: number
-): Uint8Array {
+export function unionMembership(regions: Region[], width: number, height: number): Uint8Array {
 	const membership = new Uint8Array(width * height);
 	for (const region of regions) {
 		if (!region.visible) continue;
@@ -310,7 +305,6 @@ export function repoRootFrom(cwd: string): string {
 		dir = parent;
 	}
 }
-
 
 // ---- the first sampler (spike) ----------------------------------------------------
 // R1 (--self-check) proves the trusted key-to-presentation and CDP frame/heap
@@ -468,7 +462,9 @@ const SPIKE_BURST = (count: number) => {
 async function acquireSpike(outPath: string): Promise<number> {
 	const root = repoRootFrom(process.cwd());
 	const protocol = await loadProtocol(root);
-	const runMatch = outPath.match(/docs\/spikes\/data\/(bench-\d{8}T\d{6}Z)\/samples\/samples\.jsonl$/);
+	const runMatch = outPath.match(
+		/docs\/spikes\/data\/(bench-\d{8}T\d{6}Z)\/samples\/samples\.jsonl$/
+	);
 	if (!runMatch) {
 		console.error('FRONTEND-SAMPLES-FAILED reason=out_path');
 		return 1;
@@ -484,11 +480,14 @@ async function acquireSpike(outPath: string): Promise<number> {
 	const lockBytes = await readFile(path.join(root, protocol.sources.lock_path));
 	const startUnixMs = Date.now();
 
-	const vite = Bun.spawn(['bun', '--bun', 'vite', '--port', '5199', '--strictPort', '--host', '127.0.0.1'], {
-		cwd: path.join(root, 'web'),
-		stdout: 'ignore',
-		stderr: 'ignore'
-	});
+	const vite = Bun.spawn(
+		['bun', '--bun', 'vite', '--port', '5199', '--strictPort', '--host', '127.0.0.1'],
+		{
+			cwd: path.join(root, 'web'),
+			stdout: 'ignore',
+			stderr: 'ignore'
+		}
+	);
 	const base = 'http://127.0.0.1:5199';
 	let browser: Browser | undefined;
 	try {
@@ -515,7 +514,9 @@ async function acquireSpike(outPath: string): Promise<number> {
 			route.fulfill({ json: { state: 'ready' } })
 		);
 		await context.route('**/api/v1/session', (route) =>
-			route.fulfill({ json: { user: { id: 1 }, installId: 'fixture-install-000000', restoreEpoch: 0 } })
+			route.fulfill({
+				json: { user: { id: 1 }, installId: 'fixture-install-000000', restoreEpoch: 0 }
+			})
 		);
 
 		const bursts: Record<string, unknown>[] = [];
@@ -547,7 +548,10 @@ async function acquireSpike(outPath: string): Promise<number> {
 			const ids = [...new Set(observed.entries.map((entry) => entry.interactionId))].filter(
 				(id) => id > 0
 			);
-			if (observed.keys.length !== protocol.spike.keypress_count || ids.length !== protocol.spike.keypress_count) {
+			if (
+				observed.keys.length !== protocol.spike.keypress_count ||
+				ids.length !== protocol.spike.keypress_count
+			) {
 				throw new Error('inp_missing');
 			}
 			// Pair each press with the interaction whose first startTime is
@@ -556,7 +560,8 @@ async function acquireSpike(outPath: string): Promise<number> {
 			for (const entry of observed.entries) {
 				if (entry.interactionId <= 0) continue;
 				const prev = startByID.get(entry.interactionId);
-				if (prev === undefined || entry.startTime < prev) startByID.set(entry.interactionId, entry.startTime);
+				if (prev === undefined || entry.startTime < prev)
+					startByID.set(entry.interactionId, entry.startTime);
 			}
 			const keypress = observed.keys.map((press, id) => {
 				let nearest = -1;
@@ -745,7 +750,9 @@ async function acquireSpike(outPath: string): Promise<number> {
 		return 0;
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : 'acquisition';
-		console.error(`FRONTEND-SAMPLES-FAILED reason=${reason.replace(/[^a-z0-9_]/gi, '_').slice(0, 64)}`);
+		console.error(
+			`FRONTEND-SAMPLES-FAILED reason=${reason.replace(/[^a-z0-9_]/gi, '_').slice(0, 64)}`
+		);
 		return 1;
 	} finally {
 		if (browser) {

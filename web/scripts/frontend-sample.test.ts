@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test } from 'vitest';
@@ -213,7 +221,12 @@ function stageRun(
 	}
 	chmodSync(path.join(dir, 'samples'), 0o555);
 	chmodSync(dir, 0o555);
-	for (const d of [root, path.join(root, 'docs'), path.join(root, 'docs', 'spikes'), path.join(root, 'docs', 'spikes', 'data')]) {
+	for (const d of [
+		root,
+		path.join(root, 'docs'),
+		path.join(root, 'docs', 'spikes'),
+		path.join(root, 'docs', 'spikes', 'data')
+	]) {
 		chmodSync(d, 0o1777);
 	}
 	const manifest = syncManifest(root);
@@ -320,7 +333,10 @@ test('the sole protocol and the committed golden run load first', async () => {
 	expect(terminal.kind).toBe('terminal');
 	expect(terminal.complete).toBe(true);
 	expect(terminal.records).toBe(lines.length);
-	const payloadBytes = lines.slice(1, -1).map((line) => line + '\n').join('');
+	const payloadBytes = lines
+		.slice(1, -1)
+		.map((line) => line + '\n')
+		.join('');
 	expect(terminal.payload_sha256).toBe(sha(payloadBytes));
 	const approval = JSON.parse(
 		readFileSync(path.join(ROOT, 'docs', 'spikes', 'data', GOLDEN_RUN, 'approval.json'), 'utf8')
@@ -349,15 +365,31 @@ test('the fixed-origin collector matches literal geometry at all three viewports
 		}
 		// Missing, duplicate and unexpectedly hidden origins fail closed.
 		await page.setViewportSize({ width: 1440, height: 900 });
-		await page.setContent(referenceHTML('1440x900').replace('<div class="lockup"', '<div class="lockup-x"'));
-		await expect(collect(page, '1440x900', 'reference', '0'.repeat(64))).rejects.toThrow('origin count 0');
 		await page.setContent(
-			referenceHTML('1440x900') + '<div class="rail"><div class="lockup" style="position:absolute;left:0;top:0;width:80px;height:50px"></div></div>'
+			referenceHTML('1440x900').replace('<div class="lockup"', '<div class="lockup-x"')
 		);
-		await expect(collect(page, '1440x900', 'reference', '0'.repeat(64))).rejects.toThrow('origin count 2');
-		await page.setContent(actualHTML('1440x900').replace('data-boxset-region="rail-lockup" style="position:absolute', 'data-boxset-region="rail-lockup" style="display:none;position:absolute'));
-		await expect(collect(page, '1440x900', 'actual', '0'.repeat(64))).rejects.toThrow('visibility mismatch');
-		await expect(collect(page, '1024x768', 'actual', '0'.repeat(64))).rejects.toThrow('unknown viewport');
+		await expect(collect(page, '1440x900', 'reference', '0'.repeat(64))).rejects.toThrow(
+			'origin count 0'
+		);
+		await page.setContent(
+			referenceHTML('1440x900') +
+				'<div class="rail"><div class="lockup" style="position:absolute;left:0;top:0;width:80px;height:50px"></div></div>'
+		);
+		await expect(collect(page, '1440x900', 'reference', '0'.repeat(64))).rejects.toThrow(
+			'origin count 2'
+		);
+		await page.setContent(
+			actualHTML('1440x900').replace(
+				'data-boxset-region="rail-lockup" style="position:absolute',
+				'data-boxset-region="rail-lockup" style="display:none;position:absolute'
+			)
+		);
+		await expect(collect(page, '1440x900', 'actual', '0'.repeat(64))).rejects.toThrow(
+			'visibility mismatch'
+		);
+		await expect(collect(page, '1024x768', 'actual', '0'.repeat(64))).rejects.toThrow(
+			'unknown viewport'
+		);
 	} finally {
 		await browser.close();
 	}
@@ -412,7 +444,10 @@ test('actual serialized collector output crosses into the native judge', async (
 			const root = mkdtempSync(path.join(tmpdir(), 'frontend-sample-crossing-'));
 			mkdirSync(path.join(root, 'bench', 'frontend'), { recursive: true });
 			mkdirSync(path.join(root, 'web'), { recursive: true });
-			writeFileSync(path.join(root, 'bench', 'frontend', 'protocol.json'), readFileSync(path.join(ROOT, 'bench', 'frontend', 'protocol.json')));
+			writeFileSync(
+				path.join(root, 'bench', 'frontend', 'protocol.json'),
+				readFileSync(path.join(ROOT, 'bench', 'frontend', 'protocol.json'))
+			);
 			writeFileSync(path.join(root, 'web', 'bun.lock'), 'synthetic lock fixture\n');
 			chmodSync(path.join(root, 'bench', 'frontend', 'protocol.json'), 0o444);
 			chmodSync(path.join(root, 'web', 'bun.lock'), 0o444);
@@ -421,17 +456,34 @@ test('actual serialized collector output crosses into the native judge', async (
 				const [w, h] = viewport.split('x').map(Number);
 				await page.setViewportSize({ width: w, height: h });
 				for (const side of ['baseline', 'actual'] as const) {
-					const png = await drawPNG(page, viewport, side === 'actual' ? tc.changed : 0, tc.outside && side === 'actual');
+					const png = await drawPNG(
+						page,
+						viewport,
+						side === 'actual' ? tc.changed : 0,
+						tc.outside && side === 'actual'
+					);
 					const pngHash = sha(png);
-					await page.setContent(side === 'baseline' ? referenceHTML(viewport) : actualHTML(viewport));
-					const geometry = await collect(page, viewport, side === 'baseline' ? 'reference' : 'actual', pngHash);
+					await page.setContent(
+						side === 'baseline' ? referenceHTML(viewport) : actualHTML(viewport)
+					);
+					const geometry = await collect(
+						page,
+						viewport,
+						side === 'baseline' ? 'reference' : 'actual',
+						pngHash
+					);
 					payload.push(geometry as unknown as Record<string, unknown>);
 					payload.push(...chunkRecords(`${side}-${viewport}.png`, png));
 				}
 			}
 			const wire = buildWire(p, screenshotHeader(p, root), payload);
 			stageRun(root, TEST_RUN, wire);
-			const { code, out } = nativeJudge(root, ['-judge', path.join(root, 'docs', 'spikes', 'data', TEST_RUN), '-suite', 'screenshot']);
+			const { code, out } = nativeJudge(root, [
+				'-judge',
+				path.join(root, 'docs', 'spikes', 'data', TEST_RUN),
+				'-suite',
+				'screenshot'
+			]);
 			expect(code, out).toBe(tc.code);
 			expect(out).toContain(tc.counts);
 			if (tc.code === 0) expect(out).toContain('GATE AC-001 within-0.02');
@@ -469,10 +521,16 @@ test('the wire serializer binds the terminal and refuses oversize records', asyn
 	const terminal = JSON.parse(lines[1]);
 	expect(terminal.records).toBe(2);
 	expect(terminal.payload_sha256).toBe(sha(''));
-	expect(() => buildWire(p, header, [{ kind: 'sample', blob: 'x'.repeat(17000) }])).toThrow('line oversized');
-	expect(() => buildWire(p, header, Array.from({ length: 33000 }, () => ({ kind: 'sample' })))).toThrow(
-		'too many records'
+	expect(() => buildWire(p, header, [{ kind: 'sample', blob: 'x'.repeat(17000) }])).toThrow(
+		'line oversized'
 	);
+	expect(() =>
+		buildWire(
+			p,
+			header,
+			Array.from({ length: 33000 }, () => ({ kind: 'sample' }))
+		)
+	).toThrow('too many records');
 });
 
 test('the canonical subject is fixed-key-order compact JSON with integer counts', async () => {

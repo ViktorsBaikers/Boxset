@@ -227,16 +227,22 @@ function checkEdgeStructure(wf: Workflow): void {
 	// --index would push buildx's outer wrapper with a different digest.
 	expect(pushBody).not.toContain('--index');
 	const signBody = stepNamed(wf, 'publish', 'sign').run ?? '';
-	expect(signBody).toContain('cosign signing-config create --out "$EDGE_SCRATCH/signing-config.json"');
+	expect(signBody).toContain(
+		'cosign signing-config create --out "$EDGE_SCRATCH/signing-config.json"'
+	);
 	expect(signBody).toContain('cosign sign --yes --upload=false');
 	expect(signBody).toContain('cosign attest --yes --no-upload=true');
 	expect(signBody).toContain('--signing-config "$EDGE_SCRATCH/signing-config.json"');
 	const attachBody = stepNamed(wf, 'publish', 'attach').run ?? '';
 	expect(attachBody).toContain('cosign attach signature --bundle "$EDGE_SCRATCH/sign.bundle.json"');
-	expect(attachBody).toContain('cosign attach attestation --attestation "$EDGE_SCRATCH/attest.bundle.json"');
+	expect(attachBody).toContain(
+		'cosign attach attestation --attestation "$EDGE_SCRATCH/attest.bundle.json"'
+	);
 	const reconcileBody = stepNamed(wf, 'publish', 'reconcile').run ?? '';
 	expect(reconcileBody).toContain('cosign public-key --key env://BOXSET_COSIGN_PRIVATE_KEY');
-	expect(reconcileBody).toContain('cosign verify --key "$EDGE_SCRATCH/cosign.pub" --insecure-ignore-tlog=true');
+	expect(reconcileBody).toContain(
+		'cosign verify --key "$EDGE_SCRATCH/cosign.pub" --insecure-ignore-tlog=true'
+	);
 	expect(reconcileBody).toContain(
 		'cosign verify-attestation --key "$EDGE_SCRATCH/cosign.pub" --type spdxjson --insecure-ignore-tlog=true'
 	);
@@ -790,9 +796,13 @@ async function setupEdge(overrides: Record<string, string> = {}): Promise<EdgeFi
 	});
 	expect(tar.status).toBe(0);
 	await writeExec(join(release, 'crane'), FIXTURE_CRANE);
-	const craneTar = spawnSync('tar', ['czf', join(release, 'crane.tar.gz'), '-C', release, 'crane'], {
-		encoding: 'utf8'
-	});
+	const craneTar = spawnSync(
+		'tar',
+		['czf', join(release, 'crane.tar.gz'), '-C', release, 'crane'],
+		{
+			encoding: 'utf8'
+		}
+	);
 	expect(craneTar.status).toBe(0);
 	const env: Record<string, string> = {
 		PATH: `${bin}:${REAL_PATH}`,
@@ -840,7 +850,12 @@ async function setupEdge(overrides: Record<string, string> = {}): Promise<EdgeFi
 	return { root, repo, retention, scratch, durable, env };
 }
 
-type EdgeStepResult = { name: string; status: number | null; kind: 'run' | 'upload'; stderr: string };
+type EdgeStepResult = {
+	name: string;
+	status: number | null;
+	kind: 'run' | 'upload';
+	stderr: string;
+};
 
 // Executes the workflow steps in order with GitHub Actions semantics: a failed
 // step stops the job unless it is if: always() or if: failure(); an
@@ -1314,7 +1329,12 @@ test('AC-015: the collision mutant aliasing the signature seam to EDGE-SBOM is r
 	const record = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>;
 	record.boundary_id = 'EDGE-SBOM';
 	await writeFile(recordPath, JSON.stringify(record));
-	const { results, pushCount } = await runEdgeSteps(fixture, edge, undefined, 'retain-push-in-flight');
+	const { results, pushCount } = await runEdgeSteps(
+		fixture,
+		edge,
+		undefined,
+		'retain-push-in-flight'
+	);
 	const push = resultOf(results, 'push');
 	expect(push.status).not.toBe(0);
 	expect(push.stderr).toContain('retained record 6');
@@ -1367,7 +1387,9 @@ test('AC-015: post-push failures stay unknown, never retag, and revoke the :edge
 	expect(await tagGone(drift)).toBe(true);
 	const driftLog = await readFile(drift.env.FIXTURE_LOG, 'utf8');
 	expect(driftLog).not.toContain('imagetools');
-	expect(driftLog.split('\n').filter((line) => line.includes('docker buildx build')).length).toBe(1);
+	expect(driftLog.split('\n').filter((line) => line.includes('docker buildx build')).length).toBe(
+		1
+	);
 
 	const verifyFail = await setupEdge({ FIXTURE_VERIFY_MODE: 'fail' });
 	const verifyRun = await runEdgeSteps(verifyFail, edge);
@@ -1535,7 +1557,12 @@ test('AC-015: a failed retained verify state refuses the push', async () => {
 	const record = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>;
 	record.state = 'failed';
 	await writeFile(recordPath, JSON.stringify(record));
-	const { results, pushCount } = await runEdgeSteps(fixture, edge, undefined, 'retain-push-in-flight');
+	const { results, pushCount } = await runEdgeSteps(
+		fixture,
+		edge,
+		undefined,
+		'retain-push-in-flight'
+	);
 	const push = resultOf(results, 'push');
 	expect(push.status).not.toBe(0);
 	expect(push.stderr).toContain('retained record 7');
@@ -1592,7 +1619,9 @@ test('INV-006: a post-push attach failure deletes the just-pushed :edge tag', as
 	const log = await readFile(fixture.env.FIXTURE_LOG, 'utf8');
 	expect(log).toContain('crane delete ghcr.io/fixture-owner/boxset:edge');
 	// No unsigned :edge remains: the tag marker is gone from the registry.
-	const tags = spawnSync('ls', [join(fixture.env.FIXTURE_REGISTRY, 'tags')], { encoding: 'utf8' }).stdout;
+	const tags = spawnSync('ls', [join(fixture.env.FIXTURE_REGISTRY, 'tags')], {
+		encoding: 'utf8'
+	}).stdout;
 	expect(tags).not.toContain('boxset_edge');
 });
 
@@ -1603,7 +1632,9 @@ test('INV-006: a failed tag deletion stays failed and keeps the job red', async 
 	expect((await readRecord(fixture, 12)).state).toBe('failed');
 	expect((await readRecord(fixture, 12)).reason).toBe('tag_revoke_failed');
 	// The unsigned tag survives only as a recorded fail-closed failure.
-	const tags = spawnSync('ls', [join(fixture.env.FIXTURE_REGISTRY, 'tags')], { encoding: 'utf8' }).stdout;
+	const tags = spawnSync('ls', [join(fixture.env.FIXTURE_REGISTRY, 'tags')], {
+		encoding: 'utf8'
+	}).stdout;
 	expect(tags).toContain('boxset_edge');
 });
 
