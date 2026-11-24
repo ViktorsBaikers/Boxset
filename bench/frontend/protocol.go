@@ -279,9 +279,8 @@ func fieldArray(fields map[string]json.RawMessage, key string) ([]json.RawMessag
 }
 
 type wireRecord struct {
-	kind   string
-	line   []byte
-	fields map[string]json.RawMessage
+	kind string
+	line []byte
 }
 
 type wire struct {
@@ -407,10 +406,9 @@ func isASCII(s string) bool {
 // ---- identities and eligibility -----------------------------------------------------
 
 type runEvidence struct {
-	facts      [3]benchprofile.Facts
-	factBytes  [3][]byte
-	golden     bool
-	subject    map[string]any
+	facts     [3]benchprofile.Facts
+	factBytes [3][]byte
+	golden    bool
 }
 
 // loadEvidence reads the host records the run is judged on: a golden run carries

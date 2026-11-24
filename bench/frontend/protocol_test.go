@@ -73,9 +73,9 @@ func validFacts(stage string) benchprofile.Facts {
 	}
 	switch stage {
 	case benchprofile.StageDuring:
-		f.Host.StartUnix, f.Host.EndUnix, f.Host.Observations = testBase+1, testBase+9, 9
+		f.StartUnix, f.EndUnix, f.Observations = testBase+1, testBase+9, 9
 	case benchprofile.StageAfter:
-		f.Host.StartUnix, f.Host.EndUnix = testBase+10, testBase+10
+		f.StartUnix, f.EndUnix = testBase+10, testBase+10
 	}
 	return f
 }
