@@ -57,7 +57,7 @@
 		>
 			{#each choices as value (value)}
 				<Select.Item
-					value={value}
+					{value}
 					label={labels[value]}
 					class="rounded-control px-3 py-2 text-control text-ink-muted transition-colors motion-reduce:transition-none data-[highlighted]:bg-board data-[highlighted]:text-ink aria-[selected=true]:text-ink"
 				>

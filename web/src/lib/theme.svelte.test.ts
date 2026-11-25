@@ -244,9 +244,9 @@ test('a changed catalogue value changes the theme labels', async () => {
 	);
 	await userEvent.click(trigger);
 	for (const key of keys.slice(1)) {
-		expect(
-			page.getByRole('option', { name: sentinel(key), exact: true }).elements()
-		).toHaveLength(1);
+		expect(page.getByRole('option', { name: sentinel(key), exact: true }).elements()).toHaveLength(
+			1
+		);
 	}
 	await userEvent.click(page.getByRole('option', { name: sentinel('shell_theme_light') }));
 	expect(localStorage.getItem('boxset.theme')).toBe('light');

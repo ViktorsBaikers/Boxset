@@ -5,15 +5,9 @@
 	import { status, type Status } from '../api';
 	import type { Access } from '../session';
 
-	let {
-		compact = false,
-		queryClient
-	}: { compact?: boolean; queryClient?: QueryClient } = $props();
+	let { compact = false, queryClient }: { compact?: boolean; queryClient?: QueryClient } = $props();
 
-	type View =
-		| { kind: 'pending' }
-		| { kind: 'state'; word: Status['state'] }
-		| { kind: 'fault' };
+	type View = { kind: 'pending' } | { kind: 'state'; word: Status['state'] } | { kind: 'fault' };
 
 	// The shell already owns one QueryClient. Outside that tree (a standalone component
 	// test) there is no shared access query to follow.
@@ -31,10 +25,7 @@
 
 	function isLifecycle(value: unknown): value is Status['state'] {
 		return (
-			value === 'starting' ||
-			value === 'recovering' ||
-			value === 'ready' ||
-			value === 'draining'
+			value === 'starting' || value === 'recovering' || value === 'ready' || value === 'draining'
 		);
 	}
 
