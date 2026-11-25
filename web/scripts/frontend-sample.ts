@@ -13,6 +13,20 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, type Browser } from 'playwright';
 
+// Event Timing accepts durationThreshold at runtime; the DOM lib omits it.
+export type EventTimingObserverInit = PerformanceObserverInit & { durationThreshold: number };
+
+// Bun runs these scripts; @types/bun is not in the checked program, so declare
+// only the members used here.
+declare const Bun: {
+	version: string;
+	spawn(
+		command: string[],
+		options: { cwd: string; stdout: 'ignore'; stderr: 'ignore' }
+	): { kill(): void; exited: Promise<number> };
+	write(path: string, data: string): Promise<number>;
+};
+
 export type Suite = 'spike' | 'screenshot' | 'shell';
 export type Viewport = '1440x900' | '834x1112' | '390x844';
 
@@ -334,7 +348,11 @@ async function selfCheck(): Promise<number> {
 						startTime: entry.startTime
 					});
 				}
-			}).observe({ type: 'event', durationThreshold: 0, buffered: true });
+			}).observe({
+				type: 'event',
+				durationThreshold: 0,
+				buffered: true
+			} as EventTimingObserverInit);
 		});
 		await page.setContent(
 			`<body><script>
@@ -383,8 +401,14 @@ async function selfCheck(): Promise<number> {
 			return 1;
 		}
 		// CDP frame observation and one forced GC plus heap usage.
-		const frame1 = await cdp.send('HeadlessExperimental.beginFrame', {});
-		const frame2 = await cdp.send('HeadlessExperimental.beginFrame', {});
+		// SAFETY: beginFrame always returns frameTime; the protocol typings omit it.
+		const frame1 = (await cdp.send('HeadlessExperimental.beginFrame', {})) as unknown as {
+			frameTime: number;
+		};
+		// SAFETY: beginFrame always returns frameTime; the protocol typings omit it.
+		const frame2 = (await cdp.send('HeadlessExperimental.beginFrame', {})) as unknown as {
+			frameTime: number;
+		};
 		if (!(frame2.frameTime > frame1.frameTime)) {
 			console.error('FRONTEND-SELF-CHECK-FAILED reason=frame_observation');
 			return 1;
@@ -430,7 +454,7 @@ const SPIKE_INIT = () => {
 				startTime: entry.startTime
 			});
 		}
-	}).observe({ type: 'event', durationThreshold: 0, buffered: true });
+	}).observe({ type: 'event', durationThreshold: 0, buffered: true } as EventTimingObserverInit);
 	addEventListener('boxset-spike-refetch', (event) => {
 		state.refetches.push((event as CustomEvent<{ key: number; at: number }>).detail);
 	});

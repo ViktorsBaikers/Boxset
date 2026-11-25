@@ -12,7 +12,7 @@ const motion = cdp();
 
 const http = vi.hoisted(() => {
 	const original = globalThis.fetch.bind(globalThis);
-	globalThis.fetch = (...args) => {
+	globalThis.fetch = async (...args) => {
 		const input = args[0];
 		const path = new URL(input instanceof Request ? input.url : String(input), location.href)
 			.pathname;

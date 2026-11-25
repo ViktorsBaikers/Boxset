@@ -166,18 +166,17 @@ function readAccess(client: QueryClient) {
 	return client.fetchQuery({ queryKey: ['access', 0], queryFn: ({ signal }) => access(signal) });
 }
 
-const readyAccess: Access = { state: 'ready', session, status: statusBody('ready', false) as Status };
+const readyAccess: Access = {
+	state: 'ready',
+	session,
+	status: statusBody('ready', false) as Status
+};
 
 // Seeds one access read with an explicit time so cache ordering is deterministic.
-function seedAccess(
-	client: QueryClient,
-	key: number,
-	kind: 'error' | 'ready',
-	updatedAt: number
-) {
+function seedAccess(client: QueryClient, key: number, kind: 'error' | 'ready', updatedAt: number) {
 	const query = client
 		.getQueryCache()
-		.build(client, { queryKey: ['access', key], gcTime: Infinity, staleTime: Infinity });
+		.build(client, { queryKey: ['access', key], gcTime: Infinity });
 	if (kind === 'error') {
 		query.setState({
 			status: 'error',
@@ -186,7 +185,7 @@ function seedAccess(
 		});
 		return;
 	}
-	query.setData(readyAccess, { updatedAt });
+	query.setData(readyAccess, { updatedAt, manual: false });
 }
 
 async function statusWords(): Promise<string[]> {
@@ -383,9 +382,9 @@ test('the rail chip follows the layout provider cache from fault to success', as
 		seedAccess(client, 902, 'ready', Date.now() + 60_000);
 		await expect.element(element).toHaveTextContent(m.shell_health_ready());
 		expect(element.element().textContent?.trim()).toBe(m.shell_health_ready());
-		expect(
-			http.fixture.calls.filter((path) => path.endsWith('/api/v1/system/status')).length
-		).toBe(statusReads);
+		expect(http.fixture.calls.filter((path) => path.endsWith('/api/v1/system/status')).length).toBe(
+			statusReads
+		);
 	} finally {
 		globalThis.SharedWorker = NativeWorker;
 	}

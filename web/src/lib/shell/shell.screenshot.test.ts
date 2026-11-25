@@ -847,9 +847,11 @@ async function acquireScreenshot(outPath: string): Promise<void> {
 	let browser: Browser | undefined;
 	try {
 		const deadline = Date.now() + 30000;
+		// Local dev-server readiness probe, outside the app API client.
+		const probe = globalThis.fetch;
 		for (;;) {
 			try {
-				const response = await fetch(base + '/');
+				const response = await probe(base + '/');
 				if (response.ok) break;
 			} catch {
 				// not ready yet

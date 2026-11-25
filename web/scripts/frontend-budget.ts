@@ -27,8 +27,25 @@ import {
 	repoRootFrom,
 	sha256Hex,
 	sourcesSubsetSha256,
+	type EventTimingObserverInit,
 	type Protocol
 } from './frontend-sample';
+
+// Bun runs these scripts; @types/bun is not in the checked program, so declare
+// only the members used here.
+declare const Bun: {
+	version: string;
+	spawn(
+		command: string[],
+		options: { cwd: string; env?: Record<string, string>; stdout: 'ignore'; stderr: 'ignore' }
+	): { kill(): void; exited: Promise<number> };
+	spawnSync(
+		command: string[],
+		options: { cwd: string; env: Record<string, string>; stdout: 'pipe'; stderr: 'pipe' }
+	): { exitCode: number };
+	write(path: string, data: string): Promise<number>;
+	gzipSync(data: Uint8Array, options: { level: number }): Uint8Array;
+};
 
 export const PLACEHOLDER_LOCALES = ['es', 'fr', 'de', 'it', 'pt', 'nl', 'sv', 'pl', 'tr', 'ja'];
 export const PSEUDO_LOCALE = 'en-XA';
@@ -413,7 +430,7 @@ const SHELL_INIT = () => {
 				startTime: entry.startTime
 			});
 		}
-	}).observe({ type: 'event', durationThreshold: 0, buffered: true });
+	}).observe({ type: 'event', durationThreshold: 0, buffered: true } as EventTimingObserverInit);
 };
 
 // Fixture routes: the shell paints only after the liveness probe and the
@@ -483,6 +500,11 @@ async function settle(page: Page): Promise<void> {
 	);
 }
 
+// Five trusted nav activations resolve Event Timing interactions. Bare
+// keydowns (Tab or letters) never do: Chrome reports only interactions that
+// reach a frame, and a no-op key press renders nothing.
+export const INP_NAV_INDEXES = [0, 1, 0, 1, 0] as const;
+
 async function measureVisits(browser: Browser, base: string): Promise<VisitMeasurements[]> {
 	const visits: VisitMeasurements[] = [];
 	for (let visit = 0; visit < 5; visit++) {
@@ -505,15 +527,21 @@ async function measureVisits(browser: Browser, base: string): Promise<VisitMeasu
 		await settle(page);
 		const navEnd = await page.evaluate(() => performance.now());
 
-		// Five trusted interactions produce this visit's INP.
-		await page.evaluate(() => {
+		// Five trusted nav activations produce this visit's INP. Entries that
+		// started before the reset are stale delivery from the warm navigation.
+		const resetAt = await page.evaluate(() => {
 			window.__budget!.entries = [];
+			return performance.now();
 		});
-		for (let press = 0; press < 5; press++) await page.keyboard.press('Tab');
-		await delay(100);
-		const entries = await page.evaluate(() => window.__budget!.entries);
+		for (const index of INP_NAV_INDEXES) {
+			await page.locator('aside nav button').nth(index).click();
+			await delay(120);
+		}
+		const entries = (await page.evaluate(() => window.__budget!.entries)).filter(
+			(entry) => entry.startTime >= resetAt
+		);
 		const ids = [...new Set(entries.map((entry) => entry.interactionId))].filter((id) => id > 0);
-		if (ids.length !== 5) throw new Error('inp_missing');
+		if (ids.length !== INP_NAV_INDEXES.length) throw new Error('inp_missing');
 		const visitInp = Math.max(
 			...ids.map((id) =>
 				Math.max(

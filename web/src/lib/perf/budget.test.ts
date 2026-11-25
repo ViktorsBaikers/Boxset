@@ -23,6 +23,7 @@ import {
 	IDENTITY_IDS,
 	identitySummary,
 	initialShellJsBytes,
+	INP_NAV_INDEXES,
 	PLACEHOLDER_LOCALES,
 	PSEUDO_LOCALE,
 	requirePositiveHeap,
@@ -201,8 +202,7 @@ function nativeJudge(root: string): { code: number; out: string } {
 				BOXSET_FRONTEND_IMAGE_ROOT: root,
 				BOXSET_FRONTEND_MANIFEST: path.join(root, 'inputs.sha256')
 			},
-			stdout: 'pipe',
-			stderr: 'pipe'
+			stdio: 'pipe'
 		}
 	);
 	return { code: result.status ?? 1, out: result.stdout.toString() + result.stderr.toString() };
@@ -569,6 +569,11 @@ test('identity rows store state and never become a runtime pass', async () => {
 	}
 });
 
+test('INP acquisition uses five trusted nav activations, never Tab', () => {
+	expect(INP_NAV_INDEXES).toEqual([0, 1, 0, 1, 0]);
+	expect(new Set(INP_NAV_INDEXES).size).toBe(2);
+});
+
 test('the fixture context paints the shell top bar', async () => {
 	const port = 5399;
 	const vite = spawn(
@@ -579,9 +584,11 @@ test('the fixture context paints the shell top bar', async () => {
 	let browser: Browser | undefined;
 	try {
 		const deadline = Date.now() + 30000;
+		// Local dev-server readiness probe, outside the app API client.
+		const probe = globalThis.fetch;
 		for (;;) {
 			try {
-				const response = await fetch(`http://127.0.0.1:${port}/`);
+				const response = await probe(`http://127.0.0.1:${port}/`);
 				if (response.ok) break;
 			} catch {
 				// not ready yet
