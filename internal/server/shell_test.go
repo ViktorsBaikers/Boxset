@@ -318,6 +318,7 @@ func TestShellOnlyListedRoutes(t *testing.T) {
 			t.Errorf("GET %s/ping = %d %q, want 200 ok", base, w.Code, w.Body.String())
 		}
 		refused := map[string]int{
+			base + "/spike":                      http.StatusNotFound,
 			base + "/unlisted":                   http.StatusNotFound,
 			base + "/index.html":                 http.StatusNotFound,
 			base + "/200.html":                   http.StatusNotFound,
@@ -351,6 +352,9 @@ func TestShellOnlyListedRoutes(t *testing.T) {
 	}
 }
 
+// laboratoryRoutes are dev-server measurement surfaces, never product routes: the shell must not serve them.
+var laboratoryRoutes = []string{"/spike"}
+
 // shellRoutes must be the SPA's own routes: every +page.svelte below web/src/routes.
 func TestShellRoutesMatchSPA(t *testing.T) {
 	root := filepath.Join("..", "..", "web", "src", "routes")
@@ -369,7 +373,10 @@ func TestShellRoutesMatchSPA(t *testing.T) {
 				segs = append(segs, seg)
 			}
 		}
-		routes = append(routes, "/"+strings.Join(segs, "/"))
+		r := "/" + strings.Join(segs, "/")
+		if !slices.Contains(laboratoryRoutes, r) {
+			routes = append(routes, r)
+		}
 		return nil
 	})
 	if err != nil {
@@ -380,6 +387,11 @@ func TestShellRoutesMatchSPA(t *testing.T) {
 	slices.Sort(want)
 	if len(routes) == 0 || !slices.Equal(routes, want) {
 		t.Errorf("SPA routes %v, shellRoutes %v: they must match", routes, want)
+	}
+	for _, r := range laboratoryRoutes {
+		if slices.Contains(shellRoutes, r) {
+			t.Errorf("laboratory route %q must never be served by the shell", r)
+		}
 	}
 }
 
