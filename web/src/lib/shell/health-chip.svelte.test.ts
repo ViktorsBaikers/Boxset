@@ -200,7 +200,11 @@ async function statusWords(): Promise<string[]> {
 }
 
 function chip() {
-	return page.getByRole('group', { name: m.shell_health_label() });
+	return page.getByRole('status', { name: m.shell_health_label() });
+}
+
+function wordText(element: Element): string | undefined {
+	return element.querySelector('[data-health-word]')?.textContent?.trim();
 }
 
 async function expectNoAxeViolation() {
@@ -220,9 +224,10 @@ test('every canonical status word renders its catalogue word as text', async () 
 		await render(HealthChip, { props: { queryClient: client } });
 		const element = chip();
 		await expect.element(element).toBeVisible();
+		expect(element.element().getAttribute('role'), word).toBe('status');
 		expect((en as Record<string, string>)[`shell_health_${word}`], word).toBe(word);
 		await expect.element(element).toHaveTextContent(word);
-		expect(element.element().textContent?.trim()).toBe(word);
+		expect(wordText(element.element())).toBe(word);
 		if (index === 0) await expectNoAxeViolation();
 		await cleanup();
 	}
@@ -241,7 +246,7 @@ test('a refused, absent or failed status read shows the fault word and never rea
 		await render(HealthChip, { props: { queryClient: client } });
 		const element = chip();
 		await expect.element(element).toHaveTextContent(m.shell_health_fault());
-		expect(element.element().textContent?.trim(), name).toBe(m.shell_health_fault());
+		expect(wordText(element.element()), name).toBe(m.shell_health_fault());
 		expect(element.element().textContent, name).not.toContain(m.shell_health_ready());
 		if (index === 0) await expectNoAxeViolation();
 		await cleanup();
@@ -257,7 +262,7 @@ test('a changed catalogue value changes the fault word', async () => {
 		await render(HealthChip, { props: { queryClient: client } });
 		const element = chip();
 		await expect.element(element).toHaveTextContent('perturbed-fault');
-		expect(element.element().textContent?.trim()).toBe('perturbed-fault');
+		expect(wordText(element.element())).toBe('perturbed-fault');
 	} finally {
 		delete catalogueOverrides.shell_health_fault;
 		await cleanup();
@@ -271,9 +276,10 @@ test('a changed catalogue value changes the chip label', async () => {
 	catalogueOverrides.shell_health_label = 'perturbed-label';
 	try {
 		await render(HealthChip, { props: { queryClient: client } });
-		const element = page.getByRole('group', { name: 'perturbed-label' });
+		const element = page.getByRole('status', { name: 'perturbed-label' });
 		await expect.element(element).toBeVisible();
-		expect(element.element().getAttribute('aria-label')).toBe('perturbed-label');
+		expect(wordText(element.element())).toBe(m.shell_health_ready());
+		expect(document.getElementById('shell-health-label')?.textContent).toBe('perturbed-label');
 	} finally {
 		delete catalogueOverrides.shell_health_label;
 		await cleanup();
@@ -302,7 +308,7 @@ test('a later successful authorized read replaces the fault', async () => {
 	http.fixture.handle = respond('ready');
 	await readAccess(client);
 	await expect.element(element).toHaveTextContent(m.shell_health_ready());
-	expect(element.element().textContent?.trim()).toBe(m.shell_health_ready());
+	expect(wordText(element.element())).toBe(m.shell_health_ready());
 });
 
 test('a changed catalogue value changes each lifecycle word and the pending word', async () => {
@@ -317,7 +323,7 @@ test('a changed catalogue value changes each lifecycle word and the pending word
 			await render(HealthChip, { props: { queryClient: client } });
 			const element = chip();
 			await expect.element(element).toHaveTextContent(sentinel);
-			expect(element.element().textContent?.trim()).toBe(sentinel);
+			expect(wordText(element.element())).toBe(sentinel);
 		} finally {
 			delete catalogueOverrides[`shell_health_${word}`];
 			await cleanup();
@@ -349,9 +355,9 @@ test('the chip is mounted in the rail with the ready word', async () => {
 	});
 	const rail = page.getByRole('complementary', { name: m.shell_rail_label() });
 	await expect.element(rail).toBeVisible();
-	const element = rail.getByRole('group', { name: m.shell_health_label() });
+	const element = rail.getByRole('status', { name: m.shell_health_label() });
 	await expect.element(element).toHaveTextContent(m.shell_health_ready());
-	expect(element.element().textContent?.trim()).toBe(m.shell_health_ready());
+	expect(wordText(element.element())).toBe(m.shell_health_ready());
 });
 
 test('the rail chip follows the layout provider cache from fault to success', async () => {
@@ -367,7 +373,7 @@ test('the rail chip follows the layout provider cache from fault to success', as
 		await render(Layout, { props: { children: Page as unknown as Snippet } });
 		const rail = page.getByRole('complementary', { name: m.shell_rail_label() });
 		await expect.element(rail).toBeVisible();
-		const element = rail.getByRole('group', { name: m.shell_health_label() });
+		const element = rail.getByRole('status', { name: m.shell_health_label() });
 		await expect.element(element).toHaveTextContent(m.shell_health_ready());
 
 		const client = sharedClient.client as QueryClient;
@@ -381,7 +387,7 @@ test('the rail chip follows the layout provider cache from fault to success', as
 		await expect.element(element).toHaveTextContent(m.shell_health_fault());
 		seedAccess(client, 902, 'ready', Date.now() + 60_000);
 		await expect.element(element).toHaveTextContent(m.shell_health_ready());
-		expect(element.element().textContent?.trim()).toBe(m.shell_health_ready());
+		expect(wordText(element.element())).toBe(m.shell_health_ready());
 		expect(http.fixture.calls.filter((path) => path.endsWith('/api/v1/system/status')).length).toBe(
 			statusReads
 		);
@@ -401,10 +407,10 @@ test('at 1440x900 a refused status shows the visible rail fault word', async () 
 	});
 	const rail = page.getByRole('complementary', { name: m.shell_rail_label() });
 	await expect.element(rail).toBeVisible();
-	const element = rail.getByRole('group', { name: m.shell_health_label() });
+	const element = rail.getByRole('status', { name: m.shell_health_label() });
 	await expect.element(element).toBeVisible();
 	await expect.element(element).toHaveTextContent(m.shell_health_fault());
-	expect(element.element().textContent?.trim()).toBe(m.shell_health_fault());
+	expect(wordText(element.element())).toBe(m.shell_health_fault());
 	expect(element.element().textContent).not.toContain(m.shell_health_ready());
 	await expectNoAxeViolation();
 });

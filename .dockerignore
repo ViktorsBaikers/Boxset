@@ -1,7 +1,8 @@
 # Deny by default: only the allowlisted project inputs below enter the build
-# context. Owner secrets (.env), prototypes/, design/, workspaces
-# (.devrites/), caches, the host-only runner, its smoke check, the preserved
-# predecessor runner and its test driver never do.
+# context. Owner secrets (.env), prototypes/, workspaces (.devrites/), caches,
+# the host-only runner, its smoke check, the preserved predecessor runner and
+# its test driver never do. design/ enters only the admitted design/prototype
+# screenshot closure below.
 *
 !go.mod
 !go.sum

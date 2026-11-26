@@ -2,9 +2,9 @@
 # dev image through scripts/dev-run.sh; the GitHub-hosted runner itself only
 # invokes that runner. Under the dated M00b-only P-05 exception (DEC-015,
 # principles 1.3.1) this workflow gates no PROMPT section 8 budget number on the
-# GitHub-hosted runner. The dev-image web tests still enforce the shell initial
-# JS cap (AC-012) and report the other rows; lint, test and the eight-target
-# compile proof are not relaxed.
+# GitHub-hosted runner. The shell initial-JS cap (AC-012) is enforced by the
+# dev-image host harness under that exception, not by a step here; hosted PRs
+# still run lint, test and the eight-target compile proof, none relaxed.
 name: ci
 on:
   pull_request:

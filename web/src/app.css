@@ -42,6 +42,7 @@
 	--color-fault-on-rail: #ff8a7d;
 	--color-soon: light-dark(#2f4fa3, #9fb0d9);
 	--color-focus: light-dark(#17295f, #ece6da);
+	--color-focus-on-rail: light-dark(#f6f5f2, #ece6da);
 	--color-scrim: rgb(0 0 0 / 0.66);
 	--color-scrim-strong: rgb(17 16 21 / 0.86);
 	--color-scrim-hover: rgb(17 16 21 / 0.96);
@@ -88,7 +89,6 @@
 	--radius-panel: 8px;
 	--radius-round: 999px;
 
-	--spacing-0: 0rem;
 	--spacing-1: 0.25rem;
 	--spacing-1.5: 0.375rem;
 	--spacing-1.75: 0.4375rem;
@@ -105,7 +105,7 @@
 	--spacing-10: 2.5rem;
 	--spacing-19: 4.75rem;
 
-	/* DESIGN.md names no prose measure; 65ch is the conventional reading width. */
+	/* 65ch is the conventional reading width; max-w-prose consumers: setup, sign-in and home mains. */
 	--container-prose: 65ch;
 
 	--ease-out: cubic-bezier(0.16, 1, 0.3, 1);

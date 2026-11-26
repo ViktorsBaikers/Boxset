@@ -208,6 +208,16 @@ function setOnLine(value: boolean) {
 	Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => value });
 }
 
+async function expectSignOutUnconfirmed() {
+	await expect
+		.element(
+			page
+				.getByRole('status')
+				.filter({ hasText: 'Sign-out could not be confirmed. Retry to end this session.' })
+		)
+		.toHaveTextContent('Sign-out could not be confirmed. Retry to end this session.');
+}
+
 afterEach(async () => {
 	await cleanup();
 	for (const release of pending.splice(0)) release();
@@ -406,9 +416,7 @@ test('sign-out attempts transport and recovers while the global online manager i
 	fixture.failDelete('transport');
 	await page.getByRole('button', { name: 'Sign out' }).click();
 	await expect.poll(() => fixture.deletes()).toBe(1);
-	await expect
-		.element(page.getByRole('status'))
-		.toHaveTextContent('Sign-out could not be confirmed. Retry to end this session.');
+	await expectSignOutUnconfirmed();
 	await expect.element(page.getByText('private-owner', { exact: true })).not.toBeInTheDocument();
 	expect(goto).not.toHaveBeenCalled();
 	fixture.failDelete('none');
@@ -695,7 +703,9 @@ test('a confirmed long username stays inside the public shell width', async () =
 	};
 	setOnLine(true);
 	await renderPage();
-	await expect.element(page.getByRole('status')).toHaveTextContent('Boxset is ready.');
+	await expect
+		.element(page.getByRole('status').filter({ hasText: 'Boxset is ready.' }))
+		.toHaveTextContent('Boxset is ready.');
 	const name = page.getByText(username, { exact: true });
 	await expect.element(name).toBeVisible();
 	expect(name.element().scrollWidth).toBeLessThanOrEqual(name.element().clientWidth);
@@ -790,7 +800,9 @@ test('bypass-only access shows the local label, no user, no sign-out and keeps s
 	await expect
 		.element(page.getByRole('heading', { name: 'This network is trusted without signing in' }))
 		.toBeVisible();
-	await expect.element(page.getByRole('status')).toHaveTextContent('Boxset is ready.');
+	await expect
+		.element(page.getByRole('status').filter({ hasText: 'Boxset is ready.' }))
+		.toHaveTextContent('Boxset is ready.');
 	await expect
 		.element(page.getByText('Local access without sign-in', { exact: true }))
 		.toBeVisible();
@@ -817,7 +829,9 @@ test('the bypass warning stays mounted through offline, pending and a failed sig
 	fixture.hold();
 	window.dispatchEvent(new Event('online'));
 	await expect.poll(() => fixture.holds.length).toBe(1);
-	await expect.element(page.getByRole('status')).toHaveTextContent('Loading Boxset…');
+	await expect
+		.element(page.getByRole('status').filter({ hasText: 'Loading Boxset…' }))
+		.toHaveTextContent('Loading Boxset…');
 	await expect.element(warning).toBeVisible();
 	expect(document.body.textContent).not.toContain('private-owner');
 
@@ -826,8 +840,6 @@ test('the bypass warning stays mounted through offline, pending and a failed sig
 	fixture.fail();
 	await page.getByRole('button', { name: 'Sign out' }).click();
 	await expect.poll(() => fixture.deletes()).toBe(1);
-	await expect
-		.element(page.getByRole('status'))
-		.toHaveTextContent('Sign-out could not be confirmed. Retry to end this session.');
+	await expectSignOutUnconfirmed();
 	await expect.element(warning).toBeVisible();
 });

@@ -253,6 +253,34 @@ test('a changed catalogue value changes the theme labels', async () => {
 	expectApplied('light');
 });
 
+test('a storage read failure still renders dark without an unhandled error', async () => {
+	const getItem = Storage.prototype.getItem;
+	Storage.prototype.getItem = () => {
+		throw new Error('storage unavailable');
+	};
+	try {
+		await renderShell();
+		expectApplied('dark');
+		expect(readThemeChoice()).toBe('dark');
+	} finally {
+		Storage.prototype.getItem = getItem;
+	}
+});
+
+test('the light-theme focus ring stays visible on the rail', async () => {
+	await renderShell();
+	await choose('Light');
+	(document.activeElement as HTMLElement | null)?.blur();
+	await userEvent.tab();
+	await userEvent.tab();
+	const rail = page.getByRole('complementary', { name: 'Main navigation' });
+	const lockup = page.getByRole('button', { name: 'Boxset home' });
+	await expect.element(lockup).toHaveFocus();
+	const ring = getComputedStyle(lockup.element()).outlineColor;
+	expect(ring).not.toBe(getComputedStyle(rail.element()).backgroundColor);
+	expect(ring).toBe('rgb(246, 245, 242)');
+});
+
 test('setup and sign-in keep their English catalogue text', () => {
 	const preserved: Record<string, string> = {
 		app_name: 'Boxset',

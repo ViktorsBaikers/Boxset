@@ -182,7 +182,9 @@ function readyHTTP() {
 
 async function renderShell() {
 	await render(Layout, { props: { children: Page as unknown as Snippet } });
-	await expect.element(page.getByRole('status')).toHaveTextContent('Boxset is ready.');
+	await expect
+		.element(page.getByRole('status').filter({ hasText: 'Boxset is ready.' }))
+		.toHaveTextContent('Boxset is ready.');
 }
 
 function expectNoNewRequests(since: number) {
@@ -318,7 +320,9 @@ test('Library, Search, Activity and More keep the shell, explain themselves and 
 		await expect
 			.element(page.getByRole('button', { name: 'Open search', exact: false }))
 			.toBeVisible();
-		expect(page.getByRole('status').elements()).toHaveLength(0);
+		expect(
+			page.getByRole('status').filter({ hasText: 'Boxset is ready.' }).elements()
+		).toHaveLength(0);
 	}
 	await expectNoAxeViolation();
 	expectNoNewRequests(since);
@@ -328,7 +332,9 @@ test('Library, Search, Activity and More keep the shell, explain themselves and 
 			exact: true
 		})
 	);
-	await expect.element(page.getByRole('status')).toHaveTextContent('Boxset is ready.');
+	await expect
+		.element(page.getByRole('status').filter({ hasText: 'Boxset is ready.' }))
+		.toHaveTextContent('Boxset is ready.');
 	expect(
 		page.getByRole('heading', { name: 'More is not part of this version' }).elements()
 	).toHaveLength(0);
@@ -351,13 +357,34 @@ test('at 390×844 the rail is absent and the five tabs swap the panel without a 
 	await expect
 		.element(page.getByRole('heading', { name: 'Library is not part of this version' }))
 		.toBeVisible();
-	await expect
-		.element(page.getByRole('button', { name: 'Open search', exact: false }))
-		.toBeVisible();
+	const trigger = page.getByRole('button', { name: 'Open search', exact: false });
+	await expect.element(trigger).toBeVisible();
+	// The hint is hidden at phone width but stays in the accessible name.
+	expect(trigger.element().getAttribute('aria-label')).toContain(m.shell_search_hint());
+	expect(
+		(trigger.element().querySelector('kbd') as HTMLElement).getBoundingClientRect().width
+	).toBe(0);
 	await expectNoAxeViolation();
 	expectNoNewRequests(since);
 	await userEvent.click(tabs.getByRole('button', { name: 'Home', exact: true }));
-	await expect.element(page.getByRole('status')).toHaveTextContent('Boxset is ready.');
+	await expect
+		.element(page.getByRole('status').filter({ hasText: 'Boxset is ready.' }))
+		.toHaveTextContent('Boxset is ready.');
+});
+
+test('the first Tab focuses the skip link and Enter moves focus to the shell content', async () => {
+	readyHTTP();
+	await renderShell();
+	const link = page.getByRole('link', { name: 'Skip to content' });
+	// sr-only keeps a 1px box until focus reveals the link.
+	expect(link.element().getBoundingClientRect().width).toBeLessThanOrEqual(1);
+	await userEvent.tab();
+	await expect.element(link).toHaveFocus();
+	const box = link.element().getBoundingClientRect();
+	expect(box.width).toBeGreaterThan(8);
+	expect(box.height).toBeGreaterThan(8);
+	await userEvent.keyboard('{Enter}');
+	expect(document.activeElement?.id).toBe('shell-content');
 });
 
 test('at 834×1112 the rail compacts and keeps its accessible names', async () => {
@@ -368,6 +395,13 @@ test('at 834×1112 the rail compacts and keeps its accessible names', async () =
 	expect(
 		getComputedStyle(page.getByRole('complementary', { name: 'Main navigation' }).element()).width
 	).toBe('72px');
+	const chip = page.getByRole('status', { name: m.shell_health_label() });
+	await expect.element(chip).toBeVisible();
+	const word = chip.element().querySelector('[data-health-word]') as HTMLElement;
+	expect(word.textContent?.trim()).toBe('ready');
+	// Tailwind sr-only keeps a 1px box, so a non-zero width is no proof the
+	// compact word is rendered visibly.
+	expect(word.getBoundingClientRect().height).toBeGreaterThanOrEqual(8);
 	await expect.element(page.getByRole('button', { name: 'Boxset home' })).toBeVisible();
 	const nav = page.getByRole('navigation', { name: 'Primary' });
 	for (const name of ['Home', 'Library', 'Search', 'Activity', 'More']) {

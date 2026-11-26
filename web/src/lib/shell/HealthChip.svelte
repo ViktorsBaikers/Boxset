@@ -94,13 +94,15 @@
 	const faulty = $derived(view.kind === 'fault');
 </script>
 
-<!-- The word carries the status; the icon and colour only repeat it. -->
+<!-- The word carries the status; the icon and colour only repeat it. The live
+     region is named from a hidden prefix outside it, so the word stays its content. -->
+<span id="shell-health-label" class="sr-only">{m.shell_health_label()}</span>
 <p
-	role="group"
-	aria-label={m.shell_health_label()}
+	role="status"
+	aria-labelledby="shell-health-label"
 	class={[
-		'health-chip flex items-center gap-2 rounded-control bg-rail-well px-3 py-2 text-control font-medium motion-reduce:transition-none',
-		compact && 'justify-center',
+		'health-chip flex rounded-control bg-rail-well py-2 text-control font-medium motion-reduce:transition-none',
+		compact ? 'w-full flex-col gap-1 px-1' : 'items-center gap-2 px-3',
 		faulty ? 'text-fault-on-rail' : 'text-rail-ink'
 	]}
 >
@@ -121,5 +123,8 @@
 			<circle cx="6" cy="6" r="4.25" stroke-dasharray="2 2" />
 		{/if}
 	</svg>
-	<span class={compact ? 'sr-only' : undefined}>{word}</span>
+	<span
+		data-health-word
+		class={['text-center', compact && 'text-label-tag leading-tight break-words']}>{word}</span
+	>
 </p>

@@ -130,6 +130,13 @@ async function lintFixture(name: string): Promise<{ code: number; stdout: string
 	}
 }
 
+test('the check script runs ESLint, which carries the raw-value bans', async () => {
+	const pkg = JSON.parse(await Bun.file(`${WEB}/package.json`).text()) as {
+		scripts?: Record<string, string>;
+	};
+	expect(pkg.scripts?.check).toMatch(/\beslint\b/);
+});
+
 test('the web check rejects a raw colour utility', async () => {
 	const { code, stdout } = await lintFixture('raw-colour.svelte');
 	expect(code).toBe(1);

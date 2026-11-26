@@ -9,6 +9,14 @@
 
 	// DESIGN.md caps the search field at 440px: 110 steps of the 4px grid.
 	const searchMaxWidth = 'calc(var(--spacing-1) * 110)';
+	// The hint is redundant on a touch-width header; the accessible name keeps it.
+	const phoneQuery = matchMedia('(max-width: 720px)');
+	let phone = $state(phoneQuery.matches);
+	$effect(() => {
+		const update = () => (phone = phoneQuery.matches);
+		phoneQuery.addEventListener('change', update);
+		return () => phoneQuery.removeEventListener('change', update);
+	});
 
 	// One catalogue hint (⌘K) serves every platform: a per-platform key would split the
 	// single English catalogue. Ctrl+K opens the stub too, so a browser without a meta key
@@ -46,8 +54,11 @@
 			{@render icon()}
 		</svg>
 		<span class="flex-1 truncate text-left text-ink-muted">{m.shell_tab_search()}</span>
-		<kbd class="rounded-cover border border-rule px-1.5 text-data text-ink-muted"
-			>{m.shell_search_hint()}</kbd
+		<kbd
+			class={[
+				'rounded-cover border border-rule px-1.5 text-data text-ink-muted',
+				phone && 'hidden'
+			]}>{m.shell_search_hint()}</kbd
 		>
 	</Dialog.Trigger>
 	<Dialog.Portal>

@@ -85,6 +85,11 @@
 
 <div class={open ? 'flex min-h-dvh' : undefined}>
 	{#if open}
+		<a
+			href="#shell-content"
+			class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:rounded-control focus:bg-board focus:px-3 focus:py-2 focus:text-control focus:text-ink"
+			>{m.shell_skip_to_content()}</a
+		>
 		<aside
 			aria-label={m.shell_rail_label()}
 			class={[
@@ -99,7 +104,7 @@
 				data-boxset-region="rail-lockup"
 				aria-label={m.shell_lockup_label()}
 				onclick={() => (destination = 'home')}
-				class="flex items-center gap-2 rounded-control px-2 text-rail-ink"
+				class="flex items-center gap-2 rounded-control px-2 text-rail-ink focus-visible:[outline-color:var(--color-focus-on-rail)]"
 			>
 				<svg aria-hidden="true" focusable="false" viewBox="0 0 64 64" class="size-6 fill-current">
 					<rect x="4" y="55" width="56" height="4" rx="2" />
@@ -112,7 +117,11 @@
 					>{m.app_name()}</span
 				>
 			</button>
-			<nav aria-label={m.shell_nav_label()} class="flex flex-col gap-1">
+			<nav
+				aria-label={m.shell_nav_label()}
+				data-boxset-region="rail-nav"
+				class="flex flex-col gap-1"
+			>
 				{#each destinations as value (value)}
 					<button
 						type="button"
@@ -123,6 +132,7 @@
 							'flex items-center gap-3 rounded-control px-3 py-2 text-control font-medium text-rail-muted',
 							'transition-colors motion-reduce:transition-none hover:bg-rail-hi hover:text-rail-ink',
 							'aria-[current=page]:bg-rail-hi aria-[current=page]:text-rail-ink',
+							'focus-visible:[outline-color:var(--color-focus-on-rail)]',
 							compact && 'justify-center px-2.5 py-2.5'
 						]}
 					>
@@ -136,7 +146,7 @@
 			</div>
 		</aside>
 	{/if}
-	<div class={open ? 'flex min-w-0 flex-1 flex-col' : undefined}>
+	<div id="shell-content" tabindex="-1" class={open ? 'flex min-w-0 flex-1 flex-col' : undefined}>
 		{#if open}
 			<header
 				data-boxset-region="top-bar"
@@ -180,7 +190,7 @@
 						type="button"
 						aria-current={destination === value ? 'page' : undefined}
 						onclick={() => (destination = value)}
-						class="flex flex-col items-center gap-1 px-1 py-1.5 text-label-tag font-semibold text-rail-muted transition-colors motion-reduce:transition-none hover:text-rail-ink aria-[current=page]:text-rail-ink"
+						class="flex flex-col items-center gap-1 px-1 py-1.5 text-label-tag font-semibold text-rail-muted transition-colors motion-reduce:transition-none hover:text-rail-ink focus-visible:[outline-color:var(--color-focus-on-rail)] aria-[current=page]:text-rail-ink"
 					>
 						{@render icon(value)}
 						{labels[value]}

@@ -2,9 +2,9 @@
 // actual workflow YAML semantically, then execute the actual step bodies offline
 // against isolated command and artifact fixtures. Nothing here contacts a
 // registry, runs Docker, or pushes anything; the fixture credentials are
-// synthetic literals, never live secrets. The dev-image shell cap (AC-012) is
-// proved non-bypassed: the PR workflow keeps the web tests inside the dev image
-// and gates no PROMPT section 8 number on the GitHub-hosted runner (DEC-015).
+// synthetic literals, never live secrets. Hosted PRs gate no PROMPT section 8
+// number: the shell initial-JS cap (AC-012) stays enforced by the dev-image host
+// harness under the dated P-05 exception (DEC-015), not by a workflow step.
 declare const Bun: {
 	version: string;
 	file(path: string): { text(): Promise<string> };
@@ -195,8 +195,8 @@ function checkEdgeStructure(wf: Workflow): void {
 	for (const step of list) {
 		expect(step['continue-on-error']).not.toBe(true);
 		if (step.if !== undefined) {
-			expect(['always()', 'failure()']).toContain(step.if);
-			if (step.if === 'failure()') expect(['revoke-tag', 'retain-revoke']).toContain(step.name);
+			expect(['always()', 'failure()', 'failure() || cancelled()']).toContain(step.if);
+			if (step.if !== 'always()') expect(['revoke-tag', 'retain-revoke']).toContain(step.name);
 		}
 		if (step.uses === undefined || !step.uses.startsWith('actions/upload-artifact@')) continue;
 		uploadCount++;
@@ -249,6 +249,10 @@ function checkEdgeStructure(wf: Workflow): void {
 	expect(reconcileBody).not.toContain('verify --key env://BOXSET_COSIGN_PRIVATE_KEY');
 	const revokeBody = stepNamed(wf, 'publish', 'revoke-tag').run ?? '';
 	expect(revokeBody).toContain('crane delete "$ref"');
+	// INV-006: a cancelled run must revoke the just-pushed :edge tag too.
+	for (const name of ['revoke-tag', 'retain-revoke']) {
+		expect(stepNamed(wf, 'publish', name).if).toBe('failure() || cancelled()');
+	}
 	expect(text).toContain(CRANE_SHA);
 	expect(text).toContain(BUILDKIT_DIGEST);
 	for (const boundary of SEAM_BOUNDARIES) expect(text).toContain(boundary);
@@ -556,9 +560,10 @@ exit 0
 // locally regardless; the explicit offline signing policy (--yes plus a
 // --signing-config file, no implicit TUF fetch); and new-bundle verify, which
 // reads the attached referrers and accepts key-only no-tlog bundles only with
-// --insecure-ignore-tlog=true. sign writes the real default bundle shape: a
-// Sigstore bundle whose dsseEnvelope payload is the base64 in-toto statement
-// with the subject digest.
+// --insecure-ignore-tlog=true. sign --bundle writes a v0.3 DSSE bundle: the
+// in-toto statement in dsseEnvelope.payload carries the subject digest and the
+// cosign sign predicate type. attach signature --bundle accepts only that DSSE
+// shape and refuses a messageSignature bundle, as v3.1.4 does.
 const FIXTURE_COSIGN = String.raw`#!/bin/sh
 set -u
 printf 'cosign %s\n' "$*" >> "$FIXTURE_LOG"
@@ -621,13 +626,13 @@ sign)
   if [ "$upload" != false ]; then
     [ -f "$FIXTURE_REGISTRY/subjects/$hex" ] || { echo 'cosign: subject not in registry (HEAD 404)' >&2; exit 1; }
   fi
-  if [ "$FIXTURE_SIGN_BINDING" = drift ]; then hex=$(printf '%s' "$FIXTURE_DRIFT_DIGEST" | sed 's/^sha256://'); fi
   if [ "$FIXTURE_SIGN_BINDING" = legacy ]; then
-    printf '{"base64Signature":"Zml4dHVyZQ==","cert":"fixture"}\n' > "$bundle"
-    exit 0
+    message_digest=$(FIXTURE_HEX="$hex" bun -e 'console.log(Buffer.from(process.env.FIXTURE_HEX,"hex").toString("base64"))')
+    printf '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{"publicKey":{"hint":"fixture"}},"messageSignature":{"messageDigest":{"algorithm":"SHA2_256","digest":"%s"},"signature":"Zml4dHVyZQ=="}}\n' "$message_digest" > "$bundle"
+  else
+    payload=$(FIXTURE_HEX="$hex" FIXTURE_PRED='https://sigstore.dev/cosign/sign/v1' bun -e 'const hex=process.env.FIXTURE_HEX;const stmt={"_type":"https://in-toto.io/Statement/v1",subject:[{digest:{sha256:hex}}],predicateType:process.env.FIXTURE_PRED,predicate:{}};console.log(Buffer.from(JSON.stringify(stmt)).toString("base64"))')
+    printf '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{"publicKey":{"hint":"fixture"}},"dsseEnvelope":{"payloadType":"application/vnd.in-toto+json","payload":"%s","signatures":[{"sig":"Zml4dHVyZQ=="}]}}\n' "$payload" > "$bundle"
   fi
-  payload=$(FIXTURE_HEX="$hex" FIXTURE_PRED='https://cosign.sigstore.dev/attestation/v1' bun -e 'const hex=process.env.FIXTURE_HEX;const stmt={"_type":"https://in-toto.io/Statement/v1",subject:[{name:"fixture",digest:{sha256:hex}}],predicateType:process.env.FIXTURE_PRED,predicate:{}};console.log(Buffer.from(JSON.stringify(stmt)).toString("base64"))')
-  printf '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","dsseEnvelope":{"payloadType":"application/vnd.in-toto+json","payload":"%s","signatures":[{"sig":"Zml4dHVyZQ=="}]}}\n' "$payload" > "$bundle"
   if [ "$upload" != false ]; then
     mkdir -p "$FIXTURE_REGISTRY/referrers"
     : > "$FIXTURE_REGISTRY/referrers/$hex.signature"
@@ -640,9 +645,16 @@ attest)
   if [ "$no_upload" != true ]; then
     [ -f "$FIXTURE_REGISTRY/subjects/$hex" ] || { echo 'cosign: subject not in registry (HEAD 404)' >&2; exit 1; }
   fi
+  if [ "$FIXTURE_ATTEST_BINDING" = drift ]; then hex=$(printf '%s' "$FIXTURE_DRIFT_DIGEST" | sed 's/^sha256://'); fi
   if [ -n "$bundle" ]; then
-    payload=$(FIXTURE_HEX="$hex" FIXTURE_PRED='https://spdx.dev/Document/v2.3' bun -e 'const hex=process.env.FIXTURE_HEX;const stmt={"_type":"https://in-toto.io/Statement/v1",subject:[{name:"fixture",digest:{sha256:hex}}],predicateType:process.env.FIXTURE_PRED,predicate:{}};console.log(Buffer.from(JSON.stringify(stmt)).toString("base64"))')
-    printf '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","dsseEnvelope":{"payloadType":"application/vnd.in-toto+json","payload":"%s","signatures":[{"sig":"Zml4dHVyZQ=="}]}}\n' "$payload" > "$bundle"
+    if [ "$FIXTURE_ATTEST_BINDING" = legacy ]; then
+      printf '{"base64Signature":"Zml4dHVyZQ==","cert":"fixture"}\n' > "$bundle"
+    else
+      pred='https://spdx.dev/Document'
+      if [ "$FIXTURE_ATTEST_BINDING" = signpredicate ]; then pred='https://sigstore.dev/cosign/sign/v1'; fi
+      payload=$(FIXTURE_HEX="$hex" FIXTURE_PRED="$pred" bun -e 'const hex=process.env.FIXTURE_HEX;const stmt={"_type":"https://in-toto.io/Statement/v1",subject:[{name:"fixture",digest:{sha256:hex}}],predicateType:process.env.FIXTURE_PRED,predicate:{}};console.log(Buffer.from(JSON.stringify(stmt)).toString("base64"))')
+      printf '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","dsseEnvelope":{"payloadType":"application/vnd.in-toto+json","payload":"%s","signatures":[{"sig":"Zml4dHVyZQ=="}]}}\n' "$payload" > "$bundle"
+    fi
   fi
   if [ "$no_upload" != true ]; then
     mkdir -p "$FIXTURE_REGISTRY/referrers"
@@ -656,6 +668,7 @@ attach)
   case "$sub" in
     signature)
       [ -n "$bundle" ] && [ -f "$bundle" ] || exit 1
+      grep -q messageSignature "$bundle" && exit 1
       grep -q dsseEnvelope "$bundle" || exit 1
       : > "$FIXTURE_REGISTRY/referrers/$hex.signature";;
     attestation)
@@ -733,6 +746,9 @@ switch (query) {
     break;
   case '.subject[0].digest.sha256':
     result = doc?.subject?.[0]?.digest?.sha256;
+    break;
+  case '.predicateType':
+    result = doc?.predicateType;
     break;
   case '.boundary_id == $b and .schema == 1 and .state == $w':
     result = doc?.boundary_id === named.b && doc?.schema === 1 && doc?.state === named.w;
@@ -830,6 +846,7 @@ async function setupEdge(overrides: Record<string, string> = {}): Promise<EdgeFi
 		FIXTURE_ATTACH_MODE: 'ok',
 		FIXTURE_DELETE_MODE: 'ok',
 		FIXTURE_SIGN_BINDING: 'ok',
+		FIXTURE_ATTEST_BINDING: 'ok',
 		EDGE_RETENTION_DIR: retention,
 		EDGE_SCRATCH: scratch,
 		EDGE_RUN_ID: '20000101000001',
@@ -864,10 +881,12 @@ async function runEdgeSteps(
 	fixture: EdgeFixture,
 	wf: Workflow,
 	stopAfter?: string,
-	startAfter?: string
+	startAfter?: string,
+	cancelAfter?: string
 ): Promise<{ results: EdgeStepResult[]; pushCount: number }> {
 	const results: EdgeStepResult[] = [];
 	let failed = false;
+	let cancelled = false;
 	let started = startAfter === undefined;
 	for (const step of steps(wf, 'publish')) {
 		const name = step.name ?? step.uses ?? 'unnamed';
@@ -877,8 +896,17 @@ async function runEdgeSteps(
 		}
 		const always = step.if === 'always()';
 		const onFailure = step.if === 'failure()';
-		if (failed && !always && !onFailure) continue;
-		if (!failed && onFailure) continue;
+		const onFailureOrCancelled = step.if === 'failure() || cancelled()';
+		// GitHub cancellation stops the job like a failure but only
+		// failure-or-cancellation conditions run; a plain failure condition
+		// never runs on cancellation alone.
+		if (!always) {
+			if (failed) {
+				if (!onFailure && !onFailureOrCancelled) continue;
+			} else if (cancelled) {
+				if (!onFailureOrCancelled) continue;
+			} else if (onFailure || onFailureOrCancelled) continue;
+		}
 		if (step.uses !== undefined && !step.uses.startsWith('actions/upload-artifact@')) {
 			results.push({ name, status: 0, kind: 'upload', stderr: '' });
 		} else if (step.uses !== undefined) {
@@ -913,6 +941,7 @@ async function runEdgeSteps(
 			}
 		}
 		if (stopAfter !== undefined && name === stopAfter) break;
+		if (cancelAfter !== undefined && name === cancelAfter) cancelled = true;
 	}
 	const log = await readFile(fixture.env.FIXTURE_LOG, 'utf8');
 	const pushCount = log.split('\n').filter((line) => line.includes('crane push')).length;
@@ -1193,17 +1222,22 @@ test('AC-015: the happy path publishes once with every record retained and uploa
 	const referrers = spawnSync('ls', [join(registry, 'referrers')], { encoding: 'utf8' }).stdout;
 	expect(referrers).toContain(`${hex}.signature`);
 	expect(referrers).toContain(`${hex}.attestation`);
-	// Independent oracle: decode the real v3.1.4 bundle shape — the dsseEnvelope
-	// payload is the base64 in-toto statement whose subject binds the digest.
+	// Independent oracle: sign --bundle writes the v0.3 DSSE sign bundle whose
+	// statement carries the subject digest; the attestation carries the SPDX
+	// statement and is the only bundle the SBOM binding reads.
 	const bundle = asRecord(
 		JSON.parse(await readFile(join(fixture.scratch, 'sign.bundle.json'), 'utf8'))
 	);
-	const envelope = asRecord(bundle.dsseEnvelope);
-	const statement = asRecord(
-		JSON.parse(Buffer.from(String(envelope.payload), 'base64').toString('utf8'))
+	expect(asRecord(bundle.verificationMaterial).publicKey).toBeDefined();
+	expect(bundle.messageSignature).toBeUndefined();
+	const signStatement = asRecord(
+		JSON.parse(
+			Buffer.from(String(asRecord(bundle.dsseEnvelope).payload), 'base64').toString('utf8')
+		)
 	);
-	const subjects = statement.subject as Array<Record<string, unknown>>;
-	expect(asRecord(subjects[0].digest).sha256).toBe(FIXTURE_DIGEST.slice('sha256:'.length));
+	expect(signStatement.predicateType).toBe('https://sigstore.dev/cosign/sign/v1');
+	const signSubjects = signStatement.subject as Array<Record<string, unknown>>;
+	expect(asRecord(signSubjects[0].digest).sha256).toBe(FIXTURE_DIGEST.slice('sha256:'.length));
 	const attestBundle = asRecord(
 		JSON.parse(await readFile(join(fixture.scratch, 'attest.bundle.json'), 'utf8'))
 	);
@@ -1212,6 +1246,7 @@ test('AC-015: the happy path publishes once with every record retained and uploa
 			Buffer.from(String(asRecord(attestBundle.dsseEnvelope).payload), 'base64').toString('utf8')
 		)
 	);
+	expect(attestStatement.predicateType).toBe('https://spdx.dev/Document');
 	const attestSubjects = attestStatement.subject as Array<Record<string, unknown>>;
 	expect(asRecord(attestSubjects[0].digest).sha256).toBe(FIXTURE_DIGEST.slice('sha256:'.length));
 	const cleanup = stepNamed(edge, 'publish', 'cleanup');
@@ -1291,12 +1326,36 @@ test('AC-015: signature or attestation failure stays unknown and never pushes', 
 	expect((await readRecord(attestFail, 6)).reason).toBe('attest_failed');
 });
 
-test('AC-015: a signature bound to another digest is rejected before push', async () => {
-	const fixture = await setupEdge({ FIXTURE_SIGN_BINDING: 'drift' });
+test('AC-015: an attestation bound to another digest is rejected before push', async () => {
+	const fixture = await setupEdge({ FIXTURE_ATTEST_BINDING: 'drift' });
 	const { results, pushCount } = await runEdgeSteps(fixture, await loadWorkflow(EDGE_PATH));
 	expect(resultOf(results, 'verify-binding').status).not.toBe(0);
 	expect(pushCount).toBe(0);
 	expect((await readRecord(fixture, 7)).reason).toBe('binding_mismatch');
+});
+
+test('AC-015: a signature-only bundle without a statement still binds through the attestation', async () => {
+	const fixture = await setupEdge({ FIXTURE_SIGN_BINDING: 'legacy' });
+	const { results } = await runEdgeSteps(fixture, await loadWorkflow(EDGE_PATH), 'verify-binding');
+	expect(resultOf(results, 'verify-binding').status).toBe(0);
+	expect((await readRecord(fixture, 7)).state).toBe('succeeded');
+});
+
+test('AC-015: attach refuses a legacy messageSignature sign bundle and revokes the tag', async () => {
+	const fixture = await setupEdge({ FIXTURE_SIGN_BINDING: 'legacy' });
+	const { results, pushCount } = await runEdgeSteps(fixture, await loadWorkflow(EDGE_PATH));
+	expect(pushCount).toBe(1);
+	expect(resultOf(results, 'attach').status).not.toBe(0);
+	expect((await readRecord(fixture, 10)).reason).toBe('attach_signature_failed');
+	expect((await readRecord(fixture, 12)).reason).toBe('tag_revoked');
+});
+
+test('AC-015: a sign-shaped DSSE statement cannot satisfy the SBOM binding', async () => {
+	const fixture = await setupEdge({ FIXTURE_ATTEST_BINDING: 'signpredicate' });
+	const { results, pushCount } = await runEdgeSteps(fixture, await loadWorkflow(EDGE_PATH));
+	expect(resultOf(results, 'verify-binding').status).not.toBe(0);
+	expect(pushCount).toBe(0);
+	expect((await readRecord(fixture, 7)).reason).toBe('binding_malformed');
 });
 
 test('AC-015: a missing artifact at the binding seam fails before push', async () => {
@@ -1541,8 +1600,8 @@ test('EDGE-CLEANUP: cleanup removes scratch, keeps every retained record, and re
 	await chmod(lockedDir, 0o700);
 });
 
-test('AC-015: a legacy bundle shape is refused at the binding seam', async () => {
-	const fixture = await setupEdge({ FIXTURE_SIGN_BINDING: 'legacy' });
+test('AC-015: an attestation bundle without a statement is refused at the binding seam', async () => {
+	const fixture = await setupEdge({ FIXTURE_ATTEST_BINDING: 'legacy' });
 	const { results, pushCount } = await runEdgeSteps(fixture, await loadWorkflow(EDGE_PATH));
 	expect(resultOf(results, 'verify-binding').status).not.toBe(0);
 	expect(pushCount).toBe(0);
@@ -1658,6 +1717,28 @@ test('INV-006: a record-9 write failure after a successful push still revokes th
 	const { results } = await runEdgeSteps(fixture, edge, undefined, 'push');
 	expect(resultOf(results, 'revoke-tag').status).toBe(0);
 	expect((await readRecord(fixture, 12)).reason).toBe('tag_revoked');
+	expect(await readFile(tagPath, 'utf8').catch(() => null)).toBeNull();
+});
+
+test('INV-006: a run cancelled after the push still revokes the :edge tag', async () => {
+	const fixture = await setupEdge();
+	const edge = await loadWorkflow(EDGE_PATH);
+	// Cancel after record 9 is retained: the push has claimed the tag, then
+	// cancellation stops the job before attach or reconcile can sign it.
+	const { results, pushCount } = await runEdgeSteps(
+		fixture,
+		edge,
+		undefined,
+		undefined,
+		'retain-push'
+	);
+	expect(pushCount).toBe(1);
+	expect(resultOf(results, 'retain-push').status).toBe(0);
+	expect(results.find((r) => r.name === 'attach')).toBeUndefined();
+	expect(results.find((r) => r.name === 'reconcile')).toBeUndefined();
+	expect(resultOf(results, 'revoke-tag').status).toBe(0);
+	expect((await readRecord(fixture, 12)).reason).toBe('tag_revoked');
+	const tagPath = join(fixture.env.FIXTURE_REGISTRY, 'tags', 'ghcr.io_fixture-owner_boxset_edge');
 	expect(await readFile(tagPath, 'utf8').catch(() => null)).toBeNull();
 });
 
