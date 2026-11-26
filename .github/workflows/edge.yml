@@ -1,0 +1,519 @@
+# Main publishes a multi-arch distroless :edge image to GHCR (AC-015, DEC-007).
+# The signature and SBOM attestation are created locally and bound to the built
+# digest before the push (cosign v3.1.4 uploads referrers only for a subject
+# already in the registry). The push uploads the retained OCI artifact verbatim
+# (crane), so the pushed digest is exactly the signed digest; the referrers are
+# attached after the push and reconciled. Any post-push failure deletes the
+# just-pushed :edge tag so no unsigned :edge survives (INV-006). A missing
+# credential, artifact or binding fails the job before the push; an interrupted
+# or drifted push stays unknown and is never retagged.
+# Every emit seam writes one schema1 retention record; each record is uploaded
+# to the SHA-pinned immutable-named Actions artifact before the push attempt,
+# never to runner temp. Live publication still needs the repository secrets and
+# the separately authorized human release path; this workflow never invents them.
+name: edge
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: edge-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      EDGE_RETENTION_DIR: ${{ github.workspace }}/.edge-retention
+      EDGE_SCRATCH: ${{ github.workspace }}/.edge-scratch
+      EDGE_RUN_ID: ${{ github.run_id }}
+      EDGE_RUN_ATTEMPT: ${{ github.run_attempt }}
+      EDGE_COMMIT: ${{ github.sha }}
+      GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+      GITHUB_ACTOR: ${{ github.actor }}
+      BOXSET_GHCR_TOKEN: ${{ secrets.BOXSET_GHCR_TOKEN }}
+      BOXSET_COSIGN_PRIVATE_KEY: ${{ secrets.BOXSET_COSIGN_PRIVATE_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.BOXSET_COSIGN_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: retention-init
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$EDGE_RETENTION_DIR" "$EDGE_SCRATCH"
+          cat > "$EDGE_RETENTION_DIR/record.sh" <<'RECORD'
+          #!/bin/sh
+          # One schema1 retention record per emit seam. Fixed fields only: never
+          # a credential, URL, argv or raw stderr. The sequence-to-boundary map
+          # is fixed; a seam aliased to another boundary is a collision and is
+          # refused here, before any later step can act on it.
+          set -eu
+          seq=$1 boundary=$2 state=$3 code=$4 reason=$5
+          case "$seq" in ''|*[!0-9]*) echo "record: bad sequence" >&2; exit 1;; esac
+          case "$state" in not-started|in-flight|succeeded|failed|unknown) ;; *) echo "record: bad state" >&2; exit 1;; esac
+          case "$code" in ''|*[!0-9]*) echo "record: bad exit code" >&2; exit 1;; esac
+          case "$seq:$boundary" in
+            1:EDGE-REGISTRY-CREDENTIAL|2:EDGE-SIGNING-IDENTITY|3:EDGE-IMAGE-BUILD|4:EDGE-SBOM|5:EDGE-SIGN|6:EDGE-SIGN|7:EDGE-VERIFY|8:EDGE-PUSH-EXIT|9:EDGE-PUSH-EXIT|9:EDGE-PUSH-INTERRUPTED|10:EDGE-ATTACH|11:EDGE-RECONCILE|12:EDGE-CLEANUP|13:EDGE-CLEANUP) ;;
+            *) echo "record: boundary collision seq=$seq boundary=$boundary" >&2; exit 1;;
+          esac
+          case "$reason" in ''|*[!a-z0-9_-]*) echo "record: bad reason" >&2; exit 1;; esac
+          [ ${#reason} -le 128 ] || { echo "record: reason too long" >&2; exit 1; }
+          out="$EDGE_RETENTION_DIR/m00b-edge-${EDGE_RUN_ID}-${EDGE_RUN_ATTEMPT}-${seq}.json"
+          [ ! -e "$out" ] || { echo "record: immutable name exists" >&2; exit 1; }
+          printf '{"schema":1,"boundary_id":"%s","sequence":%s,"run_id":"%s","attempt":%s,"commit":"%s","image":"%s","state":"%s","exit":%s,"reason":"%s"}\n' \
+            "$boundary" "$seq" "$EDGE_RUN_ID" "$EDGE_RUN_ATTEMPT" "${EDGE_COMMIT:-}" "${EDGE_IMAGE_DIGEST:-}" "$state" "$code" "$reason" > "$out"
+          [ "$(wc -c < "$out")" -le 65536 ] || { rm -f "$out"; echo "record: oversize" >&2; exit 1; }
+          RECORD
+          chmod 0755 "$EDGE_RETENTION_DIR/record.sh"
+          printf 'ghcr.io/%s/boxset:edge\n' "$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')" > "$EDGE_SCRATCH/image-ref"
+      - name: credential-prerequisite
+        run: |
+          set -eu
+          if [ -z "${BOXSET_GHCR_TOKEN:-}" ]; then
+            sh "$EDGE_RETENTION_DIR/record.sh" 1 EDGE-REGISTRY-CREDENTIAL not-started 1 credential_missing
+            exit 1
+          fi
+          if ! printf '%s' "$BOXSET_GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1; then
+            sh "$EDGE_RETENTION_DIR/record.sh" 1 EDGE-REGISTRY-CREDENTIAL not-started 1 credential_rejected
+            exit 1
+          fi
+          sh "$EDGE_RETENTION_DIR/record.sh" 1 EDGE-REGISTRY-CREDENTIAL succeeded 0 ok
+      - name: retain-credential
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-1
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-1.json
+          if-no-files-found: error
+      - name: signing-prerequisite
+        run: |
+          set -eu
+          if [ -z "${BOXSET_COSIGN_PRIVATE_KEY:-}" ] || [ -z "${COSIGN_PASSWORD:-}" ]; then
+            sh "$EDGE_RETENTION_DIR/record.sh" 2 EDGE-SIGNING-IDENTITY not-started 1 signing_identity_missing
+            exit 1
+          fi
+          sh "$EDGE_RETENTION_DIR/record.sh" 2 EDGE-SIGNING-IDENTITY succeeded 0 ok
+      - name: retain-signing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-2
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-2.json
+          if-no-files-found: error
+      - name: install-publish-tools
+        run: |
+          set -eu
+          mkdir -p "$EDGE_SCRATCH/bin"
+          curl -fsSL -o "$EDGE_SCRATCH/cosign" https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-amd64
+          printf '%s  %s\n' 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa "$EDGE_SCRATCH/cosign" | sha256sum -c -
+          curl -fsSL -o "$EDGE_SCRATCH/syft.tar.gz" https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz
+          printf '%s  %s\n' ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b "$EDGE_SCRATCH/syft.tar.gz" | sha256sum -c -
+          tar -xzf "$EDGE_SCRATCH/syft.tar.gz" -C "$EDGE_SCRATCH/bin" syft
+          curl -fsSL -o "$EDGE_SCRATCH/crane.tar.gz" https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          printf '%s  %s\n' 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0 "$EDGE_SCRATCH/crane.tar.gz" | sha256sum -c -
+          tar -xzf "$EDGE_SCRATCH/crane.tar.gz" -C "$EDGE_SCRATCH/bin" crane
+          install -m 0755 "$EDGE_SCRATCH/cosign" "$EDGE_SCRATCH/bin/cosign"
+          echo "$EDGE_SCRATCH/bin" >> "$GITHUB_PATH"
+      - name: image-build
+        run: |
+          set -eu
+          ref=$(cat "$EDGE_SCRATCH/image-ref")
+          cat > "$EDGE_SCRATCH/Dockerfile" <<'DOCKERFILE'
+          FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f AS build
+          ARG TARGETOS TARGETARCH TARGETVARIANT
+          ARG DEBIAN_SNAPSHOT=20261018T000000Z
+          RUN set -eu; \
+              printf '%s\n' \
+                'Types: deb' \
+                "URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}" \
+                'Suites: trixie trixie-updates' \
+                'Components: main' \
+                'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
+                '' \
+                'Types: deb' \
+                "URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}" \
+                'Suites: trixie-security' \
+                'Components: main' \
+                'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
+                > /etc/apt/sources.list.d/debian.sources; \
+              printf '%s\n' 'Acquire::Check-Valid-Until "false";' 'Acquire::Retries "3";' \
+                > /etc/apt/apt.conf.d/99boxset-snapshot; \
+              apt-get update; \
+              apt-get install -y --no-install-recommends ca-certificates=20250419 unzip=6.0-29+deb13u1; \
+              rm -rf /var/lib/apt/lists/*
+          ADD --checksum=sha256:ecbadb99091a3f46e31f5f934b068b1864eafa7995211b39eaddf76996045fe5 https://go.dev/dl/go1.27.2.linux-amd64.tar.gz /dl/go.tar.gz
+          ADD --checksum=sha256:3e730528d89775f03f87f05c06787c4df4099d0a37f3f252e7b829cb23816e18 https://github.com/oven-sh/bun/releases/download/bun-v1.4.3/bun-linux-x64.zip /dl/bun.zip
+          RUN set -eu; \
+              mkdir -p /out/go /out/bin; \
+              tar -xzf /dl/go.tar.gz -C /out/go --strip-components=1; \
+              unzip -q -j /dl/bun.zip bun-linux-x64/bun -d /out/bin; \
+              chmod 0755 /out/bin/bun
+          ENV PATH=/out/go/bin:/out/bin:$PATH GOROOT=/out/go GOPATH=/go GOTOOLCHAIN=local GOFLAGS=-mod=readonly CGO_ENABLED=0
+          COPY . /src
+          RUN set -eu; \
+              cd /src; \
+              bun --cwd=web install --frozen-lockfile; \
+              HOME=/root bun --cwd=web run build; \
+              test -s internal/server/dist/200.html
+          RUN set -eu; \
+              cd /src; \
+              export GOOS="$TARGETOS" GOARCH="$TARGETARCH"; \
+              if [ "$TARGETARCH" = arm ]; then export GOARM="${TARGETVARIANT#v}"; fi; \
+              go build -trimpath -o /boxset ./cmd/boxset; \
+              go version -m /boxset | grep -q 'CGO_ENABLED=0'
+          FROM gcr.io/distroless/static-debian12@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+          COPY --from=build /boxset /boxset
+          ENTRYPOINT ["/boxset"]
+          CMD ["serve"]
+          DOCKERFILE
+          docker buildx create --name edge-builder --driver docker-container --driver-opt image=moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c --use >/dev/null 2>&1 || {
+            sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 builder_failed
+            exit 1
+          }
+          if ! docker buildx build --builder edge-builder \
+            --platform linux/amd64,linux/arm64,linux/arm/v7 \
+            -f "$EDGE_SCRATCH/Dockerfile" \
+            --output type=oci,dest="$EDGE_SCRATCH/image.oci.tar" \
+            --metadata-file "$EDGE_SCRATCH/build-meta.json" \
+            -t "$ref" "$GITHUB_WORKSPACE" >/dev/null 2>&1; then
+            sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 build_failed
+            exit 1
+          fi
+          digest=$(jq -er '."containerimage.digest"' "$EDGE_SCRATCH/build-meta.json") || {
+            sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 digest_missing
+            exit 1
+          }
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 digest_malformed
+            exit 1
+          fi
+          printf '%s\n' "$digest" > "$EDGE_SCRATCH/digest"
+          # Anchor the build claim to the exported artifact: the OCI tar's
+          # top-level index must name exactly one manifest — the image index
+          # whose digest buildx reported — and that blob must hash to it.
+          # buildx wraps the image index in an outer OCI index, so the anchor
+          # is the referenced descriptor and blob, not the hash of index.json
+          # itself. A corrupt or partial export fails closed before signing.
+          mkdir -p "$EDGE_SCRATCH/anchor"
+          if ! tar -xf "$EDGE_SCRATCH/image.oci.tar" -C "$EDGE_SCRATCH/anchor" index.json; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 export_unreadable
+            exit 1
+          fi
+          count=$(jq -er '.manifests | length' "$EDGE_SCRATCH/anchor/index.json") || {
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 export_malformed
+            exit 1
+          }
+          desc=$(jq -er '.manifests[0].digest' "$EDGE_SCRATCH/anchor/index.json") || {
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 export_malformed
+            exit 1
+          }
+          if [ "$count" != 1 ] || [ "$desc" != "$digest" ]; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 export_drift
+            exit 1
+          fi
+          if ! tar -xf "$EDGE_SCRATCH/image.oci.tar" -C "$EDGE_SCRATCH/anchor" "blobs/sha256/${digest#sha256:}"; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 export_missing
+            exit 1
+          fi
+          got=$(sha256sum "$EDGE_SCRATCH/anchor/blobs/sha256/${digest#sha256:}" | sed 's/ .*//')
+          if [ "$got" != "${digest#sha256:}" ]; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD failed 1 export_drift
+            exit 1
+          fi
+          EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 3 EDGE-IMAGE-BUILD succeeded 0 ok
+      - name: retain-build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-3
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-3.json
+          if-no-files-found: error
+      - name: sbom
+        run: |
+          set -eu
+          if ! syft "oci-archive:$EDGE_SCRATCH/image.oci.tar" -o spdx-json="$EDGE_SCRATCH/sbom.spdx.json" >/dev/null 2>&1; then
+            sh "$EDGE_RETENTION_DIR/record.sh" 4 EDGE-SBOM failed 1 sbom_failed
+            exit 1
+          fi
+          if ! jq -e '(.artifacts | type) == "array" and (.artifacts | length) > 0 and (.source | type) == "object"' "$EDGE_SCRATCH/sbom.spdx.json" >/dev/null; then
+            sh "$EDGE_RETENTION_DIR/record.sh" 4 EDGE-SBOM failed 1 sbom_invalid
+            exit 1
+          fi
+          EDGE_IMAGE_DIGEST=$(cat "$EDGE_SCRATCH/digest") sh "$EDGE_RETENTION_DIR/record.sh" 4 EDGE-SBOM succeeded 0 ok
+      - name: retain-sbom
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-4
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-4.json
+          if-no-files-found: error
+      - name: sign-in-flight
+        run: |
+          set -eu
+          EDGE_IMAGE_DIGEST=$(cat "$EDGE_SCRATCH/digest") sh "$EDGE_RETENTION_DIR/record.sh" 5 EDGE-SIGN in-flight 0 pending
+      - name: retain-sign-in-flight
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-5
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-5.json
+          if-no-files-found: error
+      - name: sign
+        run: |
+          set -eu
+          ref=$(cat "$EDGE_SCRATCH/image-ref")
+          digest=$(cat "$EDGE_SCRATCH/digest")
+          # Rekor/tlog policy: key-only bundles with no public transparency-log
+          # upload. Public Rekor logging is an owner privacy call and the owner
+          # has not opted in. An explicit empty signing config (no Rekor/TSA
+          # services) keeps sign/attest offline and prompt-free; --yes skips
+          # the interactive confirmation. Reconcile accepts these key-only
+          # no-tlog bundles (--insecure-ignore-tlog).
+          if ! cosign signing-config create --out "$EDGE_SCRATCH/signing-config.json" >/dev/null 2>&1; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 6 EDGE-SIGN unknown 1 signing_config_failed
+            exit 1
+          fi
+          # cosign v3.1.4 uploads a referrer only for a subject already in the
+          # registry (WriteReferrer -> HEAD subject digest -> 404 before the
+          # push). Sign and attest locally now; attach uploads the referrers
+          # after the push, and the binding gate below binds the digest first.
+          if ! cosign sign --yes --upload=false --signing-config "$EDGE_SCRATCH/signing-config.json" --key env://BOXSET_COSIGN_PRIVATE_KEY --bundle "$EDGE_SCRATCH/sign.bundle.json" "$ref@$digest" >/dev/null 2>&1; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 6 EDGE-SIGN unknown 1 sign_failed
+            exit 1
+          fi
+          if ! cosign attest --yes --no-upload=true --signing-config "$EDGE_SCRATCH/signing-config.json" --key env://BOXSET_COSIGN_PRIVATE_KEY --predicate "$EDGE_SCRATCH/sbom.spdx.json" --type spdxjson --bundle "$EDGE_SCRATCH/attest.bundle.json" "$ref@$digest" >/dev/null 2>&1; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 6 EDGE-SIGN unknown 1 attest_failed
+            exit 1
+          fi
+          EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 6 EDGE-SIGN succeeded 0 ok
+      - name: retain-sign
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-6
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-6.json
+          if-no-files-found: error
+      - name: verify-binding
+        run: |
+          set -eu
+          digest=$(cat "$EDGE_SCRATCH/digest")
+          if [ ! -s "$EDGE_SCRATCH/sbom.spdx.json" ] || [ ! -s "$EDGE_SCRATCH/sign.bundle.json" ] || [ ! -s "$EDGE_SCRATCH/attest.bundle.json" ]; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 7 EDGE-VERIFY failed 1 artifact_missing
+            exit 1
+          fi
+          # Both cosign v3.1.4 sign --bundle and attest --bundle write a v0.3
+          # DSSE bundle whose .dsseEnvelope.payload is an in-toto statement.
+          # Only the attestation statement is the SBOM: cosign --type spdxjson
+          # stamps it with the SPDX predicate type. A sign-shaped statement has
+          # the cosign sign predicate type, so it is refused here fail-closed.
+          got=$(jq -er '.dsseEnvelope.payload' "$EDGE_SCRATCH/attest.bundle.json") || {
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 7 EDGE-VERIFY failed 1 binding_malformed
+            exit 1
+          }
+          if ! statement=$(printf '%s' "$got" | base64 -d); then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 7 EDGE-VERIFY failed 1 binding_malformed
+            exit 1
+          fi
+          bound=$(printf '%s' "$statement" | jq -er '.subject[0].digest.sha256') || {
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 7 EDGE-VERIFY failed 1 binding_malformed
+            exit 1
+          }
+          kind=$(printf '%s' "$statement" | jq -er '.predicateType') || {
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 7 EDGE-VERIFY failed 1 binding_malformed
+            exit 1
+          }
+          if [ "$kind" != 'https://spdx.dev/Document' ]; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 7 EDGE-VERIFY failed 1 binding_malformed
+            exit 1
+          fi
+          if [ "$bound" != "${digest#sha256:}" ]; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 7 EDGE-VERIFY failed 1 binding_mismatch
+            exit 1
+          fi
+          EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 7 EDGE-VERIFY succeeded 0 ok
+      - name: retain-verify
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-7
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-7.json
+          if-no-files-found: error
+      - name: push-in-flight
+        run: |
+          set -eu
+          EDGE_IMAGE_DIGEST=$(cat "$EDGE_SCRATCH/digest") sh "$EDGE_RETENTION_DIR/record.sh" 8 EDGE-PUSH-EXIT in-flight 0 pending
+      - name: retain-push-in-flight
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-8
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-8.json
+          if-no-files-found: error
+      - name: push
+        run: |
+          set -eu
+          ref=$(cat "$EDGE_SCRATCH/image-ref")
+          digest=$(cat "$EDGE_SCRATCH/digest")
+          t=${EDGE_PUSH_TIMEOUT_SECONDS:-600}
+          case "$t" in ''|*[!0-9]*) echo "push: bad timeout" >&2; exit 1;; esac
+          [ "$t" -ge 1 ] && [ "$t" -le 3600 ] || { echo "push: timeout out of range" >&2; exit 1; }
+          for s in 1:EDGE-REGISTRY-CREDENTIAL:succeeded 2:EDGE-SIGNING-IDENTITY:succeeded 3:EDGE-IMAGE-BUILD:succeeded 4:EDGE-SBOM:succeeded 5:EDGE-SIGN:in-flight 6:EDGE-SIGN:succeeded 7:EDGE-VERIFY:succeeded 8:EDGE-PUSH-EXIT:in-flight; do
+            n=${s%%:*}
+            rest=${s#*:}
+            b=${rest%%:*}
+            want=${rest#*:}
+            f="$EDGE_RETENTION_DIR/m00b-edge-${EDGE_RUN_ID}-${EDGE_RUN_ATTEMPT}-${n}.json"
+            if ! jq -e --arg b "$b" --arg w "$want" '.boundary_id == $b and .schema == 1 and .state == $w' "$f" >/dev/null 2>&1; then
+              echo "push: retained record $n missing or identity mismatch" >&2
+              exit 1
+            fi
+          done
+          # Push the retained OCI artifact verbatim: no rebuild, so the pushed
+          # digest is exactly the signed/SBOM'd digest. crane reads an OCI
+          # layout directory; the buildx OCI tar is unpacked first. The layout
+          # names one top-level descriptor — the image index carrying the build
+          # digest — and crane sends it as-is. Pushing the whole layout index
+          # instead would upload buildx's outer wrapper, whose digest differs
+          # from the signed digest and would fail reconcile.
+          if ! mkdir "$EDGE_SCRATCH/oci-layout" || ! tar -xf "$EDGE_SCRATCH/image.oci.tar" -C "$EDGE_SCRATCH/oci-layout"; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 9 EDGE-PUSH-EXIT failed 1 artifact_missing
+            exit 1
+          fi
+          set +e
+          timeout "$t" crane push "$EDGE_SCRATCH/oci-layout" "$ref" > "$EDGE_SCRATCH/push-digest" 2>/dev/null
+          code=$?
+          set -e
+          if [ "$code" -eq 124 ]; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 9 EDGE-PUSH-INTERRUPTED unknown "$code" push_interrupted
+            exit 1
+          fi
+          if [ "$code" -ne 0 ]; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 9 EDGE-PUSH-EXIT unknown "$code" push_failed
+            exit 1
+          fi
+          EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 9 EDGE-PUSH-EXIT succeeded 0 ok
+      - name: retain-push
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-9
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-9.json
+          if-no-files-found: error
+      - name: attach
+        run: |
+          set -eu
+          ref=$(cat "$EDGE_SCRATCH/image-ref")
+          digest=$(cat "$EDGE_SCRATCH/digest")
+          # The subject now exists in the registry, so cosign can upload the
+          # signature/attestation referrers for the locally created bundles.
+          if ! cosign attach signature --bundle "$EDGE_SCRATCH/sign.bundle.json" "$ref@$digest" >/dev/null 2>&1; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 10 EDGE-ATTACH failed 1 attach_signature_failed
+            exit 1
+          fi
+          if ! cosign attach attestation --attestation "$EDGE_SCRATCH/attest.bundle.json" "$ref@$digest" >/dev/null 2>&1; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 10 EDGE-ATTACH failed 1 attach_attestation_failed
+            exit 1
+          fi
+          EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 10 EDGE-ATTACH succeeded 0 ok
+      - name: retain-attach
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-10
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-10.json
+          if-no-files-found: error
+      - name: reconcile
+        run: |
+          set -eu
+          ref=$(cat "$EDGE_SCRATCH/image-ref")
+          digest=$(cat "$EDGE_SCRATCH/digest")
+          # The push step prints the pushed reference (repo@sha256:...); the
+          # digest after @ is the provider-side claim to reconcile.
+          if [ ! -s "$EDGE_SCRATCH/push-digest" ]; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 11 EDGE-RECONCILE unknown 1 reconcile_unavailable
+            exit 1
+          fi
+          pushed=$(cat "$EDGE_SCRATCH/push-digest")
+          pushed=${pushed##*@}
+          if ! printf '%s' "$pushed" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 11 EDGE-RECONCILE unknown 1 reconcile_unavailable
+            exit 1
+          fi
+          if [ "$pushed" != "$digest" ]; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 11 EDGE-RECONCILE unknown 1 digest_drift
+            exit 1
+          fi
+          # cosign verify accepts only public key PEM; derive it from the
+          # encrypted private key instead of passing the private key itself.
+          if ! cosign public-key --key env://BOXSET_COSIGN_PRIVATE_KEY > "$EDGE_SCRATCH/cosign.pub" 2>/dev/null; then
+            EDGE_IMAGE_DIGEST=$pushed sh "$EDGE_RETENTION_DIR/record.sh" 11 EDGE-RECONCILE unknown 1 key_derivation_failed
+            exit 1
+          fi
+          # The bundles are key-only with no Rekor entry (see the sign step's
+          # tlog policy); --insecure-ignore-tlog accepts them. Both referrers
+          # must verify against the pushed digest.
+          if ! cosign verify --key "$EDGE_SCRATCH/cosign.pub" --insecure-ignore-tlog=true "$ref@$pushed" >/dev/null 2>&1; then
+            EDGE_IMAGE_DIGEST=$pushed sh "$EDGE_RETENTION_DIR/record.sh" 11 EDGE-RECONCILE unknown 1 verify_failed
+            exit 1
+          fi
+          if ! cosign verify-attestation --key "$EDGE_SCRATCH/cosign.pub" --type spdxjson --insecure-ignore-tlog=true "$ref@$pushed" >/dev/null 2>&1; then
+            EDGE_IMAGE_DIGEST=$pushed sh "$EDGE_RETENTION_DIR/record.sh" 11 EDGE-RECONCILE unknown 1 attestation_verify_failed
+            exit 1
+          fi
+          EDGE_IMAGE_DIGEST=$pushed sh "$EDGE_RETENTION_DIR/record.sh" 11 EDGE-RECONCILE succeeded 0 ok
+      - name: retain-reconcile
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-11
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-11.json
+          if-no-files-found: error
+      - name: revoke-tag
+        if: failure() || cancelled()
+        run: |
+          set -eu
+          # INV-006: no unsigned :edge survives a failed attach or reconcile.
+          # Delete only a tag this run's push actually claimed: record 9
+          # succeeded, or the push-digest claim parses to exactly the signed
+          # digest — the provider evidence reconcile already trusts, which
+          # still proves the claim when the record-9 write itself failed.
+          # Without either proof an interrupted or unknown push is never
+          # retagged or deleted on speculation.
+          f="$EDGE_RETENTION_DIR/m00b-edge-${EDGE_RUN_ID}-${EDGE_RUN_ATTEMPT}-9.json"
+          state=$(jq -er '.state' "$f" 2>/dev/null || printf 'absent')
+          if [ "$state" != succeeded ] && [ -s "$EDGE_SCRATCH/push-digest" ]; then
+            digest=$(cat "$EDGE_SCRATCH/digest")
+            pushed=$(cat "$EDGE_SCRATCH/push-digest")
+            pushed=${pushed##*@}
+            if printf '%s' "$pushed" | grep -Eq '^sha256:[0-9a-f]{64}$' && [ "$pushed" = "$digest" ]; then
+              state=succeeded
+            fi
+          fi
+          if [ "$state" != succeeded ]; then
+            if [ -x "$EDGE_RETENTION_DIR/record.sh" ]; then
+              sh "$EDGE_RETENTION_DIR/record.sh" 12 EDGE-CLEANUP succeeded 0 nothing_pushed
+            fi
+            exit 0
+          fi
+          ref=$(cat "$EDGE_SCRATCH/image-ref")
+          digest=$(cat "$EDGE_SCRATCH/digest")
+          if ! crane delete "$ref" >/dev/null 2>&1; then
+            EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 12 EDGE-CLEANUP failed 1 tag_revoke_failed
+            exit 1
+          fi
+          EDGE_IMAGE_DIGEST=$digest sh "$EDGE_RETENTION_DIR/record.sh" 12 EDGE-CLEANUP succeeded 0 tag_revoked
+      - name: retain-revoke
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-12
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-12.json
+          if-no-files-found: error
+      - name: cleanup
+        if: always()
+        run: |
+          set -eu
+          if rm -rf "$EDGE_SCRATCH"; then
+            exit 0
+          fi
+          if [ -x "$EDGE_RETENTION_DIR/record.sh" ]; then
+            sh "$EDGE_RETENTION_DIR/record.sh" 13 EDGE-CLEANUP failed 1 cleanup_failed
+          fi
+          exit 1
+      - name: retain-cleanup
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-13
+          path: ${{ env.EDGE_RETENTION_DIR }}/m00b-edge-${{ github.run_id }}-${{ github.run_attempt }}-13.json
+          if-no-files-found: ignore

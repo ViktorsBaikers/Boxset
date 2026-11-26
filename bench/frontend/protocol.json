@@ -1,0 +1,316 @@
+{
+	"schema": 1,
+	"kind": "frontend-protocol",
+	"wire": {
+		"encoding": "utf-8-lf-jsonl",
+		"max_total_bytes": 33554432,
+		"max_line_bytes": 16384,
+		"max_records": 32768,
+		"header_kind": "frontend",
+		"terminal_kind": "terminal",
+		"header_keys": [
+			"kind",
+			"schema",
+			"suite",
+			"run",
+			"golden",
+			"inputs_sha256",
+			"protocol_sha256",
+			"sources_sha256",
+			"lock_sha256",
+			"bun",
+			"browser",
+			"start_unix_ms",
+			"end_unix_ms"
+		],
+		"terminal_keys": ["kind", "complete", "records", "payload_sha256"],
+		"suites": ["spike", "screenshot", "shell"],
+		"max_version_bytes": 64,
+		"payload_sha256_recipe": "sha256 of every payload record line between header and terminal, each terminated by one LF, in wire order",
+		"records_recipe": "total line count of the file, header and terminal included"
+	},
+	"host": {
+		"record_kind": "host",
+		"record_keys": ["kind", "facts", "sources_sha256", "protocol_sha256", "lock_sha256"],
+		"facts_recipe": "exactly three benchprofile V1 fact objects in before, during, after order; embedded only in a golden run",
+		"file_names": ["before.json", "during.json", "after.json"],
+		"max_fact_bytes": 65536,
+		"window_recipe": "header start_unix_ms and end_unix_ms must sit inside before.StartUnix*1000 .. after.EndUnix*1000"
+	},
+	"sample": {
+		"record_kind": "sample",
+		"record_keys": [
+			"kind",
+			"visit",
+			"phase",
+			"metric",
+			"value",
+			"unit",
+			"cpu_rate",
+			"sequence",
+			"interaction_id",
+			"start_ms",
+			"end_ms"
+		],
+		"phases": ["aa1", "aa2", "measured", "report"],
+		"units": ["ms", "bytes", "fps", "count", "ratio"],
+		"cpu_rates": [1, 4, 6],
+		"spike_metrics": {
+			"rows": "count",
+			"posters": "count",
+			"heap_bytes": "bytes",
+			"fling_ms": "ms"
+		},
+		"shell_metrics": {
+			"lcp_ms": "ms",
+			"cls": "ratio",
+			"warm_nav_ms": "ms",
+			"inp_p75_ms": "ms",
+			"scroll_fps": "fps",
+			"shell_js_bytes": "bytes",
+			"heap_bytes": "bytes",
+			"locales": "count",
+			"identity_c06": "count",
+			"identity_wp04": "count",
+			"identity_pi018": "count"
+		}
+	},
+	"burst": {
+		"record_kind": "burst",
+		"record_keys": [
+			"kind",
+			"visit",
+			"phase",
+			"cpu_rate",
+			"active_keys",
+			"event_key",
+			"event_ms",
+			"refetch",
+			"keypress"
+		],
+		"refetch_keys": ["key", "ms"],
+		"keypress_keys": ["id", "ms", "inp_ms"]
+	},
+	"spike": {
+		"rows": 100000,
+		"posters": 10000,
+		"active_keys": [0, 1, 2, 3],
+		"events": 1000,
+		"burst_window_ms": 1000,
+		"refetch_window_ms": 250,
+		"keypress_count": 5,
+		"keypress_planned_ms": [100, 250, 400, 550, 700],
+		"burst_cpu_rate": 4,
+		"phases": ["aa1", "aa2", "measured"],
+		"inp_median_cap_ms": 100,
+		"aa_spread_stop_ms": 100,
+		"heap_cap_bytes": 150000000,
+		"fling_cpu_rate": 6,
+		"fling_positive": true,
+		"fail_reasons": [
+			"scale_rows",
+			"scale_posters",
+			"burst_events",
+			"burst_window",
+			"refetch_cap",
+			"aa_spread",
+			"median_inp",
+			"heap_cap",
+			"fling_missing"
+		],
+		"pass_gate": "GATE AC-010 median-inp"
+	},
+	"geometry": {
+		"record_kind": "geometry",
+		"record_keys": ["kind", "name", "viewport", "png_sha256", "regions"],
+		"region_keys": ["id", "visible", "rect"],
+		"region_ids": ["rail-lockup", "top-bar", "search-stub", "health-chip", "phone-tabs"],
+		"viewports": {
+			"1440x900": [1440, 900],
+			"834x1112": [834, 1112],
+			"390x844": [390, 844]
+		},
+		"viewport_order": ["1440x900", "834x1112", "390x844"],
+		"png_names": [
+			"baseline-1440x900.png",
+			"actual-1440x900.png",
+			"baseline-834x1112.png",
+			"actual-834x1112.png",
+			"baseline-390x844.png",
+			"actual-390x844.png"
+		],
+		"visibility": {
+			"1440x900": {
+				"rail-lockup": true,
+				"top-bar": true,
+				"search-stub": true,
+				"health-chip": true,
+				"phone-tabs": false
+			},
+			"834x1112": {
+				"rail-lockup": true,
+				"top-bar": true,
+				"search-stub": true,
+				"health-chip": true,
+				"phone-tabs": false
+			},
+			"390x844": {
+				"rail-lockup": false,
+				"top-bar": true,
+				"search-stub": true,
+				"health-chip": false,
+				"phone-tabs": true
+			}
+		},
+		"reference_origins": {
+			"rail-lockup": ".rail > .lockup",
+			"top-bar": ".main > .topbar",
+			"search-stub": ".topbar .search",
+			"health-chip": ".rail-foot > .health-chip",
+			"phone-tabs": ".main > .tabbar"
+		},
+		"actual_origin_attribute": "data-boxset-region",
+		"rect_recipe": "visible regions carry four integers [x,y,width,height] of viewport physical pixels at deviceScaleFactor=1, floor(left/top) and ceil(right/bottom) of finite DOM bounds; hidden regions carry an empty array",
+		"max_png_bytes": 2097152,
+		"max_image_payload_bytes": 16777216
+	},
+	"png": {
+		"record_kind": "png",
+		"record_keys": ["kind", "name", "index", "data"],
+		"max_chunk_chars": 8192,
+		"chunk_recipe": "canonical base64 of consecutive raw PNG byte slices, indexes from 0 with no gap; assembled bytes are one PNG whose decoded width and height equal the viewport and whose file byte count is at most max_png_bytes"
+	},
+	"screenshot": {
+		"threshold_recipe": "50*numerator <= denominator, checked integer counts, never a rounded ratio",
+		"mask_recipe": "mask bytes = viewport ASCII + LF + baseline_png_sha256 + LF + actual_png_sha256 + LF + row-major membership of the reference union M (width*height bytes, each 0 or 1); mask_sha256 is their sha256",
+		"union_recipe": "M is the set union of visible reference-owned rectangles only; nested and overlapping pixels count once; areas are never summed",
+		"fail_reasons": ["shell_region_missing", "screenshot_diff"],
+		"pass_gate": "GATE AC-001 within-0.02",
+		"subject_keys": [
+			"schema",
+			"suite",
+			"run",
+			"image",
+			"inputs_sha256",
+			"sources_sha256",
+			"protocol_sha256",
+			"lock_sha256",
+			"bun",
+			"browser",
+			"before_sha256",
+			"during_sha256",
+			"after_sha256",
+			"samples_sha256",
+			"raw_verdict",
+			"raw_reason",
+			"qualification",
+			"viewports"
+		],
+		"subject_viewport_keys": [
+			"viewport",
+			"baseline_png_sha256",
+			"actual_png_sha256",
+			"baseline_geometry_sha256",
+			"actual_geometry_sha256",
+			"mask_sha256",
+			"numerator",
+			"denominator",
+			"verdict",
+			"reason"
+		],
+		"subject_recipe": "UTF-8 compact JSON in exactly subject_keys order, LF terminated, no floats; before/during/after_sha256 hash the original host record bytes (embedded fact bytes for a golden run), samples_sha256 hashes the whole samples.jsonl; geometry hashes are the sha256 of each geometry record's exact wire line bytes; qualification is eligible; raw_reason is empty on PASS",
+		"ratio_report": "numerator/denominator printed to six decimal places as a report only; integer counts drive the threshold and the subject"
+	},
+	"acceptance": {
+		"observation_kind": "screenshot-acceptance",
+		"observation_keys": [
+			"kind",
+			"schema",
+			"subject_sha256",
+			"raw_verdict",
+			"acceptance_verdict",
+			"reason",
+			"approval_sha256"
+		],
+		"reasons": ["native-pass", "exact-owner-approval", "approval_required", "approval_invalid"],
+		"accept_gate": "GATE AC-001 accepted",
+		"receipt": {
+			"leaf": "approval.json",
+			"max_bytes": 16384,
+			"keys": ["schema", "kind", "subject_sha256", "decision", "source_id", "owner_words"],
+			"kind": "screenshot-owner-approval",
+			"decision": "approve-exact-diff",
+			"source_id_pattern": "^q-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{3}$",
+			"source_id_max_bytes": 128,
+			"owner_words_max_bytes": 8192,
+			"owner_words_binding": "nonempty after trim and contains the exact run name; the controller, not this decoder, admits the human source"
+		}
+	},
+	"shell": {
+		"visits": 5,
+		"enforced": { "shell_js_bytes": 100000 },
+		"locales_required": 10,
+		"identity_metrics": ["identity_c06", "identity_wp04", "identity_pi018"],
+		"identity_values": { "pending": 0, "not_executed": 1 },
+		"fail_reasons": ["shell_js", "locales", "identity_pass", "report_incomplete"],
+		"pass_gates": ["GATE AC-009 locales-10", "GATE AC-012 shell-js", "GATE AC-013 identity-not-pass"]
+	},
+	"sources": {
+		"recipe": "sha256 over the image manifest rows 'hash  path' restricted to the admitted subset, sorted by path ascending, each row terminated by one LF",
+		"prefixes": [
+			"web/src/",
+			"web/scripts/",
+			"web/messages/",
+			"web/project.inlang/",
+			"bench/frontend/",
+			"design/prototype/"
+		],
+		"files": [
+			"DESIGN.md",
+			"web/package.json",
+			"web/bun.lock",
+			"web/vite.config.ts",
+			"web/tsconfig.json",
+			"web/eslint.config.js",
+			"web/prettier.config.js",
+			"web/playwright.config.ts"
+		],
+		"lock_path": "web/bun.lock",
+		"protocol_path": "bench/frontend/protocol.json"
+	},
+	"golden": {
+		"run": "bench-20000101T000001Z",
+		"suite": "screenshot",
+		"mark": true,
+		"identity_rule": "for the named golden run only, header identities are checked self-consistently against the committed golden host envelope: inputs_sha256 equals the envelope facts Inputs and sources_sha256/protocol_sha256/lock_sha256 equal the envelope recorded golden values; no current-image recomputation",
+		"leak_rule": "only the named golden run may carry golden=true; any other run claiming it is INVALID golden_mismatch; every non-golden run keeps full current-image source-subset equality",
+		"expected_raw_verdict": "FAIL",
+		"expected_reason": "screenshot_diff",
+		"numerator": 201,
+		"denominator": 10000,
+		"note": "fixed synthetic evidence identity, never a real owner approval or eligibility waiver"
+	},
+	"invalid_reasons": [
+		"wire_malformed",
+		"wire_incomplete",
+		"wire_oversized",
+		"wire_duplicate",
+		"wire_order",
+		"wire_hash",
+		"header_malformed",
+		"header_incomplete",
+		"record_malformed",
+		"record_incomplete",
+		"golden_mismatch",
+		"inputs_mismatch",
+		"sources_mismatch",
+		"protocol_mismatch",
+		"lock_mismatch",
+		"window_mismatch",
+		"identity_mixed",
+		"burst_malformed",
+		"geometry_malformed",
+		"png_malformed",
+		"approval_invalid"
+	]
+}

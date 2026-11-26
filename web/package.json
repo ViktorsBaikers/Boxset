@@ -6,9 +6,14 @@
 		"build": "bun --bun vite build && bun scripts/precompress.ts",
 		"check": "bun --bun svelte-kit sync && bun --bun svelte-check --tsconfig ./tsconfig.json --threshold warning --fail-on-warnings && bun --bun eslint --max-warnings 0 . && bun --bun prettier --check .",
 		"check:api": "bun scripts/check-api.ts",
+		"frontend-budget": "bun scripts/frontend-budget.ts",
 		"test": "bun --bun vitest run"
 	},
-	"dependencies": {},
+	"dependencies": {
+		"@internationalized/date": "3.12.4",
+		"bits-ui": "2.20.2",
+		"virtua": "0.54.0"
+	},
 	"devDependencies": {
 		"@axe-core/playwright": "4.13.0",
 		"@eslint/js": "10.0.1",

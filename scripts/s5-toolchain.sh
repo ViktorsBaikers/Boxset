@@ -46,7 +46,7 @@ LC_ALL=C
 export LC_ALL
 
 usage() {
-	printf '%s\n' 'usage: s5-toolchain.sh (--admission|--facts|--tools) [--root DIR]' >&2
+	printf '%s\n' 'usage: s5-toolchain.sh (--admission|--admission-sandbox|--facts|--tools) [--root DIR]' >&2
 	exit 2
 }
 
@@ -55,6 +55,7 @@ ROOT=/src
 while [ $# -gt 0 ]; do
 	case $1 in
 	--admission) MODE=admission ;;
+	--admission-sandbox) MODE=admission-sandbox ;;
 	--facts) MODE=facts ;;
 	--tools) MODE=tools ;;
 	--root)
@@ -101,6 +102,58 @@ unlisted() {
 	UNLISTED=$((UNLISTED + 1))
 }
 ok() { printf 'CONTROL %s ok\n' "$1"; }
+
+# Exposure: only the test-plan-admitted prototype closure may enter the work
+# image. Every other design/workspace input and every secret-shaped file still
+# blocks. DESIGN.md is admitted outside design/ and is not part of this tree.
+EXPOSURE_LEAVES='design/prototype/library.html design/prototype/tokens.css design/prototype/app.css design/prototype/navigation.js design/prototype/assets/boxset-icon.svg design/prototype/fonts/archivo-latin.woff2 design/prototype/fonts/archivo-latin-ext.woff2 design/prototype/fonts/OFL.txt'
+EXPOSURE_COUNT=0
+exposure_leaf() {
+	case " $EXPOSURE_LEAVES " in *" $1 "*) return 0 ;; esac
+	return 1
+}
+exposure_dir() {
+	case $1 in design | design/prototype | design/prototype/assets | design/prototype/fonts) return 0 ;; esac
+	return 1
+}
+check_exposure() {
+	_base=$1
+	EXPOSURE_COUNT=0
+	for p in .env prototypes .devrites scripts/dev-run.sh scripts/dev-run-smoke.sh scripts/dev-run-hardening.sh scripts/dev-run-test.sh; do
+		if [ -e "$_base/$p" ] || [ -L "$_base/$p" ]; then
+			block exposure "/src/$p is present in the work image"
+		fi
+	done
+	if [ ! -d "$_base/design" ] || [ -L "$_base/design" ]; then
+		block exposure "/src/design is missing or not a plain directory"
+	else
+		if find -P "$_base/design" -mindepth 1 -print >"$T/exposure" 2>/dev/null; then
+			while IFS= read -r _p; do
+				_rel=${_p#"$_base"/}
+				if [ -d "$_p" ] && [ ! -L "$_p" ]; then
+					exposure_dir "$_rel" || block exposure "/src/$_rel is present in the work image"
+				elif [ -f "$_p" ] && [ ! -L "$_p" ]; then
+					exposure_leaf "$_rel" || block exposure "/src/$_rel is present in the work image"
+				else
+					block exposure "/src/$_rel is not a regular file"
+				fi
+			done <"$T/exposure"
+		else
+			block exposure "/src/design is unreadable"
+		fi
+		for _leaf in $EXPOSURE_LEAVES; do
+			if [ -f "$_base/$_leaf" ] && [ ! -L "$_base/$_leaf" ]; then
+				EXPOSURE_COUNT=$((EXPOSURE_COUNT + 1))
+			else
+				block exposure "/src/$_leaf is missing or not a regular file"
+			fi
+		done
+	fi
+	[ -z "$(find "$_base" \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name '.npmrc' -o -name '.netrc' \) -not -path '*/node_modules/*' -print -quit 2>/dev/null)" ] ||
+		block exposure "a nested secret-shaped file is present in the work image"
+	[ -z "$(find "$_base" -name '*.[cC][sS]' -not -path '*/node_modules/*' -print -quit 2>/dev/null)" ] ||
+		block exposure "C# source text is present in the work image"
+}
 
 # fail_out: every failing admission exits 1 and retains a bounded draft at the
 # fixed draft name; a write failure is reported and never swallowed.
@@ -1212,7 +1265,7 @@ if grep -Eq 'chrome-linux64|chromium-\$\{|chrome-for-testing-public/[^ ]*/chrome
 	unlisted dockerfile "full Chrome archive"
 fi
 if grep -Eq '"(workspaces|overrides|resolutions)"' "$PKG"; then block web/package.json "unexpected workspaces/overrides/resolutions"; fi
-S5_PKG=$PKG bun -e 'const p=JSON.parse(require("fs").readFileSync(process.env.S5_PKG,"utf8"));const top=["name","private","type","dependencies","devDependencies","optionalDependencies","peerDependencies","scripts"];const want={build:"bun --bun vite build && bun scripts/precompress.ts",check:"bun --bun svelte-kit sync && bun --bun svelte-check --tsconfig ./tsconfig.json --threshold warning --fail-on-warnings && bun --bun eslint --max-warnings 0 . && bun --bun prettier --check .",test:"bun --bun vitest run","check:api":"bun scripts/check-api.ts"};const q=k=>JSON.stringify(k).slice(0,80);if(p===null||typeof p!=="object"||Array.isArray(p))console.log("manifest_not_object");else{for(const k of Object.keys(p))if(!top.includes(k))console.log("field_unknown "+q(k));const s=p.scripts;if(s!==undefined){if(s===null||typeof s!=="object"||Array.isArray(s))console.log("scripts_not_object");else for(const [k,v] of Object.entries(s))if(!Object.hasOwn(want,k))console.log("scripts_unknown_key "+q(k));else if(v!==want[k])console.log("scripts_value_mismatch "+q(k))}}' >"$T/manifest" 2>"$T/manifest.err" || block web/package.json "cannot read manifest fields: $(head -c 300 "$T/manifest.err")"
+S5_PKG=$PKG bun -e 'const p=JSON.parse(require("fs").readFileSync(process.env.S5_PKG,"utf8"));const top=["name","private","type","dependencies","devDependencies","optionalDependencies","peerDependencies","scripts"];const want={build:"bun --bun vite build && bun scripts/precompress.ts",check:"bun --bun svelte-kit sync && bun --bun svelte-check --tsconfig ./tsconfig.json --threshold warning --fail-on-warnings && bun --bun eslint --max-warnings 0 . && bun --bun prettier --check .",test:"bun --bun vitest run","check:api":"bun scripts/check-api.ts","frontend-budget":"bun scripts/frontend-budget.ts"};const q=k=>JSON.stringify(k).slice(0,80);if(p===null||typeof p!=="object"||Array.isArray(p))console.log("manifest_not_object");else{for(const k of Object.keys(p))if(!top.includes(k))console.log("field_unknown "+q(k));const s=p.scripts;if(s===null||typeof s!=="object"||Array.isArray(s))console.log("scripts_not_object");else{for(const [k,v] of Object.entries(s))if(!Object.hasOwn(want,k))console.log("scripts_unknown_key "+q(k));else if(v!==want[k])console.log("scripts_value_mismatch "+q(k));for(const k of Object.keys(want))if(!Object.hasOwn(s,k))console.log("scripts_missing_key "+q(k))}}' >"$T/manifest" 2>"$T/manifest.err" || block web/package.json "cannot read manifest fields: $(head -c 300 "$T/manifest.err")"
 while IFS= read -r _m; do block web/package.json "$_m"; done <"$T/manifest"
 
 # --- commitments ------------------------------------------------------------------------
@@ -1250,8 +1303,22 @@ cmt CMT-GOMOD || true
 # the work image at /src) run for the real root only. Any other --root is a
 # manifest-only inspection of a copy and never prints the admission PASS line.
 if [ "$BLOCKED" -ne 0 ] || [ "$UNLISTED" -ne 0 ]; then fail_out; fi
-if [ "$ROOT" = /src ]; then
+if [ "$ROOT" = /src ] || [ "$MODE" = admission-sandbox ]; then
 # --- real controls ----------------------------------------------------------------------
+# Exposure runs first for the real image and for a sandboxed admission fixture, so
+# deleting this call also fails the sandbox controls.
+check_exposure "$ROOT"
+if [ "$MODE" = admission-sandbox ]; then
+	if [ "$BLOCKED" -ne 0 ] || [ "$UNLISTED" -ne 0 ]; then fail_out; fi
+	if [ "$EXPOSURE_COUNT" -ne 8 ]; then
+		block exposure "expected 8 admitted leaves, measured $EXPOSURE_COUNT"
+		fail_out
+	fi
+	ok "exposure leaves=$EXPOSURE_COUNT"
+	printf 'S5-ADMISSION-SANDBOX-PASS blocked=0 unlisted=0 rows=%s leaves=%s\n' "$ROWS" "$EXPOSURE_COUNT"
+	exit 0
+fi
+[ "$EXPOSURE_COUNT" -eq 8 ] && ok "exposure leaves=$EXPOSURE_COUNT"
 export GOCACHE=${GOCACHE:-/tmp/gocache}
 mkdir -p "$T/ctl" "$T/lint"
 cat >"$T/ctl/main.go" <<'GO'
@@ -1416,12 +1483,6 @@ else
 fi
 
 # Exposure: no owner/workspace input, no host runner, no socket, no ports.
-for p in .env prototypes design .devrites scripts/dev-run.sh scripts/dev-run-smoke.sh scripts/dev-run-hardening.sh scripts/dev-run-test.sh; do
-	[ ! -e "/src/$p" ] || block exposure "/src/$p is present in the work image"
-done
-[ -z "$(find /src \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name '.npmrc' -o -name '.netrc' \) -not -path '*/node_modules/*' -print -quit 2>/dev/null)" ] ||
-	block exposure "a nested secret-shaped file is present in the work image"
-[ -z "$(find /src -name '*.[cC][sS]' -not -path '*/node_modules/*' -print -quit 2>/dev/null)" ] || block exposure "C# source text is present in the work image"
 [ ! -e /var/run/docker.sock ] && ! command -v docker >/dev/null 2>&1 || block exposure "Docker socket or CLI is present"
 if [ -r /proc/net/tcp ] && grep -Eq '^ *[0-9]+: [0-9A-F:]+ [0-9A-F:]+ 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
 	block exposure "a TCP listener exists"

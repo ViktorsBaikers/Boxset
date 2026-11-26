@@ -1,6 +1,6 @@
 #!/bin/sh
 # Small host-only runner/sentinel check (never part of the image context):
-#   scripts/dev-run-smoke.sh [--tools-failure|--benchmark-evidence|--live-dev]
+#   scripts/dev-run-smoke.sh [--tools-failure|--benchmark-evidence|--live-dev|--admission]
 # Runs the real scripts/dev-run.sh and Docker from a unique, ownership-checked
 # scratch snapshot of the admitted project inputs (explicit roots, with the final
 # nested secret and cache exclusions of .dockerignore applied before archiving,
@@ -48,6 +48,10 @@
 # mount namespace with a fixture bound over /sys and a df shim naming the scratch config an ext4 md0, prove the
 # unmodified runner passes the result to every stage record (the accepting md true, one with a rotational member
 # false); the scratch runner is then pointed at the first tree, as a scratch config directory has no disk source of its own.
+# `--admission` instead runs offline S5 controls in the work image through the real runner:
+# the exact frontend-budget script is admitted while a changed value, an unknown script and a
+# lifecycle hook are refused, and only the exact prototype leaves pass exposure while other
+# design content, a secret-shaped file and prototypes/ still block.
 # `--live-dev` instead runs the private development loop (compose.dev.yaml, `make dev`'s own
 # `up --build --renew-anon-volumes`) from the same kind of scratch snapshot (plus cmd/, the Compose file, the
 # devcontainer, Makefile and deploy/dev/watch.ts; never .env, reference or owner data), with owner BOXSET_*
@@ -66,13 +70,14 @@ case ${1:-} in
 --tools-failure) MODE=tools-failure ;;
 --benchmark-evidence) MODE=benchmark-evidence ;;
 --live-dev) MODE=live-dev ;;
+--admission) MODE=admission ;;
 *)
-	echo 'usage: scripts/dev-run-smoke.sh [--tools-failure|--benchmark-evidence|--live-dev]' >&2
+	echo 'usage: scripts/dev-run-smoke.sh [--tools-failure|--benchmark-evidence|--live-dev|--admission]' >&2
 	exit 2
 	;;
 esac
 [ $# -le 1 ] || {
-	echo 'usage: scripts/dev-run-smoke.sh [--tools-failure|--benchmark-evidence|--live-dev]' >&2
+	echo 'usage: scripts/dev-run-smoke.sh [--tools-failure|--benchmark-evidence|--live-dev|--admission]' >&2
 	exit 2
 }
 # --live-dev also snapshots the dev loop's configuration and supervisor.
@@ -140,7 +145,8 @@ snap() {
 	(
 		cd "$1" || exit 2
 		_l=
-		for _p in .dockerignore go.mod go.sum .golangci.yml deploy/dev/Dockerfile deploy/dev/capture-check deploy/dev/redact internal cmd bench testdata web scripts/dev-run.sh scripts/s5-toolchain.sh docs/spikes/*.md $SNAP_EXTRA; do
+		for _p in .dockerignore go.mod go.sum .golangci.yml deploy/dev/Dockerfile deploy/dev/capture-check deploy/dev/redact internal cmd bench testdata web scripts/dev-run.sh scripts/s5-toolchain.sh docs/spikes/*.md $SNAP_EXTRA \
+			DESIGN.md design/prototype/library.html design/prototype/tokens.css design/prototype/app.css design/prototype/navigation.js design/prototype/assets/boxset-icon.svg design/prototype/fonts/archivo-latin.woff2 design/prototype/fonts/archivo-latin-ext.woff2 design/prototype/fonts/OFL.txt; do
 			if [ -e "$_p" ] || [ -L "$_p" ]; then _l="$_l $_p"; fi
 		done
 		tar -c -f "$2" --exclude=.env '--exclude=.env.*' '--exclude=*.pem' '--exclude=*.key' --exclude=.npmrc --exclude=.netrc \
@@ -565,6 +571,7 @@ r7() {
 	[ "$RC" = 1 ] &&
 		grep -qx 'ADMISSION-BLOCKED env: unexpected variable DEV_RUN_SMOKE_CHILD_MARKER' "$S/out" &&
 		grep -qx 'S5-ADMISSION-FAIL blocked=1 unlisted=0' "$S/out" &&
+		grep -qx 'CONTROL exposure leaves=8 ok' "$S/out" &&
 		grep -qx 'CONTROL go cgo build with gcc ok' "$S/out" &&
 		! grep -q '^S5-ADMISSION-PASS' "$S/out" || return 1
 	rr -- sh -c 'd=$(mktemp -d) && mkdir -p "$d/deploy/dev" "$d/docs/spikes" "$d/web" && cp /src/deploy/dev/Dockerfile "$d/deploy/dev/" && cp /src/docs/spikes/s5-version-admission.md "$d/docs/spikes/" && cp /src/web/package.json /src/web/bun.lock "$d/web/" && cp /src/go.mod "$d/" && exec scripts/s5-toolchain.sh --admission --root "$d"'
@@ -2624,6 +2631,177 @@ if [ "$MODE" = benchmark-evidence ]; then
 		echo 'unavailable be_datanv: mount namespace denied (unshare -m)'
 	fi
 	echo "BENCH-EVIDENCE-PASS controls=$BE_N"
+	exit 0
+fi
+
+# --admission: offline controls on the S5 closed script map, the sandboxed
+# admission exposure path and the precise prototype allowlist. The real image
+# admission stays root-owned.
+admission_controls() {
+	rm -f "$S/repo/scripts/s5-admission-controls.sh"
+	cat >"$S/repo/scripts/s5-admission-controls.sh" <<'ADMISSION'
+#!/bin/sh
+# Scratch-only controls for the S5 closed map and exposure allowlist.
+set -u
+d=$(mktemp -d) || exit 2
+trap 'rm -rf "$d"' EXIT
+mkdir -p "$d/base/deploy/dev" "$d/base/docs/spikes" "$d/base/web" || exit 2
+cp /src/deploy/dev/Dockerfile "$d/base/deploy/dev/" || exit 2
+cp /src/docs/spikes/s5-version-admission.md "$d/base/docs/spikes/" || exit 2
+cp /src/web/package.json /src/web/bun.lock "$d/base/web/" || exit 2
+cp /src/go.mod /src/go.sum "$d/base/" || exit 2
+ac_pass=0
+ac_fail=0
+ac_ok() { echo "ok $1"; ac_pass=$((ac_pass + 1)); }
+ac_bad() { echo "not ok $1"; sed -n '1,40p' "$d/out" | sed 's/^/# /'; ac_fail=$((ac_fail + 1)); }
+ac_run() {
+	(cd /src && sh scripts/s5-toolchain.sh "$@") >"$d/out" 2>&1
+	rc=$?
+}
+ac_case() {
+	rm -rf "$d/case"
+	cp -R "$d/base" "$d/case" || exit 2
+}
+ac_script_expect() {
+	ac_run --admission --root "$d/case"
+	if [ "$rc" = 1 ] && grep -q "$2" "$d/out" && ! grep -q '^S5-MANIFEST-ONLY-PASS' "$d/out"; then
+		ac_ok "$1"
+	else
+		ac_bad "$1"
+	fi
+}
+
+ac_run --admission --root "$d/base"
+if [ "$rc" = 0 ] && grep -qx 'S5-MANIFEST-ONLY-PASS blocked=0 unlisted=0 rows=[1-9][0-9]*' "$d/out"; then
+	ac_ok s5-script-map-exact
+else
+	ac_bad s5-script-map-exact
+fi
+
+ac_case
+sed -i 's#"frontend-budget": "bun scripts/frontend-budget.ts"#"frontend-budget": "bun scripts/other.ts"#' "$d/case/web/package.json" || exit 2
+ac_script_expect s5-script-value-changed 'scripts_value_mismatch "frontend-budget"'
+
+ac_case
+sed -i 's#"scripts": {#"scripts": {\n\t\t"budget-copy": "true",#' "$d/case/web/package.json" || exit 2
+ac_script_expect s5-script-unknown 'scripts_unknown_key "budget-copy"'
+
+ac_case
+sed -i 's#"scripts": {#"scripts": {\n\t\t"preinstall": "true",#' "$d/case/web/package.json" || exit 2
+ac_script_expect s5-script-lifecycle-hook 'scripts_unknown_key "preinstall"'
+
+ac_case
+sed -i '/"frontend-budget":/d' "$d/case/web/package.json" || exit 2
+ac_script_expect s5-script-missing-frontend-budget 'scripts_missing_key "frontend-budget"'
+
+ac_case
+sed -i '/"build": "bun --bun vite build/d' "$d/case/web/package.json" || exit 2
+ac_script_expect s5-script-missing-build 'scripts_missing_key "build"'
+
+ac_case
+BUN_PKG=$d/case/web/package.json bun -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync(process.env.BUN_PKG,"utf8"));delete p.scripts;fs.writeFileSync(process.env.BUN_PKG,JSON.stringify(p,null,2)+"\n")' || exit 2
+ac_script_expect s5-script-not-object 'scripts_not_object'
+
+sandbox=$d/sandbox
+mkdir -p "$sandbox/deploy/dev" "$sandbox/docs/spikes" "$sandbox/web" || exit 2
+cp /src/deploy/dev/Dockerfile "$sandbox/deploy/dev/" || exit 2
+cp /src/docs/spikes/s5-version-admission.md "$sandbox/docs/spikes/" || exit 2
+cp /src/web/package.json /src/web/bun.lock "$sandbox/web/" || exit 2
+cp /src/go.mod /src/go.sum "$sandbox/" || exit 2
+mkdir -p "$sandbox/design/prototype/assets" "$sandbox/design/prototype/fonts" || exit 2
+for f in design/prototype/library.html design/prototype/tokens.css design/prototype/app.css design/prototype/navigation.js design/prototype/assets/boxset-icon.svg design/prototype/fonts/archivo-latin.woff2 design/prototype/fonts/archivo-latin-ext.woff2 design/prototype/fonts/OFL.txt; do
+	: >"$sandbox/$f" || exit 2
+done
+printf '# design\n' >"$sandbox/DESIGN.md" || exit 2
+ac_run --admission-sandbox --root "$sandbox"
+if [ "$rc" = 0 ] && grep -qx 'S5-ADMISSION-SANDBOX-PASS blocked=0 unlisted=0 rows=[1-9][0-9]* leaves=8' "$d/out" &&
+	grep -qx 'CONTROL exposure leaves=8 ok' "$d/out"; then
+	ac_ok s5-admission-sandbox-exact
+else
+	ac_bad s5-admission-sandbox-exact
+fi
+
+ac_expect_exposure() {
+	ac_run --admission-sandbox --root "$d/bad"
+	if [ "$rc" = 1 ] && grep -q '^S5-ADMISSION-FAIL' "$d/out" && grep -q "$2" "$d/out"; then
+		ac_ok "$1"
+	else
+		ac_bad "$1"
+	fi
+}
+ac_bad_root() {
+	rm -rf "$d/bad"
+	cp -R "$sandbox" "$d/bad" || exit 2
+}
+
+ac_bad_root
+rm -f "$d/bad/design/prototype/tokens.css"
+ln -s /etc/hostname "$d/bad/design/prototype/tokens.css" || exit 2
+ac_expect_exposure s5-exposure-symlink-leaf 'not a regular file'
+
+ac_bad_root
+rm -f "$d/bad/design/prototype/app.css"
+ac_expect_exposure s5-exposure-missing-leaf 'missing or not a regular file'
+
+ac_bad_root
+rm -rf "$d/bad/design"
+ac_expect_exposure s5-exposure-missing-design 'design is missing or not a plain directory'
+
+ac_bad_root
+: >"$d/bad/design/prototype/extra.txt"
+ac_expect_exposure s5-exposure-extra-leaf 'design/prototype/extra.txt is present'
+
+ac_bad_root
+: >"$d/bad/design/prototype/assets/extra.svg"
+ac_expect_exposure s5-exposure-nested-asset 'design/prototype/assets/extra.svg is present'
+
+ac_bad_root
+: >"$d/bad/design/prototype/fonts/extra.woff2"
+ac_expect_exposure s5-exposure-nested-font 'design/prototype/fonts/extra.woff2 is present'
+
+ac_bad_root
+mkdir -p "$d/bad/app"
+: >"$d/bad/app/tokens.key"
+ac_expect_exposure s5-exposure-secret-outside 'a nested secret-shaped file is present'
+
+ac_bad_root
+mkdir -p "$d/bad/.devrites"
+: >"$d/bad/.devrites/state.md"
+ac_expect_exposure s5-exposure-devrites '/src/.devrites is present'
+
+ac_bad_root
+mkdir -p "$d/bad/scripts"
+: >"$d/bad/scripts/dev-run.sh"
+ac_expect_exposure s5-exposure-host-runner '/src/scripts/dev-run.sh is present'
+
+ac_bad_root
+mkdir -p "$d/bad/prototypes"
+: >"$d/bad/prototypes/demo.html"
+ac_expect_exposure s5-exposure-prototypes '/src/prototypes is present'
+
+ac_bad_root
+mkdir -p "$d/bad/design/library"
+: >"$d/bad/design/library/notes.txt"
+ac_expect_exposure s5-exposure-other-design '/src/design/library is present'
+
+ac_bad_root
+ln -s /nonexistent "$d/bad/.devrites" || exit 2
+ac_expect_exposure s5-exposure-dangling-devrites '/src/.devrites is present'
+
+if [ "$ac_fail" -eq 0 ] && [ "$ac_pass" -eq 20 ]; then
+	echo "S5-ADMISSION-CONTROLS-PASS controls=$ac_pass"
+	exit 0
+fi
+exit 1
+ADMISSION
+	rr -- sh scripts/s5-admission-controls.sh
+	[ "$RC" = 0 ] || return 1
+	sed -n '/^ok /p;/^S5-ADMISSION-CONTROLS-PASS/p' "$S/out"
+	grep -qx 'S5-ADMISSION-CONTROLS-PASS controls=20' "$S/out"
+}
+
+if [ "$MODE" = admission ]; then
+	admission_controls || exit 1
 	exit 0
 fi
 

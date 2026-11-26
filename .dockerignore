@@ -1,11 +1,37 @@
 # Deny by default: only the allowlisted project inputs below enter the build
-# context. Owner secrets (.env), prototypes/, design/, workspaces
-# (.devrites/), caches, the host-only runner, its smoke check, the preserved
-# predecessor runner and its test driver never do.
+# context. Owner secrets (.env), prototypes/, workspaces (.devrites/), caches,
+# the host-only runner, its smoke check, the preserved predecessor runner and
+# its test driver never do. design/ enters only the admitted design/prototype
+# screenshot closure below.
 *
 !go.mod
 !go.sum
 !.golangci.yml
+!DESIGN.md
+# CI workflow definitions: only the two named leaves, never other owner config.
+!.github
+.github/*
+!.github/workflows
+.github/workflows/*
+!.github/workflows/ci.yml
+!.github/workflows/edge.yml
+# The prototype closure the screenshot baseline re-renders: exact leaves only.
+!design
+design/*
+!design/prototype
+design/prototype/*
+!design/prototype/library.html
+!design/prototype/tokens.css
+!design/prototype/app.css
+!design/prototype/navigation.js
+!design/prototype/assets
+design/prototype/assets/*
+!design/prototype/assets/boxset-icon.svg
+!design/prototype/fonts
+design/prototype/fonts/*
+!design/prototype/fonts/archivo-latin.woff2
+!design/prototype/fonts/archivo-latin-ext.woff2
+!design/prototype/fonts/OFL.txt
 !deploy/dev/Dockerfile
 !deploy/dev/capture-check
 !deploy/dev/redact
@@ -47,6 +73,7 @@ docs/spikes/data/bench-*/samples/*
 !docs/spikes/data/bench-*/during.json
 !docs/spikes/data/bench-*/after.json
 !docs/spikes/data/bench-*/execution-only.json
+!docs/spikes/data/bench-*/approval.json
 !docs/spikes/data/closure-baselines
 docs/spikes/data/closure-baselines/*
 !docs/spikes/data/closure-baselines/foundation.json
