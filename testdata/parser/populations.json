@@ -1,0 +1,281 @@
+{
+  "schema": 1,
+  "counting": "One committed corpus record is one case; inputs are the materialized names of its $input array. Asserted keys are counted per scope owner. Title labels are the case's own asserted title expectation, never a file name; distinct and overlapping counts are observations of those labels, not a canonical unique-title count.",
+  "apps": {
+    "series": {
+      "file": "series.jsonl",
+      "sha256": "4d9a0e28b819e75b0cf76f87cdc681dc40aea3cf8a7e0c101d4c2736967a7c27",
+      "cases": 1522,
+      "inputs": 1632,
+      "owners": [
+        {
+          "scope": "quality",
+          "owner": "QualityParser.ParseQuality",
+          "adapter": "parse.Parser.ParseQuality",
+          "cases": 356,
+          "inputs": 398,
+          "keys": {
+            "$input": 356,
+            "Quality": 290,
+            "ResolutionDetectionSource": 23,
+            "Revision.IsRepack": 6,
+            "Revision.Real": 14,
+            "Revision.Version": 303,
+            "SourceDetectionSource": 23
+          }
+        },
+        {
+          "scope": "title",
+          "owner": "Parser.ParseSeriesName",
+          "adapter": "parse.Parser.ParseTitle+parse.Parser.CleanSeriesTitle",
+          "cases": 33,
+          "inputs": 33,
+          "keys": {
+            "$input": 33,
+            "SeriesName.CleanSeriesTitle": 33
+          }
+        },
+        {
+          "scope": "title",
+          "owner": "Parser.ParseTitle",
+          "adapter": "parse.Parser.ParseTitle",
+          "cases": 754,
+          "inputs": 758,
+          "keys": {
+            "$input": 754,
+            "$result": 41,
+            "$result.NoThrow": 1,
+            "$result.NotNull": 500,
+            "AbsoluteEpisodeNumbers.Count": 396,
+            "AbsoluteEpisodeNumbers.EquivalentTo": 26,
+            "AbsoluteEpisodeNumbers.NotEmpty": 1,
+            "AbsoluteEpisodeNumbers.Single()": 177,
+            "AirDate": 46,
+            "AirDate.NotNull": 7,
+            "DailyPart": 4,
+            "EpisodeNumbers.Count": 308,
+            "EpisodeNumbers.EquivalentTo": 78,
+            "EpisodeNumbers.First()": 200,
+            "EpisodeNumbers.SingleOrDefault()": 126,
+            "FullSeason": 599,
+            "IsMultiSeason": 17,
+            "IsPartialSeason": 19,
+            "IsPossibleSpecialEpisode": 5,
+            "IsSeasonExtra": 8,
+            "IsSeasonTitle": 3,
+            "IsSplitEpisode": 1,
+            "Languages.Contain": 20,
+            "Languages.Count": 20,
+            "Quality.Quality.NotBe": 2,
+            "Quality.ResolutionDetectionSource": 2,
+            "Quality.SourceDetectionSource": 2,
+            "ReleaseGroup": 85,
+            "ReleaseHash": 36,
+            "ReleaseTitle": 1,
+            "SeasonNumber": 469,
+            "SeasonNumbers.Equal": 17,
+            "SeasonPart": 6,
+            "SeriesTitle": 600,
+            "SeriesTitleInfo.AllTitles.EquivalentTo": 6,
+            "SeriesTitleInfo.Title": 1,
+            "SeriesTitleInfo.Title==SeriesTitleInfo.TitleWithoutYear": 1,
+            "SeriesTitleInfo.TitleWithoutYear": 19,
+            "SeriesTitleInfo.Year": 20,
+            "Special": 7,
+            "SpecialAbsoluteEpisodeNumbers.Count": 5,
+            "SpecialAbsoluteEpisodeNumbers.EquivalentTo": 3,
+            "SpecialAbsoluteEpisodeNumbers.First()": 4,
+            "SpecialAbsoluteEpisodeNumbers.NotEmpty": 3
+          }
+        },
+        {
+          "scope": "title",
+          "owner": "Parser.CleanSeriesTitle",
+          "adapter": "parse.Parser.CleanSeriesTitle",
+          "cases": 44,
+          "inputs": 108,
+          "keys": {
+            "$input": 44,
+            "$result": 44
+          }
+        },
+        {
+          "scope": "title",
+          "owner": "ReleaseGroupParser.ParseReleaseGroup",
+          "adapter": "internal/parse shared_parser_test.go runSeriesCorpus",
+          "cases": 166,
+          "inputs": 166,
+          "keys": {
+            "$input": 166,
+            "$result": 166
+          }
+        },
+        {
+          "scope": "title",
+          "owner": "LanguageParser.ParseLanguages",
+          "adapter": "internal/parse shared_parser_test.go runSeriesCorpus",
+          "cases": 169,
+          "inputs": 169,
+          "keys": {
+            "$input": 169,
+            "$result.Contain": 160,
+            "$result.EquivalentTo": 9
+          }
+        }
+      ],
+      "titleLabels": {
+        "method": "first asserted title value of the case's own expectation (SeriesTitle, SeriesTitleInfo.Title, SeriesName.CleanSeriesTitle, PrimaryMovieTitle, MovieTitles[0], MovieTitle.CleanMovieTitle, or the clean-title $result); never the input file name",
+        "labelled": 678,
+        "unlabelled": 488,
+        "distinct": 274,
+        "overlapping": 472
+      }
+    },
+    "movie": {
+      "file": "movie.jsonl",
+      "sha256": "ee357e89075be3cf5954382531265ede1466bc38dc16b29cc2188d6ce5f79aef",
+      "cases": 836,
+      "inputs": 878,
+      "owners": [
+        {
+          "scope": "quality",
+          "owner": "QualityParser.ParseQuality",
+          "adapter": "parse.Parser.ParseQuality",
+          "cases": 323,
+          "inputs": 365,
+          "keys": {
+            "$input": 323,
+            "Quality.Modifier": 57,
+            "Quality.Resolution": 250,
+            "Quality.Source": 259,
+            "ResolutionDetectionSource": 22,
+            "Revision.IsRepack": 6,
+            "Revision.Real": 14,
+            "Revision.Version": 280,
+            "SourceDetectionSource": 22
+          }
+        },
+        {
+          "scope": "title",
+          "owner": "Parser.CleanMovieTitle",
+          "adapter": "parse.Parser.CleanMovieTitle",
+          "cases": 1,
+          "inputs": 1,
+          "keys": {
+            "$input": 1,
+            "$result": 1
+          }
+        },
+        {
+          "scope": "title",
+          "owner": "Parser.ParseMovieTitle",
+          "adapter": "parse.Parser.ParseTitle/parse.Parser.ParseDirTitle",
+          "cases": 321,
+          "inputs": 321,
+          "keys": {
+            "$input": 321,
+            "$isDir": 126,
+            "$result": 23,
+            "Edition": 76,
+            "HardcodedSubs": 8,
+            "ImdbId": 2,
+            "Languages.Contain": 129,
+            "Languages.Count": 16,
+            "Languages.First()": 7,
+            "MovieTitle.CleanMovieTitle": 15,
+            "MovieTitles.Count": 12,
+            "MovieTitles[0]": 12,
+            "MovieTitles[1]": 9,
+            "MovieTitles[2]": 9,
+            "PrimaryMovieTitle": 67,
+            "ReleaseGroup": 9,
+            "TmdbId": 4,
+            "Year": 35
+          }
+        },
+        {
+          "scope": "title",
+          "owner": "LanguageParser.ParseLanguages",
+          "adapter": "internal/parse shared_parser_test.go runTitleCorpus",
+          "cases": 30,
+          "inputs": 30,
+          "keys": {
+            "$input": 30,
+            "$result.Contain": 24,
+            "First().Id": 6
+          }
+        },
+        {
+          "scope": "title",
+          "owner": "ReleaseGroupParser.ParseReleaseGroup",
+          "adapter": "internal/parse shared_parser_test.go runTitleCorpus",
+          "cases": 161,
+          "inputs": 161,
+          "keys": {
+            "$input": 161,
+            "$result": 161
+          }
+        }
+      ],
+      "titleLabels": {
+        "method": "first asserted title value of the case's own expectation (SeriesTitle, SeriesTitleInfo.Title, SeriesName.CleanSeriesTitle, PrimaryMovieTitle, MovieTitles[0], MovieTitle.CleanMovieTitle, or the clean-title $result); never the input file name",
+        "labelled": 95,
+        "unlabelled": 418,
+        "distinct": 75,
+        "overlapping": 26
+      }
+    }
+  },
+  "populations": [
+    {
+      "name": "locked-neutral-asserted",
+      "status": "accounted",
+      "cases": 2358,
+      "inputs": 2510,
+      "method": "every committed record of testdata/parser/series.jsonl and movie.jsonl",
+      "source": "testdata/parser"
+    },
+    {
+      "name": "accepted-approx2700-cases",
+      "status": "unresolved",
+      "declared": "approximately 2700 cases",
+      "reason": "Accepted figure from the feature record; this repository holds no independent inventory of it and no external checkout is admitted, so no arithmetic equality with the locked population is claimed."
+    },
+    {
+      "name": "accepted-1504-unique-titles",
+      "status": "unresolved",
+      "declared": "1504 unique titles",
+      "reason": "Accepted figure from the feature record; distinct asserted title labels of the locked population are not a canonical unique-title count and are never substituted for it."
+    },
+    {
+      "name": "upstream-loose",
+      "status": "unresolved",
+      "declared": "1659 / 1057",
+      "reason": "Named in the retained test plan without a pairing or origin mechanism; not present in this repository."
+    },
+    {
+      "name": "upstream-strict",
+      "status": "unresolved",
+      "declared": "1656 / 1055 including 23 / 1 commented",
+      "reason": "Named in the retained test plan without a pairing or origin mechanism; not present in this repository."
+    },
+    {
+      "name": "upstream-plain",
+      "status": "unresolved",
+      "declared": "75 / 23-24",
+      "reason": "Named in the retained test plan without a pairing or origin mechanism; not present in this repository."
+    },
+    {
+      "name": "upstream-generated-selfparse-mock",
+      "status": "unresolved",
+      "declared": "separately retained populations",
+      "reason": "Named in the retained test plan; no generated, self-parse or mock population exists in this repository and none is created."
+    },
+    {
+      "name": "upstream-anime-200",
+      "status": "unresolved",
+      "declared": "200 distinct",
+      "reason": "Named in the retained test plan as a distinct population; not present in this repository."
+    }
+  ]
+}

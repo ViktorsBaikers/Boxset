@@ -204,6 +204,24 @@ another observed value is not covered by the first; a stale or ownerless record 
 The consumers reconcile the whole inventory (both scopes) against the per-scope case counts separately from the selected
 scope, so a title case cannot be counted as quality and a quality name cannot stand in for a title case.
 
+## Population accounting
+
+`testdata/parser/populations.json` accounts the locked fixture population: per application the file SHA-256, the case and
+input counts, and for every scope owner its adapter, its cases, its inputs and how often each asserted key occurs. A title
+case is labelled with its own asserted title expectation (`SeriesTitle`, `SeriesTitleInfo.Title`,
+`SeriesName.CleanSeriesTitle`, `PrimaryMovieTitle`, `MovieTitles[0]`, `MovieTitle.CleanMovieTitle` or the clean-title
+`$result`), never with the release name it was parsed from; the distinct and overlapping label counts are observations of
+those labels, not a canonical unique-title count. `internal/parse/corpus/population_test.go` recomputes every number from the
+committed fixtures, runs the public adapter of every case it can call on every input, and reports a dropped asserted key,
+an adapter that is not bound to its owner, a case credited twice, a relabelled scope and labels taken from file names. The
+`ReleaseGroupParser.ParseReleaseGroup` and `LanguageParser.ParseLanguages` cases run no adapter here: their sub-parsers
+are not public, and `internal/parse`'s own corpus consumers account every one of them.
+
+The accepted approximately 2700 cases and 1504 unique titles are recorded in the same file as explicitly unresolved
+populations with their reasons, together with the loose, strict, plain, generated/self-parse/mock and anime populations
+named in the retained plan. No external checkout is admitted, so none of them is reconciled with the locked 2358 cases by
+arithmetic, subtraction or a relabelled scope.
+
 ## Quality and title decisions
 
 | Topic | Decision |
