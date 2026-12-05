@@ -75,6 +75,14 @@ type Service interface {
 	Installation(ctx context.Context) (string, error)
 }
 
+// ProfileService is the settings-profile capability. The composition supplies it
+// when the profile owner is attached; a test double that does not need it still
+// satisfies the smaller Service surface.
+type ProfileService interface {
+	ListProfiles(ctx context.Context) ([]Profile, error)
+	UpdateProfile(ctx context.Context, name string, patch ProfilePatch) (Profile, error)
+}
+
 // operation is the documented contract of one operation: its guard class and
 // right, the error codes each status may carry, whether its response outlives the
 // request read and its typed registration.
@@ -196,6 +204,10 @@ func register(a huma.API, o operation) Route {
 type handlers struct{ svc Service }
 
 func (h *handlers) operations() []operation {
+	return append(h.operationsBase(), profileOperations(h)...)
+}
+
+func (h *handlers) operationsBase() []operation {
 	return []operation{
 		{
 			op:       huma.Operation{OperationID: "listUsers", Method: http.MethodGet, Path: Prefix + "/users", Summary: "List users", Tags: []string{"users"}, Responses: map[string]*huma.Response{"304": {Description: "Representation unchanged"}}},
@@ -204,7 +216,7 @@ func (h *handlers) operations() []operation {
 		},
 		{
 			op:       huma.Operation{OperationID: "updateUser", Method: http.MethodPatch, Path: Prefix + "/users/{id}", Summary: "Edit user", Tags: []string{"users"}, MaxBodyBytes: nativeJSONBodyBytes},
-			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.patchUser) }, class: ClassPrincipal, right: auth.RightUsersWrite,
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.patchUser) }, class: ClassPrincipal, right: auth.RightAccountsManage,
 			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"user_not_found"}, 409: {"revision_conflict", "last_admin"}, 413: {"body_too_large"}, 422: {"validation_failed", "patch_empty"}, 503: {"draining", "recovering"}},
 		},
 		{

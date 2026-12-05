@@ -76,5 +76,21 @@
 	"shell_health_recovering": "recovering",
 	"shell_health_ready": "ready",
 	"shell_health_draining": "draining",
-	"shell_health_fault": "unavailable"
+	"shell_health_fault": "unavailable",
+	"settings_profiles_title": "Quality profiles",
+	"settings_profiles_loading": "Loading quality profiles…",
+	"settings_profiles_empty": "No quality profile is installed yet.",
+	"settings_profiles_error": "The quality profiles could not be loaded.",
+	"settings_profiles_denied": "This account cannot edit quality profiles.",
+	"settings_profiles_saved": "Saved {name}.",
+	"settings_profiles_stale": "This profile changed elsewhere. Reload before saving again.",
+	"settings_profiles_cutoff": "Cutoff quality",
+	"settings_profiles_min_size": "Minimum size (MiB)",
+	"settings_profiles_max_size": "Maximum size (MiB)",
+	"settings_profiles_unlimited": "Unlimited",
+	"settings_profiles_move_up": "Move {quality} up",
+	"settings_profiles_move_down": "Move {quality} down",
+	"settings_profiles_save": "Save profile",
+	"settings_profiles_saving": "Saving…",
+	"settings_profiles_revision": "Revision {revision}"
 }

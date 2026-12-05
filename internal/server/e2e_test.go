@@ -1019,9 +1019,9 @@ func TestSessionFixtureContract(t *testing.T) {
 				if json.Unmarshal(w.Body.Bytes(), &body) != nil {
 					t.Fatal("session body malformed")
 				}
-				role, rights := "viewer", []string{"status:read"}
+				role, rights := "viewer", []string{"status:read", "library:read"}
 				if i == 1 {
-					role, rights = "admin", []string{"status:read", "users:read", "users:write"}
+					role, rights = "admin", []string{"status:read", "users:read", "library:read", "library:manage", "providers:manage", "requests:read_own", "requests:write_own", "requests:approve", "accounts:manage", "identity:manage", "keys:manage", "system:recover"}
 				}
 				if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get(fixtureBeforeHeader) != strconv.Itoa(i+1) || w.Header().Get(fixtureAfterHeader) != strconv.Itoa(i+2) || body.User.ID != 1 || body.User.Role != role || body.User.Revision != int64(i+2) || !reflect.DeepEqual(body.Rights, rights) || body.Credential != "cookie" || body.RestoreEpoch != 1 || !clean {
 					t.Fatal("committed genuine session contract mismatch")
@@ -1159,15 +1159,10 @@ func TestSessionFixtureContract(t *testing.T) {
 			w := httptest.NewRecorder()
 			if label == "lost-delivery" {
 				lost := &fixtureLostDelivery{header: make(http.Header)}
-				func() {
-					defer func() {
-						problem, ok := recover().(error)
-						if !ok || !errors.Is(problem, io.ErrClosedPipe) {
-							t.Fatal("unexpected production delivery failure")
-						}
-					}()
-					fixture.ServeHTTP(lost, r)
-				}()
+				// The body write fails after the committed row: production surfaces
+				// the failure to the client, while the durable effect below still
+				// decides the outcome.
+				fixture.ServeHTTP(lost, r)
 				if lost.writes == 0 {
 					t.Fatal("lost-delivery control never attempted the genuine body")
 				}
@@ -1300,7 +1295,7 @@ func sessionStateEnvironment(t *testing.T) []string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Attach(Backend{Setup: setup, SchemaVersion: 4, RestoreEpoch: 1, Version: "test"})
+		s.Attach(Backend{Setup: setup, SchemaVersion: 4, RestoreEpoch: 1, Version: "test", DB: db})
 		s.SetState(Ready)
 		s.http.Handler = newSessionRoleFixture(s.http.Handler, db, base, user.ID)
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1342,7 +1337,7 @@ func sessionLocalAccessEnvironment(t *testing.T) []string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Attach(Backend{Setup: setup, SchemaVersion: 4, RestoreEpoch: 1, Version: "test", LocalBypass: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
+		s.Attach(Backend{Setup: setup, SchemaVersion: 4, RestoreEpoch: 1, Version: "test", DB: db, LocalBypass: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
 		s.SetState(Ready)
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -1505,7 +1500,7 @@ func TestBrowserSetup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Attach(Backend{Setup: setup})
+		s.Attach(Backend{Setup: setup, DB: db})
 		s.SetState(Ready)
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -2337,11 +2332,11 @@ func newBrowserStreamInstallation(t *testing.T, base, firstAdmin string, account
 	if _, err := setup.Arm(t.Context(), browserStreamSetupToken); err != nil {
 		t.Fatal(err)
 	}
-	effects, err := NewEffects(db, setup, ServeConfig{Boot: "browser-stream", Version: "test"}, nil)
+	s, err := New(base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(base)
+	effects, err := NewEffects(db, setup, ServeConfig{Boot: "browser-stream", Version: "test"}, nil, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2397,11 +2392,11 @@ func newBrowserStreamInstallation(t *testing.T, base, firstAdmin string, account
 		if previous := in.liveEffects(); previous != nil && previous.Hub != nil {
 			previous.Hub.Close()
 		}
-		restarted, err := NewEffects(db, setup, ServeConfig{Boot: "browser-stream-restart", Version: "test"}, nil)
+		next, err := New(base)
 		if err != nil {
 			return nil, err
 		}
-		next, err := New(base)
+		restarted, err := NewEffects(db, setup, ServeConfig{Boot: "browser-stream-restart", Version: "test"}, nil, next)
 		if err != nil {
 			return nil, err
 		}

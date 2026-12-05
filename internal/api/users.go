@@ -214,7 +214,7 @@ func (h *handlers) patchUser(ctx context.Context, in *UserPatchInput) (*UserPatc
 	if !ok {
 		return nil, NewProblem(401, "unauthenticated")
 	}
-	if !p.Has(auth.RightUsersWrite) {
+	if !p.Has(auth.RightAccountsManage) {
 		return nil, NewProblem(403, "forbidden")
 	}
 	if in.Body.Role == nil && in.Body.Disabled == nil {

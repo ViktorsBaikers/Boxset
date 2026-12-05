@@ -96,6 +96,21 @@ Separately encrypted provider credentials keep their keys. An interrupted restor
 resumes at the next start: before the replacement the staged copy and journal are
 discarded, after it the reconciliation is repeated before anything is ready.
 
+## Profiles and current authority
+
+The three seeded quality profiles (`any`, `HD-1080p` and `HD-720p/SD`) are
+library policy, not credentials. An edit to their quality order, cutoff or size
+bounds survives a restart and a restore of the same installation. A profile is
+identified for durable ownership by the installation and the account or the
+local-bypass partition, never by the current session or key.
+
+That ownership is not permission. Every read and edit still runs its current
+role and credential scope, the credential's own revision and the current
+restore epoch. Changing a password, rotating a key or reconciling a changed
+bypass configuration does not create a new owner, but it can end the credential
+that could use the profile. A restore keeps the profile rows and their owner,
+and it still requires a fresh sign-in before the profile can be read or edited.
+
 ## Recover a lost key
 
 `key_missing` or `key_mismatch` means a record names a key file that is absent or

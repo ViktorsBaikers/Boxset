@@ -89,11 +89,11 @@ func TestInvalidKeyWithCookie401(t *testing.T) {
 func TestKeyCrossOriginOnlyAuthorized(t *testing.T) {
 	in, _ := signedIn(t, "")
 	_, read := keyFor(t, in, "read")
-	_, write := keyFor(t, in, "write")
+	_, admin := keyFor(t, in, "admin")
 	for _, tc := range []struct {
 		key    string
 		status int
-	}{{read, 403}, {write, 200}} {
+	}{{read, 403}, {admin, 200}} {
 		w := request(in.h, "PATCH", "/api/v1/users/1", `{"expectedRevision":1,"role":"admin"}`, "X-Api-Key", tc.key, "Sec-Fetch-Site", "cross-site")
 		if w.Code != tc.status {
 			t.Fatalf("cross-origin authorized=%v status=%d body=%s", tc.status == 200, w.Code, w.Body.String())
@@ -147,8 +147,8 @@ func TestRoleChangeNextRequest(t *testing.T) {
 // TestServedKeyRightPerRoute requires a served key to be admitted for the right
 // its route declares and no other: a users:read-only credential serves the user
 // collection and is refused the edit route, whose use-time recheck supplies
-// users:write, including when the stored scope has narrowed to read by the time
-// that recheck reads it.
+// accounts:manage, including when the stored scope has narrowed to read by the
+// time that recheck reads it.
 func TestServedKeyRightPerRoute(t *testing.T) {
 	in, _ := signedIn(t, "")
 	target, err := auth.CreateUser(t.Context(), in.db, auth.NewHasher(), "control", password, auth.RoleMember)
@@ -191,13 +191,23 @@ func TestServedKeyRightPerRoute(t *testing.T) {
 		untouched(t, commits, collection)
 	})
 
-	// A scope that has narrowed to read leaves the actor holding users:read and
-	// not the route's users:write, so the recheck must refuse on the route's right
-	// rather than on a fixed one.
-	t.Run("scope narrowed while the edit waited", func(t *testing.T) {
-		id, key := keyFor(t, in, "write")
+	// A write scope holds library:manage but not accounts:manage, so it is
+	// refused the user edit on the route's right and changes nothing.
+	t.Run("write scope cannot manage accounts", func(t *testing.T) {
+		_, key := keyFor(t, in, "write")
 		commits, collection := in.db.Commits(), collectionRevision(t, in)
-		w := obstructed(t, in, "UPDATE api_key SET scope='read' WHERE id="+strconv.FormatInt(id, 10), func() *httptest.ResponseRecorder {
+		if w := request(in.h, "PATCH", path, edit, "X-Api-Key", key); w.Code != 403 || code(t, w) != "forbidden" {
+			t.Fatalf("write-scope edit status=%d body=%s", w.Code, w.Body.String())
+		}
+		untouched(t, commits, collection)
+	})
+
+	// A scope that has narrowed to write leaves the actor without accounts:manage,
+	// so the recheck must refuse on the route's right rather than on a fixed one.
+	t.Run("scope narrowed while the edit waited", func(t *testing.T) {
+		id, key := keyFor(t, in, "admin")
+		commits, collection := in.db.Commits(), collectionRevision(t, in)
+		w := obstructed(t, in, "UPDATE api_key SET scope='write' WHERE id="+strconv.FormatInt(id, 10), func() *httptest.ResponseRecorder {
 			return request(in.h, "PATCH", path, edit, "X-Api-Key", key)
 		})
 		if w.Code != 403 || code(t, w) != "forbidden" {
@@ -206,12 +216,278 @@ func TestServedKeyRightPerRoute(t *testing.T) {
 		untouched(t, commits, collection)
 	})
 
-	// The write-scope control proves the refusals above are the right and not the
+	// The admin-scope control proves the refusals above are the right and not the
 	// routes refusing every key. It carries the same expected revision, so an
 	// edit that had been refused after it committed would conflict here.
-	_, key := keyFor(t, in, "write")
+	_, key := keyFor(t, in, "admin")
 	if w := request(in.h, "PATCH", path, edit, "X-Api-Key", key); w.Code != 200 {
-		t.Fatalf("write-scope control status=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("admin-scope control status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestSettingsShellForAuthenticatedRequest proves the settings route serves the
+// built shell, never the 404 an unregistered path gets and never API JSON.
+func TestRouteClassTableSettingsShell(t *testing.T) {
+	in, c := signedIn(t, "/media")
+	w := request(in.h, "GET", "/media/settings", "", "Cookie", c.Name+"="+c.Value)
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") || !strings.Contains(w.Body.String(), "<!doctype html") {
+		t.Fatalf("authenticated GET /settings = %d %q", w.Code, w.Header().Get("Content-Type"))
+	}
+	if strings.Contains(w.Body.String(), "private-owner") {
+		t.Fatal("the shell carried private data")
+	}
+}
+
+// TestProfileRoutesUnderRealGuard drives the profile read and edit through the
+// real route guard and the real profile owner: an admin reads and edits one
+// profile, and a read-scope key is refused the edit.
+func TestProfileRoutesUnderRealGuard(t *testing.T) {
+	in, c := signedIn(t, "")
+	cookie := c.Name + "=" + c.Value
+	w := request(in.h, "GET", "/api/v1/settings/profiles", "", "Cookie", cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("profiles = %d %s", w.Code, w.Body.String())
+	}
+	var listed []api.Profile
+	if err := json.Unmarshal(w.Body.Bytes(), &listed); err != nil || len(listed) != 3 {
+		t.Fatalf("profiles body = %s (%v)", w.Body.String(), err)
+	}
+	var target api.Profile
+	for _, p := range listed {
+		if p.Name == "HD-1080p" {
+			target = p
+		}
+	}
+	if target.Name == "" || len(target.Items) != 19 {
+		t.Fatalf("HD-1080p = %+v", target)
+	}
+	min := int64(600)
+	patch := api.ProfilePatch{ExpectedRevision: target.Revision, Cutoff: target.Cutoff, SizeMinMiB: min, SizeMaxMiB: target.SizeMaxMiB, Items: target.Items}
+	body, err := json.Marshal(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(body), "Cookie", cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("profile edit = %d %s", w.Code, w.Body.String())
+	}
+	var updated api.Profile
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Revision != target.Revision+1 || updated.SizeMinMiB != min {
+		t.Fatalf("updated profile = %+v", updated)
+	}
+
+	// A role or scope that lacks library:manage is refused the edit before the
+	// owner runs, and no profile row, user collection or event source moves.
+	profileRevision := func() int64 {
+		t.Helper()
+		var revision int64
+		if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+			return tx.QueryRow("SELECT revision FROM profile WHERE name = 'HD-1080p'").Scan(&revision)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return revision
+	}
+	deny := patch
+	deny.ExpectedRevision = updated.Revision
+	denyBody, err := json.Marshal(deny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signInRole := func(t *testing.T, username, role string) string {
+		t.Helper()
+		if _, err := auth.CreateUser(t.Context(), in.db, auth.NewHasher(), username, password, role); err != nil {
+			t.Fatal(err)
+		}
+		w := request(in.h, "POST", "/api/v1/session", credentials(username))
+		if w.Code != http.StatusCreated || len(w.Result().Cookies()) != 1 {
+			t.Fatalf("sign in %s = %d", username, w.Code)
+		}
+		return w.Result().Cookies()[0].Name + "=" + w.Result().Cookies()[0].Value
+	}
+	for _, role := range []string{auth.RoleMember, auth.RoleViewer} {
+		t.Run("role "+role+" cannot edit profiles", func(t *testing.T) {
+			cookie := signInRole(t, "role-"+role, role)
+			before, collection := profileRevision(), collectionRevision(t, in)
+			if w := request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(denyBody), "Cookie", cookie); w.Code != http.StatusForbidden || code(t, w) != "forbidden" {
+				t.Fatalf("%s profile edit = %d %s", role, w.Code, w.Body.String())
+			}
+			if got := profileRevision(); got != before || collectionRevision(t, in) != collection {
+				t.Fatalf("%s edit moved profile or users revision", role)
+			}
+		})
+	}
+	t.Run("indexer-admin cannot edit profiles", func(t *testing.T) {
+		_, key := keyFor(t, in, "indexer-admin")
+		before, collection := profileRevision(), collectionRevision(t, in)
+		if w := request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(denyBody), "X-Api-Key", key); w.Code != http.StatusForbidden || code(t, w) != "forbidden" {
+			t.Fatalf("indexer-admin profile edit = %d %s", w.Code, w.Body.String())
+		}
+		if got := profileRevision(); got != before || collectionRevision(t, in) != collection {
+			t.Fatal("indexer-admin edit moved profile or users revision")
+		}
+	})
+	t.Run("setup cannot edit profiles", func(t *testing.T) {
+		open := newInstallation(t, "", "")
+		before := open.db.Commits()
+		if w := request(open.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(denyBody), "Authorization", "Bearer "+open.token); w.Code != http.StatusUnauthorized {
+			t.Fatalf("setup profile edit = %d %s", w.Code, w.Body.String())
+		}
+		if open.db.Commits() != before {
+			t.Fatal("setup profile edit committed")
+		}
+	})
+	t.Run("expired session cannot edit profiles", func(t *testing.T) {
+		cookie := signInRole(t, "expired-editor", auth.RoleAdmin)
+		if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.Exec("UPDATE session SET expires_at = 0 WHERE user_id = (SELECT id FROM user WHERE username = 'expired-editor')")
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		before, collection, commits := profileRevision(), collectionRevision(t, in), in.db.Commits()
+		if w := request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(denyBody), "Cookie", cookie); w.Code != http.StatusUnauthorized || code(t, w) != "credential_invalid" {
+			t.Fatalf("expired profile edit = %d %s", w.Code, w.Body.String())
+		}
+		if got := profileRevision(); got != before || collectionRevision(t, in) != collection || in.db.Commits() != commits {
+			t.Fatal("expired edit moved profile, users revision or commit count")
+		}
+	})
+	_, key := keyFor(t, in, "read")
+	if w := request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(body), "X-Api-Key", key); w.Code != http.StatusForbidden || code(t, w) != "forbidden" {
+		t.Fatalf("read-scope profile edit = %d %s", w.Code, w.Body.String())
+	}
+
+	// The eligible direct-peer profile reads and edits, because its one shared
+	// grant includes the library rights.
+	b := *in.s.backend.Load()
+	b.LocalBypass = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}
+	in.s.Attach(b)
+	if w := request(in.h, "GET", "/api/v1/settings/profiles", ""); w.Code != http.StatusOK {
+		t.Fatalf("bypass profile read = %d %s", w.Code, w.Body.String())
+	}
+	next := patch
+	next.ExpectedRevision = updated.Revision
+	body, err = json.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("bypass profile edit = %d %s", w.Code, w.Body.String())
+	}
+
+	// A writer that waits for the reservation is decided by what the reservation
+	// commits: a demoted role, a narrowed scope, a moved restore epoch or a
+	// changed bypass configuration each refuse the edit inside its own write and
+	// leave the profile untouched.
+	live := request(in.h, "GET", "/api/v1/settings/profiles", "", "Cookie", cookie)
+	var listedAgain []api.Profile
+	if live.Code != http.StatusOK || json.Unmarshal(live.Body.Bytes(), &listedAgain) != nil {
+		t.Fatalf("profiles after edits = %d %s", live.Code, live.Body.String())
+	}
+	var current api.Profile
+	for _, p := range listedAgain {
+		if p.Name == "HD-1080p" {
+			current = p
+		}
+	}
+	wait := patch
+	wait.ExpectedRevision = current.Revision
+	waitBody, err := json.Marshal(wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("scope narrowed while the profile edit waited", func(t *testing.T) {
+		id, key := keyFor(t, in, "admin")
+		before := profileRevision()
+		w := obstructed(t, in, "UPDATE api_key SET scope='read' WHERE id="+strconv.FormatInt(id, 10), func() *httptest.ResponseRecorder {
+			return request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(waitBody), "X-Api-Key", key)
+		})
+		if w.Code != http.StatusForbidden || code(t, w) != "forbidden" {
+			t.Fatalf("narrowed-scope profile edit = %d %s", w.Code, w.Body.String())
+		}
+		if got := profileRevision(); got != before {
+			t.Fatalf("narrowed-scope refusal moved profile revision to %d", got)
+		}
+	})
+	t.Run("bypass row moved while the profile edit waited", func(t *testing.T) {
+		before := profileRevision()
+		w := obstructed(t, in, "UPDATE auth_current_config SET bypass_revision=bypass_revision+1, validated_config_digest=lower(hex(randomblob(32)))", func() *httptest.ResponseRecorder {
+			return request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(waitBody))
+		})
+		if w.Code != http.StatusUnauthorized || code(t, w) != "credential_invalid" {
+			t.Fatalf("moved-bypass profile edit = %d %s", w.Code, w.Body.String())
+		}
+		if got := profileRevision(); got != before {
+			t.Fatalf("moved-bypass refusal moved profile revision to %d", got)
+		}
+	})
+	t.Run("demoted role while the profile edit waited", func(t *testing.T) {
+		// Serve this request as the cookie it presents: the direct-peer grant
+		// would otherwise select itself over the cookie.
+		b.LocalBypass = nil
+		in.s.Attach(b)
+		demoted := signInRole(t, "demotion-editor", auth.RoleAdmin)
+		before := profileRevision()
+		w := obstructed(t, in, "UPDATE user SET role='viewer', revision=revision+1 WHERE username='demotion-editor'", func() *httptest.ResponseRecorder {
+			return request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(waitBody), "Cookie", demoted)
+		})
+		if w.Code != http.StatusForbidden || code(t, w) != "forbidden" {
+			t.Fatalf("demoted profile edit = %d %s", w.Code, w.Body.String())
+		}
+		if got := profileRevision(); got != before {
+			t.Fatalf("demoted refusal moved profile revision to %d", got)
+		}
+	})
+	t.Run("epoch moved while the profile edit waited", func(t *testing.T) {
+		before := profileRevision()
+		w := obstructed(t, in, "UPDATE installation SET restore_epoch=restore_epoch+1", func() *httptest.ResponseRecorder {
+			return request(in.h, "PATCH", "/api/v1/settings/profiles/HD-1080p", string(waitBody), "Cookie", cookie)
+		})
+		if w.Code != http.StatusUnauthorized || code(t, w) != "credential_invalid" {
+			t.Fatalf("moved-epoch profile edit = %d %s", w.Code, w.Body.String())
+		}
+		if got := profileRevision(); got != before {
+			t.Fatalf("moved-epoch refusal moved profile revision to %d", got)
+		}
+	})
+}
+
+// TestActorRecheckExactAuthorityWire keeps a published bypass revision out of a
+// cookie session's exact authority: the wire reports the row's own credential
+// revision and the permission key hashes that same value.
+func TestActorRecheckExactAuthorityWire(t *testing.T) {
+	in, c := signedIn(t, "")
+	b := *in.s.backend.Load()
+	b.LocalBypass = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	in.s.Attach(b)
+	published, ok := in.s.CurrentBypass()
+	if !ok || published.Revision < 2 {
+		t.Fatalf("published config = %+v, %v", published, ok)
+	}
+	w := request(in.h, "GET", "/api/v1/session", "", "Cookie", c.Name+"="+c.Value)
+	if w.Code != http.StatusOK {
+		t.Fatalf("session = %d %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		ExactAuthority *auth.ExactAuthority `json:"exactAuthority"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.ExactAuthority == nil {
+		t.Fatalf("session body = %s (%v)", w.Body.String(), err)
+	}
+	if body.ExactAuthority.CredentialRevision != "1" {
+		t.Fatalf("exact credentialRevision = %q, want the session row's 1", body.ExactAuthority.CredentialRevision)
+	}
+	if body.ExactAuthority.PermissionRevision != strconv.FormatInt(published.PermissionRevision, 10) {
+		t.Fatalf("exact permissionRevision = %q, want %d", body.ExactAuthority.PermissionRevision, published.PermissionRevision)
+	}
+	if body.ExactAuthority.PermissionKey == "" {
+		t.Fatal("exact authority carried no permission key")
 	}
 }
 
@@ -378,6 +654,31 @@ func TestActorRecheckInsideObstructedWrite(t *testing.T) {
 		}
 	})
 
+	t.Run("cookie credential revision", func(t *testing.T) {
+		in, cookie, target := actorAndTarget(t)
+		commits, collection := in.db.Commits(), collectionRevision(t, in)
+		w := obstructed(t, in, "UPDATE session SET revision=revision+1 WHERE user_id=1", func() *httptest.ResponseRecorder {
+			return request(in.h, "PATCH", "/api/v1/users/"+strconv.FormatInt(target.ID, 10), edit, "Cookie", cookie.Name+"="+cookie.Value)
+		})
+		if w.Code != 401 || code(t, w) != "credential_invalid" {
+			t.Fatalf("bumped cookie revision status=%d body=%s", w.Code, w.Body.String())
+		}
+		untouched(t, in, target, commits, collection)
+	})
+
+	t.Run("key credential revision", func(t *testing.T) {
+		in, _, target := actorAndTarget(t)
+		id, key := keyFor(t, in, "admin")
+		commits, collection := in.db.Commits(), collectionRevision(t, in)
+		w := obstructed(t, in, "UPDATE api_key SET revision=revision+1 WHERE id="+strconv.FormatInt(id, 10), func() *httptest.ResponseRecorder {
+			return request(in.h, "PATCH", "/api/v1/users/"+strconv.FormatInt(target.ID, 10), edit, "X-Api-Key", key)
+		})
+		if w.Code != 401 || code(t, w) != "credential_invalid" {
+			t.Fatalf("bumped key revision status=%d body=%s", w.Code, w.Body.String())
+		}
+		untouched(t, in, target, commits, collection)
+	})
+
 	t.Run("bypass", func(t *testing.T) {
 		in, _, target := actorAndTarget(t)
 		b := *in.s.backend.Load()
@@ -394,6 +695,21 @@ func TestActorRecheckInsideObstructedWrite(t *testing.T) {
 		if logs := in.logs.String(); !strings.Contains(logs, `"credential":"local_bypass"`) {
 			t.Fatalf("bypass audit event missing: %s", logs)
 		}
+	})
+
+	t.Run("bypass revision", func(t *testing.T) {
+		in, _, target := actorAndTarget(t)
+		b := *in.s.backend.Load()
+		b.LocalBypass = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}
+		in.s.Attach(b)
+		commits, collection := in.db.Commits(), collectionRevision(t, in)
+		w := obstructed(t, in, "UPDATE auth_current_config SET bypass_revision=bypass_revision+1, validated_config_digest=lower(hex(randomblob(32)))", func() *httptest.ResponseRecorder {
+			return request(in.h, "PATCH", "/api/v1/users/"+strconv.FormatInt(target.ID, 10), edit)
+		})
+		if w.Code != 401 || code(t, w) != "credential_invalid" {
+			t.Fatalf("moved bypass row status=%d body=%s", w.Code, w.Body.String())
+		}
+		untouched(t, in, target, commits, collection)
 	})
 
 	t.Run("pretransaction mutant", func(t *testing.T) {
@@ -804,6 +1120,7 @@ func newInstallation(t *testing.T, base, envToken string, allowedHosts ...string
 		Setup:        setup,
 		Log:          slog.New(redact.NewHandler(slog.NewJSONHandler(logs, nil))),
 		AllowedHosts: allowedHosts,
+		DB:           db,
 	})
 	s.SetState(Ready)
 	return &installation{s: s, h: s.http.Handler, db: db, path: path, token: string(token), logs: logs}
@@ -891,6 +1208,19 @@ func documentRoutes(t *testing.T) map[string]string {
 
 var huma4 = []string{"/api/v1/openapi.json", "/api/v1/openapi-3.0.json", "/api/v1/openapi.yaml", "/api/v1/openapi-3.0.yaml"}
 
+// publicRowPatterns derives the public-doc rows from the shell registry, so the
+// route-class check and the shell cannot disagree about a route.
+func publicRowPatterns(routes []string) []string {
+	patterns := []string{"GET /ping"}
+	for _, route := range routes {
+		if route == "/" {
+			route = "/{$}"
+		}
+		patterns = append(patterns, "GET "+route)
+	}
+	return append(patterns, "GET /_app/")
+}
+
 // The route-class table is exactly the document's operations, the four
 // document routes and the public-doc rows, and each pattern resolves to itself.
 func TestRouteClassTable(t *testing.T) {
@@ -910,8 +1240,19 @@ func TestRouteClassTable(t *testing.T) {
 	for _, p := range public {
 		want[p] = api.ClassPublicDoc
 	}
-	if !slices.Equal(public, []string{"GET /ping", "GET /{$}", "GET /setup", "GET /sign-in", "GET /_app/"}) {
-		t.Errorf("public-doc rows %v", public)
+	// The expected public rows come from the sole shell registry, not a second
+	// hand-kept list. A fake route and an empty registry both move the derivation,
+	// so a missing or extra registration is visible here.
+	expectedPublic := publicRowPatterns(shellRoutes)
+	if !slices.Equal(public, expectedPublic) {
+		t.Errorf("public-doc rows %v, want the registry-derived %v", public, expectedPublic)
+	}
+	fake := append(slices.Clone(shellRoutes), "/fake-route")
+	if slices.Equal(publicRowPatterns(fake), expectedPublic) {
+		t.Error("public-row derivation ignored a deliberate fake registration")
+	}
+	if got := publicRowPatterns(nil); !slices.Equal(got, []string{"GET /ping", "GET /_app/"}) {
+		t.Errorf("zero-route derivation %v", got)
 	}
 	got := map[string]string{}
 	for _, p := range public {
@@ -994,7 +1335,7 @@ func TestUnauthenticatedMatrixAllStates(t *testing.T) {
 		if w := request(in.h, "GET", "/media/ping", ""); w.Code != http.StatusOK || w.Header().Get("X-Boxset-State") != string(current) {
 			t.Errorf("%s: /ping = %d", state.name, w.Code)
 		}
-		for _, p := range []string{"/media/", "/media/setup", "/media/sign-in"} {
+		for _, p := range []string{"/media/", "/media/setup", "/media/sign-in", "/media/settings"} {
 			if w := request(in.h, "GET", p, ""); w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
 				t.Errorf("%s: GET %s = %d, want the shell", state.name, p, w.Code)
 			}
@@ -1030,7 +1371,7 @@ func TestUnknownAndCompatAPINeverShell(t *testing.T) {
 			}
 		}
 		// Compatibility-style prefixes outside /api/ are unlisted paths: 404, never the shell.
-		for _, p := range []string{"/series/api/v3/system/status", "/movie/api/", "/indexer/api/v2.0/indexers", "/settings"} {
+		for _, p := range []string{"/series/api/v3/system/status", "/movie/api/", "/indexer/api/v2.0/indexers", "/diagnostics"} {
 			w := request(in.h, "GET", base+p, "", "Accept", "text/html")
 			if w.Code != http.StatusNotFound {
 				t.Errorf("base %q GET %s = %d, want 404", base, p, w.Code)

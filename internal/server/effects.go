@@ -36,7 +36,7 @@ type Effects struct {
 // NewEffects builds the composition around an open store and the installation's
 // one setup owner. It starts nothing: the jobs runtime begins in the parent's
 // ready transition, so no effect is dispatched before the installation is ready.
-func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logger) (*Effects, error) {
+func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logger, current auth.CurrentAuthority) (*Effects, error) {
 	if db == nil || setup == nil {
 		return nil, errors.New("server: effects without a store")
 	}
@@ -111,7 +111,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		// The one current-authority decision, over the same store the guard reads:
 		// every frame and heartbeat re-runs it, and nothing here caches a grant.
 		Revalidate: func(ctx context.Context, ref auth.CredentialRef) (auth.Principal, time.Time, error) {
-			return auth.Revalidate(ctx, db, ref, now())
+			return auth.Revalidate(ctx, db, ref, now(), current)
 		},
 		Log: func(reason string, kv ...any) {
 			if log != nil {

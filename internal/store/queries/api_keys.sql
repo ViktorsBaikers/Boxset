@@ -1,12 +1,12 @@
 -- name: CreateAPIKey :one
-INSERT INTO api_key (token_sha256, user_id, name, scope, epoch, created_at)
-VALUES (?, ?, ?, ?, ?, ?) RETURNING id;
+INSERT INTO api_key (token_sha256, user_id, name, scope, epoch, revision, created_at)
+VALUES (?, ?, ?, ?, ?, 1, ?) RETURNING id;
 
 -- name: ReadAPIKey :one
-SELECT k.id, k.token_sha256, k.scope, k.epoch, k.last_used_at,
-       u.id AS user_id, u.username, u.role, u.disabled, u.revision, u.created_at,
-       i.restore_epoch
-FROM api_key k JOIN user u ON u.id = k.user_id JOIN installation i ON i.id = 1
+SELECT k.id, k.token_sha256, k.scope, k.epoch, k.last_used_at, k.revision AS credential_revision,
+       u.id AS user_id, u.username, u.role, u.disabled, u.revision AS user_revision, u.created_at,
+       i.install_id, i.restore_epoch, c.permission_revision, c.identity_config_revision
+FROM api_key k JOIN user u ON u.id = k.user_id JOIN installation i ON i.id = 1 CROSS JOIN auth_current_config c
 WHERE k.token_sha256 = ?;
 
 -- name: RevokeAPIKey :one

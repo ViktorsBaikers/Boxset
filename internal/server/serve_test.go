@@ -873,7 +873,7 @@ func attachHub(t *testing.T, in *installation) {
 	hub := events.New(events.Config{
 		Boot: "boot-admission", InstallID: installID, RestoreEpoch: epoch,
 		Revalidate: func(ctx context.Context, ref auth.CredentialRef) (auth.Principal, time.Time, error) {
-			return auth.Revalidate(ctx, in.db, ref, time.Now())
+			return auth.Revalidate(ctx, in.db, ref, time.Now(), testCurrent{})
 		},
 		Log: func(string, ...any) {},
 	})
@@ -892,6 +892,62 @@ func keyForUser(t *testing.T, in *installation, username, scope string) string {
 		t.Fatal(err)
 	}
 	return token
+}
+
+// TestProfileSessionHelloParity proves the session response and the stream
+// hello carry the same auth-produced identity: the same permission key and exact
+// authority, not two independently rebuilt ones. Removing the hello fields makes
+// the parity assertion fail.
+func TestProfileSessionHelloParity(t *testing.T) {
+	in := newInstallation(t, "", "")
+	if w := request(in.h, "POST", "/api/v1/setup", credentials("owner"), "Authorization", "Bearer "+in.token); w.Code != http.StatusCreated {
+		t.Fatalf("setup = %d %q", w.Code, w.Body.String())
+	}
+	attachHub(t, in)
+	_, key := keyFor(t, in, "admin")
+
+	session := request(in.h, "GET", "/api/v1/session", "", "X-Api-Key", key)
+	if session.Code != http.StatusOK {
+		t.Fatalf("session = %d %s", session.Code, session.Body.String())
+	}
+	var body struct {
+		PermissionKey  string               `json:"permissionKey"`
+		ExactAuthority *auth.ExactAuthority `json:"exactAuthority"`
+	}
+	if err := json.Unmarshal(session.Body.Bytes(), &body); err != nil || body.PermissionKey == "" || body.ExactAuthority == nil {
+		t.Fatalf("session body = %s (%v)", session.Body.String(), err)
+	}
+
+	server := httptest.NewServer(in.h)
+	t.Cleanup(server.Close)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", key)
+	req.Header.Set("Accept-Encoding", "identity")
+	stream, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer func() { _ = stream.Body.Close() }()
+	if stream.StatusCode != http.StatusOK {
+		t.Fatalf("stream = %d, want 200", stream.StatusCode)
+	}
+	name, data, err := nextFrame(bufio.NewReaderSize(stream.Body, 1<<16))
+	if err != nil || name != "hello" {
+		t.Fatalf("hello = %q, %v", name, err)
+	}
+	var hello events.EventHello
+	if err := json.Unmarshal([]byte(data), &hello); err != nil {
+		t.Fatalf("hello payload: %v", err)
+	}
+	if hello.PermissionKey == "" || hello.PermissionKey != body.PermissionKey {
+		t.Fatalf("hello permissionKey = %q, want the session's %q (session %+v, hello %+v)", hello.PermissionKey, body.PermissionKey, *body.ExactAuthority, hello.ExactAuthority)
+	}
+	if hello.ExactAuthority == nil || *hello.ExactAuthority != *body.ExactAuthority {
+		t.Fatalf("hello exactAuthority = %+v, want the session's %+v", hello.ExactAuthority, body.ExactAuthority)
+	}
 }
 
 // TestEventStreamHeadReservesNothing proves a HEAD of the stream route is answered
@@ -1154,9 +1210,7 @@ func TestUserEditLogsDroppedUsersFrame(t *testing.T) {
 	if err := closed.Close(); err != nil {
 		t.Fatalf("close the revision store: %v", err)
 	}
-	backend := *in.s.backend.Load()
-	backend.DB = closed
-	in.s.Attach(backend)
+	in.s.backend.Load().DB = closed
 
 	_, writer := keyFor(t, in, "admin")
 	if w := request(in.h, "PATCH", "/api/v1/users/"+strconv.FormatInt(memberID, 10), `{"expectedRevision":1,"disabled":true}`, "X-Api-Key", writer); w.Code != http.StatusOK {

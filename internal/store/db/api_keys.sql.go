@@ -10,8 +10,8 @@ import (
 )
 
 const createAPIKey = `-- name: CreateAPIKey :one
-INSERT INTO api_key (token_sha256, user_id, name, scope, epoch, created_at)
-VALUES (?, ?, ?, ?, ?, ?) RETURNING id
+INSERT INTO api_key (token_sha256, user_id, name, scope, epoch, revision, created_at)
+VALUES (?, ?, ?, ?, ?, 1, ?) RETURNING id
 `
 
 type CreateAPIKeyParams struct {
@@ -38,26 +38,30 @@ func (q *Queries) CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (int
 }
 
 const readAPIKey = `-- name: ReadAPIKey :one
-SELECT k.id, k.token_sha256, k.scope, k.epoch, k.last_used_at,
-       u.id AS user_id, u.username, u.role, u.disabled, u.revision, u.created_at,
-       i.restore_epoch
-FROM api_key k JOIN user u ON u.id = k.user_id JOIN installation i ON i.id = 1
+SELECT k.id, k.token_sha256, k.scope, k.epoch, k.last_used_at, k.revision AS credential_revision,
+       u.id AS user_id, u.username, u.role, u.disabled, u.revision AS user_revision, u.created_at,
+       i.install_id, i.restore_epoch, c.permission_revision, c.identity_config_revision
+FROM api_key k JOIN user u ON u.id = k.user_id JOIN installation i ON i.id = 1 CROSS JOIN auth_current_config c
 WHERE k.token_sha256 = ?
 `
 
 type ReadAPIKeyRow struct {
-	ID           int64
-	TokenSha256  string
-	Scope        string
-	Epoch        int64
-	LastUsedAt   int64
-	UserID       int64
-	Username     string
-	Role         string
-	Disabled     int64
-	Revision     int64
-	CreatedAt    int64
-	RestoreEpoch int64
+	ID                     int64
+	TokenSha256            string
+	Scope                  string
+	Epoch                  int64
+	LastUsedAt             int64
+	CredentialRevision     int64
+	UserID                 int64
+	Username               string
+	Role                   string
+	Disabled               int64
+	UserRevision           int64
+	CreatedAt              int64
+	InstallID              string
+	RestoreEpoch           int64
+	PermissionRevision     int64
+	IdentityConfigRevision int64
 }
 
 func (q *Queries) ReadAPIKey(ctx context.Context, tokenSha256 string) (ReadAPIKeyRow, error) {
@@ -69,13 +73,17 @@ func (q *Queries) ReadAPIKey(ctx context.Context, tokenSha256 string) (ReadAPIKe
 		&i.Scope,
 		&i.Epoch,
 		&i.LastUsedAt,
+		&i.CredentialRevision,
 		&i.UserID,
 		&i.Username,
 		&i.Role,
 		&i.Disabled,
-		&i.Revision,
+		&i.UserRevision,
 		&i.CreatedAt,
+		&i.InstallID,
 		&i.RestoreEpoch,
+		&i.PermissionRevision,
+		&i.IdentityConfigRevision,
 	)
 	return i, err
 }

@@ -35,7 +35,7 @@ var (
 
 // shellRoutes are the only paths (below the base) that answer with the shell. The SPA's
 // +page.svelte routes must equal this list (TestShellRoutesMatchSPA).
-var shellRoutes = []string{"/", "/setup", "/sign-in"}
+var shellRoutes = []string{"/", "/setup", "/sign-in", "/settings"}
 
 // placeholder is the base the web build is written under (web/vite.config.ts); loading
 // replaces every occurrence with the runtime base.

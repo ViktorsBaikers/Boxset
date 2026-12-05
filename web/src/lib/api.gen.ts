@@ -40,6 +40,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List quality profiles */
+        get: operations["listProfiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/profiles/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Edit a quality profile */
+        patch: operations["updateProfile"];
+        trace?: never;
+    };
     "/api/v1/setup": {
         parameters: {
             query?: never;
@@ -137,10 +171,12 @@ export interface components {
         EventHello: {
             /** @enum {string} */
             credential: "cookie" | "key" | "local_bypass";
+            exactAuthority?: components["schemas"]["ExactAuthority"];
             installId: string;
+            permissionKey?: string;
             /** Format: int64 */
             restoreEpoch: number;
-            rights: ("status:read" | "users:read" | "users:write")[];
+            rights: string[];
             /** Format: int64 */
             userId: number;
             /** Format: int64 */
@@ -162,6 +198,23 @@ export interface components {
         EventUsers: {
             /** Format: int64 */
             collectionRevision: number;
+        };
+        ExactAuthority: {
+            /** @enum {string} */
+            credentialKind: "cookie" | "key" | "forward" | "local_bypass";
+            credentialRevision: string;
+            identityConfigRevision: string;
+            permissionKey: string;
+            permissionRevision: string;
+            policyVersion: string;
+            restoreEpoch: string;
+            subject: components["schemas"]["ExactSubject"];
+            userRevision?: string;
+        };
+        ExactSubject: {
+            /** @enum {string} */
+            kind: "user" | "local_bypass";
+            userId?: string;
         };
         Job: {
             /** Format: int64 */
@@ -212,17 +265,46 @@ export interface components {
             location: string;
             message: string;
         };
+        Profile: {
+            cutoff: string;
+            items: components["schemas"]["ProfileQuality"][];
+            name: string;
+            /** Format: int64 */
+            revision: number;
+            /** Format: int64 */
+            sizeMaxMiB?: number;
+            /** Format: int64 */
+            sizeMinMiB: number;
+        };
+        ProfilePatch: {
+            cutoff: string;
+            /** Format: int64 */
+            expectedRevision: number;
+            items: components["schemas"]["ProfileQuality"][];
+            /** Format: int64 */
+            sizeMaxMiB?: number;
+            /** Format: int64 */
+            sizeMinMiB: number;
+        };
+        ProfileQuality: {
+            allowed: boolean;
+            /** Format: int32 */
+            customFormatScore: number;
+            quality: string;
+        };
         Session: {
             canLogout: boolean;
             /** @enum {string} */
             credential: "cookie" | "key" | "local_bypass";
+            exactAuthority?: components["schemas"]["ExactAuthority"];
             /** Format: date-time */
             expiresAt?: string;
             installId?: string;
             localBypassEnabled: boolean;
+            permissionKey?: string;
             /** Format: int64 */
             restoreEpoch: number;
-            rights: ("status:read" | "users:read" | "users:write")[];
+            rights: string[];
             user?: components["schemas"]["User"];
         };
         SessionCreated: {
@@ -563,6 +645,178 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Profile"][];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfilePatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Profile"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

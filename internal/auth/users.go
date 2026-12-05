@@ -28,10 +28,19 @@ const (
 // Rights a principal may carry. A request is authorized for a route only when
 // its principal holds the route's right.
 const (
-	RightSetupCreate = "setup:create"
-	RightStatusRead  = "status:read"
-	RightUsersRead   = "users:read"
-	RightUsersWrite  = "users:write"
+	RightSetupCreate      = "setup:create"
+	RightStatusRead       = "status:read"
+	RightUsersRead        = "users:read"
+	RightLibraryRead      = "library:read"
+	RightLibraryManage    = "library:manage"
+	RightProvidersManage  = "providers:manage"
+	RightRequestsReadOwn  = "requests:read_own"
+	RightRequestsWriteOwn = "requests:write_own"
+	RightRequestsApprove  = "requests:approve"
+	RightAccountsManage   = "accounts:manage"
+	RightIdentityManage   = "identity:manage"
+	RightKeysManage       = "keys:manage"
+	RightSystemRecover    = "system:recover"
 )
 
 // MaxUsernameRunes bounds a username in Unicode characters.
@@ -58,6 +67,15 @@ type User struct {
 type Principal struct {
 	Rights        []string
 	SetupVerifier [32]byte
+
+	// These fields are auth-produced confirmed provenance. They are private so a
+	// caller cannot mint a subject from request input.
+	installation string
+	userID       int64
+	userRevision int64
+	credential   string
+	confirmed    bool
+	exact        ExactAuthority
 }
 
 // Has reports whether p holds right.
@@ -260,11 +278,12 @@ func (s *Sessions) ListUsers(ctx context.Context, query UserQuery, visit func(Us
 // UpdateUser is the HTTP edit: actor is the authority the guard validated for
 // this request, and it is re-read inside the same writer transaction before the
 // target is read or changed. The recheck decides the right this route
-// authorizes, RightUsersWrite; another write route supplies its own. There is no
-// unauthenticated fallback.
-func (s *Sessions) UpdateUser(ctx context.Context, actor Actor, id int64, patch UserPatch) (User, error) {
+// authorizes, RightAccountsManage; another write route supplies its own. There is
+// no unauthenticated fallback.
+func (s *Sessions) UpdateUser(ctx context.Context, actor Actor, id int64, patch UserPatch, current CurrentAuthority) (User, error) {
 	now := s.now
 	return updateUser(ctx, s.db, id, patch, func(ctx context.Context, q *storedb.Queries) error {
-		return actor.recheck(ctx, q, RightUsersWrite, now().UTC())
+		_, err := actor.Recheck(ctx, q, RightAccountsManage, now().UTC(), current)
+		return err
 	})
 }

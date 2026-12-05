@@ -424,3 +424,93 @@ func (q *Queries) UsersCollectionRevision(ctx context.Context) (int64, error) {
 	err := row.Scan(&revision)
 	return revision, err
 }
+
+const getCurrentAuthConfiguration = `-- name: GetCurrentAuthConfiguration :one
+SELECT id, permission_revision, identity_config_revision, bypass_revision,
+       validated_config_digest, permission_config_digest, identity_config_digest, bypass_config_digest
+FROM auth_current_config WHERE id = 1
+`
+
+func (q *Queries) GetCurrentAuthConfiguration(ctx context.Context) (AuthCurrentConfig, error) {
+	row := q.db.QueryRowContext(ctx, getCurrentAuthConfiguration)
+	var i AuthCurrentConfig
+	err := row.Scan(
+		&i.ID,
+		&i.PermissionRevision,
+		&i.IdentityConfigRevision,
+		&i.BypassRevision,
+		&i.ValidatedConfigDigest,
+		&i.PermissionConfigDigest,
+		&i.IdentityConfigDigest,
+		&i.BypassConfigDigest,
+	)
+	return i, err
+}
+
+const insertCurrentAuthConfiguration = `-- name: InsertCurrentAuthConfiguration :exec
+INSERT INTO auth_current_config (
+    id, permission_revision, identity_config_revision, bypass_revision,
+    validated_config_digest, permission_config_digest, identity_config_digest, bypass_config_digest
+) VALUES (1, 1, 1, 1, ?, ?, ?, ?)
+`
+
+type InsertCurrentAuthConfigurationParams struct {
+	ValidatedConfigDigest  string
+	PermissionConfigDigest string
+	IdentityConfigDigest   string
+	BypassConfigDigest     string
+}
+
+func (q *Queries) InsertCurrentAuthConfiguration(ctx context.Context, arg InsertCurrentAuthConfigurationParams) error {
+	_, err := q.db.ExecContext(ctx, insertCurrentAuthConfiguration,
+		arg.ValidatedConfigDigest,
+		arg.PermissionConfigDigest,
+		arg.IdentityConfigDigest,
+		arg.BypassConfigDigest,
+	)
+	return err
+}
+
+const updateCurrentAuthConfiguration = `-- name: UpdateCurrentAuthConfiguration :execrows
+UPDATE auth_current_config SET
+    permission_revision = ?,
+    identity_config_revision = ?,
+    bypass_revision = ?,
+    validated_config_digest = ?,
+    permission_config_digest = ?,
+    identity_config_digest = ?,
+    bypass_config_digest = ?
+WHERE id = 1 AND permission_revision = ? AND identity_config_revision = ? AND bypass_revision = ?
+`
+
+type UpdateCurrentAuthConfigurationParams struct {
+	PermissionRevision     int64
+	IdentityConfigRevision int64
+	BypassRevision         int64
+	ValidatedConfigDigest  string
+	PermissionConfigDigest string
+	IdentityConfigDigest   string
+	BypassConfigDigest     string
+	PermissionRevisionOld  int64
+	IdentityRevisionOld    int64
+	BypassRevisionOld      int64
+}
+
+func (q *Queries) UpdateCurrentAuthConfiguration(ctx context.Context, arg UpdateCurrentAuthConfigurationParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateCurrentAuthConfiguration,
+		arg.PermissionRevision,
+		arg.IdentityConfigRevision,
+		arg.BypassRevision,
+		arg.ValidatedConfigDigest,
+		arg.PermissionConfigDigest,
+		arg.IdentityConfigDigest,
+		arg.BypassConfigDigest,
+		arg.PermissionRevisionOld,
+		arg.IdentityRevisionOld,
+		arg.BypassRevisionOld,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}

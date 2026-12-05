@@ -10,8 +10,8 @@ import (
 )
 
 const createSession = `-- name: CreateSession :one
-INSERT INTO session (token_sha256, user_id, epoch, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?) RETURNING id
+INSERT INTO session (token_sha256, user_id, epoch, revision, created_at, expires_at)
+VALUES (?, ?, ?, 1, ?, ?) RETURNING id
 `
 
 type CreateSessionParams struct {
@@ -79,25 +79,29 @@ func (q *Queries) LoginUser(ctx context.Context, usernameKey string) (User, erro
 }
 
 const readSession = `-- name: ReadSession :one
-SELECT s.id, s.token_sha256, s.epoch, s.expires_at,
-       u.id AS user_id, u.username, u.role, u.disabled, u.revision, u.created_at,
-       i.restore_epoch
-FROM session s JOIN user u ON u.id = s.user_id JOIN installation i ON i.id = 1
+SELECT s.id, s.token_sha256, s.epoch, s.revision AS credential_revision, s.expires_at,
+       u.id AS user_id, u.username, u.role, u.disabled, u.revision AS user_revision, u.created_at,
+       i.install_id, i.restore_epoch, c.permission_revision, c.identity_config_revision
+FROM session s JOIN user u ON u.id = s.user_id JOIN installation i ON i.id = 1 CROSS JOIN auth_current_config c
 WHERE s.token_sha256 = ?
 `
 
 type ReadSessionRow struct {
-	ID           int64
-	TokenSha256  string
-	Epoch        int64
-	ExpiresAt    int64
-	UserID       int64
-	Username     string
-	Role         string
-	Disabled     int64
-	Revision     int64
-	CreatedAt    int64
-	RestoreEpoch int64
+	ID                     int64
+	TokenSha256            string
+	Epoch                  int64
+	CredentialRevision     int64
+	ExpiresAt              int64
+	UserID                 int64
+	Username               string
+	Role                   string
+	Disabled               int64
+	UserRevision           int64
+	CreatedAt              int64
+	InstallID              string
+	RestoreEpoch           int64
+	PermissionRevision     int64
+	IdentityConfigRevision int64
 }
 
 func (q *Queries) ReadSession(ctx context.Context, tokenSha256 string) (ReadSessionRow, error) {
@@ -107,14 +111,18 @@ func (q *Queries) ReadSession(ctx context.Context, tokenSha256 string) (ReadSess
 		&i.ID,
 		&i.TokenSha256,
 		&i.Epoch,
+		&i.CredentialRevision,
 		&i.ExpiresAt,
 		&i.UserID,
 		&i.Username,
 		&i.Role,
 		&i.Disabled,
-		&i.Revision,
+		&i.UserRevision,
 		&i.CreatedAt,
+		&i.InstallID,
 		&i.RestoreEpoch,
+		&i.PermissionRevision,
+		&i.IdentityConfigRevision,
 	)
 	return i, err
 }

@@ -30,6 +30,18 @@ type ApiKey struct {
 	Epoch       int64
 	CreatedAt   int64
 	LastUsedAt  int64
+	Revision    int64
+}
+
+type AuthCurrentConfig struct {
+	ID                     int64
+	PermissionRevision     int64
+	IdentityConfigRevision int64
+	BypassRevision         int64
+	ValidatedConfigDigest  string
+	PermissionConfigDigest string
+	IdentityConfigDigest   string
+	BypassConfigDigest     string
 }
 
 type BoxsetSchemaHash struct {
@@ -174,6 +186,26 @@ type Session struct {
 	Epoch       int64
 	CreatedAt   int64
 	ExpiresAt   int64
+	Revision    int64
+}
+
+type Profile struct {
+	ID         int64
+	Name       string
+	Cutoff     string
+	SizeMinMib int64
+	SizeMaxMib sql.NullInt64
+	Revision   int64
+	CreatedAt  int64
+	UpdatedAt  int64
+}
+
+type ProfileQuality struct {
+	ProfileID         int64
+	Position          int64
+	Quality           string
+	Allowed           int64
+	CustomFormatScore int64
 }
 
 type Setup struct {

@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/bounded"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
+	"github.com/ViktorsBaikers/Boxset/internal/profile"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
@@ -82,6 +84,7 @@ type Server struct {
 	throttle      *throttle
 	loginThrottle *throttle
 	base          string
+	current       atomic.Pointer[auth.BypassConfig]
 	cop           *http.CrossOriginProtection
 	admission     *admission
 	routeDeadline time.Duration
@@ -177,7 +180,48 @@ func (s *Server) Attach(b Backend) {
 	if b.Sessions != nil {
 		b.Keys = b.Sessions.Keys()
 	}
+	input := auth.BypassConfig{
+		Enabled:        len(b.LocalBypass) > 0,
+		LocalBypass:    b.LocalBypass,
+		TrustedProxies: b.TrustedProxies,
+		AllowedHosts:   b.AllowedHosts,
+		URLBase:        s.base,
+	}
+	if b.DB == nil {
+		// A test composition without a store still has a coherent published
+		// snapshot; a production Attach always reconciles the real singleton.
+		input.Revision = 1
+		input.ValidatedConfigDigest = strings.Repeat("0", 64)
+		s.current.Store(&input)
+	} else {
+		var published auth.BypassConfig
+		if err := b.DB.Write(context.Background(), func(tx *sql.Tx) error {
+			cfg, err := auth.ReconcileCurrentConfiguration(context.Background(), tx, input)
+			published = cfg
+			return err
+		}); err != nil {
+			// A configuration this installation cannot reconcile publishes nothing:
+			// every gated route refuses rather than serving the previous snapshot.
+			s.current.Store(nil)
+			if b.Log != nil {
+				b.Log.Warn("current authority not published", "reason", "config_reconcile_failed")
+			}
+		} else {
+			s.current.Store(&published)
+		}
+	}
 	s.backend.Store(&b)
+}
+
+// CurrentBypass is the one current configuration snapshot the guard and the
+// current-authority rechecks read. Its bool names a published snapshot, not a
+// bypass grant.
+func (s *Server) CurrentBypass() (auth.BypassConfig, bool) {
+	cfg := s.current.Load()
+	if cfg == nil {
+		return auth.BypassConfig{}, false
+	}
+	return *cfg, true
 }
 
 // SetState records the lifecycle state the next /ping reports.
@@ -243,7 +287,7 @@ func (s *Server) UpdateUser(ctx context.Context, actor auth.Actor, id int64, pat
 	if b == nil || b.Sessions == nil {
 		return auth.User{}, errors.New("server: not attached")
 	}
-	u, err := b.Sessions.UpdateUser(ctx, actor, id, patch)
+	u, err := b.Sessions.UpdateUser(ctx, actor, id, patch, s)
 	if err == nil && b.Hub != nil {
 		// The edit committed, so its users frame carries the revision the trigger
 		// wrote: a reader invalidates against it instead of refetching blind. The
@@ -364,3 +408,72 @@ func (s *Server) Serve(l net.Listener) error {
 
 // Shutdown stops accepting connections and waits for requests in flight, until ctx ends.
 func (s *Server) Shutdown(ctx context.Context) error { return s.http.Shutdown(ctx) }
+
+func (s *Server) ListProfiles(ctx context.Context) ([]api.Profile, error) {
+	b := s.backend.Load()
+	if b == nil || b.DB == nil {
+		return nil, api.NewProblem(503, "recovering")
+	}
+	var out []api.Profile
+	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		profiles, err := profile.List(ctx, tx)
+		if err != nil {
+			return err
+		}
+		out = make([]api.Profile, 0, len(profiles))
+		for _, p := range profiles {
+			out = append(out, apiProfile(p))
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *Server) UpdateProfile(ctx context.Context, name string, patch api.ProfilePatch) (api.Profile, error) {
+	b := s.backend.Load()
+	if b == nil || b.DB == nil {
+		return api.Profile{}, api.NewProblem(503, "recovering")
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return api.Profile{}, api.NewProblem(401, "credential_invalid")
+	}
+	var out api.Profile
+	err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := actor.Recheck(ctx, storedb.New(tx), auth.RightLibraryManage, time.Now().UTC(), s); err != nil {
+			return err
+		}
+		updated, err := profile.Update(ctx, tx, name, profile.Patch{
+			ExpectedRevision: patch.ExpectedRevision,
+			Cutoff:           patch.Cutoff,
+			SizeMinMiB:       patch.SizeMinMiB,
+			SizeMaxMiB:       patch.SizeMaxMiB,
+			Items:            profileItems(patch.Items),
+		})
+		if err != nil {
+			return err
+		}
+		out = apiProfile(updated)
+		return nil
+	})
+	if err != nil {
+		return api.Profile{}, err
+	}
+	return out, nil
+}
+
+func apiProfile(p profile.Profile) api.Profile {
+	out := api.Profile{Name: p.Name, Cutoff: p.Cutoff, SizeMinMiB: p.SizeMinMiB, SizeMaxMiB: p.SizeMaxMiB, Revision: p.Revision}
+	for _, item := range p.Items {
+		out.Items = append(out.Items, api.ProfileQuality{Quality: item.Quality, Allowed: item.Allowed, CustomFormatScore: item.CustomFormatScore})
+	}
+	return out
+}
+
+func profileItems(items []api.ProfileQuality) []profile.Item {
+	out := make([]profile.Item, 0, len(items))
+	for _, item := range items {
+		out = append(out, profile.Item{Quality: item.Quality, Allowed: item.Allowed, CustomFormatScore: item.CustomFormatScore})
+	}
+	return out
+}

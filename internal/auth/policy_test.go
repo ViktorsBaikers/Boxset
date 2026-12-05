@@ -80,14 +80,14 @@ func TestScopeIntersection(t *testing.T) {
 			t.Fatal(err)
 		}
 		p, err := k.Authenticate(t.Context(), token)
-		if err != nil || !p.Has(RightUsersRead) || p.Has(RightUsersWrite) != (scope != "read") {
+		if err != nil || !p.Has(RightUsersRead) || p.Has(RightAccountsManage) != (scope == "admin") {
 			t.Fatal("admin scope", err)
 		}
 		if err := s.db.Write(t.Context(), func(tx *sql.Tx) error { _, e := tx.Exec("UPDATE user SET role='viewer'"); return e }); err != nil {
 			t.Fatal(err)
 		}
 		p, err = k.Authenticate(t.Context(), token)
-		if err != nil || !p.Has(RightStatusRead) || p.Has(RightUsersRead) || p.Has(RightUsersWrite) {
+		if err != nil || !p.Has(RightStatusRead) || p.Has(RightUsersRead) || p.Has(RightAccountsManage) {
 			t.Fatal("current role intersection", err)
 		}
 		if err := k.Revoke(t.Context(), id); err != nil {
@@ -102,11 +102,40 @@ func TestScopeIntersection(t *testing.T) {
 	}
 }
 
+// TestIndexerAdminScope grants provider management without account management:
+// the indexer-admin key may run provider routes and still cannot edit users.
+func TestActorRecheckIndexerAdminScope(t *testing.T) {
+	s := sessionFixture(t, "owner")
+	target, err := CreateUser(t.Context(), s.db, NewHasher(), "control", "synthetic-valid-password", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := s.Keys().Create(t.Context(), "owner", "indexers", "indexer-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := s.Keys().Authenticate(t.Context(), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !key.Has(RightProvidersManage) {
+		t.Fatalf("indexer-admin rights = %v, want providers:manage", key.Rights)
+	}
+	if key.Has(RightAccountsManage) {
+		t.Fatalf("indexer-admin rights = %v, want no accounts:manage", key.Rights)
+	}
+	role := RoleViewer
+	patch := UserPatch{ExpectedRevision: target.Revision, Role: &role}
+	if _, err := s.UpdateUser(t.Context(), ActorOf(key), target.ID, patch, authority()); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("indexer-admin edit = %v, want ErrForbidden", err)
+	}
+}
+
 // TestActorRecheckDecidesTheRoutesRight requires the use-time recheck to decide
 // the right its calling route authorizes, never a fixed one: a credential that
-// holds users:write is still refused for a right its route needs and its role
-// never grants, and a credential that holds users:read without users:write is
-// admitted for the right it does hold.
+// holds accounts:manage is still refused for a right its route needs and its
+// role never grants, and a credential that holds users:read without
+// accounts:manage is admitted for the right it does hold.
 func TestActorRecheckDecidesTheRoutesRight(t *testing.T) {
 	s := sessionFixture(t, "owner")
 	owner, _, _, err := s.Login(t.Context(), "owner", "correct horse battery")
@@ -121,14 +150,15 @@ func TestActorRecheckDecidesTheRoutesRight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reader.Has(RightUsersRead) || reader.Has(RightUsersWrite) {
-		t.Fatalf("read-scope key rights = %v, want users:read without users:write", reader.Rights)
+	if !reader.Has(RightUsersRead) || reader.Has(RightAccountsManage) {
+		t.Fatalf("read-scope key rights = %v, want users:read without accounts:manage", reader.Rights)
 	}
 	recheck := func(session Session, right string) error {
 		t.Helper()
 		now := s.now().UTC()
 		return s.db.Write(t.Context(), func(tx *sql.Tx) error {
-			return ActorOf(session).recheck(t.Context(), storedb.New(tx), right, now)
+			_, err := ActorOf(session).Recheck(t.Context(), storedb.New(tx), right, now, authority())
+			return err
 		})
 	}
 	if err := recheck(owner, RightSetupCreate); !errors.Is(err, ErrForbidden) {
@@ -137,11 +167,11 @@ func TestActorRecheckDecidesTheRoutesRight(t *testing.T) {
 	if err := recheck(reader, RightUsersRead); err != nil {
 		t.Fatalf("recheck for the right the read-scope route needs = %v, want nil", err)
 	}
-	if err := recheck(reader, RightUsersWrite); !errors.Is(err, ErrForbidden) {
+	if err := recheck(reader, RightAccountsManage); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("recheck for a right the read scope never held = %v, want ErrForbidden", err)
 	}
 	// A right withdrawn from the role while the request waited is refused for
-	// the right the route needs, not for users:write.
+	// the right the route needs, not for accounts:manage.
 	if err := s.db.Write(t.Context(), func(tx *sql.Tx) error { _, e := tx.Exec("UPDATE user SET role='viewer'"); return e }); err != nil {
 		t.Fatal(err)
 	}
@@ -150,11 +180,11 @@ func TestActorRecheckDecidesTheRoutesRight(t *testing.T) {
 	}
 }
 
-// TestSessionsUpdateUserRechecksUsersWrite requires the production edit route to
-// supply users:write to its use-time recheck: a read-scope credential that holds
-// users:read without users:write is refused, and a write-scope credential commits
-// the same edit.
-func TestSessionsUpdateUserRechecksUsersWrite(t *testing.T) {
+// TestSessionsUpdateUserRechecksAccountsManage requires the production edit route
+// to supply accounts:manage to its use-time recheck: a read-scope credential that
+// holds users:read without accounts:manage is refused, and an admin-scope
+// credential commits the same edit.
+func TestSessionsUpdateUserRechecksAccountsManage(t *testing.T) {
 	s := sessionFixture(t, "owner")
 	target, err := CreateUser(t.Context(), s.db, NewHasher(), "control", "synthetic-valid-password", RoleMember)
 	if err != nil {
@@ -165,7 +195,7 @@ func TestSessionsUpdateUserRechecksUsersWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, writeKey, err := keys.Create(t.Context(), "owner", "desk", "write")
+	_, writeKey, err := keys.Create(t.Context(), "owner", "desk", "admin")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,20 +207,20 @@ func TestSessionsUpdateUserRechecksUsersWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reader.Has(RightUsersRead) || reader.Has(RightUsersWrite) || !writer.Has(RightUsersWrite) {
-		t.Fatalf("key rights read=%v write=%v, want users:read without users:write and users:write", reader.Rights, writer.Rights)
+	if !reader.Has(RightUsersRead) || reader.Has(RightAccountsManage) || !writer.Has(RightAccountsManage) {
+		t.Fatalf("key rights read=%v write=%v, want user reads without accounts:manage on the read key and accounts:manage on the admin key", reader.Rights, writer.Rights)
 	}
 	role := RoleViewer
 	patch := UserPatch{ExpectedRevision: target.Revision, Role: &role}
-	if _, err := s.UpdateUser(t.Context(), ActorOf(reader), target.ID, patch); !errors.Is(err, ErrForbidden) {
+	if _, err := s.UpdateUser(t.Context(), ActorOf(reader), target.ID, patch, authority()); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("edit by a read-scope key = %v, want ErrForbidden", err)
 	}
 	// The write-scope control proves the refusal above is the right, not the
 	// route refusing every credential. It carries the same expected revision, so
 	// a denied request that had committed anything would conflict here.
-	updated, err := s.UpdateUser(t.Context(), ActorOf(writer), target.ID, patch)
+	updated, err := s.UpdateUser(t.Context(), ActorOf(writer), target.ID, patch, authority())
 	if err != nil {
-		t.Fatalf("edit by a write-scope key = %v, want nil", err)
+		t.Fatalf("edit by an admin-scope key = %v, want nil", err)
 	}
 	if updated.Role != RoleViewer || updated.Revision != target.Revision+1 {
 		t.Fatalf("committed edit = %+v, want role=viewer revision=%d", updated, target.Revision+1)

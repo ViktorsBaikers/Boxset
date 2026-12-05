@@ -1,0 +1,186 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/profile"
+	"github.com/ViktorsBaikers/Boxset/internal/store"
+)
+
+type profileService struct {
+	fakeService
+	db *store.DB
+}
+
+func (s *profileService) ListProfiles(ctx context.Context) ([]Profile, error) {
+	var out []Profile
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		profiles, err := profile.List(ctx, tx)
+		if err != nil {
+			return err
+		}
+		out = make([]Profile, 0, len(profiles))
+		for _, p := range profiles {
+			out = append(out, profileOf(p))
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *profileService) UpdateProfile(ctx context.Context, name string, patch ProfilePatch) (Profile, error) {
+	var out Profile
+	err := s.db.Write(ctx, func(tx *sql.Tx) error {
+		updated, err := profile.Update(ctx, tx, name, profile.Patch{
+			ExpectedRevision: patch.ExpectedRevision,
+			Cutoff:           patch.Cutoff,
+			SizeMinMiB:       patch.SizeMinMiB,
+			SizeMaxMiB:       patch.SizeMaxMiB,
+			Items:            profileItems(patch.Items),
+		})
+		if err != nil {
+			return err
+		}
+		out = profileOf(updated)
+		return nil
+	})
+	return out, err
+}
+
+func profileOf(p profile.Profile) Profile {
+	out := Profile{Name: p.Name, Cutoff: p.Cutoff, SizeMinMiB: p.SizeMinMiB, SizeMaxMiB: p.SizeMaxMiB, Revision: p.Revision}
+	for _, item := range p.Items {
+		out.Items = append(out.Items, ProfileQuality{Quality: item.Quality, Allowed: item.Allowed, CustomFormatScore: item.CustomFormatScore})
+	}
+	return out
+}
+
+func profileItems(items []ProfileQuality) []profile.Item {
+	out := make([]profile.Item, 0, len(items))
+	for _, item := range items {
+		out = append(out, profile.Item{Quality: item.Quality, Allowed: item.Allowed, CustomFormatScore: item.CustomFormatScore})
+	}
+	return out
+}
+
+func profileFixture(t *testing.T) http.Handler {
+	t.Helper()
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mux := http.NewServeMux()
+	New(mux, &profileService{db: db})
+	return mux
+}
+
+func settingsRequest(t *testing.T, h http.Handler, method, target, body string, rights []string, credential string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(method, Prefix+target, strings.NewReader(body))
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	ctx := r.Context()
+	if rights != nil {
+		ctx = auth.WithPrincipal(ctx, auth.Principal{Rights: rights})
+	}
+	if credential != "" {
+		ctx = auth.WithSession(ctx, auth.Session{Credential: credential})
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r.WithContext(ctx))
+	return w
+}
+
+var profileRead = []string{auth.RightStatusRead, auth.RightLibraryRead}
+
+func problemCode(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	var p Problem
+	if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil {
+		t.Fatalf("problem body %q: %v", w.Body.String(), err)
+	}
+	return p.Code
+}
+
+func profileList(t *testing.T, h http.Handler) []Profile {
+	t.Helper()
+	w := settingsRequest(t, h, "GET", "/settings/profiles", "", profileRead, "cookie")
+	if w.Code != http.StatusOK {
+		t.Fatalf("list profiles = %d %s", w.Code, w.Body.String())
+	}
+	var out []Profile
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestProfileReadAndEditContract(t *testing.T) {
+	h := profileFixture(t)
+	profiles := profileList(t, h)
+	if len(profiles) != 3 {
+		t.Fatalf("profiles = %d, want the three seeds", len(profiles))
+	}
+	names := []string{profiles[0].Name, profiles[1].Name, profiles[2].Name}
+	if !slices.Equal(names, []string{"any", "HD-1080p", "HD-720p/SD"}) {
+		t.Fatalf("profile order = %v", names)
+	}
+
+	if w := settingsRequest(t, h, "GET", "/settings/profiles", "", nil, ""); w.Code != http.StatusUnauthorized || problemCode(t, w) != "unauthenticated" {
+		t.Fatalf("unauthenticated list = %d %s", w.Code, w.Body.String())
+	}
+
+	var target Profile
+	for _, p := range profiles {
+		if p.Name == "HD-1080p" {
+			target = p
+		}
+	}
+	if len(target.Items) != 19 || target.Cutoff != "bluray-1080p" {
+		t.Fatalf("HD-1080p = %+v", target)
+	}
+	patchBody := func(p Profile, revision int64, cutoff string) string {
+		t.Helper()
+		body, err := json.Marshal(ProfilePatch{ExpectedRevision: revision, Cutoff: cutoff, SizeMinMiB: p.SizeMinMiB, SizeMaxMiB: p.SizeMaxMiB, Items: p.Items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+
+	if w := settingsRequest(t, h, "PATCH", "/settings/profiles/HD-1080p", patchBody(target, target.Revision, target.Cutoff), profileRead, "key"); w.Code != http.StatusForbidden || problemCode(t, w) != "forbidden" {
+		t.Fatalf("read-scope edit = %d %s", w.Code, w.Body.String())
+	}
+	if w := settingsRequest(t, h, "PATCH", "/settings/profiles/HD-1080p", patchBody(target, target.Revision+1, target.Cutoff), append(profileRead, auth.RightLibraryManage), "cookie"); w.Code != http.StatusConflict || problemCode(t, w) != "revision_conflict" {
+		t.Fatalf("stale edit = %d %s", w.Code, w.Body.String())
+	}
+	if w := settingsRequest(t, h, "PATCH", "/settings/profiles/HD-1080p", patchBody(target, target.Revision, "not-a-quality"), append(profileRead, auth.RightLibraryManage), "cookie"); w.Code != http.StatusUnprocessableEntity || problemCode(t, w) != "profile_invalid" {
+		t.Fatalf("invalid cutoff = %d %s", w.Code, w.Body.String())
+	}
+	if w := settingsRequest(t, h, "PATCH", "/settings/profiles/unknown", patchBody(target, target.Revision, target.Cutoff), append(profileRead, auth.RightLibraryManage), "cookie"); w.Code != http.StatusNotFound || problemCode(t, w) != "profile_not_found" {
+		t.Fatalf("unknown profile = %d %s", w.Code, w.Body.String())
+	}
+
+	w := settingsRequest(t, h, "PATCH", "/settings/profiles/HD-1080p", patchBody(target, target.Revision, target.Cutoff), append(profileRead, auth.RightLibraryManage), "cookie")
+	if w.Code != http.StatusOK {
+		t.Fatalf("edit = %d %s", w.Code, w.Body.String())
+	}
+	var updated Profile
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Revision != target.Revision+1 || updated.Cutoff != target.Cutoff || len(updated.Items) != 19 {
+		t.Fatalf("updated = %+v", updated)
+	}
+}

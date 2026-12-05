@@ -27,7 +27,7 @@ func (s *Sessions) Keys() *Keys  { return &Keys{sessions: s} }
 
 func (k *Keys) Create(ctx context.Context, username, name, scope string) (int64, string, error) {
 	_, key, err := UsernameIdentity(username)
-	if err != nil || !utf8.ValidString(name) || len(name) == 0 || len(name) > 128 || strings.IndexFunc(name, unicode.IsControl) >= 0 || (scope != "read" && scope != "write" && scope != "admin") {
+	if err != nil || !utf8.ValidString(name) || len(name) == 0 || len(name) > 128 || strings.IndexFunc(name, unicode.IsControl) >= 0 || (scope != "read" && scope != "write" && scope != "indexer-admin" && scope != "admin") {
 		return 0, "", ErrKeyInput
 	}
 	var random [32]byte
@@ -113,5 +113,5 @@ func (k *Keys) Authenticate(ctx context.Context, token string) (Session, error) 
 		s.keys[row.TokenSha256] = item
 	}
 	s.mu.Unlock()
-	return Session{ID: row.ID, User: User{ID: row.UserID, Username: row.Username, Role: row.Role, Revision: row.Revision, CreatedAt: time.Unix(row.CreatedAt, 0).UTC()}, Rights: (Policy{}).Rights(row.Role, row.Scope), Credential: "key", RestoreEpoch: row.RestoreEpoch, tokenSHA256: row.TokenSha256}, nil
+	return Session{ID: row.ID, User: User{ID: row.UserID, Username: row.Username, Role: row.Role, Revision: row.UserRevision, CreatedAt: time.Unix(row.CreatedAt, 0).UTC()}, Rights: (Policy{}).Rights(row.Role, row.Scope), Credential: "key", RestoreEpoch: row.RestoreEpoch, InstallationID: row.InstallID, CredentialRevision: row.CredentialRevision, UserRevision: row.UserRevision, PermissionRevision: row.PermissionRevision, IdentityConfigRevision: row.IdentityConfigRevision, tokenSHA256: row.TokenSha256}, nil
 }

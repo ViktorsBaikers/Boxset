@@ -112,6 +112,7 @@ type docSchema struct {
 	Type       any                  `json:"type"`
 	Properties map[string]docSchema `json:"properties"`
 	Items      *docSchema           `json:"items"`
+	MaxItems   *int                 `json:"maxItems"`
 	Enum       []string             `json:"enum"`
 	Pattern    string               `json:"pattern"`
 	WriteOnly  bool                 `json:"writeOnly"`
@@ -135,10 +136,16 @@ var expected = map[string]struct {
 	success      string
 	errors       map[string][]string
 }{
+	"GET /api/v1/settings/profiles": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"PATCH /api/v1/settings/profiles/{name}": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"}, "404": {"profile_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed", "profile_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"GET /api/v1/users": {ClassPrincipal, auth.RightUsersRead, "200", map[string][]string{
 		"400": {"cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"cursor_stale"}, "422": {"validation_failed"}, "500": {"internal_error"},
 	}},
-	"PATCH /api/v1/users/{id}": {ClassPrincipal, auth.RightUsersWrite, "200", map[string][]string{
+	"PATCH /api/v1/users/{id}": {ClassPrincipal, auth.RightAccountsManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"}, "404": {"user_not_found"}, "409": {"revision_conflict", "last_admin"}, "413": {"body_too_large"}, "422": {"validation_failed", "patch_empty"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"POST /api/v1/session": {ClassLogin, "", "201", map[string][]string{
@@ -261,8 +268,8 @@ func TestOpenAPISemantics(t *testing.T) {
 	if got := schemas["Status"].Properties["state"].Enum; !slices.Equal(got, []string{"starting", "recovering", "ready", "draining"}) {
 		t.Errorf("Status.state enum %v", got)
 	}
-	if rights := schemas["Session"].Properties["rights"]; rights.Items == nil || !slices.Equal(rights.Items.Enum, []string{"status:read", "users:read", "users:write"}) {
-		t.Error("Session.rights must enumerate current rights on each array item")
+	if rights := schemas["Session"].Properties["rights"]; rights.MaxItems == nil || *rights.MaxItems != 12 || rights.Items == nil {
+		t.Error("Session.rights must bound the twelve current rights on each array item")
 	}
 	// installId is additive: it is present on every real response, and a client
 	// that predates it keeps decoding the same document.

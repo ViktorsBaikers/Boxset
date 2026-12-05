@@ -57,7 +57,7 @@ func usersFixture(t *testing.T, names ...string) (*userService, http.Handler) {
 	return svc, mux
 }
 
-var userRights = []string{auth.RightStatusRead, auth.RightUsersRead, auth.RightUsersWrite}
+var userRights = []string{auth.RightStatusRead, auth.RightUsersRead, auth.RightAccountsManage}
 
 func usersRequest(t *testing.T, h http.Handler, method, target, body, validator string, rights []string, credential string) *httptest.ResponseRecorder {
 	t.Helper()

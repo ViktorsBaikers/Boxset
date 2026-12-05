@@ -117,7 +117,7 @@ func TestSessionCurrentRightsEpochAndStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity, err := s.Authenticate(t.Context(), token)
-	if err != nil || len(identity.Rights) != 1 || identity.Rights[0] != "status:read" {
+	if err != nil || len(identity.Rights) != 2 || !identity.Has(RightStatusRead) || !identity.Has(RightLibraryRead) {
 		t.Fatal("current rights not applied")
 	}
 	if err := s.db.Write(t.Context(), func(tx *sql.Tx) error {

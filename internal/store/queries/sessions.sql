@@ -1,15 +1,16 @@
 -- name: LoginUser :one
-SELECT * FROM user WHERE username_key = ?;
+SELECT id, username, username_key, password_phc, role, disabled, revision, created_at
+FROM user WHERE username_key = ?;
 
 -- name: CreateSession :one
-INSERT INTO session (token_sha256, user_id, epoch, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?) RETURNING id;
+INSERT INTO session (token_sha256, user_id, epoch, revision, created_at, expires_at)
+VALUES (?, ?, ?, 1, ?, ?) RETURNING id;
 
 -- name: ReadSession :one
-SELECT s.id, s.token_sha256, s.epoch, s.expires_at,
-       u.id AS user_id, u.username, u.role, u.disabled, u.revision, u.created_at,
-       i.restore_epoch
-FROM session s JOIN user u ON u.id = s.user_id JOIN installation i ON i.id = 1
+SELECT s.id, s.token_sha256, s.epoch, s.revision AS credential_revision, s.expires_at,
+       u.id AS user_id, u.username, u.role, u.disabled, u.revision AS user_revision, u.created_at,
+       i.install_id, i.restore_epoch, c.permission_revision, c.identity_config_revision
+FROM session s JOIN user u ON u.id = s.user_id JOIN installation i ON i.id = 1 CROSS JOIN auth_current_config c
 WHERE s.token_sha256 = ?;
 
 -- name: ExtendSession :exec

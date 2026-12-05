@@ -29,40 +29,47 @@ type CredentialRef struct {
 	credential string
 	// lookup is the stored SHA-256 index of the matched session or key row, so a
 	// reused row id can never alias another credential.
-	lookup   string
-	user     int64
-	rights   string // the accepted right set, sorted and space-joined
-	epoch    int64
-	expires  time.Time
-	peer     string // bypass: the direct TCP peer the decision matched
-	allowed  string // bypass: the local-bypass prefixes in use, canonical and comma-joined
-	trusted  string // bypass: the trusted-proxy prefixes in use, canonical and comma-joined
-	bypasses bool
+	lookup     string
+	user       int64
+	revision   int64
+	rights     string // the accepted right set, sorted and space-joined
+	epoch      int64
+	expires    time.Time
+	peer       string // bypass: the direct TCP peer the decision matched
+	allowed    string // bypass: the local-bypass prefixes in use, canonical and comma-joined
+	trusted    string // bypass: the trusted-proxy prefixes in use, canonical and comma-joined
+	bypassRev  int64  // bypass: the published revision the grant was accepted at
+	configHash string // bypass: the published validated-config digest the grant was accepted at
+	bypasses   bool
 }
 
 // SessionRef is the ref of a validated session cookie.
 func SessionRef(s Session) CredentialRef {
-	return CredentialRef{credential: s.Credential, lookup: s.tokenSHA256, user: s.User.ID, rights: rightsKey(s.Rights), epoch: s.RestoreEpoch, expires: s.ExpiresAt}
+	return CredentialRef{credential: s.Credential, lookup: s.tokenSHA256, user: s.User.ID, revision: s.CredentialRevision, rights: rightsKey(s.Rights), epoch: s.RestoreEpoch, expires: s.ExpiresAt}
 }
 
 // KeyRef is the ref of a validated API key.
 func KeyRef(s Session) CredentialRef {
-	return CredentialRef{credential: s.Credential, lookup: s.tokenSHA256, user: s.User.ID, rights: rightsKey(s.Rights), epoch: s.RestoreEpoch}
+	return CredentialRef{credential: s.Credential, lookup: s.tokenSHA256, user: s.User.ID, revision: s.CredentialRevision, rights: rightsKey(s.Rights), epoch: s.RestoreEpoch}
 }
 
 // BypassRef is the ref of the direct-peer grant: the peer the decision matched
-// and the configuration it read. It reports false for a peer the grant does not
-// cover, so the guard mints no ref from a provenance it would not serve.
-func BypassRef(remote string, local, trusted []netip.Prefix) (CredentialRef, bool) {
-	if !peerMatches(remote, local) || peerMatches(remote, trusted) {
+// and the configuration it read. It carries the published revision and digest so
+// a later decision can tell that the grant was narrowed or removed. It reports
+// false for a peer the grant does not cover, so the guard mints no ref from a
+// provenance it would not serve.
+func BypassRef(remote string, cfg BypassConfig) (CredentialRef, bool) {
+	if !peerMatches(remote, cfg.LocalBypass) || peerMatches(remote, cfg.TrustedProxies) {
 		return CredentialRef{}, false
 	}
 	return CredentialRef{
 		credential: CredentialLocalBypass,
-		rights:     rightsKey([]string{RightStatusRead, RightUsersRead, RightUsersWrite}),
+		rights:     rightsKey(BypassRights()),
 		peer:       remote,
-		allowed:    prefixKey(local),
-		trusted:    prefixKey(trusted),
+		allowed:    prefixKey(cfg.LocalBypass),
+		trusted:    prefixKey(cfg.TrustedProxies),
+		bypassRev:  cfg.Revision,
+		configHash: cfg.ValidatedConfigDigest,
 		bypasses:   true,
 	}, true
 }
@@ -118,7 +125,7 @@ func (r CredentialRef) Valid() bool {
 // a downgrade or a narrower scope ends the grant, and a right this ref never held
 // is never added. The direct-peer grant holds no row, so its peer and
 // configuration are re-decided from what the ref kept before that call.
-func Revalidate(ctx context.Context, db *store.DB, ref CredentialRef, now time.Time) (Principal, time.Time, error) {
+func Revalidate(ctx context.Context, db *store.DB, ref CredentialRef, now time.Time, current CurrentAuthority) (Principal, time.Time, error) {
 	if db == nil || !ref.Valid() {
 		return Principal{}, time.Time{}, ErrSessionInvalid
 	}
@@ -130,13 +137,25 @@ func Revalidate(ctx context.Context, db *store.DB, ref CredentialRef, now time.T
 		(!peerMatches(ref.peer, parsePrefixes(ref.allowed)) || peerMatches(ref.peer, parsePrefixes(ref.trusted))) {
 		return Principal{}, time.Time{}, ErrSessionInvalid
 	}
+	var principal Principal
+	var cfg storedb.AuthCurrentConfig
 	err := db.Read(ctx, func(tx *sql.Tx) error {
 		q := storedb.New(tx)
+		var err error
+		cfg, err = q.GetCurrentAuthConfiguration(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrSessionInvalid
+		}
+		if err != nil {
+			return err
+		}
 		actor := ref.actor()
 		for _, right := range accepted {
-			if err := actor.recheck(ctx, q, right, now); err != nil {
+			p, err := actor.Recheck(ctx, q, right, now, current)
+			if err != nil {
 				return err
 			}
+			principal = p
 		}
 		return nil
 	})
@@ -146,13 +165,25 @@ func Revalidate(ctx context.Context, db *store.DB, ref CredentialRef, now time.T
 	if err != nil {
 		return Principal{}, time.Time{}, err
 	}
-	return Principal{Rights: accepted}, ref.expires, nil
+	// The accepted right set is the clamped set: the stream is granted exactly
+	// what the guard accepted, never a wider current role. Re-mint the exact
+	// authority from that set so its permission key names the rights returned.
+	principal.Rights = accepted
+	credentialRevision := ref.revision
+	if ref.credential == CredentialLocalBypass {
+		credentialRevision = cfg.BypassRevision
+	}
+	principal.exact = exactAuthority(principal.installation, principal.userID, principal.userRevision, principal.credential, ref.epoch, credentialRevision, cfg, accepted)
+	return principal, ref.expires, nil
 }
 
 // actor is the ref in the guard's own provenance form, so the one decision can be
 // re-run for it.
 func (r CredentialRef) actor() Actor {
-	return Actor{verifier: r.lookup, userID: r.user, credential: r.credential, epoch: r.epoch, expires: r.expires}
+	return Actor{
+		verifier: r.lookup, userID: r.user, credential: r.credential, epoch: r.epoch,
+		expires: r.expires, revision: r.revision, bypassRev: r.bypassRev, configHash: r.configHash,
+	}
 }
 
 // rightsKey is the comparable form of one right set.

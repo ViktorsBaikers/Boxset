@@ -29,7 +29,15 @@ type Session struct {
 	Credential   string
 	RestoreEpoch int64
 	ExpiresAt    time.Time
-	tokenSHA256  string
+	// InstallationID and CredentialRevision are the confirmed provenance the
+	// persistent subject and exact authority need. They are set only from the
+	// stored row this authentication read.
+	InstallationID         string
+	CredentialRevision     int64
+	UserRevision           int64
+	PermissionRevision     int64
+	IdentityConfigRevision int64
+	tokenSHA256            string
 	// LocalBypassEnabled reports that the installation configures the direct-peer
 	// grant; it is a fact for the warning, never a grant by itself.
 	LocalBypassEnabled bool
@@ -71,13 +79,6 @@ func (s *Setup) Sessions() *Sessions {
 
 func (s *Setup) SessionsWithClock(now func() time.Time) *Sessions {
 	return &Sessions{db: s.db, hasher: s.hasher, now: now, expiry: make(map[string]sessionExpiry, sessionMemoryEntries), keys: make(map[string]sessionExpiry, sessionMemoryEntries), flush: make(chan struct{}, 1)}
-}
-
-func roleRights(role string) []string {
-	if role == RoleAdmin {
-		return []string{RightStatusRead, RightUsersRead, RightUsersWrite}
-	}
-	return []string{RightStatusRead}
 }
 
 // Login returns a credential only to the cookie writer, after the insert commits.
@@ -128,10 +129,19 @@ func (s *Sessions) Login(ctx context.Context, username, password string) (Sessio
 		if e != nil {
 			return e
 		}
+		cfg, e := q.GetCurrentAuthConfiguration(ctx)
+		if e != nil {
+			return e
+		}
 		result.User.Role = current.Role
 		result.User.Revision = current.Revision
 		result.Rights = roleRights(current.Role)
 		result.RestoreEpoch = i.RestoreEpoch
+		result.InstallationID = i.InstallID
+		result.CredentialRevision = 1
+		result.UserRevision = current.Revision
+		result.PermissionRevision = cfg.PermissionRevision
+		result.IdentityConfigRevision = cfg.IdentityConfigRevision
 		installation = i.InstallID
 		result.ID, e = q.CreateSession(ctx, storedb.CreateSessionParams{TokenSha256: hex.EncodeToString(v[:]), UserID: user.ID, Epoch: i.RestoreEpoch, CreatedAt: now.Unix(), ExpiresAt: result.ExpiresAt.Unix()})
 		return e
@@ -232,7 +242,7 @@ func (s *Sessions) AuthenticateReadOnly(ctx context.Context, token string) (Sess
 		s.expiry[key] = pending
 		expires = pending.expires
 	}
-	return Session{ID: row.ID, User: User{ID: row.UserID, Username: row.Username, Role: row.Role, Revision: row.Revision, CreatedAt: time.Unix(row.CreatedAt, 0).UTC()}, Rights: roleRights(row.Role), Credential: "cookie", RestoreEpoch: row.RestoreEpoch, ExpiresAt: expires, tokenSHA256: key}, nil
+	return Session{ID: row.ID, User: User{ID: row.UserID, Username: row.Username, Role: row.Role, Revision: row.UserRevision, CreatedAt: time.Unix(row.CreatedAt, 0).UTC()}, Rights: roleRights(row.Role), Credential: "cookie", RestoreEpoch: row.RestoreEpoch, ExpiresAt: expires, InstallationID: row.InstallID, CredentialRevision: row.CredentialRevision, UserRevision: row.UserRevision, PermissionRevision: row.PermissionRevision, IdentityConfigRevision: row.IdentityConfigRevision, tokenSHA256: key}, nil
 }
 
 func (s *Sessions) Logout(ctx context.Context, session Session) error {

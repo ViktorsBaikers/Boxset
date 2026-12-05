@@ -46,6 +46,7 @@ func (a *access) open() {
 		a.t.Fatal(err)
 	}
 	a.db = db
+	ensureCurrent(a.t, db)
 }
 
 // reopen closes the store and opens the replaced file.
@@ -267,7 +268,7 @@ func TestRestoreReconcilesCurrentUsers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if (Principal{Rights: identity.Rights}).Has(RightUsersWrite) {
+	if (Principal{Rights: identity.Rights}).Has(RightAccountsManage) {
 		t.Fatalf("the demoted account kept %v", identity.Rights)
 	}
 	if _, err := a.signIn("user-v"); err != nil {

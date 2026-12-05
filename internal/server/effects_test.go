@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -21,7 +22,14 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
+	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
+
+type testCurrent struct{}
+
+func (testCurrent) CurrentBypass() (auth.BypassConfig, bool) {
+	return auth.BypassConfig{Revision: 1, ValidatedConfigDigest: "0000000000000000000000000000000000000000000000000000000000000000"}, true
+}
 
 // fixedResolver answers one table of names, so an approved Private origin is reached
 // on loopback without the host resolver.
@@ -92,7 +100,7 @@ func TestEffectsOutboundComposition(t *testing.T) {
 				return func() {}, nil
 			},
 		},
-	}, slog.New(slog.DiscardHandler))
+	}, slog.New(slog.DiscardHandler), testCurrent{})
 	if err != nil {
 		t.Fatalf("NewEffects: %v", err)
 	}
@@ -265,5 +273,53 @@ func TestEffectsMutationSendsFromAnAttempt(t *testing.T) {
 	}
 	if got := served.Load(); got != 1 {
 		t.Fatalf("the peer served %d requests, want the attempt's one send", got)
+	}
+}
+
+func TestCurrentAuthorityRevisionSources(t *testing.T) {
+	in, _ := signedIn(t, "")
+	first, ok := in.s.CurrentBypass()
+	if !ok || first.Revision != 1 || len(first.ValidatedConfigDigest) != 64 {
+		t.Fatalf("first published config = %+v, %v", first, ok)
+	}
+	b := *in.s.backend.Load()
+	in.s.Attach(b)
+	unchanged, ok := in.s.CurrentBypass()
+	if !ok || unchanged.Revision != first.Revision || unchanged.ValidatedConfigDigest != first.ValidatedConfigDigest {
+		t.Fatalf("unchanged restart = %+v, %v", unchanged, ok)
+	}
+	b.LocalBypass = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
+	in.s.Attach(b)
+	changed, ok := in.s.CurrentBypass()
+	if !ok || changed.Revision != first.Revision+1 || changed.ValidatedConfigDigest == first.ValidatedConfigDigest {
+		t.Fatalf("changed config = %+v, %v", changed, ok)
+	}
+	// A direct-peer grant minted at the published revision is current, then a
+	// narrowed configuration ends it without rotating any credential.
+	epoch, err := in.s.backend.Load().Setup.Sessions().Epoch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := auth.BypassActor(epoch, changed)
+	if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+		_, err := actor.Recheck(t.Context(), storedb.New(tx), auth.RightStatusRead, time.Now().UTC(), in.s)
+		return err
+	}); err != nil {
+		t.Fatalf("current bypass grant = %v", err)
+	}
+	b.AllowedHosts = []string{"narrowed.example"}
+	in.s.Attach(b)
+	if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+		_, err := actor.Recheck(t.Context(), storedb.New(tx), auth.RightStatusRead, time.Now().UTC(), in.s)
+		return err
+	}); !errors.Is(err, auth.ErrSessionInvalid) {
+		t.Fatalf("narrowed bypass grant = %v, want ErrSessionInvalid", err)
+	}
+	// A snapshot that did not publish denies every protected request instead of
+	// serving the previous grant.
+	in.s.current.Store(nil)
+	w := request(in.h, "GET", "/api/v1/system/status", "")
+	if w.Code != 401 || code(t, w) != "credential_invalid" {
+		t.Fatalf("unpublished authority status=%d body=%s", w.Code, w.Body.String())
 	}
 }

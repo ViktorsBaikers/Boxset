@@ -281,7 +281,7 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	}()
 	backend.Recovering = recovering
 	// The one composition of this installation. Nothing in it runs yet.
-	effects, err := NewEffects(db, backend.Setup, cfg, log)
+	effects, err := NewEffects(db, backend.Setup, cfg, log, srv)
 	if err != nil {
 		return fail("effects_unavailable", err)
 	}

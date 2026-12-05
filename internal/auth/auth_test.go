@@ -23,7 +23,30 @@ func openStore(t *testing.T, dir string) *store.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ensureCurrent(t, db)
 	return db
+}
+
+// ensureCurrent reconciles the one current-configuration row the auth decision
+// requires. Production does this before Server exposure.
+func ensureCurrent(t *testing.T, db *store.DB) {
+	t.Helper()
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := ReconcileCurrentConfiguration(t.Context(), tx, BypassConfig{})
+		return err
+	}); err != nil {
+		t.Fatalf("current configuration: %v", err)
+	}
+}
+
+// testAuthority is a published current-configuration snapshot for package auth
+// tests. The production Server implements the same interface.
+type testAuthority struct{ cfg BypassConfig }
+
+func (a testAuthority) CurrentBypass() (BypassConfig, bool) { return a.cfg, true }
+
+func authority() testAuthority {
+	return testAuthority{cfg: BypassConfig{Revision: 1, ValidatedConfigDigest: strings.Repeat("0", 64)}}
 }
 
 // setupRow is the raw setup row and the number of users, read without the API.

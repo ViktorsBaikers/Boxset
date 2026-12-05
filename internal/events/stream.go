@@ -41,9 +41,15 @@ type Stream struct {
 }
 
 // reaches reports whether the stream's accepted rights deliver right. The
-// system state reaches every authorized reader.
+// system state reaches every authorized reader. It runs under the stream mutex
+// because the stream replaces its principal with the first rechecked one.
 func (s *Stream) reaches(right string) bool {
-	return right == "" || s.principal.Has(right)
+	if right == "" {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.principal.Has(right)
 }
 
 // signal wakes the stream's goroutine without waiting for it.
@@ -146,12 +152,17 @@ func (s *Stream) Serve(ctx huma.Context) {
 	ctx.SetHeader("Cache-Control", "no-store")
 	ctx.SetStatus(http.StatusOK)
 
-	// The first decision arms this stream's own expiry timer and refuses a
-	// credential that expired between the guard and the stream.
-	expires, err := s.current(ctx.Context())
+	// The first decision arms this stream's own expiry timer, refuses a
+	// credential that expired between the guard and the stream, and replaces the
+	// admission principal with the current one, so a user edit between the guard
+	// and Admit cannot make hello carry stale identity.
+	principal, expires, err := s.current(ctx.Context())
 	if err != nil {
 		return
 	}
+	s.mu.Lock()
+	s.principal = principal
+	s.mu.Unlock()
 	if err := s.write(ctx, control, s.hello()); err != nil {
 		return
 	}
@@ -217,14 +228,20 @@ func (s *Stream) Serve(ctx huma.Context) {
 // its tab against.
 func (s *Stream) hello() []byte {
 	rights := append([]string(nil), s.principal.Rights...)
-	payload, _ := json.Marshal(EventHello{
+	hello := EventHello{
 		Watermark:    s.watermark,
 		InstallID:    s.hub.cfg.InstallID,
 		RestoreEpoch: s.hub.cfg.RestoreEpoch,
 		UserID:       s.ref.User(),
 		Credential:   s.ref.Credential(),
 		Rights:       rights,
-	})
+	}
+	if s.principal.Key() != "" {
+		exact := s.principal.ExactAuthority()
+		hello.PermissionKey = s.principal.Key()
+		hello.ExactAuthority = &exact
+	}
+	payload, _ := json.Marshal(hello)
 	return encodeFrame(s.hub.frameID(s.watermark), "hello", payload)
 }
 
@@ -236,11 +253,10 @@ func resyncFrame(h *Hub, watermark int64, reason string) []byte {
 // current re-runs the one current-authority decision for this stream's
 // provenance under the frame deadline. It runs on the stream's own goroutine and
 // never under the hub mutex, and writes nothing.
-func (s *Stream) current(ctx context.Context) (time.Time, error) {
+func (s *Stream) current(ctx context.Context) (auth.Principal, time.Time, error) {
 	check, cancel := context.WithTimeout(ctx, frameDeadline)
 	defer cancel()
-	_, expires, err := s.hub.cfg.Revalidate(check, s.ref)
-	return expires, err
+	return s.hub.cfg.Revalidate(check, s.ref)
 }
 
 // write revalidates, writes and flushes one frame inside the frame deadline: the
@@ -249,7 +265,7 @@ func (s *Stream) current(ctx context.Context) (time.Time, error) {
 // stream's life.
 func (s *Stream) write(ctx huma.Context, control *http.ResponseController, frame []byte) error {
 	_ = control.SetWriteDeadline(time.Now().Add(frameDeadline))
-	if _, err := s.current(ctx.Context()); err != nil {
+	if _, _, err := s.current(ctx.Context()); err != nil {
 		s.hub.log("stream_closed", "reason", "credential_invalid", "credential", s.ref.Credential())
 		return err
 	}

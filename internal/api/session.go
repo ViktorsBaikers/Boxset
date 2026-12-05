@@ -13,14 +13,16 @@ import (
 // for every credential and absent only for the direct-peer local-bypass grant,
 // which holds no identity, expiry or stored row.
 type Session struct {
-	User               *User     `json:"user,omitempty"`
-	Rights             []string  `json:"rights" maxItems:"3" uniqueItems:"true" nullable:"false" enum:"status:read,users:read,users:write"`
-	Credential         string    `json:"credential" enum:"cookie,key,local_bypass"`
-	RestoreEpoch       int64     `json:"restoreEpoch" minimum:"1"`
-	InstallID          string    `json:"installId,omitempty" pattern:"^[0-9a-f]{12}$"`
-	ExpiresAt          time.Time `json:"expiresAt,omitzero"`
-	LocalBypassEnabled bool      `json:"localBypassEnabled"`
-	CanLogout          bool      `json:"canLogout"`
+	User               *User                `json:"user,omitempty"`
+	Rights             []string             `json:"rights" maxItems:"12" uniqueItems:"true" nullable:"false"`
+	Credential         string               `json:"credential" enum:"cookie,key,local_bypass"`
+	RestoreEpoch       int64                `json:"restoreEpoch" minimum:"1"`
+	InstallID          string               `json:"installId,omitempty" pattern:"^[0-9a-f]{12}$"`
+	ExpiresAt          time.Time            `json:"expiresAt,omitzero"`
+	LocalBypassEnabled bool                 `json:"localBypassEnabled"`
+	CanLogout          bool                 `json:"canLogout"`
+	PermissionKey      string               `json:"permissionKey,omitempty" pattern:"^[0-9a-f]{64}$"`
+	ExactAuthority     *auth.ExactAuthority `json:"exactAuthority,omitempty"`
 }
 
 type SessionCreated struct {
@@ -70,6 +72,11 @@ func (h *handlers) session(ctx context.Context, _ *struct{}) (*SessionOutput, er
 		return nil, NewProblem(http.StatusInternalServerError, "internal_error")
 	}
 	body := Session{Rights: s.Rights, Credential: s.Credential, RestoreEpoch: s.RestoreEpoch, InstallID: installID, ExpiresAt: s.ExpiresAt, LocalBypassEnabled: s.LocalBypassEnabled, CanLogout: s.CanLogout}
+	if p, ok := auth.PrincipalFrom(ctx); ok && p.Key() != "" {
+		exact := p.ExactAuthority()
+		body.PermissionKey = p.Key()
+		body.ExactAuthority = &exact
+	}
 	if s.Credential != auth.CredentialLocalBypass {
 		user := userOf(s.User)
 		body.User = &user

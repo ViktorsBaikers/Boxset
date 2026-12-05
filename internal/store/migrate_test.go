@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -216,6 +217,188 @@ func populate(t *testing.T, path string) {
 		"INSERT INTO alias_generation(id, dataset, state) VALUES (1, 'd', 'active')",
 		"INSERT INTO title_alias(id, title_id, generation_id, alias) VALUES (1, 1, 1, 'bravo two')",
 	)
+}
+
+// migrationsThrough is the embedded migration set up to version, so a proof can
+// start from a real earlier schema.
+func migrationsThrough(t *testing.T, version int64) fstest.MapFS {
+	t.Helper()
+	src, err := fs.Sub(migrationFS, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := fs.ReadDir(src, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := fstest.MapFS{}
+	for _, entry := range entries {
+		digits, _, ok := strings.Cut(entry.Name(), "_")
+		if !ok {
+			continue
+		}
+		v, err := strconv.ParseInt(digits, 10, 64)
+		if err != nil || v > version {
+			continue
+		}
+		body, err := fs.ReadFile(src, entry.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[entry.Name()] = &fstest.MapFile{Data: body}
+	}
+	return out
+}
+
+// TestMigrate applies the real 00012 tail over a populated 11 schema and keeps
+// the keyed rows while adding the credential revisions and widening the key scope.
+func TestMigrate(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "boxset.db")
+	backup := 0
+	old := mustOpenSet(t, path, Options{BeforeMigrate: anyBackup(&backup)}, migrationsThrough(t, 11))
+	token := strings.Repeat("a", 64)
+	session := strings.Repeat("b", 64)
+	if err := old.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO user (id, username, username_key, password_phc, role, disabled, revision, created_at) VALUES (7, 'kept', 'kept', 'phc', 'member', 0, 3, 1)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO session (id, token_sha256, user_id, epoch, created_at, expires_at) VALUES (11, ?, 7, 1, 1, 999999)`, session); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO api_key (id, token_sha256, user_id, name, scope, epoch, created_at, last_used_at) VALUES (13, ?, 7, 'desk', 'write', 1, 1, 0)`, token)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := Open(ctx, path, Options{BeforeMigrate: anyBackup(&backup)})
+	if err != nil {
+		t.Fatalf("migrate to current: %v", err)
+	}
+	t.Cleanup(func() { _ = next.Close() })
+	if backup != 1 {
+		t.Fatalf("pre-migration backup calls = %d, want 1", backup)
+	}
+	if err := next.Read(ctx, func(tx *sql.Tx) error {
+		var keyScope, keyToken string
+		var keyUser, keyRevision int64
+		if err := tx.QueryRowContext(ctx, `SELECT scope, token_sha256, user_id, revision FROM api_key WHERE id = 13`).Scan(&keyScope, &keyToken, &keyUser, &keyRevision); err != nil {
+			return err
+		}
+		if keyScope != "write" || keyToken != token || keyUser != 7 || keyRevision != 1 {
+			t.Fatalf("preserved api_key = %q %q %d %d", keyScope, keyToken, keyUser, keyRevision)
+		}
+		var sessionRevision int64
+		if err := tx.QueryRowContext(ctx, `SELECT revision FROM session WHERE id = 11`).Scan(&sessionRevision); err != nil {
+			return err
+		}
+		if sessionRevision != 1 {
+			t.Fatalf("session revision = %d, want 1", sessionRevision)
+		}
+		var profiles int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM profile`).Scan(&profiles); err != nil {
+			return err
+		}
+		var qualities int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM profile_quality`).Scan(&qualities); err != nil {
+			return err
+		}
+		if profiles != 3 || qualities != 57 {
+			t.Fatalf("profile rows = %d/%d, want 3 and 57", profiles, qualities)
+		}
+		var configs int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM auth_current_config`).Scan(&configs); err != nil {
+			return err
+		}
+		if configs != 0 {
+			t.Fatalf("auth_current_config = %d rows before reconciliation, want 0", configs)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The rebuilt CHECK admits the new key kind and still refuses an unknown one.
+	if err := next.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO api_key (id, token_sha256, user_id, name, scope, epoch, created_at, last_used_at) VALUES (21, ?, 7, 'indexers', 'indexer-admin', 1, 1, 0)`, strings.Repeat("c", 64)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO api_key (id, token_sha256, user_id, name, scope, epoch, created_at, last_used_at) VALUES (22, ?, 7, 'bogus', 'bogus', 1, 1, 0)`, strings.Repeat("d", 64)); err == nil {
+			return errors.New("unknown key scope accepted")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCanonicalTargetSchema proves the fresh current schema carries the complete
+// 00012 tail: the exact profile rows, both credential revision columns and the
+// one current-configuration table.
+func TestCanonicalTargetSchema(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "boxset.db"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT name, cutoff, size_min_mib, size_max_mib FROM profile ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		defer closeIt(t, rows)
+		want := [][4]string{{"any", "bluray-720p", "0", ""}, {"HD-1080p", "bluray-1080p", "500", "20000"}, {"HD-720p/SD", "bluray-720p", "200", "8000"}}
+		var got [][4]string
+		for rows.Next() {
+			var name, cutoff string
+			var min int64
+			var max sql.NullInt64
+			if err := rows.Scan(&name, &cutoff, &min, &max); err != nil {
+				return err
+			}
+			maxText := ""
+			if max.Valid {
+				maxText = strconv.FormatInt(max.Int64, 10)
+			}
+			got = append(got, [4]string{name, cutoff, strconv.FormatInt(min, 10), maxText})
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("profiles = %v, want %v", got, want)
+		}
+		for _, query := range []string{
+			`SELECT count(*) FROM pragma_table_info('session') WHERE name = 'revision'`,
+			`SELECT count(*) FROM pragma_table_info('api_key') WHERE name = 'revision'`,
+			`SELECT count(*) FROM pragma_table_info('auth_current_config') WHERE name = 'bypass_revision'`,
+			`SELECT count(*) FROM pragma_table_info('auth_current_config') WHERE name = 'validated_config_digest'`,
+		} {
+			var n int
+			if err := tx.QueryRowContext(ctx, query).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("%s missing", query)
+			}
+		}
+		var profiles, qualities int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM profile`).Scan(&profiles); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM profile_quality`).Scan(&qualities); err != nil {
+			return err
+		}
+		if profiles != 3 || qualities != 57 {
+			t.Fatalf("profile rows = %d/%d", profiles, qualities)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestMigrationHashes(t *testing.T) {
@@ -741,8 +924,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 11 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 11", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 12 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 12", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -868,8 +1051,8 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 	ctx := t.Context()
 	src := mustSub(t)
 	names, err := fs.Glob(src, "*.sql")
-	if err != nil || len(names) != 11 {
-		t.Fatalf("migration chain = %v, %v; want eleven files", names, err)
+	if err != nil || len(names) != 12 {
+		t.Fatalf("migration chain = %v, %v; want twelve files", names, err)
 	}
 	set, prior := fstest.MapFS{}, fstest.MapFS{}
 	for _, name := range names[:10] {
@@ -1019,8 +1202,8 @@ END;
 
 	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
 	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
-		if p.From != 10 || p.To != 11 {
-			t.Fatalf("retry pending = %+v, want 10 to 11", p)
+		if p.From != 10 || p.To != 12 {
+			t.Fatalf("retry pending = %+v, want 10 to 12", p)
 		}
 		return p.SnapshotInto(c, snapshot)
 	}})
@@ -1056,7 +1239,7 @@ END;
 		}
 	}
 	rawExec(t, path, `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`)
-	if got := storedHashes(t, path); len(got) != 11 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
+	if got := storedHashes(t, path); len(got) != 12 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
 		t.Fatalf("retry migration hashes = %v", got)
 	}
 	if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {
@@ -1078,5 +1261,5 @@ END;
 			t.Fatalf("duplicate-free reopen %s = %v, want [1]", query, got)
 		}
 	}
-	t.Logf("SQL abort and in-flight cancellation after doc=1 FTS=1; rollback tables=%d; migration connections=%d/%d closed; retry version=11 user_version=2", len(before), probe.opened.Load(), probe.closed.Load())
+	t.Logf("SQL abort and in-flight cancellation after doc=1 FTS=1; rollback tables=%d; migration connections=%d/%d closed; retry version=12 user_version=2", len(before), probe.opened.Load(), probe.closed.Load())
 }

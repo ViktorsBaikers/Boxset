@@ -138,6 +138,10 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, mux *http.ServeMux
 		refuseWithoutCredential(w, state, route)
 		return
 	}
+	if _, ok := s.CurrentBypass(); !ok {
+		api.WriteProblem(w, api.NewProblem(http.StatusUnauthorized, "credential_invalid"), nil)
+		return
+	}
 	if state == Recovering || keyLoss {
 		// A recovering installation answers one request: a current credential's
 		// own status, which names why nothing else works. The word names the
@@ -317,51 +321,68 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, b *Backend
 				return p, r, false
 			}
 			identity.LocalBypassEnabled = configured
-			p = auth.Principal{Rights: identity.Rights}
+			p, err = auth.SessionPrincipal(identity)
+			if err != nil {
+				api.WriteProblem(w, api.NewProblem(401, "credential_invalid"), nil)
+				return p, r, false
+			}
 			ref = auth.KeyRef(identity)
 			r = r.WithContext(auth.WithActor(auth.WithSession(r.Context(), identity), auth.ActorOf(identity)))
-		} else if bypassRef, granted := auth.BypassRef(r.RemoteAddr, b.LocalBypass, b.TrustedProxies); granted && hostAllowed(r.Host, b.AllowedHosts) {
-			st, err := b.Setup.State(r.Context())
-			if err != nil {
-				if lookupExpired(w, r) {
+		} else if cfg, ok := s.CurrentBypass(); ok && bypassGranted(r, cfg) {
+			bypassRef, granted := auth.BypassRef(r.RemoteAddr, cfg)
+			if granted {
+				st, err := b.Setup.State(r.Context())
+				if err != nil {
+					if lookupExpired(w, r) {
+						return p, r, false
+					}
+					api.WriteProblem(w, api.NewProblem(500, "internal_error"), nil)
 					return p, r, false
 				}
-				api.WriteProblem(w, api.NewProblem(500, "internal_error"), nil)
-				return p, r, false
-			}
-			if st.Open {
-				api.WriteProblem(w, api.NewProblem(401, "unauthenticated"), nil)
-				return p, r, false
-			}
-			epoch, err := b.Sessions.Epoch(r.Context())
-			if err != nil {
-				if lookupExpired(w, r) {
+				if st.Open {
+					api.WriteProblem(w, api.NewProblem(401, "unauthenticated"), nil)
 					return p, r, false
 				}
-				api.WriteProblem(w, api.NewProblem(500, "internal_error"), nil)
-				return p, r, false
-			}
-			ref = bypassRef.WithEpoch(epoch)
-			p = auth.Principal{Rights: []string{auth.RightStatusRead, auth.RightUsersRead, auth.RightUsersWrite}}
-			session := auth.Session{Credential: auth.CredentialLocalBypass, Rights: p.Rights, RestoreEpoch: epoch, LocalBypassEnabled: configured}
-			ctx := auth.WithActor(r.Context(), auth.BypassActor(epoch))
-			// A cookie presented beside the grant is the logout authority: it is
-			// validated and kept apart, so it never becomes the bypass identity and
-			// its absence or invalidity never defeats the grant.
-			if token, ok, err := s.presentedCookie(r, b); err == nil && ok {
-				if identity, err := b.Sessions.AuthenticateReadOnly(r.Context(), token); err == nil {
-					identity.LocalBypassEnabled = configured
-					identity.CanLogout = true
-					ctx = auth.WithCookieSession(ctx, identity)
-					session.CanLogout = true
-					// Sign-out revokes that exact verifier, never the grant, so only the
-					// logout request itself answers as the cookie.
-					if route.Pattern == "DELETE "+api.Prefix+"/session" {
-						session = identity
+				epoch, err := b.Sessions.Epoch(r.Context())
+				if err != nil {
+					if lookupExpired(w, r) {
+						return p, r, false
+					}
+					api.WriteProblem(w, api.NewProblem(500, "internal_error"), nil)
+					return p, r, false
+				}
+				ref = bypassRef.WithEpoch(epoch)
+				installID, err := b.Sessions.Installation(r.Context())
+				if err != nil {
+					api.WriteProblem(w, api.NewProblem(500, "internal_error"), nil)
+					return p, r, false
+				}
+				session := auth.Session{Credential: auth.CredentialLocalBypass, RestoreEpoch: epoch, InstallationID: installID, CredentialRevision: cfg.Revision, PermissionRevision: cfg.PermissionRevision, IdentityConfigRevision: cfg.IdentityConfigRevision, LocalBypassEnabled: configured}
+				session.Rights = auth.BypassRights()
+				p, err = auth.SessionPrincipal(session)
+				if err != nil {
+					api.WriteProblem(w, api.NewProblem(401, "credential_invalid"), nil)
+					return p, r, false
+				}
+				ctx := auth.WithActor(r.Context(), auth.BypassActor(epoch, cfg))
+				// A cookie presented beside the grant is the logout authority: it is
+				// validated and kept apart, so it never becomes the bypass identity and
+				// its absence or invalidity never defeats the grant.
+				if token, ok, err := s.presentedCookie(r, b); err == nil && ok {
+					if identity, err := b.Sessions.AuthenticateReadOnly(r.Context(), token); err == nil {
+						identity.LocalBypassEnabled = configured
+						identity.CanLogout = true
+						ctx = auth.WithCookieSession(ctx, identity)
+						session.CanLogout = true
+						// Sign-out revokes that exact verifier, never the grant, so only the
+						// logout request itself answers as the cookie.
+						if route.Pattern == "DELETE "+api.Prefix+"/session" {
+							session = identity
+						}
 					}
 				}
+				r = r.WithContext(auth.WithSession(ctx, session))
 			}
-			r = r.WithContext(auth.WithSession(ctx, session))
 		} else {
 			token, ok, err := s.presentedCookie(r, b)
 			if err != nil {
@@ -389,7 +410,11 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, b *Backend
 			}
 			identity.LocalBypassEnabled = configured
 			identity.CanLogout = true
-			p = auth.Principal{Rights: identity.Rights}
+			p, err = auth.SessionPrincipal(identity)
+			if err != nil {
+				api.WriteProblem(w, api.NewProblem(401, "credential_invalid"), nil)
+				return p, r, false
+			}
 			ref = auth.SessionRef(identity)
 			ctx := auth.WithActor(auth.WithSession(r.Context(), identity), auth.ActorOf(identity))
 			r = r.WithContext(auth.WithCookieSession(ctx, identity))
@@ -420,13 +445,21 @@ func lookupExpired(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// bypassGranted reports whether the direct-peer grant covers this request's
+// peer and Host. It is the condition that selects the grant over the cookie.
+func bypassGranted(r *http.Request, cfg auth.BypassConfig) bool {
+	_, granted := auth.BypassRef(r.RemoteAddr, cfg)
+	return granted && auth.HostAllowed(r.Host, cfg.AllowedHosts)
+}
+
 // presentedCookie returns the session cookie this request presents, if any.
 func (s *Server) presentedCookie(r *http.Request, b *Backend) (string, bool, error) {
 	id, err := b.Sessions.Installation(r.Context())
 	if err != nil {
 		return "", false, err
 	}
-	cookie, err := r.Cookie(s.sessionCookie(r, b, id, "", time.Time{}).Name)
+	name := s.sessionCookie(r, b, id, "", time.Time{}).Name
+	cookie, err := r.Cookie(name)
 	if err != nil {
 		return "", false, nil
 	}
@@ -480,26 +513,9 @@ func bearer(r *http.Request) (string, bool) {
 	return token, true
 }
 
-// hostAllowed admits an IP literal, localhost or a configured host name, so a
-// DNS-rebinding page cannot reach setup through a name the owner never chose.
+// hostAllowed is the one Host rule, owned by auth and shared with the guard.
 func hostAllowed(hostport string, allowed []string) bool {
-	host := hostport
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		host = h
-	}
-	host = strings.TrimSuffix(strings.Trim(host, "[]"), ".")
-	if host == "" {
-		return false
-	}
-	if net.ParseIP(host) != nil || strings.EqualFold(host, "localhost") {
-		return true
-	}
-	for _, a := range allowed {
-		if strings.EqualFold(host, strings.TrimSuffix(strings.TrimSpace(a), ".")) {
-			return true
-		}
-	}
-	return false
+	return auth.HostAllowed(hostport, allowed)
 }
 
 // peerIP is the direct peer's address; forwarded headers are never read here.

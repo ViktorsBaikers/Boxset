@@ -67,12 +67,14 @@ func (e *Error) Error() string { return "events: " + e.Reason }
 // EventHello is the first frame of every stream: the watermark a client
 // snapshots at, and the identity it must confirm against.
 type EventHello struct {
-	Watermark    int64    `json:"watermark" minimum:"0"`
-	InstallID    string   `json:"installId" pattern:"^[0-9a-f]{12}$"`
-	RestoreEpoch int64    `json:"restoreEpoch" minimum:"1"`
-	UserID       int64    `json:"userId" minimum:"0"`
-	Credential   string   `json:"credential" enum:"cookie,key,local_bypass"`
-	Rights       []string `json:"rights" maxItems:"3" uniqueItems:"true" nullable:"false" enum:"status:read,users:read,users:write"`
+	Watermark      int64                `json:"watermark" minimum:"0"`
+	InstallID      string               `json:"installId" pattern:"^[0-9a-f]{12}$"`
+	RestoreEpoch   int64                `json:"restoreEpoch" minimum:"1"`
+	UserID         int64                `json:"userId" minimum:"0"`
+	Credential     string               `json:"credential" enum:"cookie,key,local_bypass"`
+	Rights         []string             `json:"rights" maxItems:"12" uniqueItems:"true" nullable:"false"`
+	PermissionKey  string               `json:"permissionKey,omitempty" pattern:"^[0-9a-f]{64}$"`
+	ExactAuthority *auth.ExactAuthority `json:"exactAuthority,omitempty"`
 }
 
 // EventResync tells a client its cursor cannot be honoured: it refetches its

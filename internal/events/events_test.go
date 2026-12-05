@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,25 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
+
+// currentAuthority is the hub's published current configuration. A proof may
+// replace it to model a real reconciliation that committed a new row.
+type currentAuthority struct {
+	mu  sync.Mutex
+	cfg auth.BypassConfig
+}
+
+func (a *currentAuthority) CurrentBypass() (auth.BypassConfig, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cfg, true
+}
+
+func (a *currentAuthority) set(cfg auth.BypassConfig) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cfg = cfg
+}
 
 const (
 	testInstallID = "0123456789ab"
@@ -57,6 +77,7 @@ type world struct {
 	admin      auth.Session
 	adminToken string
 	adminRef   auth.CredentialRef
+	authority  *currentAuthority
 
 	viewer    auth.Session
 	disabled  auth.Session
@@ -64,6 +85,10 @@ type world struct {
 	keyID     int64
 	keyRef    auth.CredentialRef
 	keyRights []string
+
+	stalePrincipal auth.Principal
+	staleRef       auth.CredentialRef
+	staleValid     bool
 }
 
 type logSink struct {
@@ -108,6 +133,14 @@ func newWorld(t *testing.T, opts options) *world {
 		t.Fatalf("store: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	var published auth.BypassConfig
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		published, err = auth.ReconcileCurrentConfiguration(ctx, tx, auth.BypassConfig{LocalBypass: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
+		return err
+	}); err != nil {
+		t.Fatalf("current configuration: %v", err)
+	}
 	hasher := auth.NewHasher()
 	if _, err := auth.CreateUser(ctx, db, hasher, "admin", testPassword, auth.RoleAdmin); err != nil {
 		t.Fatalf("create admin: %v", err)
@@ -117,7 +150,7 @@ func newWorld(t *testing.T, opts options) *world {
 	if err != nil {
 		t.Fatalf("login: %v", err)
 	}
-	w := &world{t: t, db: db, hasher: hasher, sessions: sessions, keys: sessions.Keys(), logs: &logSink{}, named: map[string]auth.Session{}}
+	w := &world{t: t, db: db, hasher: hasher, sessions: sessions, keys: sessions.Keys(), logs: &logSink{}, named: map[string]auth.Session{}, authority: &currentAuthority{cfg: published}}
 	w.admin, w.adminToken = admin, token
 	w.adminRef = auth.SessionRef(admin)
 	now := opts.now
@@ -160,7 +193,7 @@ func newWorld(t *testing.T, opts options) *world {
 // revoke at one chosen call.
 func (w *world) revalidator(db *store.DB, now func() time.Time, revoke func(call int) bool) func(context.Context, auth.CredentialRef) (auth.Principal, time.Time, error) {
 	decide := func(ctx context.Context, ref auth.CredentialRef) (auth.Principal, time.Time, error) {
-		return auth.Revalidate(ctx, db, ref, now())
+		return auth.Revalidate(ctx, db, ref, now(), w.authority)
 	}
 	if revoke == nil {
 		return decide
@@ -204,11 +237,24 @@ func (w *world) credential(name string) (auth.Principal, auth.CredentialRef, boo
 	case "trusted-proxy-bypass":
 		local := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
 		trusted := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
-		ref, ok := auth.BypassRef("127.0.0.1:40000", local, trusted)
+		published, _ := w.authority.CurrentBypass()
+		cfg := auth.BypassConfig{LocalBypass: local, TrustedProxies: trusted, Revision: published.Revision, ValidatedConfigDigest: published.ValidatedConfigDigest}
+		ref, ok := auth.BypassRef("127.0.0.1:40000", cfg)
 		if !ok {
 			return auth.Principal{}, auth.CredentialRef{}, false
 		}
 		return auth.Principal{Rights: []string{auth.RightStatusRead}}, ref.WithEpoch(w.admin.RestoreEpoch), true
+	case "admin-exact":
+		principal, _, err := auth.Revalidate(w.t.Context(), w.db, w.adminRef, time.Now().UTC(), w.authority)
+		if err != nil {
+			return auth.Principal{}, auth.CredentialRef{}, false
+		}
+		return principal, w.adminRef, true
+	case "stale-exact":
+		if !w.staleValid {
+			return auth.Principal{}, auth.CredentialRef{}, false
+		}
+		return w.stalePrincipal, w.staleRef, true
 	}
 	// A named bypass peer: the same direct address on the ephemeral port the name
 	// carries, which is what the guard's own decision mints for one connection.
@@ -220,12 +266,12 @@ func (w *world) credential(name string) (auth.Principal, auth.CredentialRef, boo
 
 // bypass is the direct-peer grant's principal and ref for one peer socket.
 func (w *world) bypass(peer string) (auth.Principal, auth.CredentialRef, bool) {
-	local := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
-	ref, ok := auth.BypassRef(peer, local, nil)
+	cfg, _ := w.authority.CurrentBypass()
+	ref, ok := auth.BypassRef(peer, cfg)
 	if !ok {
 		return auth.Principal{}, auth.CredentialRef{}, false
 	}
-	return auth.Principal{Rights: []string{auth.RightStatusRead, auth.RightUsersRead, auth.RightUsersWrite}}, ref.WithEpoch(w.admin.RestoreEpoch), true
+	return auth.Principal{Rights: auth.BypassRights()}, ref.WithEpoch(w.admin.RestoreEpoch), true
 }
 
 // withViewer persists a second administrator and signs it in: the downgrade
@@ -572,6 +618,130 @@ func TestEventReplayHandshake(t *testing.T) {
 			t.Fatalf("resync = %+v, want gap", body)
 		}
 	})
+}
+
+// TestEventHelloMatchesSessionAuthority requires the hello frame to carry the
+// same auth.Revalidate result the session route reports for the same confirmed
+// principal: one identity, one permission key, no consumer-local rebuild.
+func TestEventCurrentAuthorityHelloFrameParity(t *testing.T) {
+	w := newWorld(t, options{})
+	expected, _, err := auth.Revalidate(t.Context(), w.db, w.adminRef, time.Now().UTC(), w.authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expected.Key() == "" {
+		t.Fatal("the confirmed principal has no permission key")
+	}
+	stream := w.open("admin-exact", "")
+	defer stream.close()
+	frame, err := stream.read()
+	if err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	var hello events.EventHello
+	if err := json.Unmarshal(frame.data, &hello); err != nil {
+		t.Fatalf("hello payload: %v", err)
+	}
+	if hello.PermissionKey != expected.Key() {
+		t.Fatalf("hello permissionKey = %q, want %q", hello.PermissionKey, expected.Key())
+	}
+	if hello.ExactAuthority == nil || *hello.ExactAuthority != expected.ExactAuthority() {
+		t.Fatalf("hello exactAuthority = %+v, want %+v", hello.ExactAuthority, expected.ExactAuthority())
+	}
+	if !slices.Equal(hello.Rights, expected.Rights) {
+		t.Fatalf("hello rights = %v, want %v", hello.Rights, expected.Rights)
+	}
+}
+
+// TestEventBypassConfigurationChangeClosesStream proves a live stream decides
+// every frame from the same store: a real reconciliation that commits a new
+// bypass row ends the direct-peer stream before its next frame while the cookie
+// stream on the same store keeps receiving.
+func TestEventBypassConfigurationChangeClosesStream(t *testing.T) {
+	w := newWorld(t, options{heartbeat: 40 * time.Millisecond})
+	open := func(cred string) *sse {
+		stream := w.open(cred, "")
+		if _, err := stream.read(); err != nil {
+			t.Fatalf("%s hello: %v", cred, err)
+		}
+		return stream
+	}
+	admin, bypass := open("admin"), open("bypass")
+	defer admin.close()
+	defer bypass.close()
+	receive := func(s *sse, want int64) {
+		t.Helper()
+		f, err := readWithin(t, s, 5*time.Second)
+		if err != nil {
+			t.Fatalf("frame for job %d: %v", want, err)
+		}
+		if got := jobID(t, f); got != want {
+			t.Fatalf("frame job = %d, want %d", got, want)
+		}
+	}
+
+	w.hub.Publish(events.Event{Name: events.NameJob, Payload: api.JobEvent(jobEvent(1))})
+	receive(admin, 1)
+	receive(bypass, 1)
+
+	// A real reconciliation advances the bypass revision and digest in the row
+	// the stream's decision reads, and the published snapshot moves with it.
+	published, _ := w.authority.CurrentBypass()
+	published.AllowedHosts = []string{"changed.example"}
+	if err := w.db.Write(t.Context(), func(tx *sql.Tx) error {
+		next, err := auth.ReconcileCurrentConfiguration(t.Context(), tx, published)
+		if err == nil {
+			w.authority.set(next)
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	w.hub.Publish(events.Event{Name: events.NameJob, Payload: api.JobEvent(jobEvent(2))})
+	expectClosed(t, bypass, 5*time.Second)
+	receive(admin, 2)
+}
+
+// TestEventHelloUsesRecheckedPrincipal proves hello is built from the first
+// rechecked principal, not the admission snapshot: a user revision that moved
+// between the guard and Admit changes the exact identity hello reports.
+func TestEventHelloUsesRecheckedPrincipal(t *testing.T) {
+	w := newWorld(t, options{})
+	stale, _, err := auth.Revalidate(t.Context(), w.db, w.adminRef, time.Now().UTC(), w.authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.stalePrincipal, w.staleRef, w.staleValid = stale, w.adminRef, true
+	// The role is unchanged, so every accepted right still holds; only the user
+	// revision moves.
+	if _, err := auth.UpdateUser(t.Context(), w.db, w.admin.User.ID, auth.UserPatch{ExpectedRevision: w.admin.User.Revision, Role: ptr(auth.RoleAdmin)}); err != nil {
+		t.Fatal(err)
+	}
+	current, _, err := auth.Revalidate(t.Context(), w.db, w.adminRef, time.Now().UTC(), w.authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Key() == stale.Key() || current.ExactAuthority().UserRevision == stale.ExactAuthority().UserRevision {
+		t.Fatal("the user revision did not move the rechecked identity")
+	}
+
+	stream := w.open("stale-exact", "")
+	defer stream.close()
+	frame, err := stream.read()
+	if err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	var hello events.EventHello
+	if err := json.Unmarshal(frame.data, &hello); err != nil {
+		t.Fatalf("hello payload: %v", err)
+	}
+	if hello.PermissionKey != current.Key() {
+		t.Fatalf("hello permissionKey = %q, want the rechecked %q", hello.PermissionKey, current.Key())
+	}
+	if hello.ExactAuthority == nil || *hello.ExactAuthority != current.ExactAuthority() {
+		t.Fatalf("hello exactAuthority = %+v, want the rechecked %+v", hello.ExactAuthority, current.ExactAuthority())
+	}
 }
 
 // TestEventAdmitFloodCost proves what a hostile cursor may cost the hub: the 64

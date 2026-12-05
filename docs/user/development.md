@@ -223,6 +223,29 @@ pinned to the immutable image id:
 sh scripts/bench-compare.sh establish --inputs "$inputs" --healthy "$run" --query "$query" --block "$block"
 ```
 
+## Profile and current-authority slice
+
+Migration `00012_profile.sql` adds the canonical quality profile rows, the
+credential revision on `session` and `api_key`, the fourth key scope
+(`indexer-admin`) and the `auth_current_config` singleton. The singleton has no
+placeholder row: the server validates the effective configuration, reconciles
+it in one writer, commits, and only then publishes the immutable snapshot the
+route guard reads.
+
+Run the slice's own proofs from the repository root:
+
+```sh
+scripts/dev-run.sh -- env CGO_ENABLED=0 go test -count=1 -v ./internal/profile/ ./internal/auth/ ./internal/store/ ./internal/install/ ./internal/events/ ./internal/api/ ./internal/server/ -run 'TestProfile|TestContentRights|TestActorRecheck|TestRevalidate|TestServedKey|TestEffects|TestEventCurrentAuthority|TestCurrentAuthorityRevisionSources'
+scripts/dev-run.sh -- bun --cwd=web run check:api
+scripts/dev-run.sh -- bun --cwd=web run test -- src/lib/settings/settings.svelte.test.ts
+```
+
+A profile's name is immutable. Its editable facts are the ordered quality rows,
+the cutoff quality and the size bounds; custom-format scores are stored at zero
+and stay inert at this milestone. The session response and the event hello carry
+the same `permissionKey` and `exactAuthority` projection; neither is a second
+policy or a credential.
+
 ## Reading a failure
 
 Every runner refusal names its reason and writes the child's bounded output. Start

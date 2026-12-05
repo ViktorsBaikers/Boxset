@@ -86,3 +86,25 @@ UPDATE installation SET restore_epoch = ? WHERE id = 1;
 -- name: SetCollectionRevision :exec
 INSERT INTO collection_revision (name, revision) VALUES (?, ?)
 ON CONFLICT (name) DO UPDATE SET revision = excluded.revision;
+
+-- name: GetCurrentAuthConfiguration :one
+SELECT id, permission_revision, identity_config_revision, bypass_revision,
+       validated_config_digest, permission_config_digest, identity_config_digest, bypass_config_digest
+FROM auth_current_config WHERE id = 1;
+
+-- name: InsertCurrentAuthConfiguration :exec
+INSERT INTO auth_current_config (
+    id, permission_revision, identity_config_revision, bypass_revision,
+    validated_config_digest, permission_config_digest, identity_config_digest, bypass_config_digest
+) VALUES (1, 1, 1, 1, ?, ?, ?, ?);
+
+-- name: UpdateCurrentAuthConfiguration :execrows
+UPDATE auth_current_config SET
+    permission_revision = ?,
+    identity_config_revision = ?,
+    bypass_revision = ?,
+    validated_config_digest = ?,
+    permission_config_digest = ?,
+    identity_config_digest = ?,
+    bypass_config_digest = ?
+WHERE id = 1 AND permission_revision = ? AND identity_config_revision = ? AND bypass_revision = ?;

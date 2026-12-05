@@ -9,6 +9,8 @@ export type Credentials = components['schemas']['Credentials'];
 export type Problem = components['schemas']['Problem'];
 export type Status = components['schemas']['Status'];
 export type Session = components['schemas']['Session'];
+export type Profile = components['schemas']['Profile'];
+export type ProfilePatch = components['schemas']['ProfilePatch'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -85,6 +87,31 @@ export async function logout(): Promise<void> {
 	// Before authority is attached, the guard also returns unauthenticated.
 	if (result.response.status === 401 && result.error?.code === 'credential_invalid') return;
 	if (result.response.status !== 204) throw failure(result.response, result.error);
+}
+
+export async function profiles(signal?: AbortSignal): Promise<Profile[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/profiles', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function updateProfile(name: string, patch: ProfilePatch): Promise<Profile> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/settings/profiles/{name}', {
+			params: { path: { name } },
+			body: patch
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
 }
 
 export async function status(signal?: AbortSignal): Promise<Status> {
