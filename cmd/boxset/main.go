@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/coverage"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/child"
 	"github.com/ViktorsBaikers/Boxset/internal/install"
 	"github.com/ViktorsBaikers/Boxset/internal/logs"
+	"github.com/ViktorsBaikers/Boxset/internal/media"
 	"github.com/ViktorsBaikers/Boxset/internal/redact"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/server"
@@ -73,6 +75,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		say(stdout, "boxset %s\n", version())
 		return 0
 	}
+	if len(args) >= 1 && args[0] == media.WorkerEntry {
+		return artworkWorker(args[1:], stderr)
+	}
 	if len(args) == 1 && args[0] == "serve" {
 		return serve(stderr)
 	}
@@ -107,6 +112,60 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	say(stderr, "usage: boxset serve | boxset setup-token | boxset healthcheck | boxset api-key create|revoke | boxset restore --from FILE | boxset key import FILE | boxset secret reenter --id ID --from FILE | boxset openapi | boxset version\n")
 	return exitUsage
+}
+
+// artworkWorker is the managed same-binary worker entry: the guardian starts it
+// with only the child marker and one finite Work batch on stdin. The idle exit
+// is a successful lifetime end, not a failed run. A cover-built worker takes one
+// owned coverage directory and refuses the run if the counters cannot be
+// written, so SPIKE-001 cannot read an empty witness.
+func artworkWorker(extra []string, stderr io.Writer) int {
+	if os.Getenv(child.Name) != "1" {
+		return refuse(stderr, "artwork_worker_unmanaged", errors.New("the artwork worker runs only under the managed child entry"))
+	}
+	cover := coverBuild()
+	if !cover && len(extra) > 0 {
+		return refuse(stderr, "artwork_worker_usage", errors.New("this build does not accept a coverage directory"))
+	}
+	if cover && len(extra) > 1 {
+		return refuse(stderr, "artwork_worker_usage", errors.New("too many worker arguments"))
+	}
+	runErr := media.RunWorker(os.Stdin)
+	if cover && len(extra) == 1 {
+		if err := writeWorkerCoverage(extra[0]); err != nil {
+			return refuse(stderr, "artwork_worker_coverage", err)
+		}
+	}
+	if runErr != nil {
+		if errors.Is(runErr, media.ErrIdle) {
+			return 0
+		}
+		return refuse(stderr, "artwork_worker_failed", runErr)
+	}
+	return 0
+}
+
+// coverBuild reports whether this binary was built with -cover, the only build
+// whose runtime/coverage counters exist.
+func coverBuild() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-cover" && setting.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
+
+// writeWorkerCoverage writes this process's counters to the owned directory.
+func writeWorkerCoverage(dir string) error {
+	if err := coverage.WriteMetaDir(dir); err != nil {
+		return err
+	}
+	return coverage.WriteCountersDir(dir)
 }
 
 // dataDir is BOXSET_DATA_DIR (default /config) as one absolute filesystem path.

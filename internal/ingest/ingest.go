@@ -37,12 +37,12 @@ const (
 	maxDatasetRecords = 1_000_000
 	// maxRecordBytes bounds one record, its newline excluded.
 	maxRecordBytes = 64 << 10
-	// maxImageBytes bounds an encoded image.
-	maxImageBytes = 10 * mib
-	// maxImageSide bounds each decoded image dimension.
-	maxImageSide = 8_192
-	// maxImagePixels bounds the decoded image area.
-	maxImagePixels = 16_000_000
+	// MaxImageBytes bounds an encoded image.
+	MaxImageBytes = 10 * mib
+	// MaxImageSide bounds each decoded image dimension.
+	MaxImageSide = 8_192
+	// MaxImagePixels bounds the decoded image area.
+	MaxImagePixels = 16_000_000
 
 	// readChunk is the first buffer a bounded read asks for: an ordinary body
 	// costs one chunk, and only an input past it pays for the whole limit.

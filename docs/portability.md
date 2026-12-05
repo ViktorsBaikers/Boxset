@@ -3,8 +3,9 @@
 Scope: AC-043 (eight release targets, CGO_ENABLED=0), AC-006 (lock, storage) and
 AC-045 (child kill) as far as they differ per target. Every cell either cites a
 source listed under **Sources** (read 2026-10-22 unless a version is named) or says
-`not verified` with the exact lookup. This slice imports no ffprobe and no wazero:
-sections 3 and 4 are documentation only.
+`not verified` with the exact lookup. This slice imports no ffprobe; it imports
+wazero v1.12.0 through avif v0.6.0 for the managed artwork worker, so section 4
+now names the admitted pin and its JPEG fallback.
 
 ## 1. Result classes
 
@@ -14,7 +15,7 @@ target belongs to, never a result the command did not print.
 | Class | Meaning | Command | Targets |
 | --- | --- | --- | --- |
 | native | runs in the amd64 dev container | `scripts/dev-run.sh -- env CGO_ENABLED=0 go test ./internal/install/... ./internal/store/... ./internal/server/...` and `scripts/dev-run.sh -- env CGO_ENABLED=0 go test -tags=integration ./cmd/boxset/...` (the second runs the built binary) | linux/amd64 |
-| emulated | the real binary and a JPEG test binary run under the container's user-mode QEMU; no performance claim | `scripts/dev-run.sh -- sh scripts/smoke-targets.sh` prints `SMOKE-TARGET-PASS target=<t> mode=qemu ping=ok jpeg=ok` per target | linux/arm64 (`qemu-aarch64`), linux/arm/v7 (`qemu-arm`) |
+| emulated | the real binary executes `boxset version` under the container's user-mode QEMU; a JPEG round-trip test binary and (on arm/v7) the real worker H08 case run under the same interpreter; no performance claim. A `serve` start is not part of this class: on this host it exits with `crash_monitor_unavailable: child: child_job_unavailable ptracer_clear` because the managed child's ptracer containment is unavailable under emulation, so serve/admission stay native proofs | `scripts/dev-run.sh -- sh -eu 'sh scripts/smoke-targets.sh'` prints `SMOKE-TARGET-PASS target=<t> mode=qemu exec=ok jpeg=ok` per target, plus `worker=jpeg` on arm/v7 and `compiler_witness=spike-c01` on arm64 | linux/arm64 (`qemu-aarch64`), linux/arm/v7 (`qemu-arm`) |
 | compile-only | built with CGO_ENABLED=0 and checked for its executable format; nothing runs | `scripts/dev-run.sh -- sh scripts/build-targets.sh` prints `BUILD-TARGETS-PASS targets=8 cgo=0` | all eight |
 | NOT-RUN | no runtime proof exists in this repository: the unsupported-host runtime is never counted as PASS | none | windows/amd64, windows/arm64, darwin/amd64, freebsd/amd64, freebsd/arm64 |
 
@@ -69,6 +70,18 @@ non-breakaway Job assignment, explicit Job termination and an observed empty Job
 before quiescent completion. Windows runtime remains NOT-RUN; compilation is the
 only proof claimed here. The diagnostic leaf deliberately survives owner death
 to publish its bounded redacted record only after crash-input EOF.
+
+Two fail-closed operability limits follow from this record. First, a parent death
+after the durable launch marker leaves a running, launched attempt whose launch
+identity is known only to the dead process; no successor can present it to
+`Complete`, so redispatch stays refused and the staging and persisted reservation
+remain until an operator removes that attempt. That window has no reconciliation
+path by design; it never admits a second encode. Second, Windows owner identity is
+the process ID alone (there is no start-time source); a reused PID therefore keeps
+a pre-launch record alive until that process exits, and a `flock` on a
+network-emulated filesystem can be process-scoped. The data directory is assumed
+local and the platform-assigned pid is assumed not to be recycled into a new
+attempt; both are unproven on Windows and are recorded as limits, not guarantees.
 
 ## 2a. Pre-migration snapshot barrier
 
@@ -126,25 +139,36 @@ itself provides only source; the page below lists where compiled builds come fro
 
 ## 4. Artwork engine
 
-Source S8 (`internal/platform/platform.go` of wazero, main branch; the version Boxset
-would pin is not admitted, so the pin may differ): the compiler is supported on
-linux, darwin, freebsd, netbsd and windows; on amd64 only when the CPU reports SSE4.1;
-on arm64 always, except that with the threads feature enabled it needs the CPU's
-atomics feature (LSE); on every other architecture, including 32-bit arm, there is no
-compiler and the interpreter is the engine. The plan's wording "arm64 only with LSE
-atomics" is narrower than this source; this record follows the source, and the
-wiring decision stays with the slice that imports wazero.
+Source S8 (`internal/platform/platform.go` of wazero v1.12.0, commit
+2ab480b55fa408d6b35df97fe32a60d08bd6e201): the compiler is supported on amd64 for
+linux, darwin, freebsd, netbsd, dragonfly, solaris, illumos and windows when the
+CPU reports SSE4.1; on arm64 for linux, darwin, freebsd, netbsd and windows
+always, except that with the threads feature enabled it needs the CPU's atomics
+feature (LSE); on every other architecture, including 32-bit arm and 386, there is
+no compiler and the interpreter is the engine. `media.AdmitEngine` admits AVIF on
+exactly those compiler-bearing GOOS/GOARCH pairs and otherwise selects the final
+JPEG route. The running process must also pass `media.CompilerWitness`: the CPU
+feature the pinned engine needs plus an executable mmap that a forced-compiler
+runtime creation proves; without it the worker falls back to the genuine JPEG
+route. The SPIKE-001 observation still has to witness the actual dispatch before
+promotion.
 
 | Target | Engine | Image path |
 | --- | --- | --- |
 | linux/amd64, windows/amd64, darwin/amd64, freebsd/amd64 | compiler with SSE4.1, interpreter without | wazero where it runs; JPEG otherwise |
 | linux/arm64, windows/arm64, freebsd/arm64 | compiler (atomics feature needed only with threads enabled) | wazero where it runs; JPEG otherwise |
-| linux/arm/v7 | interpreter, no compiler | JPEG |
+| linux/arm/v7, linux/386 | interpreter, no compiler | JPEG |
+
+SPIKE-001 C18 takes its interpreter-only observation from the covered
+`GOARCH=386` worker (a native 32-bit ELF on the amd64 proof host) driven directly
+with a prepared JPEG Work frame; the arm/v7 equivalent runs under `qemu-arm`.
 
 JPEG is the standard library `image/jpeg`. `TestJPEGRoundTrip` (`internal/install/portability_test.go`)
 runs natively in the container and, as a cross-compiled test binary, under QEMU for
-linux/arm64 and linux/arm/v7 through `scripts/smoke-targets.sh`. Image commitments
-remain amd64, arm64 and arm/v7.
+linux/arm64 and linux/arm/v7 through `scripts/smoke-targets.sh`. On linux/arm/v7 the
+same smoke runs `TestArtworkH08JPEG` from a cross-compiled `internal/media` test
+binary and requires `--- PASS` with JPEG 200/400 widths and no skip. Image
+commitments remain amd64, arm64 and arm/v7.
 
 ## Sources
 
@@ -155,4 +179,4 @@ remain amd64, arm64 and arm/v7.
 - S5: Go 1.27.2 `src/os/exec/exec.go` 281-314 (`Cmd.Cancel`, `Cmd.WaitDelay`).
 - S6: https://ffmpeg.org/download.html ("Get packages & executable files").
 - S7: https://ffmpeg.org/legal.html ("FFmpeg License").
-- S8: https://raw.githubusercontent.com/tetratelabs/wazero/main/internal/platform/platform.go (`compilerPlatformSupports`).
+- S8: https://raw.githubusercontent.com/tetratelabs/wazero/2ab480b55fa408d6b35df97fe32a60d08bd6e201/internal/platform/platform.go (`compilerPlatformSupports`).

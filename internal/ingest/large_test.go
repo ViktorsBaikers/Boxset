@@ -114,13 +114,13 @@ func TestInputLimitsLarge(t *testing.T) {
 	})
 
 	t.Run("image accepts its encoded byte cap", func(t *testing.T) {
-		img, format, err := Image(bytes.NewReader(pngPadded(t, 1, 1, int(maxImageBytes))))
+		img, format, err := Image(bytes.NewReader(pngPadded(t, 1, 1, int(MaxImageBytes))))
 		if err != nil || format != "png" || img.Bounds().Dx() != 1 || img.Bounds().Dy() != 1 {
 			t.Fatalf("png at the encoded cap: %v %q %v", img, format, err)
 		}
 	})
 	t.Run("image refuses one byte over its encoded cap", func(t *testing.T) {
-		_, _, err := Image(bytes.NewReader(pngPadded(t, 1, 1, int(maxImageBytes)+1)))
+		_, _, err := Image(bytes.NewReader(pngPadded(t, 1, 1, int(MaxImageBytes)+1)))
 		rejected := wantReason(t, err, reasonImageTooLarge)
 		if rejected["limit_bytes"] != "10485760" || rejected["observed_bytes"] != "10485761" {
 			t.Fatalf("params = %v, want limit_bytes=10485760 observed_bytes=10485761", rejected)
@@ -128,7 +128,7 @@ func TestInputLimitsLarge(t *testing.T) {
 	})
 	t.Run("image accepts the pixel cap", func(t *testing.T) {
 		img, _, err := Image(bytes.NewReader(pngImage(t, 4000, 4000)))
-		if err != nil || img.Bounds().Dx()*img.Bounds().Dy() != maxImagePixels {
+		if err != nil || img.Bounds().Dx()*img.Bounds().Dy() != MaxImagePixels {
 			t.Fatalf("image at the pixel cap: %v %v", img.Bounds(), err)
 		}
 	})

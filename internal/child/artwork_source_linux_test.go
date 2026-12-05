@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
 	"image/png"
 	"io"
 	"os"
@@ -23,15 +22,6 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/ingest"
 	"golang.org/x/sys/unix"
 )
-
-func init() {
-	// Standard decoders cannot produce this header/decoded dimension disagreement.
-	image.RegisterFormat("artwork-origin-invariant-test", "ARTORIGIN", func(io.Reader) (image.Image, error) {
-		return image.NewRGBA(image.Rect(0, 0, 8193, 1)), nil
-	}, func(io.Reader) (image.Config, error) {
-		return image.Config{ColorModel: color.RGBAModel, Width: 1, Height: 1}, nil
-	})
-}
 
 func assertArtworkResult(t *testing.T, result Result, err error, exit int, exitKnown, timedOut, timeoutKnown bool, boundary string) {
 	t.Helper()
@@ -678,7 +668,7 @@ func artworkGuardCases(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer func() { _ = read.Close() }() // test cleanup; subsequent assertions catch real failures
+				defer func() { _ = read.Close() }()  // test cleanup; subsequent assertions catch real failures
 				defer func() { _ = write.Close() }() // test cleanup; subsequent assertions catch real failures
 				fd, err := fileDescriptor(read)
 				if err != nil {
@@ -1128,18 +1118,25 @@ func artworkImageOriginCases(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		data     []byte
+		reason   string
+		params   map[string]string
 		boundary string
 	}{
-		{"header", header.Bytes(), "BC-ART-SRC:execution:ingest:header:side_bounds:bounds"},
-		{"decoded_invariant", []byte("ARTORIGIN"), "BC-ART-SRC:execution:ingest:decoded:side_bounds:bounds"},
+		{"header", header.Bytes(), "image_dimensions_invalid", map[string]string{"width": "8193", "height": "1", "limit_side": "8192"}, "BC-ART-SRC:execution:ingest:header:side_bounds:bounds"},
+		{"format_refusal", []byte("ARTORIGIN"), "image_malformed", map[string]string{"stage": "format"}, "BC-ART-SRC:execution:ingest:source:format_admission:identity"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			decoded, format, err := ingest.Image(bytes.NewReader(tc.data))
 			wrapped := fmt.Errorf("caller: %w", err)
 			var refused *ingest.Error
 			var source interface{ DiagnosticBoundary() string }
-			if decoded != nil || format != "" || !errors.As(wrapped, &refused) || refused.Reason != "image_dimensions_invalid" || len(refused.Params) != 3 || refused.Params["width"] != "8193" || refused.Params["height"] != "1" || refused.Params["limit_side"] != "8192" {
+			if decoded != nil || format != "" || !errors.As(wrapped, &refused) || refused.Reason != tc.reason || len(refused.Params) != len(tc.params) {
 				t.Fatalf("original image refusal=%v format=%s error=%v", decoded, format, err)
+			}
+			for key, want := range tc.params {
+				if refused.Params[key] != want {
+					t.Fatalf("params = %v, want %v", refused.Params, tc.params)
+				}
 			}
 			if !errors.As(wrapped, &source) || source.DiagnosticBoundary() != tc.boundary {
 				t.Fatalf("origin=%v want %s", source, tc.boundary)

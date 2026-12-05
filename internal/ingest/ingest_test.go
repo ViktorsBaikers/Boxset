@@ -260,13 +260,13 @@ func TestInputLimits(t *testing.T) {
 		}
 	})
 	t.Run("image accepts a side at its cap", func(t *testing.T) {
-		img, _, err := Image(bytes.NewReader(pngImage(t, maxImageSide, 1)))
-		if err != nil || img.Bounds().Dx() != maxImageSide {
-			t.Fatalf("image with an %d-pixel side: %v %v", maxImageSide, img.Bounds(), err)
+		img, _, err := Image(bytes.NewReader(pngImage(t, MaxImageSide, 1)))
+		if err != nil || img.Bounds().Dx() != MaxImageSide {
+			t.Fatalf("image with an %d-pixel side: %v %v", MaxImageSide, img.Bounds(), err)
 		}
 	})
 	t.Run("image refuses a side over its cap", func(t *testing.T) {
-		_, _, err := Image(bytes.NewReader(pngHeaderOnly(maxImageSide+1, 1)))
+		_, _, err := Image(bytes.NewReader(pngHeaderOnly(MaxImageSide+1, 1)))
 		rejected := wantReason(t, err, reasonImageDimensionsInvalid)
 		if rejected["width"] != "8193" || rejected["limit_side"] != "8192" {
 			t.Fatalf("params = %v, want width=8193 limit_side=8192", rejected)
