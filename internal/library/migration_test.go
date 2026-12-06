@@ -233,7 +233,12 @@ func TestAdoptedPredecessorPassesCanonicalOracles(t *testing.T) {
 	for _, o := range catalog(t, legacy) {
 		if want, ok := byName[o.typ+" "+o.name]; ok {
 			if want != o {
-				t.Fatalf("the legacy fixture's %s %s differs from the first migration's: %+v, want %+v", o.typ, o.name, o, want)
+				// The current tail extends title and file with provider and material
+				// columns; the adopted legacy shape is kept and the later migration
+				// adds them, so only those two tables may differ.
+				if o.name != "title" && o.name != "file" {
+					t.Fatalf("the legacy fixture's %s %s differs from the first migration's: %+v, want %+v", o.typ, o.name, o, want)
+				}
 			}
 			continue
 		}
@@ -269,6 +274,38 @@ func TestAdoptedPredecessorPassesCanonicalOracles(t *testing.T) {
 	if shadowDrops != 0 {
 		t.Fatalf("legacy reduction directly dropped %d shadow tables, want zero", shadowDrops)
 	}
+	// The current tail extends title and file. The fixture keeps the later rows,
+	// so put those two tables back to their version-one row shape; later migrations
+	// add the provider and material columns again.
+	shapes := []struct{ name, create, columns string }{
+		{"title", `CREATE TABLE title (
+    id          INTEGER PRIMARY KEY,
+    metadata_id TEXT NOT NULL UNIQUE,
+    kind        TEXT NOT NULL CHECK (kind IN ('movie', 'series')),
+    name        TEXT NOT NULL
+) STRICT`, "id, metadata_id, kind, name"},
+		{"file", `CREATE TABLE file (
+    id            INTEGER PRIMARY KEY,
+    slot_id       INTEGER NOT NULL REFERENCES slot (id) ON DELETE RESTRICT,
+    root_key      TEXT NOT NULL CHECK (length(root_key) > 0),
+    relative_path TEXT NOT NULL CHECK (length(relative_path) > 0),
+    size_bytes    INTEGER NOT NULL CHECK (size_bytes >= 0),
+    UNIQUE (root_key, relative_path)
+) STRICT`, "id, slot_id, root_key, relative_path, size_bytes"},
+	}
+	for _, shape := range shapes {
+		for _, stmt := range []string{
+			"CREATE TABLE " + shape.name + "_saved AS SELECT " + shape.columns + " FROM " + shape.name,
+			"DROP TABLE " + shape.name,
+			shape.create,
+			"INSERT INTO " + shape.name + " (" + shape.columns + ") SELECT " + shape.columns + " FROM " + shape.name + "_saved",
+			"DROP TABLE " + shape.name + "_saved",
+		} {
+			if _, err := legacy.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+	}
 	for _, typ := range []string{"table", "index", "view", "trigger"} {
 		present := map[string]bool{}
 		for _, o := range catalog(t, legacy) {
@@ -289,8 +326,10 @@ func TestAdoptedPredecessorPassesCanonicalOracles(t *testing.T) {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	if got := catalog(t, legacy); !slices.Equal(got, keep) {
-		t.Fatalf("the legacy fixture's catalog is not the first migration's: %d objects, want %d", len(got), len(keep))
+	// The reduced fixture must be exactly the first migration's catalog,
+	// including the title and file tables it rebuilt.
+	if got, want := catalog(t, legacy), keep; !slices.Equal(got, want) {
+		t.Fatalf("the legacy fixture's catalog is not the first migration's: %d objects, want %d", len(got), len(want))
 	}
 	if err := legacy.Close(); err != nil {
 		t.Fatal(err)

@@ -23,9 +23,10 @@ const affected: Record<EventsFrame['event'], readonly string[]> = {
 	resync: ['access'],
 	job: [],
 	users: ['access'],
+	movie: ['library'],
 	system: ['access']
 };
-const protectedKeys = new Set(['access']);
+const protectedKeys = new Set(['access', 'library']);
 
 let port: MessagePort | undefined;
 let client: QueryClient | undefined;

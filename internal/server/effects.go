@@ -13,7 +13,9 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
@@ -26,6 +28,7 @@ type Effects struct {
 	Jobs     *jobs.Runtime
 	Outbound *outbound.Client
 	Library  *library.Library
+	Metadata *metadata.Client
 	Setup    *auth.Setup
 	Sessions *auth.Sessions
 	Keys     *auth.Keys
@@ -40,7 +43,24 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	if db == nil || setup == nil {
 		return nil, errors.New("server: effects without a store")
 	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	// recheck is the one use-time authority check every mutating owner runs
+	// inside its own write transaction, after any competing writer committed.
+	recheck := func(right string) func(context.Context, *sql.Tx) error {
+		return func(ctx context.Context, tx *sql.Tx) error {
+			actor, ok := auth.ActorFrom(ctx)
+			if !ok {
+				return auth.ErrSessionInvalid
+			}
+			_, err := actor.Recheck(ctx, storedb.New(tx), right, now().UTC(), current)
+			return err
+		}
+	}
 	lib := library.New(db)
+	lib.Authorize = recheck(auth.RightLibraryManage)
 	// The hub is built after the runtime, because a frame id names the start the
 	// runtime runs under; a transition can only be published once the runtime
 	// started, which is after this assignment.
@@ -99,12 +119,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	}); err != nil {
 		return nil, err
 	}
-	now := cfg.Now
-	if now == nil {
-		now = time.Now
-	}
-	hub = events.New(events.Config{
-		Boot:         runtime.Boot(),
+	hub = events.New(events.Config{Boot: runtime.Boot(),
 		InstallID:    installID,
 		RestoreEpoch: restoreEpoch,
 		Now:          cfg.Now,
@@ -124,6 +139,10 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Jobs:     runtime,
 		Outbound: client,
 		Library:  lib,
+		Metadata: metadata.NewClient(db, client, secret.New(db, cfg.DataDir), metadata.Config{
+			EnvKey:    cfg.MetadataEnvKey,
+			Authorize: recheck(auth.RightProvidersManage),
+		}),
 		Setup:    setup,
 		Sessions: setup.Sessions(),
 		Keys:     setup.Sessions().Keys(),

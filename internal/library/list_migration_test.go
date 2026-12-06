@@ -150,13 +150,13 @@ func TestMediaListMigrationState(t *testing.T) {
 	if got := queryInt(t, db, "PRAGMA user_version"); got != store.SchemaVersion {
 		t.Errorf("user_version = %d, want the managed %d", got, store.SchemaVersion)
 	}
-	if got, want := queryInt(t, db, "SELECT max(version_id) FROM goose_db_version"), len(mergedMigrationHashes)+3; got != want {
+	if got, want := queryInt(t, db, "SELECT max(version_id) FROM goose_db_version"), len(mergedMigrationHashes)+5; got != want {
 		t.Errorf("the applied chain ends at %d, want %d", got, want)
 	}
 	// The sealed chain's bytes are unchanged; the new migration is recorded too.
 	hashes := storedHashes(t, db)
-	if len(hashes) != len(mergedMigrationHashes)+3 {
-		t.Fatalf("stored hashes = %v, want the merged chain and the two tail migrations", hashes)
+	if len(hashes) != len(mergedMigrationHashes)+5 {
+		t.Fatalf("stored hashes = %v, want the merged chain and the four tail migrations", hashes)
 	}
 	for i, hash := range mergedMigrationHashes {
 		if want := hash; !strings.HasSuffix(hashes[i], "|"+want) {
@@ -449,8 +449,8 @@ func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	if len(pending) != 1 || pending[0].From != int64(len(mergedMigrationHashes)) || pending[0].To != int64(len(mergedMigrationHashes)+3) {
-		t.Fatalf("BeforeMigrate calls = %+v, want one from 9 to 12", pending)
+	if len(pending) != 1 || pending[0].From != int64(len(mergedMigrationHashes)) || pending[0].To != int64(len(mergedMigrationHashes)+5) {
+		t.Fatalf("BeforeMigrate calls = %+v, want one from 9 to 14", pending)
 	}
 	if got := schemaNames(t, snapshot); slices.Contains(got, "index title_kind_page") {
 		t.Error("the pre-migration snapshot already holds the list index")
@@ -468,8 +468,8 @@ func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 	if got := rawStrings(t, snapshot, `SELECT lt.library_id || '|' || t.metadata_id FROM library_title lt JOIN title t ON t.id = lt.title_id`); !slices.Equal(got, []string{wantMember}) {
 		t.Errorf("the pre-migration snapshot memberships = %v, want %q", got, wantMember)
 	}
-	if got := rawStrings(t, path, "SELECT max(version_id) FROM goose_db_version"); !slices.Equal(got, []string{"12"}) {
-		t.Errorf("the recovered file records %v, want version 12", got)
+	if got := rawStrings(t, path, "SELECT max(version_id) FROM goose_db_version"); !slices.Equal(got, []string{"14"}) {
+		t.Errorf("the recovered file records %v, want version 14", got)
 	}
 	// The retried apply records 00010 exactly once.
 	if got := rawStrings(t, path, "SELECT count(*) FROM boxset_schema_hash WHERE version = 10"); !slices.Equal(got, []string{"1"}) {

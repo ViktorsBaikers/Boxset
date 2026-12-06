@@ -140,6 +140,19 @@ func (q *Queries) ListRecordedKeyIDs(ctx context.Context) ([]string, error) {
 	return items, nil
 }
 
+const maxSecretID = `-- name: MaxSecretID :one
+SELECT COALESCE(MAX(id), 0) FROM secret
+`
+
+// MaxSecretID is the highest retained secret id, 0 when no record exists. The
+// caller adds one and refuses int64 exhaustion before writing.
+func (q *Queries) MaxSecretID(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, maxSecretID)
+	var max int64
+	err := row.Scan(&max)
+	return max, err
+}
+
 const retireSecretVersion = `-- name: RetireSecretVersion :exec
 UPDATE secret SET is_current = 0
 WHERE id = ? AND version = ? AND is_current = 1

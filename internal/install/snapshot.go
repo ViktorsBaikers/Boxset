@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -281,4 +282,188 @@ func syncFile(path string) (err error) {
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	return f.Sync()
+}
+
+// Source-copy publication contract. A source-derived field is removed from an
+// owned working copy, the projection is compacted into a separate final file and
+// the final file plus every retained sidecar is streamed once for a residue
+// check before the owner may retire the old copy. Logical SQL absence alone is
+// not a qualification: deleted bytes can survive in freestanding pages.
+
+var (
+	// ErrSourceResidue: a classified marker is still recoverable in the final
+	// file or a retained owned artifact.
+	ErrSourceResidue = errors.New("install: source_residue: recoverable source content remains")
+	// ErrSourceResidueInspect: an owned artifact could not be inspected, so its
+	// residue state is unknown and it must not be treated as clean or removed.
+	ErrSourceResidueInspect = errors.New("install: source_residue_inspect: the artifact cannot be inspected")
+	// ErrSourceProjection: the working copy could not be projected or compacted.
+	ErrSourceProjection = errors.New("install: source_projection_failed")
+)
+
+// ProjectSourceCopy removes the affected source rows in one transaction on the
+// working copy, compacts the live content into dest with VACUUM INTO, and then
+// verifies dest as a database and streams dest with its retained sidecars for
+// every classified marker. A marker that survives refuses with ErrSourceResidue
+// and dest is removed, so a caller never holds a published copy it must still
+// scan. dest must not exist; a partial or failed projection publishes nothing.
+func ProjectSourceCopy(ctx context.Context, workingPath, destPath string, markers []string, project func(*sql.Tx) error) error {
+	if workingPath == "" || destPath == "" {
+		return fmt.Errorf("%w: working and destination paths are required", ErrSourceProjection)
+	}
+	if len(markers) == 0 {
+		return fmt.Errorf("%w: at least one marker is required", ErrSourceProjection)
+	}
+	for _, marker := range markers {
+		if strings.TrimSpace(marker) == "" {
+			return fmt.Errorf("%w: markers must be non-blank", ErrSourceProjection)
+		}
+	}
+	if _, err := os.Lstat(destPath); err == nil {
+		return fmt.Errorf("%w: destination already exists", ErrSourceProjection)
+	}
+	// The working copy must be a real file before the driver opens it: sql.Open
+	// would otherwise create a blank database and project it into a destination.
+	if info, err := os.Lstat(workingPath); err != nil {
+		return fmt.Errorf("%w: working copy: %v", ErrSourceProjection, err)
+	} else if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: working copy is not a regular file", ErrSourceProjection)
+	}
+	db, err := sql.Open("sqlite", workingPath)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSourceProjection, err)
+	}
+	defer func() { _ = db.Close() }()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSourceProjection, err)
+	}
+	if project != nil {
+		if err := project(tx); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("%w: %w", ErrSourceProjection, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: %v", ErrSourceProjection, err)
+	}
+	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, destPath); err != nil {
+		return errors.Join(fmt.Errorf("%w: %v", ErrSourceProjection, err), removeSourceCopyArtifacts(destPath))
+	}
+	if err := verify(ctx, destPath); err != nil {
+		return errors.Join(fmt.Errorf("%w: %v", ErrSourceProjection, err), removeSourceCopyArtifacts(destPath))
+	}
+	if err := ScanSourceResidue(RetainedSourceCopyArtifacts(destPath), markers...); err != nil {
+		return errors.Join(err, removeSourceCopyArtifacts(destPath))
+	}
+	return nil
+}
+
+// removeSourceCopyArtifacts removes the final file and every owned sidecar a
+// failed or refused publication may have left, so no source-bearing log survives
+// a refused destination.
+func removeSourceCopyArtifacts(path string) error {
+	var errs []error
+	for _, artifact := range RetainedSourceCopyArtifacts(path) {
+		errs = append(errs, removeIfPresent(artifact))
+	}
+	return errors.Join(errs...)
+}
+
+// RetireSourceCopyWorking removes the owned working copy and its sidecars after
+// the final replacement is durable. Every owned artifact is inspected first: a
+// marker-bearing artifact is retired, but one that cannot be inspected refuses
+// retirement instead of being removed blindly.
+func RetireSourceCopyWorking(path string, markers ...string) error {
+	err := ScanSourceResidue(RetainedSourceCopyArtifacts(path), markers...)
+	if errors.Is(err, ErrSourceResidueInspect) {
+		return err
+	}
+	if err != nil && !errors.Is(err, ErrSourceResidue) {
+		return err
+	}
+	return removeSourceCopyArtifacts(path)
+}
+
+// ScanSourceResidue streams every named file in bounded memory and refuses when
+// any marker survives. Every artifact is inspected even after a marker is found,
+// so an unreadable or non-regular sidecar is never retired uninspected. The
+// returned error carries the first marker and every inspect failure; a missing
+// sidecar is not an error.
+func ScanSourceResidue(paths []string, markers ...string) error {
+	var residue, inspect error
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			inspect = errors.Join(inspect, fmt.Errorf("%w: inspect %s: %v", ErrSourceResidueInspect, filepath.Base(path), err))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			inspect = errors.Join(inspect, fmt.Errorf("%w: %s is not a regular file", ErrSourceResidueInspect, filepath.Base(path)))
+			continue
+		}
+		found, err := fileContains(path, markers)
+		if err != nil {
+			inspect = errors.Join(inspect, fmt.Errorf("%w: %v", ErrSourceResidueInspect, err))
+			continue
+		}
+		if found != "" && residue == nil {
+			residue = fmt.Errorf("%w: %s holds %q", ErrSourceResidue, filepath.Base(path), found)
+		}
+	}
+	return errors.Join(residue, inspect)
+}
+
+// fileContains streams path in 32 KiB chunks and returns the first marker it
+// finds, or "".
+func fileContains(path string, markers []string) (string, error) {
+	if len(markers) == 0 {
+		return "", nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	const chunk = 32 << 10
+	overlap := 0
+	for _, m := range markers {
+		if len(m) > overlap {
+			overlap = len(m)
+		}
+	}
+	if overlap == 0 {
+		return "", nil
+	}
+	buf := make([]byte, chunk+overlap)
+	carry := 0
+	for {
+		n, err := f.Read(buf[carry:])
+		if n > 0 {
+			window := buf[:carry+n]
+			for _, m := range markers {
+				if m != "" && strings.Contains(string(window), m) {
+					return m, nil
+				}
+			}
+			copy(buf[:overlap], window[len(window)-min(overlap, len(window)):])
+			carry = min(overlap, len(window))
+		}
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+}
+
+// RetainedSourceCopyArtifacts lists the final file and the owned sidecars a
+// compaction can leave beside it. The caller checks them together: a clean
+// database with a source-bearing journal is not a qualified replacement.
+func RetainedSourceCopyArtifacts(finalPath string) []string {
+	return []string{finalPath, finalPath + "-wal", finalPath + "-shm", finalPath + "-journal"}
 }

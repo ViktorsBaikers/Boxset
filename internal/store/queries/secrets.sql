@@ -25,3 +25,6 @@ WHERE id = ? AND version = ? AND is_current = 1;
 -- name: InsertSecretVersion :exec
 INSERT INTO secret (id, version, purpose, key_id, nonce, ciphertext, is_current, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: MaxSecretID :one
+SELECT COALESCE(MAX(id), 0) FROM secret;

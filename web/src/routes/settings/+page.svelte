@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
 	import { ApiError, session } from '../../lib/api';
+	import Metadata from '../../lib/settings/metadata.svelte';
 	import Profiles from '../../lib/settings/profiles.svelte';
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
@@ -16,6 +17,7 @@
 	const rights = $derived(current.data?.rights ?? []);
 	const canRead = $derived(rights.includes('library:read'));
 	const canManage = $derived(rights.includes('library:manage'));
+	const canProviders = $derived(rights.includes('providers:manage'));
 	const failure = $derived.by(() => {
 		const status = current.error instanceof ApiError ? current.error.status : 0;
 		if (status === 401) return m.session_required();
@@ -36,5 +38,6 @@
 		<Status tone="fault">{m.settings_profiles_denied()}</Status>
 	{:else}
 		<Profiles editable={canManage} />
+		<Metadata editable={canProviders} />
 	{/if}
 </main>

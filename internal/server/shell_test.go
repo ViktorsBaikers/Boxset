@@ -370,6 +370,11 @@ func TestShellRoutesMatchSPA(t *testing.T) {
 		var segs []string
 		for seg := range strings.SplitSeq(filepath.ToSlash(rel), "/") {
 			if seg != "." && (!strings.HasPrefix(seg, "(") || !strings.HasSuffix(seg, ")")) {
+				// SvelteKit writes a dynamic segment as [param]; the mux pattern
+				// is {param}. The parity contract is the route set, not the syntax.
+				if strings.HasPrefix(seg, "[") && strings.HasSuffix(seg, "]") {
+					seg = "{" + strings.TrimSuffix(strings.TrimPrefix(seg, "["), "]") + "}"
+				}
 				segs = append(segs, seg)
 			}
 		}
@@ -632,5 +637,25 @@ func TestShellEnvAttribute(t *testing.T) {
 	page := serve(realServer(t, ""), "GET", "/")
 	if !strings.Contains(page.Body.String(), `data-boxset-env="`+hostEnv()+`"`) {
 		t.Errorf("the real shell does not name the environment %q", hostEnv())
+	}
+}
+
+// TestAddMovie proves the first two product routes: the Library and a real
+// canonical movie detail both answer with the one application shell, never a
+// 404 or an API body, while API and unrelated paths keep their landed answers.
+func TestAddMovie(t *testing.T) {
+	h := mustServer(t, fakeDist(t), "")
+	for _, target := range []string{"/library", "/movies/603"} {
+		w := serve(h, "GET", target, "Accept", "text/html")
+		if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") ||
+			!bytes.Contains(w.Body.Bytes(), []byte("<!doctype html>")) {
+			t.Errorf("GET %s = %d %q: want the shell", target, w.Code, w.Header().Get("Content-Type"))
+		}
+	}
+	for _, target := range []string{"/api/v1/movies", "/unlisted", "/library/extra"} {
+		w := serve(h, "GET", target)
+		if w.Code == http.StatusOK && bytes.Contains(w.Body.Bytes(), []byte("<!doctype html>")) {
+			t.Errorf("GET %s answered the shell for a non-route", target)
+		}
 	}
 }

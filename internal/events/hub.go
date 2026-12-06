@@ -40,6 +40,7 @@ const (
 	NameJob    = "job"
 	NameUsers  = "users"
 	NameSystem = "system"
+	NameMovie  = "movie"
 )
 
 // The refusal reasons the operation maps to a status.
@@ -408,6 +409,8 @@ func rightFor(name string) (string, bool) {
 		return auth.RightStatusRead, true
 	case NameUsers:
 		return auth.RightUsersRead, true
+	case NameMovie:
+		return auth.RightLibraryRead, true
 	case NameSystem:
 		return "", true
 	}

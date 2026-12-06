@@ -281,8 +281,19 @@ func listRows(ctx context.Context, tx *sql.Tx, q listQuery, after listCursor, pa
 	items := make([]ListItem, 0, q.limit+1)
 	for rows.Next() {
 		var it ListItem
-		if err := rows.Scan(&it.ID, &it.MetadataID, &it.Kind, &it.Name); err != nil {
+		var metadataID, name sql.NullString
+		if err := rows.Scan(&it.ID, &metadataID, &it.Kind, &name); err != nil {
 			return nil, err
+		}
+		if metadataID.Valid {
+			it.MetadataID = metadataID.String
+		} else {
+			it.MetadataUnavailable = true
+		}
+		if name.Valid {
+			it.Name = name.String
+		} else {
+			it.NameUnavailable = true
 		}
 		items = append(items, it)
 	}

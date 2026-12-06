@@ -186,6 +186,48 @@ var expected = map[string]struct {
 		"422": {"validation_failed"},
 		"500": {"internal_error"},
 	}},
+	"GET /api/v1/libraries": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/movies": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/movies": {ClassPrincipal, auth.RightLibraryManage, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"409": {"metadata_key_missing", "metadata_key_unreadable"}, "413": {"body_too_large"},
+		"422": {"validation_failed", "metadata_key_invalid", "movie_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/movies/{id}": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"movie_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"},
+	}},
+	"POST /api/v1/movies/{id}/tags": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"movie_not_found"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"},
+	}},
+	"DELETE /api/v1/movies/{id}/tags/{name}": {ClassPrincipal, auth.RightLibraryManage, "204", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"movie_not_found", "tag_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"},
+	}},
+	"DELETE /api/v1/settings/tags/{name}": {ClassPrincipal, auth.RightLibraryManage, "204", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"tag_not_found"}, "409": {"tag_in_use"}, "422": {"validation_failed"}, "500": {"internal_error"},
+	}},
+	"GET /api/v1/settings/metadata": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"PATCH /api/v1/settings/metadata": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"409": {"metadata_key_unreadable"}, "413": {"body_too_large"}, "422": {"validation_failed", "metadata_key_invalid"},
+		"500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/metadata/search": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"409": {"metadata_key_missing", "metadata_key_unreadable"}, "422": {"validation_failed", "metadata_key_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 }
 
 func TestOpenAPISemantics(t *testing.T) {

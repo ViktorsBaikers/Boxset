@@ -1122,3 +1122,334 @@ func TestSnapshotProcessInterruption(t *testing.T) {
 		})
 	}
 }
+
+// TestSourceCopyPublication proves the source-copy publication order on the real
+// canonical schema: one migrated installation holds a title, its primary slot, a
+// membership, a file and a history row; the provider projection is removed and
+// compacted into a separate verified final file that carries no classified
+// residue while every independent row survives. A projection that leaves a
+// recoverable marker refuses through the publication itself.
+func TestSourceCopyPublication(t *testing.T) {
+	ctx := t.Context()
+	// The logical-delete-only mutant: rows are gone from ordinary and FTS
+	// queries, but no post-projection compaction ran, so the classified bytes
+	// stay recoverable in freed pages. The ordinary negatives pass; the residue
+	// qualification must still refuse it.
+	t.Run("logical_delete_only_mutant", func(t *testing.T) {
+		const mutantMarker = "logical-only-mutant-source"
+		dir := t.TempDir()
+		working := filepath.Join(dir, "mutant-working.db")
+		db, err := sql.Open("sqlite", working)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL`); err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{
+			`CREATE TABLE source_row (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+			`CREATE VIRTUAL TABLE source_fts USING fts5(body)`,
+			`CREATE TABLE independent (id INTEGER PRIMARY KEY, value TEXT NOT NULL, n INTEGER NOT NULL)`,
+			`INSERT INTO source_row (body) VALUES ('` + mutantMarker + `')`,
+			`INSERT INTO source_fts (body) VALUES ('` + mutantMarker + `')`,
+			`INSERT INTO independent (value, n) VALUES ('keep-me', 7)`,
+		} {
+			if _, err := db.ExecContext(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if seed, err := os.ReadFile(working); err != nil || !strings.Contains(string(seed), mutantMarker) {
+			t.Fatalf("mutant seed is not present before projection: %v", err)
+		}
+		mutant := filepath.Join(dir, "logical-only.db")
+		if err := copyFile(working, mutant); err != nil {
+			t.Fatal(err)
+		}
+		mutantDB, err := sql.Open("sqlite", mutant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mutantDB.ExecContext(ctx, `DELETE FROM source_row; DELETE FROM source_fts;`); err != nil {
+			t.Fatal(err)
+		}
+		var source int
+		if err := mutantDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM source_row`).Scan(&source); err != nil || source != 0 {
+			t.Fatalf("mutant logical rows = %d, %v", source, err)
+		}
+		if err := mutantDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		mutFinal := filepath.Join(dir, "mutant-final.db")
+		if err := copyFile(mutant, mutFinal); err != nil {
+			t.Fatal(err)
+		}
+		if err := ScanSourceResidue(RetainedSourceCopyArtifacts(mutFinal), mutantMarker); !errors.Is(err, ErrSourceResidue) {
+			t.Fatalf("logical-delete-only mutant residue = %v, want refusal", err)
+		}
+	})
+
+	dir := t.TempDir()
+	working := filepath.Join(dir, "working.db")
+	const marker = "classified-provider-prose-0123456789"
+	seedSourceCopyWorking(t, ctx, working, marker)
+	if seed, err := os.ReadFile(working); err != nil || !strings.Contains(string(seed), marker) {
+		t.Fatalf("seed is not present before projection: %v", err)
+	}
+
+	final := filepath.Join(dir, "final.db")
+	if err := ProjectSourceCopy(ctx, working, final, []string{marker}, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE title SET overview = '' WHERE kind = 'movie'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A projection that leaves a classified marker in a surviving row is refused
+	// by the publication itself, and no failed final is left behind.
+	residue := filepath.Join(dir, "residue-final.db")
+	if err := ProjectSourceCopy(ctx, working, residue, []string{marker}, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE title SET overview = '' WHERE kind = 'movie'`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE movie_history SET detail = ?`, marker)
+		return err
+	}); !errors.Is(err, ErrSourceResidue) {
+		t.Fatalf("recoverable residue = %v, want refusal", err)
+	}
+	if _, err := os.Lstat(residue); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused publication left %s", residue)
+	}
+	t.Run("no_recoverable_source_residue", func(t *testing.T) {
+		if err := ScanSourceResidue(RetainedSourceCopyArtifacts(final), marker); err != nil {
+			t.Fatalf("final residue = %v", err)
+		}
+		if err := verify(ctx, final); err != nil {
+			t.Fatalf("final integrity = %v", err)
+		}
+		db, err := sql.Open("sqlite", final)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		var name, overview string
+		if err := db.QueryRowContext(ctx, `SELECT name, overview FROM title WHERE kind = 'movie'`).Scan(&name, &overview); err != nil || name != "The Matrix" || overview != "" {
+			t.Fatalf("title row = %q %q, %v", name, overview, err)
+		}
+		for table, want := range map[string]int{"slot": 1, "library_title": 1, "file": 1, "movie_history": 1} {
+			var got int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&got); err != nil || got != want {
+				t.Fatalf("%s rows = %d, want %d (%v)", table, got, want, err)
+			}
+		}
+		// Independent state is not only present but exactly the seeded values:
+		// nothing in the projection may rewrite a title, slot profile, file or
+		// history row.
+		var metadataID, kind, metadataState string
+		if err := db.QueryRowContext(ctx, `SELECT metadata_id, kind, name, overview, metadata_state FROM title WHERE id = 1`).
+			Scan(&metadataID, &kind, &name, &overview, &metadataState); err != nil ||
+			metadataID != "tmdb:603" || kind != "movie" || name != "The Matrix" || overview != "" || metadataState != "known" {
+			t.Fatalf("title = %q %q %q %q %q, %v", metadataID, kind, name, overview, metadataState, err)
+		}
+		var slotKey, label, profile, owner, namingLanguage, searchLanguage, mediaState string
+		var isPrimary, monitored, slotSize int
+		if err := db.QueryRowContext(ctx, `SELECT slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes FROM slot WHERE id = 1`).
+			Scan(&slotKey, &label, &profile, &isPrimary, &owner, &monitored, &namingLanguage, &searchLanguage, &mediaState, &slotSize); err != nil ||
+			slotKey != "movie" || label != "movie" || profile != "HD-1080p" || isPrimary != 1 || owner != "local" || monitored != 1 ||
+			namingLanguage != "en" || searchLanguage != "en" || mediaState != "missing" || slotSize != 0 {
+			t.Fatalf("slot = %q %q %q %d %q %d %q %q %q %d, %v", slotKey, label, profile, isPrimary, owner, monitored, namingLanguage, searchLanguage, mediaState, slotSize, err)
+		}
+		var rootKey, relativePath string
+		var fileSize int
+		if err := db.QueryRowContext(ctx, `SELECT root_key, relative_path, size_bytes FROM file WHERE id = 1`).
+			Scan(&rootKey, &relativePath, &fileSize); err != nil ||
+			rootKey != "movies" || relativePath != "The Matrix (1999)/The Matrix.mkv" || fileSize != 1000 {
+			t.Fatalf("file = %q %q %d, %v", rootKey, relativePath, fileSize, err)
+		}
+		var historyKind, historyDetail string
+		var historyCreated int
+		if err := db.QueryRowContext(ctx, `SELECT kind, detail, created_at FROM movie_history WHERE id = 1`).
+			Scan(&historyKind, &historyDetail, &historyCreated); err != nil ||
+			historyKind != "added" || historyDetail != "publisher=603" || historyCreated != 1 {
+			t.Fatalf("movie_history = %q %q %d, %v", historyKind, historyDetail, historyCreated, err)
+		}
+		var libraryID, titleID int64
+		if err := db.QueryRowContext(ctx, `SELECT library_id, title_id FROM library_title`).Scan(&libraryID, &titleID); err != nil || libraryID != 1 || titleID != 1 {
+			t.Fatalf("library_title = %d %d, %v", libraryID, titleID, err)
+		}
+	})
+	// A retained sidecar that carries the marker refuses the same qualification.
+	if err := os.WriteFile(final+"-wal", []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ScanSourceResidue(RetainedSourceCopyArtifacts(final), marker); !errors.Is(err, ErrSourceResidue) {
+		t.Fatalf("source-bearing sidecar residue = %v, want refusal", err)
+	}
+}
+
+// TestProjectSourceCopyRequiresWorkingCopy proves the projection refuses a
+// missing or non-regular working copy before the driver can create a blank
+// database, and no destination is left behind.
+func TestProjectSourceCopyRequiresWorkingCopy(t *testing.T) {
+	ctx := t.Context()
+	t.Run("missing", func(t *testing.T) {
+		dir := t.TempDir()
+		working := filepath.Join(dir, "working.db")
+		dest := filepath.Join(dir, "final.db")
+		if err := ProjectSourceCopy(ctx, working, dest, []string{"marker"}, nil); !errors.Is(err, ErrSourceProjection) {
+			t.Fatalf("missing working copy = %v, want ErrSourceProjection", err)
+		}
+		for _, path := range []string{working, dest} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a refused projection created %s", filepath.Base(path))
+			}
+		}
+	})
+	t.Run("non_regular", func(t *testing.T) {
+		dir := t.TempDir()
+		working := filepath.Join(dir, "working.db")
+		if err := os.Mkdir(working, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(dir, "final.db")
+		if err := ProjectSourceCopy(ctx, working, dest, []string{"marker"}, nil); !errors.Is(err, ErrSourceProjection) {
+			t.Fatalf("non-regular working copy = %v, want ErrSourceProjection", err)
+		}
+		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a refused projection created %s", filepath.Base(dest))
+		}
+		if info, err := os.Lstat(working); err != nil || !info.IsDir() {
+			t.Fatalf("a refused projection changed the working artifact: %v", err)
+		}
+	})
+	t.Run("blank_markers", func(t *testing.T) {
+		for _, markers := range [][]string{nil, {""}, {"ok", ""}} {
+			dir := t.TempDir()
+			working := filepath.Join(dir, "working.db")
+			db, err := sql.Open("sqlite", working)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE TABLE independent (id INTEGER PRIMARY KEY)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(dir, "final.db")
+			if err := ProjectSourceCopy(ctx, working, dest, markers, nil); !errors.Is(err, ErrSourceProjection) {
+				t.Fatalf("markers %q = %v, want ErrSourceProjection", markers, err)
+			}
+			if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("markers %q published %s", markers, filepath.Base(dest))
+			}
+			if info, err := os.Lstat(working); err != nil || !info.Mode().IsRegular() {
+				t.Fatalf("markers %q changed the working artifact: %v", markers, err)
+			}
+		}
+	})
+}
+
+// TestRetireSourceCopyWorkingRefusesUnreadableArtifact proves an artifact that
+// cannot be inspected is refused and kept, while marker residue stays removable.
+func TestRetireSourceCopyWorkingRefusesUnreadableArtifact(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "working.db")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := RetireSourceCopyWorking(path); !errors.Is(err, ErrSourceResidueInspect) {
+		t.Fatalf("unreadable artifact = %v, want ErrSourceResidueInspect", err)
+	}
+	if info, err := os.Lstat(path); err != nil || !info.IsDir() {
+		t.Fatalf("a refused retirement changed the artifact: %v", err)
+	}
+
+	const marker = "retire-marker-residue"
+	residue := filepath.Join(dir, "residue.db")
+	if err := os.WriteFile(residue, []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RetireSourceCopyWorking(residue, marker); err != nil {
+		t.Fatalf("marker residue retirement = %v, want removal", err)
+	}
+	if _, err := os.Lstat(residue); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marker residue survived retirement: %v", err)
+	}
+
+	// A marker-bearing working file does not hide an uninspectable sidecar: every
+	// owned artifact is inspected, so retirement refuses and keeps both.
+	const hiddenMarker = "retire-inspect-all"
+	mixed := filepath.Join(dir, "mixed.db")
+	if err := os.WriteFile(mixed, []byte(hiddenMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(mixed+"-wal", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := RetireSourceCopyWorking(mixed, hiddenMarker); !errors.Is(err, ErrSourceResidueInspect) {
+		t.Fatalf("uninspectable sidecar = %v, want ErrSourceResidueInspect", err)
+	}
+	if got, err := os.ReadFile(mixed); err != nil || string(got) != hiddenMarker {
+		t.Fatalf("a refused retirement changed the marker file: %q, %v", got, err)
+	}
+	if info, err := os.Lstat(mixed + "-wal"); err != nil || !info.IsDir() {
+		t.Fatalf("a refused retirement changed the sidecar: %v", err)
+	}
+}
+
+// seedSourceCopyWorking creates a migrated installation with one canonical
+// movie, its primary slot, membership, a file row and a history row, and puts
+// the classified marker in the provider projection.
+func seedSourceCopyWorking(t *testing.T, ctx context.Context, path, marker string) {
+	t.Helper()
+	db, err := store.Open(ctx, path, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO library (name, default_monitored, default_naming_language, default_search_language, default_profile)
+			VALUES ('Movies', 1, 'en', 'en', 'HD-1080p')`)
+		if err != nil {
+			return err
+		}
+		libraryID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		res, err = tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name, overview, metadata_state)
+			VALUES ('tmdb:603', 'movie', 'The Matrix', ?, 'known')`, marker)
+		if err != nil {
+			return err
+		}
+		titleID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO library_title (library_id, title_id) VALUES (?, ?)`, libraryID, titleID); err != nil {
+			return err
+		}
+		res, err = tx.ExecContext(ctx, `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', 0)`, titleID)
+		if err != nil {
+			return err
+		}
+		slotID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes)
+			VALUES (?, 'movies', 'The Matrix (1999)/The Matrix.mkv', 1000)`, slotID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO movie_history (title_id, kind, detail, created_at)
+			VALUES (?, 'added', 'publisher=603', 1)`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

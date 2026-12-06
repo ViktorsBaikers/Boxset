@@ -1624,7 +1624,7 @@ func TestMain(m *testing.M) {
 // target smoke uses are recognized.
 func needsPreparedOwner(args []string) bool {
 	for i := 0; i < len(args); i++ {
-		pattern := ""
+		var pattern string
 		switch {
 		case strings.HasPrefix(args[i], "-test.run="):
 			pattern = strings.TrimPrefix(args[i], "-test.run=")

@@ -1319,3 +1319,114 @@ func restoreEpoch(t *testing.T, dir string) int64 {
 	}
 	return epoch
 }
+
+// TestSourceCopyCommand drives the real stopped/start binary through the
+// production source-copy resume: a retire record whose final matches its digest
+// retires the owned working copy and lets the server reach ready.
+func TestSourceCopyCommand(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	layout := install.Layout{Dir: dir}
+	final := layout.SourceCopyFinal()
+	db, err := store.Open(ctx, final, store.Options{})
+	if err != nil {
+		t.Fatalf("final store: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	digest := sum(t, final)
+	working := layout.SourceCopyWorking()
+	if err := os.WriteFile(working, []byte("command-classified-source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(working+"-wal", []byte("command-classified-source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	record := install.Recovery{Kind: install.JournalKindSourceCopy, SourceCopy: &install.SourceCopyRecovery{
+		OperationID: "op-command", Phase: install.SourceCopyPhaseRetire, BoundaryID: "movie001.source_copy.retire", NewDigest: digest,
+	}}
+	body, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(layout.Journal(), append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := start(t, dir)
+	shellRefused := false
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Lstat(layout.Journal()); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		select {
+		case <-s.done:
+			// The shell may be absent in a tree without the web build; the resume
+			// still ran before it. Accept only that exact refusal.
+			if !strings.Contains(s.stderr.String(), "shell_missing") {
+				t.Fatalf("serve exited before the resume: %v: %s", s.err, s.stderr.String())
+			}
+			shellRefused = true
+			goto checked
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the source-copy journal was not resumed: %s", s.stderr.String())
+		}
+	}
+checked:
+	for _, path := range []string{layout.Journal(), working, working + "-wal", working + "-shm"} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s survived the resumed source-copy command", filepath.Base(path))
+		}
+	}
+	if _, err := os.Lstat(final); err != nil {
+		t.Fatalf("the final replacement was removed: %v", err)
+	}
+	if !shellRefused {
+		s.waitReady(t)
+	}
+	select {
+	case <-s.done:
+	default:
+		terminate(t, s)
+	}
+}
+
+// TestSourceCopyJournalCommand proves the stopped command never guesses an
+// unknown source-copy outcome: it refuses at startup, changes no file and keeps
+// the journal for an exact later resolution.
+func TestSourceCopyJournalCommand(t *testing.T) {
+	dir := t.TempDir()
+	layout := install.Layout{Dir: dir}
+	record := install.Recovery{Kind: install.JournalKindSourceCopy, SourceCopy: &install.SourceCopyRecovery{
+		OperationID: "op-command", Phase: install.SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+		UnknownOf: install.SourceCopyPhaseProject,
+	}}
+	body, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(layout.Journal(), append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(layout.Journal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, exit, stderr := serveHere(t, dir)
+	if code := awaitExit(t, exit); code != 3 {
+		t.Fatalf("serve over an unknown source-copy journal = %d, want exit 3: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "source_copy_unknown") {
+		t.Fatalf("the refusal did not name the reason: %s", stderr.String())
+	}
+	if after, err := os.ReadFile(layout.Journal()); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("the journal changed or vanished: %v", err)
+	}
+	if _, err := os.Lstat(layout.DB()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the refused command created a database")
+	}
+}

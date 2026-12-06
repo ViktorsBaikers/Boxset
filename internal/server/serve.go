@@ -90,6 +90,9 @@ type ServeConfig struct {
 	Publish func(jobs.Event)
 	// ResumeRestore finishes an interrupted restore; the command supplies it.
 	ResumeRestore func(ctx context.Context, l install.Layout, opts install.RestoreOptions) (install.Recovery, error)
+	// SourceCopy finishes an interrupted source-copy journal; nil uses the
+	// production handler over the data directory's owned staging paths.
+	SourceCopy func(ctx context.Context, l install.Layout, r install.Recovery) error
 	// CloseStore closes the store; the command's proof can hold it.
 	CloseStore func(*store.DB) error
 
@@ -103,6 +106,9 @@ type ServeConfig struct {
 	// resolver, the transport wrap and the forbidden host digests. The slot, the
 	// clock and the version are this composition's own, so they are not read here.
 	Outbound outbound.Config
+	// MetadataEnvKey is BOXSET_TMDB_API_KEY, read once by the command. A stored
+	// key wins; this is only the development fallback when nothing is stored.
+	MetadataEnvKey string
 }
 
 // defaults fills the steps a caller did not supply with the landed ones.
@@ -112,6 +118,9 @@ func (c *ServeConfig) defaults() {
 	}
 	if c.ResumeRestore == nil {
 		c.ResumeRestore = install.Resume
+	}
+	if c.SourceCopy == nil {
+		c.SourceCopy = install.FinishSourceCopy
 	}
 	if c.CloseStore == nil {
 		c.CloseStore = (*store.DB).Close
@@ -200,10 +209,16 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	case present:
 		// A journal an interrupted restore left is finished or discarded before
 		// the shell, the listener and the store exist.
-		opts := install.RestoreOptions{Reconcile: auth.ReconcileRestore, Snapshot: cfg.PublishSnapshot, Log: log}
+		opts := install.RestoreOptions{Reconcile: auth.ReconcileRestore, Snapshot: cfg.PublishSnapshot, SourceCopy: cfg.SourceCopy, Log: log}
 		if _, err := cfg.ResumeRestore(ctx, layout, opts); err != nil {
 			if errors.Is(err, install.ErrRestoreUnsupported) {
 				return fail("restore_unsupported", err)
+			}
+			if errors.Is(err, install.ErrSourceCopyUnknown) {
+				return fail("source_copy_unknown", err)
+			}
+			if errors.Is(err, install.ErrSourceCopyUnavailable) || errors.Is(err, install.ErrSourceCopyMismatch) {
+				return fail("source_copy_unavailable", err)
 			}
 			log.Warn("restore did not finish", "reason", ReasonRestoreInProgress, "error", err)
 			recovering = ReasonRestoreInProgress
@@ -294,6 +309,8 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	// The read model and the stream read what the composition runs, and the
 	// users event reads its revision from the same store.
 	backend.Hub = effects.Hub
+	backend.Library = effects.Library
+	backend.Metadata = effects.Metadata
 	backend.DB = db
 	srv.Attach(backend)
 

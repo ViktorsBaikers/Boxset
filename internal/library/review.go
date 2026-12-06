@@ -139,18 +139,19 @@ func putHold(ctx context.Context, tx *sql.Tx, reason ReasonCode, scope string, t
 
 // slotRow is what the pause guard needs to know about a requested slot.
 type slotRow struct {
-	id         SlotID
-	title      TitleID
-	key        string
-	owner      string
-	metadataID string
+	id            SlotID
+	title         TitleID
+	key           string
+	owner         string
+	metadataID    sql.NullString
+	identityState string
 }
 
 // loadSlot returns ErrNotFound when no slot has the id.
 func loadSlot(ctx context.Context, tx *sql.Tx, id SlotID) (slotRow, error) {
 	s := slotRow{id: id}
-	err := tx.QueryRowContext(ctx, `SELECT s.title_id, s.slot_key, s.owner, t.metadata_id
-		FROM slot s JOIN title t ON t.id = s.title_id WHERE s.id = ?`, int64(id)).Scan(&s.title, &s.key, &s.owner, &s.metadataID)
+	err := tx.QueryRowContext(ctx, `SELECT s.title_id, s.slot_key, s.owner, t.metadata_id, t.identity_state
+		FROM slot s JOIN title t ON t.id = s.title_id WHERE s.id = ?`, int64(id)).Scan(&s.title, &s.key, &s.owner, &s.metadataID, &s.identityState)
 	return s, notFound(err, fmt.Sprintf("slot %d", id))
 }
 
@@ -160,7 +161,14 @@ func loadSlot(ctx context.Context, tx *sql.Tx, id SlotID) (slotRow, error) {
 // the slot or its title, an empty indexer intersection. Every hold it writes
 // is deduplicated, so a replay adds none. It never changes a title, slot or owner.
 func evaluateSlot(ctx context.Context, tx *sql.Tx, s slotRow) (*Pause, error) {
-	params := map[string]string{"metadata_id": s.metadataID, "slot_key": s.key}
+	params := map[string]string{"slot_key": s.key}
+	if s.metadataID.Valid {
+		params["metadata_id"] = s.metadataID.String
+	} else {
+		// The identity column is unavailable. Say so; an empty string would
+		// read as a real provider key and hide the unresolved state.
+		params["identity_state"] = s.identityState
+	}
 	scope := "slot:" + strconv.FormatInt(int64(s.id), 10)
 	switch s.owner {
 	case OwnerLocal:

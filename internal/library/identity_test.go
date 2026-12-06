@@ -807,3 +807,30 @@ func TestS2IdentityReuseCompositeForeignKeysRefuseCrossTitleRows(t *testing.T) {
 		t.Errorf("sync_map rows = %d, want 1", got)
 	}
 }
+
+// TestSelectedIdentityWithheld proves a mapped title whose selected identity is
+// absent pauses as an unavailable source, never as a raw NULL scan error.
+func TestSelectedIdentityWithheld(t *testing.T) {
+	w := applyS2(t)
+	ctx := t.Context()
+	title := w.titles["tmdb:603"]
+	if err := w.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE title SET metadata_id = NULL WHERE id = ?`, int64(title))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := w.lib.ImportSource(ctx, SourceRecord{
+		InstanceID: "movie-uhd", SourceID: "42", LibraryID: w.libs["UHD"],
+		MetadataID: "tmdb:603", Kind: "movie", Name: "Synthetic Movie A", SlotKey: "uhd",
+	})
+	if !errors.Is(err, ErrIdentityConflict) {
+		t.Fatalf("withheld identity = %v, want ErrIdentityConflict", err)
+	}
+	if strings.Contains(err.Error(), "converting NULL") || strings.Contains(err.Error(), "unsupported") {
+		t.Fatalf("withheld identity leaked a raw scan error: %v", err)
+	}
+	if res.Pause == nil || res.Pause.Reason != ReasonIdentityConflict || res.Pause.Params["cause"] != "source_unavailable" {
+		t.Fatalf("withheld identity pause = %+v", res.Pause)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ViktorsBaikers/Boxset/internal/install"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -318,4 +319,17 @@ func TestCurrentAuthorityRevisionSources(t *testing.T) {
 
 func validationErr(installation string, subject PersistentSubject) error {
 	return ValidatePersistentSubject(installation, subject)
+}
+
+// TestSourceCopyJournalConsumer proves the auth owner reads the typed source-copy
+// journal only as an install-owned record: the legacy restore/auth callback never
+// receives it.
+func TestSourceCopyJournalConsumer(t *testing.T) {
+	record := install.Recovery{Kind: install.JournalKindSourceCopy, SourceCopy: &install.SourceCopyRecovery{
+		OperationID: "op-auth", Phase: install.SourceCopyPhaseClassify, BoundaryID: "movie001.source_copy.classification",
+	}}
+	kind, err := install.Dispatch(record)
+	if err != nil || kind != install.JournalKindSourceCopy {
+		t.Fatalf("auth journal dispatch = %q, %v", kind, err)
+	}
 }

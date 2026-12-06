@@ -36,6 +36,13 @@ type EventSystem struct {
 	State string `json:"state" enum:"starting,recovering,ready,draining"`
 }
 
+// EventMovie is one committed movie change: the added or changed title and the
+// media-list revision a Library reader invalidates against.
+type EventMovie struct {
+	ID                 int64 `json:"id" minimum:"1"`
+	CollectionRevision int64 `json:"collectionRevision" minimum:"1"`
+}
+
 // EventsInput carries the client's cursor, the last frame it received. The value
 // is unbounded here: the server's own header bound already limits it, and a cursor
 // the hub cannot parse is the recorded resync{invalid_id} of the stream contract,

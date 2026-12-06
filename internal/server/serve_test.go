@@ -2,12 +2,16 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -29,6 +33,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/install"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
@@ -1229,5 +1234,290 @@ func TestUserEditLogsDroppedUsersFrame(t *testing.T) {
 	}
 	if logs := in.logs.String(); !strings.Contains(logs, "collection_revision_unavailable") {
 		t.Fatalf("the dropped users frame was not recorded: %s", logs)
+	}
+}
+
+// TestMetadataClientComposition proves the composition builds the one metadata
+// client from the open store and the installation key store, and that a
+// construction performs no provider I/O.
+func TestMetadataClientComposition(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(t.Context(), filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	effects, err := NewEffects(db, setup, ServeConfig{DataDir: dir, Version: "test"}, nil, &testCurrent{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if effects.Metadata == nil {
+		t.Fatal("composition built no metadata client")
+	}
+}
+
+// TestSourceCopyConsumer proves the production projection of a real store still
+// opens with the shell and the independent canonical movie after the classified
+// provider overview was removed.
+func TestSourceCopyConsumer(t *testing.T) {
+	dir := t.TempDir()
+	working := filepath.Join(dir, "working.db")
+	const marker = "server-classified-source"
+	db, err := store.Open(t.Context(), working, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO library (name, default_monitored, default_naming_language, default_search_language, default_profile) VALUES ('Movies', 1, 'en', 'en', 'HD-1080p')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (metadata_id, kind, name, overview, metadata_state) VALUES ('tmdb:603', 'movie', 'The Matrix', ?, 'known')`, marker); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO library_title (library_id, title_id) VALUES (1, 1)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seed, err := os.ReadFile(working)
+	if err != nil || !strings.Contains(string(seed), marker) {
+		t.Fatalf("seed is not present before projection: %v", err)
+	}
+	final := filepath.Join(dir, "final.db")
+	if err := install.ProjectSourceCopy(t.Context(), working, final, []string{marker}, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE title SET overview = '' WHERE kind = 'movie'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := install.ScanSourceResidue(install.RetainedSourceCopyArtifacts(final), marker); err != nil {
+		t.Fatalf("residue = %v", err)
+	}
+	out, err := sql.Open("sqlite", final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = out.Close() }()
+	var name, overview string
+	if err := out.QueryRowContext(t.Context(), `SELECT name, overview FROM title WHERE metadata_id = 'tmdb:603'`).Scan(&name, &overview); err != nil || name != "The Matrix" || overview != "" {
+		t.Fatalf("independent title = %q %q, %v", name, overview, err)
+	}
+	var membership int
+	if err := out.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM library_title`).Scan(&membership); err != nil || membership != 1 {
+		t.Fatalf("independent membership = %d, %v", membership, err)
+	}
+}
+
+// TestAddMoviePublishesMovieFrame proves the production Server.AddMovie path
+// commits the canonical movie and publishes the movie frame the Library
+// invalidates on; a revision read that fails drops the frame instead of sending
+// a fabricated one.
+func TestAddMoviePublishesMovieFrame(t *testing.T) {
+	in := newInstallation(t, "", "")
+	if w := request(in.h, "POST", "/api/v1/setup", credentials("owner"), "Authorization", "Bearer "+in.token); w.Code != http.StatusCreated {
+		t.Fatalf("setup = %d %q", w.Code, w.Body.String())
+	}
+	lib := library.New(in.db)
+	backend := *in.s.backend.Load()
+	backend.Library = lib
+	in.s.Attach(backend)
+	attachHub(t, in)
+	_, key := keyFor(t, in, "read")
+
+	server := httptest.NewServer(in.h)
+	t.Cleanup(server.Close)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", key)
+	req.Header.Set("Accept-Encoding", "identity")
+	stream, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer func() { _ = stream.Body.Close() }()
+	reader := bufio.NewReaderSize(stream.Body, 1<<16)
+	if name, _, err := nextFrame(reader); err != nil || name != "hello" {
+		t.Fatalf("hello = %q, %v", name, err)
+	}
+	yr := 1999
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO library (name, default_monitored, default_naming_language, default_search_language, default_profile) VALUES ('Movies', 1, 'en', 'en', 'HD-1080p')`)
+		return err
+	}); err != nil {
+		t.Fatalf("seed library: %v", err)
+	}
+	start := time.Now()
+	detail, err := in.s.AddMovie(t.Context(), library.AddMovieRequest{
+		LibraryID: library.LibraryID(1), Profile: "HD-1080p", Monitored: true,
+		Facts: metadata.MovieFacts{TMDBID: 603, Title: "The Matrix", Year: &yr},
+	})
+	if err != nil {
+		t.Fatalf("AddMovie: %v", err)
+	}
+	name, data, err := nextFrame(reader)
+	if err != nil || name != "movie" {
+		t.Fatalf("movie frame = %q, %v", name, err)
+	}
+	// AC-003: the added movie reaches the committed SSE frame within one second,
+	// measured under one monotonic clock from the real add to the delivered frame.
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("add to movie frame elapsed = %v, want <=1s", elapsed)
+	}
+	var frame struct {
+		ID                 int64 `json:"id"`
+		CollectionRevision int64 `json:"collectionRevision"`
+	}
+	if err := json.Unmarshal([]byte(data), &frame); err != nil || frame.ID != detail.ID || frame.CollectionRevision < 1 {
+		t.Fatalf("movie frame = %s (%v)", data, err)
+	}
+
+	// A revision read that cannot run drops the frame; no fabricated revision is
+	// published and the committed movie remains readable.
+	closed, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "closed.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	drop := *in.s.backend.Load()
+	drop.DB = closed
+	in.s.Attach(drop)
+	if _, err := in.s.AddMovie(t.Context(), library.AddMovieRequest{
+		LibraryID: library.LibraryID(1), Profile: "HD-1080p", Monitored: true,
+		Facts: metadata.MovieFacts{TMDBID: 604, Title: "The Matrix Reloaded"},
+	}); err != nil {
+		t.Fatalf("second AddMovie: %v", err)
+	}
+	if !strings.Contains(in.logs.String(), "collection_revision_unavailable") {
+		t.Fatalf("the failed revision read was not recorded: %s", in.logs.String())
+	}
+	_ = stream.Body.Close()
+}
+
+// TestSourceCopyJournalRefusedAtStartup proves startup keeps a source-copy
+// journal it cannot finish: it maps the exact refusal, leaves the journal bytes
+// untouched and exposes no listener or run state.
+func TestSourceCopyJournalRefusedAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	record := install.Recovery{Kind: install.JournalKindSourceCopy, SourceCopy: &install.SourceCopyRecovery{
+		OperationID: "op-start", Phase: install.SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+	}}
+	body, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "restore.journal"), append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journalBefore, err := os.ReadFile(filepath.Join(dir, "restore.journal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Start(t.Context(), ServeConfig{
+		DataDir:      dir,
+		Port:         "0",
+		Version:      "test",
+		Log:          testLog,
+		CrashMonitor: func(string) (func(), error) { return func() {}, nil },
+		Boot:         "source-copy-boot",
+	})
+	var refused *RefusedError
+	if !errors.As(err, &refused) || refused.Reason != "source_copy_unknown" {
+		t.Fatalf("Start over a source-copy journal = %v, want source_copy_unknown", err)
+	}
+	if journalAfter, err := os.ReadFile(filepath.Join(dir, "restore.journal")); err != nil || !bytes.Equal(journalBefore, journalAfter) {
+		t.Fatalf("the source-copy journal changed or vanished: %v", err)
+	}
+	if _, err := ReadRunState(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused start wrote run state: %v", err)
+	}
+}
+
+// TestSourceCopyInspectRefusedAtStartup proves an uninspectable working artifact
+// is a typed source-copy refusal: startup does not treat it as a recoverable
+// restore, keeps the journal and the artifact, and opens no listener or store.
+func TestSourceCopyInspectRefusedAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	layout := install.Layout{Dir: dir}
+	const marker = "startup-inspect-source"
+	working := layout.SourceCopyWorking()
+	db, err := sql.Open("sqlite", working)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE source_row (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+		`INSERT INTO source_row (body) VALUES ('` + marker + `')`,
+	} {
+		if _, err := db.ExecContext(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	final := layout.SourceCopyFinal()
+	if err := install.ProjectSourceCopy(t.Context(), working, final, []string{marker}, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `DELETE FROM source_row`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(body)
+	if err := os.Remove(working); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(working, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	record := install.Recovery{Kind: install.JournalKindSourceCopy, SourceCopy: &install.SourceCopyRecovery{
+		OperationID: "op-inspect", Phase: install.SourceCopyPhaseRetire, BoundaryID: "movie001.source_copy.retire",
+		NewDigest: hex.EncodeToString(sum[:]),
+	}}
+	journal, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(layout.Journal(), append(journal, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journalBefore, err := os.ReadFile(layout.Journal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Start(t.Context(), ServeConfig{
+		DataDir:      dir,
+		Port:         "0",
+		Version:      "test",
+		Log:          testLog,
+		CrashMonitor: func(string) (func(), error) { return func() {}, nil },
+		Boot:         "source-copy-inspect-boot",
+	})
+	var refused *RefusedError
+	if !errors.As(err, &refused) || refused.Reason != "source_copy_unknown" {
+		t.Fatalf("Start over an uninspectable working artifact = %v, want source_copy_unknown", err)
+	}
+	if !errors.Is(refused.Err, install.ErrSourceCopyUnknown) || !errors.Is(refused.Err, install.ErrSourceResidueInspect) {
+		t.Fatalf("startup refusal = %v, want the typed source-copy and inspect causes", refused.Err)
+	}
+	if journalAfter, err := os.ReadFile(layout.Journal()); err != nil || !bytes.Equal(journalBefore, journalAfter) {
+		t.Fatalf("the source-copy journal changed or vanished: %v", err)
+	}
+	if info, err := os.Lstat(working); err != nil || !info.IsDir() {
+		t.Fatalf("a refused start changed the working artifact: %v", err)
+	}
+	if _, err := ReadRunState(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused start wrote run state: %v", err)
 	}
 }

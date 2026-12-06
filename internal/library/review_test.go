@@ -1410,3 +1410,70 @@ func TestIdentityConflictPausesRemapKindClash(t *testing.T) {
 		requireUnchanged(t, r)
 	})
 }
+
+// TestReviewNullableTitle proves the review slot read treats an unavailable
+// provider identity as an explicit state: the scan succeeds, and a pause names
+// the identity state instead of an empty provider key.
+func TestReviewNullableTitle(t *testing.T) {
+	w := newS2World(t)
+	ctx := t.Context()
+	unavailable, err := w.lib.AddMembership(ctx, MembershipRequest{
+		LibraryID: w.libs["Movies"], MetadataID: "tmdb:777", Kind: "movie", Name: "Unnamed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthy, err := w.lib.AddMembership(ctx, MembershipRequest{
+		LibraryID: w.libs["Movies"], MetadataID: "tmdb:778", Kind: "movie", Name: "Named",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE title SET metadata_id = NULL, identity_state = 'unresolved' WHERE id = ?`,
+			int64(unavailable.TitleID)); err != nil {
+			return err
+		}
+		slot, err := loadSlot(ctx, tx, unavailable.SlotIDs[0])
+		if err != nil {
+			return err
+		}
+		if slot.metadataID.Valid || slot.metadataID.String != "" {
+			t.Fatalf("unavailable slot identity = %+v, want invalid and empty", slot.metadataID)
+		}
+		if slot.identityState != "unresolved" {
+			t.Fatalf("unavailable slot identity_state = %q", slot.identityState)
+		}
+		control, err := loadSlot(ctx, tx, healthy.SlotIDs[0])
+		if err != nil {
+			return err
+		}
+		if !control.metadataID.Valid || control.metadataID.String != "tmdb:778" {
+			t.Fatalf("healthy slot identity = %+v", control.metadataID)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE slot SET owner = 'unresolved' WHERE id = ?`, int64(unavailable.SlotIDs[0])); err != nil {
+			return err
+		}
+		slot, err = loadSlot(ctx, tx, unavailable.SlotIDs[0])
+		if err != nil {
+			return err
+		}
+		pause, err := evaluateSlot(ctx, tx, slot)
+		if err != nil {
+			return err
+		}
+		if pause == nil || pause.Reason != ReasonOwnershipUnresolved {
+			t.Fatalf("pause = %+v, want the ownership refusal", pause)
+		}
+		if _, ok := pause.Params["metadata_id"]; ok {
+			t.Fatalf("pause params carry an empty provider key: %v", pause.Params)
+		}
+		if pause.Params["identity_state"] != "unresolved" {
+			t.Fatalf("pause params = %v, want the explicit identity state", pause.Params)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

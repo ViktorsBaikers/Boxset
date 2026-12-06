@@ -38,6 +38,8 @@ var (
 	ErrInvalidInput = errors.New("library: invalid input")
 	// ErrNotFound is returned when a named library, persona, slot or episode is absent.
 	ErrNotFound = errors.New("library: not found")
+	// ErrTagNotFound is returned when a named local tag is absent or not attached.
+	ErrTagNotFound = errors.New("library: tag not found")
 )
 
 type (
@@ -47,10 +49,23 @@ type (
 )
 
 // Library is the identity and slot-state API over one store.
-type Library struct{ db *store.DB }
+type Library struct {
+	db *store.DB
+	// Authorize runs the composition's use-time authority check inside each
+	// mutating write transaction; nil leaves the owner open for test fixtures.
+	Authorize func(ctx context.Context, tx *sql.Tx) error
+}
 
 // New returns a Library over db.
 func New(db *store.DB) *Library { return &Library{db: db} }
+
+// authorize runs the supplied use-time check inside tx.
+func (l *Library) authorize(ctx context.Context, tx *sql.Tx) error {
+	if l.Authorize == nil {
+		return nil
+	}
+	return l.Authorize(ctx, tx)
+}
 
 // LibraryDefaults seed a slot when it is created. They never change a slot afterwards.
 type LibraryDefaults struct {
@@ -161,12 +176,15 @@ type ListQuery struct {
 }
 
 // ListItem is one canonical title of a page. Overlapping memberships, repeated
-// names and aliases never make a second row.
+// names and aliases never make a second row. MetadataID or Name is empty only
+// when its unavailable flag is set; empty never stands for a missing value.
 type ListItem struct {
-	ID         TitleID
-	MetadataID string
-	Kind       string
-	Name       string
+	ID                  TitleID
+	MetadataID          string
+	MetadataUnavailable bool
+	Kind                string
+	Name                string
+	NameUnavailable     bool
 }
 
 // ListPage is one page and the snapshot it came from. Total counts the current
@@ -191,6 +209,33 @@ type ListCursor struct{ token string }
 type ListCursorStale struct{ Reason string }
 
 func (e ListCursorStale) Error() string { return "library: cursor stale: " + e.Reason }
+
+// LibraryInfo is one configured library, the identity an add resolves.
+type LibraryInfo struct {
+	ID   LibraryID
+	Name string
+}
+
+// ListLibraries returns every configured library in id order.
+func (l *Library) ListLibraries(ctx context.Context) ([]LibraryInfo, error) {
+	var out []LibraryInfo
+	err := l.db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id, name FROM library ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var info LibraryInfo
+			if err := rows.Scan(&info.ID, &info.Name); err != nil {
+				return err
+			}
+			out = append(out, info)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
 
 // AddLibrary creates a library with its template.
 func (l *Library) AddLibrary(ctx context.Context, spec LibrarySpec) (LibraryID, error) {
@@ -371,14 +416,20 @@ func (l *Library) ImportSource(ctx context.Context, rec SourceRecord) (ImportRes
 			return nil
 		}
 		var titleID, slotID int64
-		var metadataID, kind, slotKey string
+		var metadataID sql.NullString
+		var kind, slotKey string
 		err = tx.QueryRowContext(ctx, `SELECT m.title_id, m.slot_id, t.metadata_id, t.kind, s.slot_key
 			FROM sync_map m JOIN title t ON t.id = m.title_id JOIN slot s ON s.id = m.slot_id
 			WHERE m.instance_id = ? AND m.source_kind = ? AND m.source_id = ?`,
 			rec.InstanceID, rec.Kind, rec.SourceID).Scan(&titleID, &slotID, &metadataID, &kind, &slotKey)
 		switch {
 		case err == nil:
-			if metadataID != rec.MetadataID || kind != rec.Kind || slotKey != rec.SlotKey {
+			if !metadataID.Valid {
+				return pause("source_unavailable",
+					fmt.Sprintf("mapped title %d has no metadata id", titleID),
+					titleID, slotID, nil)
+			}
+			if metadataID.String != rec.MetadataID || kind != rec.Kind || slotKey != rec.SlotKey {
 				// The destination may independently be the other kind, which conflicts with
 				// its whole title. Its hold goes first so that the Pause and error the
 				// second pause leaves in out and conflict are the source_remapped ones.
@@ -395,10 +446,10 @@ func (l *Library) ImportSource(ctx context.Context, rec SourceRecord) (ImportRes
 					return err
 				}
 				return pause("source_remapped",
-					fmt.Sprintf("%s source %s of %s maps to %s/%s, not %s/%s", rec.Kind, rec.SourceID, rec.InstanceID, metadataID, slotKey, rec.MetadataID, rec.SlotKey),
-					titleID, slotID, map[string]string{"mapped_metadata_id": metadataID, "mapped_slot_key": slotKey})
+					fmt.Sprintf("%s source %s of %s maps to %s/%s, not %s/%s", rec.Kind, rec.SourceID, rec.InstanceID, metadataID.String, slotKey, rec.MetadataID, rec.SlotKey),
+					titleID, slotID, map[string]string{"mapped_metadata_id": metadataID.String, "mapped_slot_key": slotKey})
 			}
-			if err := addMembership(ctx, tx, rec.LibraryID, titleID); err != nil {
+			if _, err := addMembership(ctx, tx, rec.LibraryID, titleID); err != nil {
 				return err
 			}
 			out = ImportResult{TitleID: TitleID(titleID), SlotID: SlotID(slotID)}
@@ -553,7 +604,7 @@ func enroll(ctx context.Context, tx *sql.Tx, lib LibraryID, def LibraryDefaults,
 		res.SlotIDs = append(res.SlotIDs, ref.id)
 		res.PolicyDiffs = append(res.PolicyDiffs, diffs...)
 	}
-	if err := addMembership(ctx, tx, lib, tid); err != nil {
+	if _, err := addMembership(ctx, tx, lib, tid); err != nil {
 		return res, nil, err
 	}
 	return res, refs, nil
@@ -598,9 +649,13 @@ func ensureSlot(ctx context.Context, tx *sql.Tx, titleID int64, kind, key string
 	return slotRef{id: SlotID(id), created: true}, nil, nil
 }
 
-func addMembership(ctx context.Context, tx *sql.Tx, lib LibraryID, titleID int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO library_title (library_id, title_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, int64(lib), titleID)
-	return err
+func addMembership(ctx context.Context, tx *sql.Tx, lib LibraryID, titleID int64) (bool, error) {
+	res, err := tx.ExecContext(ctx, `INSERT INTO library_title (library_id, title_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, int64(lib), titleID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func loadDefaults(ctx context.Context, tx *sql.Tx, id LibraryID) (LibraryDefaults, error) {

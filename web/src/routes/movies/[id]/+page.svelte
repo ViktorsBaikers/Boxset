@@ -1,0 +1,164 @@
+<script lang="ts">
+	import { createQuery } from '@tanstack/svelte-query';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import { ApiError, movie, session } from '../../../lib/api';
+	import Status from '../../../lib/ui/Status.svelte';
+	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
+
+	const id = $derived(Number(page.params.id ?? 0));
+	const validId = $derived(Number.isInteger(id) && id > 0);
+	const current = createQuery(() => ({
+		queryKey: ['settings-session'],
+		queryFn: ({ signal }) => session(signal),
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const rights = $derived(current.data?.rights ?? []);
+	const canRead = $derived(rights.includes('library:read'));
+	const detail = createQuery(() => ({
+		queryKey: ['movie', id],
+		queryFn: ({ signal }) => movie(id, signal),
+		enabled: canRead && validId,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const failure = $derived.by(() => {
+		const status = detail.error instanceof ApiError ? detail.error.status : 0;
+		if (status === 404) return m.movie_detail_not_found();
+		if (status === 401) return m.session_required();
+		if (status === 403) return m.library_denied();
+		return m.movie_detail_error();
+	});
+
+	// languageOf names the script's own language so a browser picks per-script
+	// fallbacks instead of synthesizing Latin glyphs for another script.
+	function languageOf(text: string): string | undefined {
+		if (!text || /^[\p{Script=Latin}\p{N}\p{P}\p{Zs}]*$/u.test(text)) return 'en';
+		if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
+		if (/\p{Script=Hangul}/u.test(text)) return 'ko';
+		if (/\p{Script=Han}/u.test(text)) return 'zh';
+		return undefined;
+	}
+
+	function stateLabel(mediaState: string): string {
+		if (mediaState === 'on_disk') return m.library_on_disk();
+		if (mediaState === 'upgrade') return m.library_upgrade();
+		return m.library_missing();
+	}
+
+	function reasonLabel(reason: string): string {
+		switch (reason) {
+			case 'rights_unavailable':
+				return m.movie_reason_rights_unavailable();
+			case 'identity_conflict':
+				return m.movie_reason_identity_conflict();
+			case 'metadata_stale':
+				return m.movie_reason_metadata_stale();
+			case 'metadata_unavailable':
+				return m.movie_reason_metadata_unavailable();
+			case 'media_missing':
+				return m.movie_reason_media_missing();
+			default:
+				return m.movie_reason_source_unavailable();
+		}
+	}
+</script>
+
+<svelte:head><title>{detail.data?.name ?? m.library_title()} · {m.app_name()}</title></svelte:head>
+
+<main class="mx-auto flex w-full max-w-4xl flex-col gap-6 px-4 py-8">
+	<a class="text-control text-ink underline decoration-rule" href={resolve('/library')}
+		>{m.movie_detail_back()}</a
+	>
+	{#if !validId}
+		<Status tone="fault">{m.movie_detail_not_found()}</Status>
+	{:else if current.isPending}
+		<Status>{m.movie_detail_loading()}</Status>
+	{:else if current.isError}
+		<Status tone="fault">{m.movie_detail_error()}</Status>
+	{:else if !canRead}
+		<Status tone="fault">{m.library_denied()}</Status>
+	{:else if detail.isPending}
+		<Status>{m.movie_detail_loading()}</Status>
+	{:else if detail.isError}
+		<Status tone="fault">{failure}</Status>
+	{:else if detail.data}
+		{@const movie = detail.data}
+		<header class="flex flex-col gap-1">
+			<h1 class="text-headline" lang={languageOf(movie.name)}>
+				{movie.name || m.movie_name_unavailable()}{#if movie.year}
+					({movie.year}){/if}
+			</h1>
+			<p class="text-body text-ink-muted">{movie.overview}</p>
+		</header>
+		{#if movie.reasons.length > 0}
+			<ul class="flex flex-col gap-1" aria-label={m.movie_detail_why()}>
+				{#each movie.reasons as reason (reason)}
+					<li class="text-data text-ink-muted">{reasonLabel(reason)}</li>
+				{/each}
+			</ul>
+		{/if}
+		<dl class="grid grid-cols-2 gap-3 text-control sm:grid-cols-3">
+			<div>
+				<dt class="text-label text-ink-muted">{m.movie_detail_state()}</dt>
+				<dd class="text-ink">{stateLabel(movie.mediaState)}</dd>
+			</div>
+			<div>
+				<dt class="text-label text-ink-muted">{m.movie_detail_profile()}</dt>
+				<dd class="text-ink">{movie.profile}</dd>
+			</div>
+			<div>
+				<dt class="text-label text-ink-muted">{m.movie_detail_size()}</dt>
+				<dd class="text-ink">{movie.sizeBytes}</dd>
+			</div>
+		</dl>
+		<section class="flex flex-col gap-2">
+			<h2 class="text-title">{m.movie_detail_files()}</h2>
+			{#if movie.files.length === 0}
+				<Status>{m.movie_detail_no_files()}</Status>
+			{:else}
+				<ul class="flex flex-col gap-2">
+					{#each movie.files as file (file.id)}
+						<li class="rounded-control border border-rule p-3 text-control text-ink">
+							{file.relativePath}
+							<span class="ms-2 text-data text-ink-muted"
+								>{file.quality || m.movie_detail_unknown_quality()}</span
+							>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</section>
+		<section class="flex flex-col gap-2">
+			<h2 class="text-title">{m.movie_detail_history()}</h2>
+			{#if movie.history.length === 0}
+				<Status>{m.movie_detail_no_history()}</Status>
+			{:else}
+				<ol class="flex flex-col gap-1">
+					{#each movie.history as entry (entry.id)}
+						<li class="text-data text-ink-muted">{entry.kind} · {entry.detail}</li>
+					{/each}
+				</ol>
+			{/if}
+		</section>
+		<section class="flex flex-col gap-2">
+			<h2 class="text-title">{m.movie_detail_tags()}</h2>
+			{#if movie.tags.length === 0}
+				<Status>{m.movie_detail_no_tags()}</Status>
+			{:else}
+				<ul class="flex flex-wrap gap-2">
+					{#each movie.tags as tag (tag.id)}
+						<li class="rounded-control border border-rule px-2 py-1 text-label text-ink">
+							{tag.name}
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</section>
+	{/if}
+</main>

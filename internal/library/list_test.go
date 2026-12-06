@@ -269,6 +269,54 @@ func TestMediaListPages(t *testing.T) {
 	}
 }
 
+// TestMediaListNullableTitle proves an unavailable provider identity or name is
+// a typed state on the row: no scan error, and no empty string that reads as a
+// real value. The healthy control keeps both projections present.
+func TestMediaListNullableTitle(t *testing.T) {
+	w := newListWorld(t, 0)
+	healthy, err := w.lib.List(t.Context(), ListQuery{Kind: kindMovie})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(healthy.Items) == 0 {
+		t.Fatal("the healthy control has no rows")
+	}
+	for _, item := range healthy.Items {
+		if item.MetadataUnavailable || item.NameUnavailable || item.MetadataID == "" || item.Name == "" {
+			t.Fatalf("healthy item = %+v, want both projections present", item)
+		}
+	}
+	var nullID TitleID
+	if err := w.db.Write(t.Context(), func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(t.Context(),
+			`INSERT INTO title (metadata_id, kind, name, identity_state) VALUES (NULL, 'movie', NULL, 'unresolved')`)
+		if err != nil {
+			return err
+		}
+		id, err := res.LastInsertId()
+		nullID = TitleID(id)
+		return err
+	}); err != nil {
+		t.Fatalf("insert a title without provider identity or name: %v", err)
+	}
+	page, err := w.lib.List(t.Context(), ListQuery{Kind: kindMovie})
+	if err != nil {
+		t.Fatalf("List with a NULL title: %v", err)
+	}
+	var got *ListItem
+	for i := range page.Items {
+		if page.Items[i].ID == nullID {
+			got = &page.Items[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("the NULL title %d is absent from the page", nullID)
+	}
+	if !got.MetadataUnavailable || !got.NameUnavailable || got.MetadataID != "" || got.Name != "" {
+		t.Fatalf("NULL title item = %+v, want both projections explicitly unavailable", *got)
+	}
+}
+
 func TestMediaListLimit(t *testing.T) {
 	w := newListWorld(t, 54) // 60 titles
 	ctx := t.Context()

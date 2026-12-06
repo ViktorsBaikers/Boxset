@@ -421,7 +421,9 @@ func serve(stderr io.Writer) int {
 		CrashMonitor:    startCrashMonitor,
 		PublishSnapshot: publishSnapshot,
 		ResumeRestore:   resumeRestore,
+		SourceCopy:      install.FinishSourceCopy,
 		CloseStore:      func(db *store.DB) error { return closeStore(db) },
+		MetadataEnvKey:  os.Getenv("BOXSET_TMDB_API_KEY"),
 	}
 	serving, err := server.Start(ctx, cfg)
 	if err != nil {
@@ -583,9 +585,10 @@ func journalPresent(l install.Layout) (bool, error) {
 // restoreOptions is what a restore and a journal resume need from this binary.
 func restoreOptions(log *slog.Logger) install.RestoreOptions {
 	return install.RestoreOptions{
-		Reconcile: auth.ReconcileRestore,
-		Snapshot:  func(ctx context.Context, l install.Layout, p store.Pending) error { return publishSnapshot(ctx, l, p) },
-		Log:       log,
+		Reconcile:  auth.ReconcileRestore,
+		Snapshot:   func(ctx context.Context, l install.Layout, p store.Pending) error { return publishSnapshot(ctx, l, p) },
+		SourceCopy: install.FinishSourceCopy,
+		Log:        log,
 	}
 }
 

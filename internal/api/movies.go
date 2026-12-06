@@ -1,0 +1,591 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/danielgtaylor/huma/v2"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/metadata"
+)
+
+// MovieService is the library capability behind the movie operations. A
+// composition that does not attach it answers recovering, never a fabricated
+// movie.
+type MovieService interface {
+	ListLibraries(context.Context) ([]library.LibraryInfo, error)
+	ListMovies(context.Context, library.MovieQuery) ([]library.MovieSummary, int64, bool, error)
+	AddMovie(context.Context, library.AddMovieRequest) (library.MovieDetail, error)
+	MovieDetail(context.Context, int64) (library.MovieDetail, error)
+	TagMovie(context.Context, int64, string) (library.MovieTag, error)
+	UntagMovie(context.Context, int64, string) error
+	DeleteUnusedTag(context.Context, string) error
+}
+
+// MetadataService is the provider capability behind the metadata settings and
+// movie search operations.
+type MetadataService interface {
+	MetadataStatus(context.Context) (metadata.KeyStatus, error)
+	SaveMetadataKey(context.Context, string) (metadata.KeyStatus, error)
+	SearchMovies(context.Context, string) ([]metadata.SearchResult, error)
+	MovieFacts(context.Context, int64) (metadata.MovieFacts, error)
+}
+
+// Movie is one Library row.
+type Movie struct {
+	ID                    int64  `json:"id"`
+	Name                  string `json:"name" maxLength:"256"`
+	NameUnavailableReason string `json:"nameUnavailableReason,omitempty" enum:"source_unavailable,rights_unavailable,identity_conflict"`
+	Year                  *int   `json:"year,omitempty" minimum:"1800" maximum:"9999"`
+	Overview              string `json:"overview"`
+	PosterPath            string `json:"posterPath"`
+	MetadataState         string `json:"metadataState" enum:"known,stale,unavailable"`
+	Revision              int64  `json:"revision" minimum:"1"`
+	SlotID                int64  `json:"slotId" minimum:"1"`
+	Profile               string `json:"profile"`
+	Monitored             bool   `json:"monitored"`
+	MediaState            string `json:"mediaState" enum:"missing,on_disk,upgrade"`
+	SizeBytes             int64  `json:"sizeBytes" minimum:"0"`
+	OnDisk                int64  `json:"onDisk" minimum:"0"`
+	Missing               int64  `json:"missing" minimum:"0"`
+}
+
+// MovieFile is one stored file of the primary slot.
+type MovieFile struct {
+	ID           int64  `json:"id"`
+	RootKey      string `json:"rootKey"`
+	RelativePath string `json:"relativePath"`
+	SizeBytes    int64  `json:"sizeBytes" minimum:"0"`
+	Quality      string `json:"quality"`
+	Edition      string `json:"edition"`
+	ReleaseGroup string `json:"releaseGroup"`
+}
+
+// MovieHistoryEntry is one append-only movie event.
+type MovieHistoryEntry struct {
+	ID        int64  `json:"id"`
+	Kind      string `json:"kind"`
+	Detail    string `json:"detail"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// Tag is one local tag.
+type Tag struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// MovieReason is one stable, non-secret cause shown beside a movie.
+type MovieReason string
+
+const (
+	MovieReasonSourceUnavailable   MovieReason = "source_unavailable"
+	MovieReasonRightsUnavailable   MovieReason = "rights_unavailable"
+	MovieReasonIdentityConflict    MovieReason = "identity_conflict"
+	MovieReasonMetadataStale       MovieReason = "metadata_stale"
+	MovieReasonMetadataUnavailable MovieReason = "metadata_unavailable"
+	MovieReasonMediaMissing        MovieReason = "media_missing"
+)
+
+// Library is one configured library the add flow can target.
+type Library struct {
+	ID   int64  `json:"id" minimum:"1"`
+	Name string `json:"name" minLength:"1" maxLength:"128"`
+}
+
+// MovieDetail is the detail page's complete response.
+type MovieDetail struct {
+	Movie
+	Files   []MovieFile         `json:"files" nullable:"false"`
+	History []MovieHistoryEntry `json:"history" nullable:"false"`
+	Tags    []Tag               `json:"tags" nullable:"false"`
+	Reasons []MovieReason       `json:"reasons" nullable:"false" enum:"source_unavailable,rights_unavailable,identity_conflict,metadata_stale,metadata_unavailable,media_missing"`
+}
+
+// LibraryListOutput is every configured library.
+type LibraryListOutput struct {
+	Body []Library `nullable:"false"`
+}
+
+// MoviePage is one page of the Library.
+type MoviePage struct {
+	Items []Movie `json:"items" nullable:"false"`
+	Total int64   `json:"total" minimum:"0"`
+	Next  *int64  `json:"next,omitempty"`
+}
+
+// MetadataStatus is the masked provider credential state. Unreadable marks a
+// stored key that cannot be opened; the owner must re-enter it.
+type MetadataStatus struct {
+	Configured bool   `json:"configured"`
+	Masked     string `json:"masked,omitempty"`
+	Source     string `json:"source,omitempty"`
+	Unreadable bool   `json:"unreadable,omitempty"`
+}
+
+// SearchResult is one provider search hit.
+type SearchResult struct {
+	TMDBID     int64  `json:"tmdbId" minimum:"1"`
+	Title      string `json:"title" minLength:"1"`
+	Year       *int   `json:"year,omitempty"`
+	Overview   string `json:"overview"`
+	PosterPath string `json:"posterPath"`
+}
+
+type MovieInput struct {
+	ID int64 `path:"id" minimum:"1"`
+}
+
+type MovieListInput struct {
+	Limit       int    `query:"limit" minimum:"1" maximum:"500" default:"50"`
+	LibraryID   int64  `query:"libraryId" minimum:"0"`
+	After       int64  `query:"after" minimum:"0"`
+	Sort        string `query:"sort" enum:"id" default:"id"`
+	Monitored   bool   `query:"monitored" default:"false"`
+	Missing     bool   `query:"missing" default:"false"`
+	OnDisk      bool   `query:"onDisk" default:"false"`
+	Downloading bool   `query:"downloading" default:"false"`
+}
+
+type MovieListOutput struct {
+	Body MoviePage
+}
+
+type MovieOutput struct {
+	Body MovieDetail
+}
+
+type AddMovieInput struct {
+	Body AddMovieBody
+}
+
+type AddMovieBody struct {
+	TMDBID    int64  `json:"tmdbId" minimum:"1"`
+	LibraryID int64  `json:"libraryId" minimum:"1"`
+	Profile   string `json:"profile" minLength:"1" maxLength:"64"`
+	Monitored bool   `json:"monitored"`
+}
+
+type SearchInput struct {
+	Query string `query:"q" minLength:"1" maxLength:"200"`
+}
+
+type SearchOutput struct {
+	Body []SearchResult `nullable:"false"`
+}
+
+type MetadataInput struct{}
+
+type MetadataOutput struct {
+	Body MetadataStatus
+}
+
+type SaveMetadataInput struct {
+	Body SaveMetadataBody
+}
+
+type SaveMetadataBody struct {
+	Key string `json:"key" minLength:"8" maxLength:"64"`
+}
+
+type TagInput struct {
+	ID   int64 `path:"id" minimum:"1"`
+	Body TagBody
+}
+
+type TagBody struct {
+	Name string `json:"name" minLength:"1" maxLength:"64"`
+}
+
+type TagOutput struct {
+	Body Tag
+}
+
+type UntagInput struct {
+	ID   int64  `path:"id" minimum:"1"`
+	Name string `path:"name" minLength:"1" maxLength:"64"`
+}
+
+type DeleteTagInput struct {
+	Name string `path:"name" minLength:"1" maxLength:"64"`
+}
+
+func (h *handlers) listLibraries(ctx context.Context, _ *struct{}) (*LibraryListOutput, error) {
+	if _, err := movieReader(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	infos, err := svc.ListLibraries(ctx)
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	out := LibraryListOutput{Body: make([]Library, 0, len(infos))}
+	for _, info := range infos {
+		out.Body = append(out.Body, Library{ID: int64(info.ID), Name: info.Name})
+	}
+	return &out, nil
+}
+
+func (h *handlers) listMovies(ctx context.Context, in *MovieListInput) (*MovieListOutput, error) {
+	if _, err := movieReader(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	items, total, more, err := svc.ListMovies(ctx, library.MovieQuery{
+		Limit: in.Limit, LibraryID: library.LibraryID(in.LibraryID), After: in.After,
+		Monitored: monitoredFilter(in.Monitored), Missing: in.Missing, OnDisk: in.OnDisk, Downloading: in.Downloading,
+	})
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	out := MovieListOutput{Body: MoviePage{Items: make([]Movie, 0, len(items)), Total: total}}
+	for _, m := range items {
+		out.Body.Items = append(out.Body.Items, apiMovie(m))
+	}
+	if more && len(items) > 0 {
+		last := items[len(items)-1].ID
+		out.Body.Next = &last
+	}
+	return &out, nil
+}
+
+func (h *handlers) addMovie(ctx context.Context, in *AddMovieInput) (*MovieOutput, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	var facts metadata.MovieFacts
+	md, ok := h.svc.(MetadataService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	facts, err := md.MovieFacts(ctx, in.Body.TMDBID)
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	detail, err := svc.AddMovie(ctx, library.AddMovieRequest{
+		LibraryID: library.LibraryID(in.Body.LibraryID),
+		Profile:   in.Body.Profile,
+		Monitored: in.Body.Monitored,
+		Facts:     facts,
+	})
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	return &MovieOutput{Body: apiMovieDetail(detail)}, nil
+}
+
+func (h *handlers) movieDetail(ctx context.Context, in *MovieInput) (*MovieOutput, error) {
+	if _, err := movieReader(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	d, err := svc.MovieDetail(ctx, in.ID)
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	return &MovieOutput{Body: apiMovieDetail(d)}, nil
+}
+
+func (h *handlers) tagMovie(ctx context.Context, in *TagInput) (*TagOutput, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	tag, err := svc.TagMovie(ctx, in.ID, in.Body.Name)
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	return &TagOutput{Body: Tag{ID: tag.ID, Name: tag.Name, CreatedAt: tag.CreatedAt}}, nil
+}
+
+func (h *handlers) untagMovie(ctx context.Context, in *UntagInput) (*struct{}, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	if err := svc.UntagMovie(ctx, in.ID, in.Name); err != nil {
+		return nil, movieProblem(err)
+	}
+	return nil, nil
+}
+
+func (h *handlers) deleteTag(ctx context.Context, in *DeleteTagInput) (*struct{}, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	if err := svc.DeleteUnusedTag(ctx, in.Name); err != nil {
+		return nil, movieProblem(err)
+	}
+	return nil, nil
+}
+
+func (h *handlers) metadataStatus(ctx context.Context, _ *MetadataInput) (*MetadataOutput, error) {
+	if err := providersManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MetadataService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	st, err := svc.MetadataStatus(ctx)
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	return &MetadataOutput{Body: MetadataStatus{Configured: st.Configured, Masked: st.Masked, Source: st.Source, Unreadable: st.Unreadable}}, nil
+}
+
+func (h *handlers) saveMetadata(ctx context.Context, in *SaveMetadataInput) (*MetadataOutput, error) {
+	if err := providersManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MetadataService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	st, err := svc.SaveMetadataKey(ctx, in.Body.Key)
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	return &MetadataOutput{Body: MetadataStatus{Configured: st.Configured, Masked: st.Masked, Source: st.Source, Unreadable: st.Unreadable}}, nil
+}
+
+func (h *handlers) searchMovies(ctx context.Context, in *SearchInput) (*SearchOutput, error) {
+	if _, err := movieReader(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MetadataService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	results, err := svc.SearchMovies(ctx, in.Query)
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	out := SearchOutput{Body: make([]SearchResult, 0, len(results))}
+	for _, r := range results {
+		out.Body = append(out.Body, SearchResult{TMDBID: r.TMDBID, Title: r.Title, Year: r.Year, Overview: r.Overview, PosterPath: r.PosterPath})
+	}
+	return &out, nil
+}
+
+// movieReader requires the route's read right, independent of the service
+// availability answer.
+func movieReader(ctx context.Context) (auth.Principal, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return auth.Principal{}, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return auth.Principal{}, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	return p, nil
+}
+
+func movieManager(ctx context.Context) error {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryManage) {
+		return NewProblem(http.StatusForbidden, "forbidden")
+	}
+	return nil
+}
+
+// providersManager requires the provider-management right. The metadata key is
+// a provider credential, so library:manage alone never reads or replaces it.
+func providersManager(ctx context.Context) error {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightProvidersManage) {
+		return NewProblem(http.StatusForbidden, "forbidden")
+	}
+	return nil
+}
+
+func movieProblem(err error) error {
+	var problem *Problem
+	if errors.As(err, &problem) {
+		return err
+	}
+	switch {
+	case errors.Is(err, auth.ErrSessionInvalid):
+		return NewProblem(http.StatusUnauthorized, "credential_invalid")
+	case errors.Is(err, auth.ErrForbidden):
+		return NewProblem(http.StatusForbidden, "forbidden")
+	case errors.Is(err, library.ErrNotFound), errors.Is(err, metadata.ErrNotFound):
+		return NewProblem(http.StatusNotFound, "movie_not_found")
+	case errors.Is(err, library.ErrTagNotFound):
+		return NewProblem(http.StatusNotFound, "tag_not_found")
+	case errors.Is(err, metadata.ErrKeyMissing):
+		return NewProblem(http.StatusConflict, "metadata_key_missing")
+	case errors.Is(err, metadata.ErrKeyInvalid):
+		return NewProblem(http.StatusUnprocessableEntity, "metadata_key_invalid")
+	case errors.Is(err, metadata.ErrKeyUnreadable):
+		return NewProblem(http.StatusConflict, "metadata_key_unreadable")
+	case errors.Is(err, library.ErrInvalidInput):
+		return NewProblem(http.StatusUnprocessableEntity, "movie_invalid")
+	case errors.Is(err, library.ErrIdentityConflict):
+		return NewProblem(http.StatusConflict, "tag_in_use")
+	}
+	return NewProblem(http.StatusInternalServerError, "internal_error")
+}
+
+// monitoredFilter turns the presence-only monitored query flag into a query
+// constraint; an absent flag applies no monitored filter.
+func monitoredFilter(set bool) *bool {
+	if !set {
+		return nil
+	}
+	v := true
+	return &v
+}
+
+func apiMovie(m library.MovieSummary) Movie {
+	return Movie{
+		ID: m.ID, Name: m.Name, NameUnavailableReason: reason(m), Year: m.Year, Overview: m.Overview, PosterPath: m.PosterPath,
+		MetadataState: m.MetadataState, Revision: m.Revision, SlotID: int64(m.SlotID), Profile: m.Profile,
+		Monitored: m.Monitored, MediaState: m.MediaState, SizeBytes: m.SizeBytes, OnDisk: m.OnDisk, Missing: m.Missing,
+	}
+}
+
+// reason carries the stored non-secret cause exactly when the canonical name is
+// absent; a present name never carries one, and no reader invents a cause the
+// row does not hold.
+func reason(m library.MovieSummary) string {
+	if m.Name != "" {
+		return ""
+	}
+	return m.NameUnavailableReason
+}
+
+func apiMovieDetail(d library.MovieDetail) MovieDetail {
+	out := MovieDetail{Movie: apiMovie(d.MovieSummary), Files: make([]MovieFile, 0, len(d.Files)),
+		History: make([]MovieHistoryEntry, 0, len(d.History)), Tags: make([]Tag, 0, len(d.Tags)),
+		Reasons: movieReasons(d.MovieSummary)}
+	for _, f := range d.Files {
+		out.Files = append(out.Files, MovieFile{ID: f.ID, RootKey: f.RootKey, RelativePath: f.RelativePath,
+			SizeBytes: f.SizeBytes, Quality: f.Quality, Edition: f.Edition, ReleaseGroup: f.ReleaseGroup})
+	}
+	for _, h := range d.History {
+		out.History = append(out.History, MovieHistoryEntry{ID: h.ID, Kind: h.Kind, Detail: h.Detail, CreatedAt: h.CreatedAt})
+	}
+	for _, t := range d.Tags {
+		out.Tags = append(out.Tags, Tag{ID: t.ID, Name: t.Name, CreatedAt: t.CreatedAt})
+	}
+	return out
+}
+
+// movieReasons is the stable cause list the detail page renders: the stored
+// missing-name cause, the provider projection state and absent media. A present
+// name never carries a name cause, even when a stale value survives on the row.
+func movieReasons(m library.MovieSummary) []MovieReason {
+	out := make([]MovieReason, 0, 3)
+	if m.Name == "" {
+		switch m.NameUnavailableReason {
+		case string(MovieReasonSourceUnavailable):
+			out = append(out, MovieReasonSourceUnavailable)
+		case string(MovieReasonRightsUnavailable):
+			out = append(out, MovieReasonRightsUnavailable)
+		case string(MovieReasonIdentityConflict):
+			out = append(out, MovieReasonIdentityConflict)
+		}
+	}
+	switch m.MetadataState {
+	case "stale":
+		out = append(out, MovieReasonMetadataStale)
+	case "unavailable":
+		out = append(out, MovieReasonMetadataUnavailable)
+	}
+	if m.MediaState == "missing" {
+		out = append(out, MovieReasonMediaMissing)
+	}
+	return out
+}
+
+// movieOperations registers the useful movie surface: list, add, detail, local
+// tags and the masked provider credential. No management, queue or
+// download-client operation is registered before its owner lands.
+func movieOperations(h *handlers) []operation {
+	return []operation{
+		{
+			op:       huma.Operation{OperationID: "listLibraries", Method: http.MethodGet, Path: Prefix + "/libraries", Summary: "List libraries", Tags: []string{"library"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listLibraries) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 500: {"internal_error"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "listMovies", Method: http.MethodGet, Path: Prefix + "/movies", Summary: "List library movies", Tags: []string{"movies"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listMovies) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: map[int][]string{400: {"cursor_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "addMovie", Method: http.MethodPost, Path: Prefix + "/movies", Summary: "Add a movie", Tags: []string{"movies"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.addMovie) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"metadata_key_missing", "metadata_key_unreadable"}, 413: {"body_too_large"}, 422: {"validation_failed", "metadata_key_invalid", "movie_invalid"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "getMovie", Method: http.MethodGet, Path: Prefix + "/movies/{id}", Summary: "Read a movie", Tags: []string{"movies"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.movieDetail) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"movie_not_found"}, 422: {"validation_failed"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "tagMovie", Method: http.MethodPost, Path: Prefix + "/movies/{id}/tags", Summary: "Tag a movie", Tags: []string{"movies"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.tagMovie) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"movie_not_found"}, 413: {"body_too_large"}, 422: {"validation_failed"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "untagMovie", Method: http.MethodDelete, Path: Prefix + "/movies/{id}/tags/{name}", Summary: "Remove a movie tag", Tags: []string{"movies"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.untagMovie) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"movie_not_found", "tag_not_found"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "deleteTag", Method: http.MethodDelete, Path: Prefix + "/settings/tags/{name}", Summary: "Delete an unused tag", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.deleteTag) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"tag_not_found"}, 409: {"tag_in_use"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "getMetadataSettings", Method: http.MethodGet, Path: Prefix + "/settings/metadata", Summary: "Read the masked metadata key", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.metadataStatus) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "saveMetadataKey", Method: http.MethodPatch, Path: Prefix + "/settings/metadata", Summary: "Save the TMDB key", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.saveMetadata) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"metadata_key_unreadable"}, 413: {"body_too_large"}, 422: {"validation_failed", "metadata_key_invalid"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "searchMovies", Method: http.MethodGet, Path: Prefix + "/metadata/search", Summary: "Search TMDB movies", Tags: []string{"movies"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.searchMovies) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 409: {"metadata_key_missing", "metadata_key_unreadable"}, 422: {"validation_failed", "metadata_key_invalid"}, 503: {"draining", "recovering"}},
+		},
+	}
+}

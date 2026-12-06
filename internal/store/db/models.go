@@ -253,11 +253,35 @@ type SyncMap struct {
 	SlotID     int64
 }
 
+// Blocklist is one durable prohibition row. A native row keeps its release key,
+// title, protocol and reason; an imported row keeps its source identity and
+// accepted material. State is the current active|removed lifecycle.
+type Blocklist struct {
+	ID                   int64
+	TitleID              sql.NullInt64
+	ReleaseKey           string
+	Title                string
+	Protocol             string
+	Indexer              string
+	Infohash             string
+	Reason               string
+	Origin               string
+	State                string
+	ImportedIdentity     string
+	ImportedMaterial     string
+	ImportedResult       string
+	ImportedRelationship string
+	SourceHeader         string
+	SealedAt             sql.NullInt64
+	CreatedAt            int64
+	RemovedAt            sql.NullInt64
+}
+
 type Title struct {
 	ID         int64
-	MetadataID string
+	MetadataID sql.NullString
 	Kind       string
-	Name       string
+	Name       sql.NullString
 }
 
 type TitleAlias struct {

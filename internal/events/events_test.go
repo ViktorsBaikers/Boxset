@@ -2793,3 +2793,27 @@ func TestEventRingBounds(t *testing.T) {
 		}
 	})
 }
+
+// TestMovieEventFrame proves a committed movie change is one schema-valid frame:
+// the added movie's canonical id and the collection revision the SPA invalidates
+// its Library query with.
+func TestMovieEventFrame(t *testing.T) {
+	doc := openAPIDocument(t)
+	w := newWorld(t, options{})
+	stream := w.open("admin", "")
+	t.Cleanup(stream.close)
+	if _, err := stream.read(); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+
+	w.hub.Publish(events.Event{Name: events.NameMovie, Payload: api.EventMovie{ID: 7, CollectionRevision: 3}})
+	f, err := stream.read()
+	if err != nil {
+		t.Fatalf("movie frame: %v", err)
+	}
+	validate(t, doc, "EventMovie", f.data)
+	var payload api.EventMovie
+	if err := json.Unmarshal(f.data, &payload); err != nil || payload.ID != 7 || payload.CollectionRevision != 3 {
+		t.Fatalf("movie payload = %+v, %v", payload, err)
+	}
+}

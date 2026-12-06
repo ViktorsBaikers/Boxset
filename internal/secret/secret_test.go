@@ -453,3 +453,63 @@ func currentOrMissing(t *testing.T, db *store.DB, id int64) storedb.GetCurrentSe
 	}
 	return row
 }
+
+func TestNextSecretID(t *testing.T) {
+	_, db, _ := testStore(t)
+	ctx := t.Context()
+	next := func() (int64, error) {
+		var id int64
+		err := db.Write(ctx, func(tx *sql.Tx) error {
+			var err error
+			id, err = NextID(ctx, tx)
+			return err
+		})
+		return id, err
+	}
+	// Empty: the first identity is one.
+	id, err := next()
+	if err != nil || id != 1 {
+		t.Fatalf("empty NextID = %d, %v; want 1", id, err)
+	}
+	keyID, _, err := func() (string, []byte, error) {
+		key, err := Mint()
+		if err != nil {
+			return "", nil, err
+		}
+		return Fingerprint(key), key, nil
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record(t, db, 1, 1, "metadata.tmdb", keyID, make([]byte, NonceSize), bytes.Repeat([]byte{0}, 16), true)
+	if id, err = next(); err != nil || id != 2 {
+		t.Fatalf("after one id NextID = %d, %v; want 2", id, err)
+	}
+	// A retired version keeps its id in the global max: the next identity is still
+	// above every retained id, not above the current version.
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		return storedb.New(tx).RetireSecretVersion(ctx, storedb.RetireSecretVersionParams{ID: 1, Version: 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if id, err = next(); err != nil || id != 2 {
+		t.Fatalf("retired-only NextID = %d, %v; want 2", id, err)
+	}
+	// Another purpose's id is global too.
+	record(t, db, 7, 1, "indexer", keyID, make([]byte, NonceSize), bytes.Repeat([]byte{0}, 16), false)
+	if id, err = next(); err != nil || id != 8 {
+		t.Fatalf("interleaved-purpose NextID = %d, %v; want 8", id, err)
+	}
+	// Exhaustion is refused before addition.
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		return storedb.New(tx).InsertSecretVersion(ctx, storedb.InsertSecretVersionParams{
+			ID: 1<<63 - 1, Version: 1, Purpose: "overflow", KeyID: keyID,
+			Nonce: make([]byte, NonceSize), Ciphertext: bytes.Repeat([]byte{0}, 16), IsCurrent: 0, UpdatedAt: 1,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := next(); !errors.Is(err, ErrIDExhausted) {
+		t.Fatalf("overflow NextID error = %v, want secret_id_exhausted", err)
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -52,7 +53,26 @@ var (
 	ErrOpen = errors.New("secret: the record does not open under this key")
 	// ErrKeyUnknown: no record and no installation key names these bytes.
 	ErrKeyUnknown = errors.New("secret: key_unknown: no record names this key")
+	// ErrIDExhausted: every signed 64-bit secret id is used; no new version can
+	// be added without reusing an existing identity.
+	ErrIDExhausted = errors.New("secret: secret_id_exhausted")
 )
+
+// NextID is the next free secret id under the caller's writer transaction. The
+// id is global across every retained version and purpose, so two purposes never
+// share an identity: the reader takes the highest id and the caller's write
+// commits the new row at max+1 in the same transaction. An empty table starts at
+// one; a max of math.MaxInt64 is refused rather than wrapped.
+func NextID(ctx context.Context, tx *sql.Tx) (int64, error) {
+	max, err := storedb.New(tx).MaxSecretID(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if max == math.MaxInt64 {
+		return 0, ErrIDExhausted
+	}
+	return max + 1, nil
+}
 
 // Dir is the key-file directory of a data directory.
 func Dir(dataDir string) string { return filepath.Join(dataDir, DirName) }

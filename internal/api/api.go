@@ -130,8 +130,8 @@ func New(mux *http.ServeMux, svc Service) (huma.API, []Route) {
 // a frame as one of the components instead of an impossible intersection.
 func registerEvents(a huma.API) {
 	registry := a.OpenAPI().Components.Schemas
-	refs := make([]*huma.Schema, 0, 5)
-	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}} {
+	refs := make([]*huma.Schema, 0, 6)
+	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}} {
 		refs = append(refs, registry.Schema(reflect.TypeOf(payload), true, ""))
 	}
 	op := a.OpenAPI().Paths[Prefix+"/events"].Get
@@ -204,7 +204,7 @@ func register(a huma.API, o operation) Route {
 type handlers struct{ svc Service }
 
 func (h *handlers) operations() []operation {
-	return append(h.operationsBase(), profileOperations(h)...)
+	return append(append(h.operationsBase(), profileOperations(h)...), movieOperations(h)...)
 }
 
 func (h *handlers) operationsBase() []operation {

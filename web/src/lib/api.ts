@@ -11,6 +11,14 @@ export type Status = components['schemas']['Status'];
 export type Session = components['schemas']['Session'];
 export type Profile = components['schemas']['Profile'];
 export type ProfilePatch = components['schemas']['ProfilePatch'];
+export type Movie = components['schemas']['Movie'];
+export type MovieDetail = components['schemas']['MovieDetail'];
+export type MoviePage = components['schemas']['MoviePage'];
+export type Library = components['schemas']['Library'];
+export type MovieReason = components['schemas']['MovieDetail']['reasons'][number];
+export type MovieTag = components['schemas']['Tag'];
+export type MetadataStatus = components['schemas']['MetadataStatus'];
+export type SearchResult = components['schemas']['SearchResult'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -125,6 +133,127 @@ export async function status(signal?: AbortSignal): Promise<Status> {
 	throw failure(result.response, result.error);
 }
 
+export async function libraries(signal?: AbortSignal): Promise<Library[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/libraries', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type MovieFilters = {
+	monitored?: boolean;
+	missing?: boolean;
+	onDisk?: boolean;
+	downloading?: boolean;
+};
+
+export async function movies(
+	after = 0,
+	limit = 50,
+	libraryId = 0,
+	filters: MovieFilters = {},
+	signal?: AbortSignal
+): Promise<MoviePage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/movies', {
+			params: { query: { after, limit, libraryId, ...filters } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function movie(id: number, signal?: AbortSignal): Promise<MovieDetail> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/movies/{id}', {
+			params: { path: { id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function addMovie(body: {
+	tmdbId: number;
+	libraryId: number;
+	profile: string;
+	monitored: boolean;
+}): Promise<MovieDetail> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/movies', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function searchMovies(q: string, signal?: AbortSignal): Promise<SearchResult[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/metadata/search', {
+			params: { query: { q } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function metadataStatus(signal?: AbortSignal): Promise<MetadataStatus> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/metadata', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function saveMetadataKey(key: string): Promise<MetadataStatus> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/settings/metadata', { body: { key } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function tagMovie(id: number, name: string): Promise<MovieTag> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/movies/{id}/tags', {
+			params: { path: { id } },
+			body: { name }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export async function lifecycle(signal?: AbortSignal): Promise<Status['state']> {
 	let response: Response;
 	try {
@@ -148,6 +277,7 @@ export type EventsFrame =
 	| { id: string; event: 'resync'; data: components['schemas']['EventResync'] }
 	| { id: string; event: 'job'; data: components['schemas']['EventJob'] }
 	| { id: string; event: 'users'; data: components['schemas']['EventUsers'] }
+	| { id: string; event: 'movie'; data: components['schemas']['EventMovie'] }
 	| { id: string; event: 'system'; data: components['schemas']['EventSystem'] };
 
 // The identity a tab confirms its shared stream with: exactly the values its own
@@ -234,6 +364,12 @@ function frame(event: string, value: unknown): EventsFrame | undefined {
 			const users = value as components['schemas']['EventUsers'] | undefined;
 			if (typeof users?.collectionRevision !== 'number') return undefined;
 			return { id: '', event: 'users', data: users };
+		}
+		case 'movie': {
+			const movie = value as components['schemas']['EventMovie'] | undefined;
+			if (typeof movie?.id !== 'number' || typeof movie.collectionRevision !== 'number')
+				return undefined;
+			return { id: '', event: 'movie', data: movie };
 		}
 		case 'system': {
 			const system = value as components['schemas']['EventSystem'] | undefined;

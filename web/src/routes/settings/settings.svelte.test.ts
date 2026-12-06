@@ -64,6 +64,8 @@ type Phase = {
 	sessionStatus?: number;
 	profiles?: unknown[];
 	profilesStatus?: number;
+	metadata?: () => Response;
+	saveMetadata?: () => Response;
 };
 const calls: string[] = [];
 
@@ -84,6 +86,16 @@ function fixture(phase: Phase) {
 			return status === 200
 				? Response.json(phase.profiles ?? seeds)
 				: Response.json({ status, code: 'forbidden' }, { status });
+		}
+		if (path === '/api/v1/settings/metadata') {
+			if (request.method === 'PATCH') {
+				return phase.saveMetadata
+					? phase.saveMetadata()
+					: Response.json({ configured: true, masked: '••••abcd', source: 'stored' });
+			}
+			return phase.metadata
+				? phase.metadata()
+				: Response.json({ configured: true, masked: '••••abcd', source: 'stored' });
 		}
 		throw new Error(`unexpected request: ${path}`);
 	};
@@ -175,4 +187,48 @@ test('empty, denied and failed profile loads keep their own state', async () => 
 	});
 	await renderPage();
 	await expect.element(page.getByText('The quality profiles could not be loaded.')).toBeVisible();
+});
+
+test('a provider manager sees the stored key and its refusal messages', async () => {
+	const rights = ['status:read', 'library:read', 'library:manage', 'providers:manage'];
+	fixture({ session: confirmedSession(rights) });
+	await renderPage();
+	await expect.element(page.getByText('A key is configured: ••••abcd')).toBeVisible();
+	await page.getByRole('textbox', { name: 'TMDB API key' }).fill('0123456789abcdef');
+	await cleanup();
+
+	fixture({
+		session: confirmedSession(rights),
+		saveMetadata: () =>
+			Response.json({ status: 422, code: 'metadata_key_invalid' }, { status: 422 })
+	});
+	await renderPage();
+	await page.getByRole('textbox', { name: 'TMDB API key' }).fill('0123456789abcdef');
+	await page.getByRole('button', { name: 'Save key' }).click();
+	await expect
+		.element(page.getByText('That key was refused by TMDB. Check it and try again.'))
+		.toBeVisible();
+});
+
+test('an unreadable stored key asks the owner to re-enter it', async () => {
+	fixture({
+		session: confirmedSession(['status:read', 'library:read', 'providers:manage']),
+		metadata: () => Response.json({ configured: true, source: 'stored', unreadable: true })
+	});
+	await renderPage();
+	await expect
+		.element(page.getByText('The stored key cannot be opened. Re-enter it.'))
+		.toBeVisible();
+	await expect.element(page.getByRole('button', { name: 'Save key' })).toBeVisible();
+});
+
+test('an account without provider management never asks for the metadata key', async () => {
+	fixture({
+		session: confirmedSession(['status:read', 'library:read', 'library:manage'])
+	});
+	await renderPage();
+	await expect
+		.element(page.getByText('This account cannot change metadata settings.'))
+		.toBeVisible();
+	expect(calls).not.toContain('/api/v1/settings/metadata');
 });

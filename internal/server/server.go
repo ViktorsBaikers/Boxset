@@ -25,6 +25,8 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/bounded"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/profile"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -72,6 +74,10 @@ type Backend struct {
 	// Hub is the installation's one event hub. Nil until the effects composition
 	// attaches it.
 	Hub *events.Hub
+	// Library is the canonical title/slot owner the movie operations call.
+	Library *library.Library
+	// Metadata is the installation's one provider client.
+	Metadata *metadata.Client
 }
 
 // Server is one http.Server with the recorded runtime bounds and a lifecycle state.
@@ -476,4 +482,125 @@ func profileItems(items []api.ProfileQuality) []profile.Item {
 		out = append(out, profile.Item{Quality: item.Quality, Allowed: item.Allowed, CustomFormatScore: item.CustomFormatScore})
 	}
 	return out
+}
+
+// ListLibraries is the add flow's library choice: the configured libraries a
+// canonical movie can be added to.
+func (s *Server) ListLibraries(ctx context.Context) ([]library.LibraryInfo, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return nil, api.NewProblem(503, "recovering")
+	}
+	return b.Library.ListLibraries(ctx)
+}
+
+// ListMovies is the Library list operation: the guard has required
+// library:read and this reads the canonical owner.
+func (s *Server) ListMovies(ctx context.Context, q library.MovieQuery) ([]library.MovieSummary, int64, bool, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return nil, 0, false, api.NewProblem(503, "recovering")
+	}
+	return b.Library.ListMovies(ctx, q)
+}
+
+// AddMovie adds one canonical movie and publishes its committed change.
+func (s *Server) AddMovie(ctx context.Context, req library.AddMovieRequest) (library.MovieDetail, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.MovieDetail{}, api.NewProblem(503, "recovering")
+	}
+	detail, err := b.Library.AddMovie(ctx, req)
+	if err != nil {
+		return library.MovieDetail{}, err
+	}
+	if b.Hub != nil {
+		if revision, err := b.mediaListRevision(ctx); err == nil {
+			b.Hub.Publish(events.Event{Name: events.NameMovie, Payload: api.EventMovie{ID: detail.ID, CollectionRevision: revision}})
+		} else if b.Log != nil {
+			b.Log.Warn("movie frame dropped", "reason", "collection_revision_unavailable")
+		}
+	}
+	return detail, nil
+}
+
+// MovieDetail reads one movie's complete detail.
+func (s *Server) MovieDetail(ctx context.Context, id int64) (library.MovieDetail, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.MovieDetail{}, api.NewProblem(503, "recovering")
+	}
+	return b.Library.MovieDetail(ctx, id)
+}
+
+// TagMovie attaches one local tag.
+func (s *Server) TagMovie(ctx context.Context, id int64, name string) (library.MovieTag, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.MovieTag{}, api.NewProblem(503, "recovering")
+	}
+	return b.Library.TagMovie(ctx, id, name)
+}
+
+// UntagMovie removes one local tag from a movie.
+func (s *Server) UntagMovie(ctx context.Context, id int64, name string) error {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return api.NewProblem(503, "recovering")
+	}
+	return b.Library.UntagMovie(ctx, id, name)
+}
+
+// DeleteUnusedTag removes a tag no reference holds.
+func (s *Server) DeleteUnusedTag(ctx context.Context, name string) error {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return api.NewProblem(503, "recovering")
+	}
+	return b.Library.DeleteUnusedTag(ctx, name)
+}
+
+// MetadataStatus reports the masked provider credential.
+func (s *Server) MetadataStatus(ctx context.Context) (metadata.KeyStatus, error) {
+	b := s.backend.Load()
+	if b == nil || b.Metadata == nil {
+		return metadata.KeyStatus{}, api.NewProblem(503, "recovering")
+	}
+	return b.Metadata.Status(ctx)
+}
+
+// SaveMetadataKey validates and stores the provider credential.
+func (s *Server) SaveMetadataKey(ctx context.Context, key string) (metadata.KeyStatus, error) {
+	b := s.backend.Load()
+	if b == nil || b.Metadata == nil {
+		return metadata.KeyStatus{}, api.NewProblem(503, "recovering")
+	}
+	return b.Metadata.SaveKey(ctx, key)
+}
+
+// SearchMovies searches the provider.
+func (s *Server) SearchMovies(ctx context.Context, query string) ([]metadata.SearchResult, error) {
+	b := s.backend.Load()
+	if b == nil || b.Metadata == nil {
+		return nil, api.NewProblem(503, "recovering")
+	}
+	return b.Metadata.Search(ctx, query)
+}
+
+// MovieFacts reads one provider movie's facts for a canonical add.
+func (s *Server) MovieFacts(ctx context.Context, tmdbID int64) (metadata.MovieFacts, error) {
+	b := s.backend.Load()
+	if b == nil || b.Metadata == nil {
+		return metadata.MovieFacts{}, api.NewProblem(503, "recovering")
+	}
+	return b.Metadata.GetMovie(ctx, tmdbID)
+}
+
+// mediaListRevision reads the committed Library collection revision.
+func (b *Backend) mediaListRevision(ctx context.Context) (int64, error) {
+	var revision int64
+	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT revision FROM collection_revision WHERE name = 'media-list'`).Scan(&revision)
+	})
+	return revision, err
 }

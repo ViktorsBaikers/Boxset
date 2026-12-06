@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/pressly/goose/v3"
@@ -658,5 +660,595 @@ func TestRestoreInterruptAfterRename(t *testing.T) {
 	}
 	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the journal survived the resume: %v", err)
+	}
+}
+
+func TestJournalCodec(t *testing.T) {
+	legacy := Recovery{Phase: PhaseBeforeReplace, SnapshotSHA256: strings.Repeat("a", 64), Epoch: 1}
+	body, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeJournal(body)
+	if err != nil || got.KindOf() != JournalKindLegacy || got.Phase != PhaseBeforeReplace {
+		t.Fatalf("legacy codec = %+v, %v", got, err)
+	}
+	arm := Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-1", Phase: SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+	}}
+	body, err = json.Marshal(arm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = decodeJournal(body)
+	if err != nil || got.KindOf() != JournalKindSourceCopy || got.SourceCopy.OperationID != "op-1" {
+		t.Fatalf("source-copy codec = %+v, %v", got, err)
+	}
+	// Unknown fields, a mismatched arm and an over-bound record are refused.
+	if _, err := decodeJournal([]byte(`{"phase":"before-replacement","unknown":true}`)); !errors.Is(err, ErrJournalInvalid) {
+		t.Fatalf("unknown field error = %v", err)
+	}
+	if _, err := decodeJournal([]byte(`{"kind":"source-copy","phase":"before-replacement","snapshot_sha256":"x"}`)); !errors.Is(err, ErrJournalInvalid) {
+		t.Fatalf("source-copy with legacy fields error = %v", err)
+	}
+	if _, err := decodeJournal([]byte(`{"kind":"legacy","phase":"before-replacement","source_copy":{"operation_id":"x"}}`)); !errors.Is(err, ErrJournalKind) {
+		t.Fatalf("legacy with arm error = %v", err)
+	}
+	if _, err := decodeJournal([]byte(strings.Repeat("x", MaxJournalBytes+1))); !errors.Is(err, ErrJournalInvalid) {
+		t.Fatalf("over-bound error = %v", err)
+	}
+}
+
+func TestJournalDispatch(t *testing.T) {
+	if kind, err := Dispatch(Recovery{Phase: PhaseReconcile}); err != nil || kind != JournalKindLegacy {
+		t.Fatalf("legacy dispatch = %q, %v", kind, err)
+	}
+	if kind, err := Dispatch(Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op", Phase: SourceCopyPhaseValidate, BoundaryID: "b",
+	}}); err != nil || kind != JournalKindSourceCopy {
+		t.Fatalf("source-copy dispatch = %q, %v", kind, err)
+	}
+	if _, err := Dispatch(Recovery{Kind: "other"}); !errors.Is(err, ErrJournalKind) {
+		t.Fatalf("unknown kind error = %v", err)
+	}
+	if _, err := Dispatch(Recovery{Kind: JournalKindSourceCopy}); !errors.Is(err, ErrJournalInvalid) {
+		t.Fatalf("missing arm error = %v", err)
+	}
+}
+
+func TestSourceCopyJournalPhaseMachine(t *testing.T) {
+	for _, phase := range []string{SourceCopyPhaseClassify, SourceCopyPhaseProject, SourceCopyPhaseValidate, SourceCopyPhasePublish, SourceCopyPhaseRetire} {
+		arm := SourceCopyRecovery{OperationID: "op", Phase: phase, BoundaryID: "movie001.source_copy." + phase, Reason: "none"}
+		if err := arm.Validate(); err != nil {
+			t.Fatalf("phase %q: %v", phase, err)
+		}
+	}
+	for _, bad := range []string{"", "done", "BEFORE-REPLACEMENT"} {
+		if err := (SourceCopyRecovery{OperationID: "op", Phase: bad, BoundaryID: "b"}).Validate(); !errors.Is(err, ErrJournalInvalid) {
+			t.Fatalf("phase %q error = %v", bad, err)
+		}
+	}
+}
+
+func TestSourceCopyJournalRecovery(t *testing.T) {
+	dir := t.TempDir()
+	l := Layout{Dir: dir}
+	record := Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-recover", Phase: SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+		OldDigest: strings.Repeat("a", 64), NewDigest: strings.Repeat("b", 64), Holders: []string{"holder-1"},
+	}}
+	if err := writeJournal(osRestoreFS, l, record); err != nil {
+		t.Fatal(err)
+	}
+	read, ok, err := readJournal(osRestoreFS, l)
+	if err != nil || !ok || read.KindOf() != JournalKindSourceCopy || read.SourceCopy.OperationID != "op-recover" {
+		t.Fatalf("read source-copy journal = %+v %v %v", read, ok, err)
+	}
+	// A legacy journal still resumes through the legacy path unchanged.
+	legacy := Recovery{Phase: PhaseBeforeReplace, SnapshotSHA256: strings.Repeat("c", 64), RecoveryPath: "x", Epoch: 2}
+	if err := writeJournal(osRestoreFS, l, legacy); err != nil {
+		t.Fatal(err)
+	}
+	read, ok, err = readJournal(osRestoreFS, l)
+	if err != nil || !ok || read.KindOf() != JournalKindLegacy {
+		t.Fatalf("read legacy journal = %+v %v %v", read, ok, err)
+	}
+}
+
+func TestSourceCopyJournalConsumer(t *testing.T) {
+	dir := t.TempDir()
+	l := Layout{Dir: dir}
+	if err := writeJournal(osRestoreFS, l, Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-consumer", Phase: SourceCopyPhasePublish, BoundaryID: "movie001.source_copy.publish",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	read, ok, err := readJournal(osRestoreFS, l)
+	if err != nil || !ok {
+		t.Fatalf("consumer read = %v %v", ok, err)
+	}
+	kind, err := Dispatch(read)
+	if err != nil || kind != JournalKindSourceCopy {
+		t.Fatalf("consumer dispatch = %q, %v", kind, err)
+	}
+	if read.Phase != "" || read.SnapshotSHA256 != "" || read.RecoveryPath != "" {
+		t.Fatal("a source-copy record supplied legacy replacement fields")
+	}
+}
+
+// TestAbsentKindSourceCopyArmRefused proves an absent journal kind is legacy
+// only: the presence of a source-copy arm is refused instead of guessed at.
+func TestAbsentKindSourceCopyArmRefused(t *testing.T) {
+	arm := &SourceCopyRecovery{OperationID: "op", Phase: SourceCopyPhaseProject, BoundaryID: "b"}
+	if _, err := Dispatch(Recovery{SourceCopy: arm}); !errors.Is(err, ErrJournalKind) {
+		t.Fatalf("absent kind with arm = %v, want kind misdispatch", err)
+	}
+	if kind, err := Dispatch(Recovery{Phase: PhaseReconcile, SnapshotSHA256: "x"}); err != nil || kind != JournalKindLegacy {
+		t.Fatalf("absent kind legacy = %q, %v", kind, err)
+	}
+}
+
+// TestJournalOverBoundRefusedBeforeDecode proves the journal is bounded through
+// the read seam, so an oversized file never reaches the decoder whole.
+func TestJournalOverBoundRefusedBeforeDecode(t *testing.T) {
+	dir := t.TempDir()
+	l := Layout{Dir: dir}
+	if err := os.WriteFile(l.Journal(), bytes.Repeat([]byte("x"), MaxJournalBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var seen int64 = -1
+	fsys := osRestoreFS
+	fsys.readFile = func(path string, max int64) ([]byte, error) {
+		seen = max
+		return readBoundedFile(path, max)
+	}
+	if _, _, err := readJournal(fsys, l); !errors.Is(err, ErrJournalInvalid) {
+		t.Fatalf("over-bound journal = %v, want invalid record", err)
+	}
+	if seen != MaxJournalBytes {
+		t.Fatalf("read bound = %d, want %d", seen, MaxJournalBytes)
+	}
+}
+
+// TestSourceCopyResumeDispatchesHandler proves Resume sends a typed source-copy
+// record to its handler, keeps it out of the legacy machine and clears it only
+// after the handler finished.
+func TestSourceCopyResumeDispatchesHandler(t *testing.T) {
+	dir := t.TempDir()
+	l := Layout{Dir: dir}
+	record := Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-resume", Phase: SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+	}}
+	if err := writeJournal(osRestoreFS, l, record); err != nil {
+		t.Fatal(err)
+	}
+	var handled Recovery
+	opts := RestoreOptions{
+		Reconcile: (&recorder{}).reconcile,
+		SourceCopy: func(_ context.Context, _ Layout, r Recovery) error {
+			handled = r
+			if _, err := os.Lstat(l.Journal()); err != nil {
+				t.Fatalf("journal removed before the handler ran: %v", err)
+			}
+			return nil
+		},
+	}
+	out, err := Resume(t.Context(), l, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.KindOf() != JournalKindSourceCopy || handled.SourceCopy == nil || handled.SourceCopy.OperationID != "op-resume" {
+		t.Fatalf("resume = %+v handled = %+v", out, handled)
+	}
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal after resume = %v, want removed", err)
+	}
+}
+
+// TestSourceCopyResumeRefusesWithoutHandler proves a composed installation never
+// discards a source-copy record it cannot finish.
+func TestSourceCopyResumeRefusesWithoutHandler(t *testing.T) {
+	dir := t.TempDir()
+	l := Layout{Dir: dir}
+	if err := writeJournal(osRestoreFS, l, Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-refuse", Phase: SourceCopyPhaseValidate, BoundaryID: "b",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resume(t.Context(), l, RestoreOptions{Reconcile: (&recorder{}).reconcile}); !errors.Is(err, ErrSourceCopyUnavailable) {
+		t.Fatalf("resume without a handler = %v", err)
+	}
+	if _, err := os.Lstat(l.Journal()); err != nil {
+		t.Fatalf("a refused resume removed the journal: %v", err)
+	}
+}
+
+// TestPublishSourceCopyWritesAndClearsJournal proves the production writer
+// records the operation before the projection, advances it to retire, and
+// clears it only after the residue-refusing publication succeeded.
+func TestPublishSourceCopyWritesAndClearsJournal(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	l := Layout{Dir: dir}
+	working := l.SourceCopyWorking()
+	final := l.SourceCopyFinal()
+	db, err := sql.Open("sqlite", working)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "publish-classified-source"
+	for _, q := range []string{
+		`CREATE TABLE source_row (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+		`CREATE TABLE independent (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`,
+		`INSERT INTO source_row (body) VALUES ('` + marker + `')`,
+		`INSERT INTO independent (value) VALUES ('keep')`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	record := Recovery{SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-publish", Phase: SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+	}}
+	if err := PublishSourceCopy(ctx, l, []string{marker}, record, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM source_row`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The writer publishes to the layout's final path, never an arbitrary one.
+	if _, err := os.Lstat(final); err != nil {
+		t.Fatalf("final at the layout path: %v", err)
+	}
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal after publication = %v, want removed", err)
+	}
+	if err := ScanSourceResidue(RetainedSourceCopyArtifacts(final), marker); err != nil {
+		t.Fatalf("final residue = %v", err)
+	}
+	// The working copy and every sidecar it owns are retired after the final is
+	// durable; leaving the source-bearing staging copy is not a completed retire.
+	if got, err := os.ReadFile(working); err == nil && strings.Contains(string(got), marker) {
+		t.Fatal("the working copy still holds the classified marker")
+	}
+	for _, artifact := range RetainedSourceCopyArtifacts(working) {
+		if _, err := os.Lstat(artifact); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("working artifact %s survived publication", filepath.Base(artifact))
+		}
+	}
+	// The writer and the resume handler agree on l.SourceCopyFinal(): a retire
+	// record naming the digest of that path finishes on the published file.
+	digest, err := fileSum(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire := Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-agree", Phase: SourceCopyPhaseRetire, BoundaryID: "movie001.source_copy.retire", NewDigest: digest,
+	}}
+	if err := FinishSourceCopy(ctx, l, retire); err != nil {
+		t.Fatalf("finish on the layout final: %v", err)
+	}
+	if _, err := os.Lstat(final); err != nil {
+		t.Fatalf("the layout final was removed: %v", err)
+	}
+	// An empty or blank marker set would publish unscanned bytes: the writer
+	// refuses before it records the journal or writes the final.
+	t.Run("empty_markers", func(t *testing.T) {
+		for _, markers := range [][]string{nil, {""}, {"ok", ""}} {
+			dir := t.TempDir()
+			l := Layout{Dir: dir}
+			record := Recovery{SourceCopy: &SourceCopyRecovery{
+				OperationID: "op-empty", Phase: SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+			}}
+			if err := PublishSourceCopy(ctx, l, markers, record, nil); !errors.Is(err, ErrSourceCopyMismatch) {
+				t.Fatalf("markers %q = %v, want ErrSourceCopyMismatch", markers, err)
+			}
+			for _, path := range []string{l.Journal(), l.SourceCopyFinal()} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("markers %q wrote %s", markers, filepath.Base(path))
+				}
+			}
+		}
+	})
+	// A project callback that fails after the journal write leaves the operation
+	// unknown: the journal names the project phase, the final was never published
+	// and the working copy is kept for recovery.
+	t.Run("project_failure_retains_journal", func(t *testing.T) {
+		dir := t.TempDir()
+		l := Layout{Dir: dir}
+		working := l.SourceCopyWorking()
+		db, err := sql.Open("sqlite", working)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{
+			`CREATE TABLE source_row (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+			`INSERT INTO source_row (body) VALUES ('` + marker + `')`,
+		} {
+			if _, err := db.ExecContext(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		record := Recovery{SourceCopy: &SourceCopyRecovery{
+			OperationID: "op-project-failure", Phase: SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+		}}
+		sentinel := errors.New("project refused")
+		if err := PublishSourceCopy(ctx, l, []string{marker}, record, func(*sql.Tx) error {
+			return sentinel
+		}); !errors.Is(err, sentinel) {
+			t.Fatalf("failed project = %v, want %v", err, sentinel)
+		}
+		if _, err := os.Lstat(l.SourceCopyFinal()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a failed project published %s", filepath.Base(l.SourceCopyFinal()))
+		}
+		got, ok, err := readJournal(osRestoreFS, l)
+		if err != nil || !ok {
+			t.Fatalf("journal after failed project = %v, %v; want retained", ok, err)
+		}
+		if got.Kind != JournalKindSourceCopy || got.SourceCopy == nil || got.SourceCopy.UnknownOf != SourceCopyPhaseProject {
+			t.Fatalf("retained journal = %+v, want source-copy unknown_of=%s", got, SourceCopyPhaseProject)
+		}
+		if info, err := os.Lstat(working); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("a failed project removed the working copy: %v", err)
+		}
+	})
+}
+
+// TestPublishSourceCopyPreflight proves the writer refuses before the journal
+// when the working copy is missing or the final already exists, so a retry after
+// a successful publication cannot record a fresh unknown_of=project journal.
+func TestPublishSourceCopyPreflight(t *testing.T) {
+	ctx := t.Context()
+	const marker = "preflight-classified-source"
+	newRecord := func() Recovery {
+		return Recovery{SourceCopy: &SourceCopyRecovery{
+			OperationID: "op-preflight", Phase: SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+		}}
+	}
+	seedWorking := func(t *testing.T, working string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", working)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		for _, q := range []string{
+			`CREATE TABLE source_row (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+			`INSERT INTO source_row (body) VALUES ('` + marker + `')`,
+		} {
+			if _, err := db.ExecContext(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	project := func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM source_row`)
+		return err
+	}
+
+	t.Run("missing_working", func(t *testing.T) {
+		dir := t.TempDir()
+		l := Layout{Dir: dir}
+		if err := PublishSourceCopy(ctx, l, []string{marker}, newRecord(), project); !errors.Is(err, ErrSourceCopyPreflight) {
+			t.Fatalf("missing working copy = %v, want ErrSourceCopyPreflight", err)
+		}
+		for _, path := range []string{l.Journal(), l.SourceCopyFinal(), l.SourceCopyWorking()} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a refused preflight wrote %s", filepath.Base(path))
+			}
+		}
+	})
+
+	t.Run("retry_after_publication", func(t *testing.T) {
+		dir := t.TempDir()
+		l := Layout{Dir: dir}
+		seedWorking(t, l.SourceCopyWorking())
+		if err := PublishSourceCopy(ctx, l, []string{marker}, newRecord(), project); err != nil {
+			t.Fatal(err)
+		}
+		before, err := fileSum(l.SourceCopyFinal())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Isolate the final-exists branch: the second call sees a ready working
+		// copy, so only the existing replacement can refuse it.
+		seedWorking(t, l.SourceCopyWorking())
+		workingBefore, err := fileSum(l.SourceCopyWorking())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := PublishSourceCopy(ctx, l, []string{marker}, newRecord(), project); !errors.Is(err, ErrSourceCopyPreflight) {
+			t.Fatalf("retry after publication = %v, want ErrSourceCopyPreflight", err)
+		}
+		if _, err := os.Lstat(l.Journal()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a refused retry wrote a journal: %v", err)
+		}
+		workingAfter, err := fileSum(l.SourceCopyWorking())
+		if err != nil {
+			t.Fatalf("a refused retry removed the working copy: %v", err)
+		}
+		if workingAfter != workingBefore {
+			t.Fatalf("a refused retry changed the working copy: %s, want %s", workingAfter, workingBefore)
+		}
+		after, err := fileSum(l.SourceCopyFinal())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after != before {
+			t.Fatalf("a refused retry changed the final: %s, want %s", after, before)
+		}
+	})
+
+	t.Run("non_regular", func(t *testing.T) {
+		dir := t.TempDir()
+		l := Layout{Dir: dir}
+		if err := os.Mkdir(l.SourceCopyWorking(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := PublishSourceCopy(ctx, l, []string{marker}, newRecord(), project); !errors.Is(err, ErrSourceCopyPreflight) {
+			t.Fatalf("non-regular working copy = %v, want ErrSourceCopyPreflight", err)
+		}
+		for _, path := range []string{l.Journal(), l.SourceCopyFinal()} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a refused preflight wrote %s", filepath.Base(path))
+			}
+		}
+		if info, err := os.Lstat(l.SourceCopyWorking()); err != nil || !info.IsDir() {
+			t.Fatalf("a refused preflight changed the working artifact: %v", err)
+		}
+	})
+}
+
+// TestSourceCopyResumeRefusesRetainedResidue proves a resume never finishes a
+// final that still has an owned sidecar: the publication outcome stays unknown
+// and the journal is retained.
+func TestSourceCopyResumeRefusesRetainedResidue(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	l := Layout{Dir: dir}
+	const marker = "retained-final-sidecar-source"
+	working := l.SourceCopyWorking()
+	final := l.SourceCopyFinal()
+	db, err := sql.Open("sqlite", working)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE source_row (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+		`INSERT INTO source_row (body) VALUES ('` + marker + `')`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ProjectSourceCopy(ctx, working, final, []string{marker}, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM source_row`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := fileSum(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire := Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-retained-residue", Phase: SourceCopyPhaseRetire, BoundaryID: "movie001.source_copy.retire", NewDigest: digest,
+	}}
+	if err := writeJournal(osRestoreFS, l, retire); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(final+"-journal", []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishSourceCopy(ctx, l, retire); !errors.Is(err, ErrSourceCopyUnknown) {
+		t.Fatalf("finish over retained residue = %v, want ErrSourceCopyUnknown", err)
+	}
+	opts := RestoreOptions{Reconcile: (&recorder{}).reconcile, SourceCopy: FinishSourceCopy}
+	if _, err := Resume(ctx, l, opts); !errors.Is(err, ErrSourceCopyUnknown) {
+		t.Fatalf("resume over retained residue = %v, want ErrSourceCopyUnknown", err)
+	}
+	if _, err := os.Lstat(l.Journal()); err != nil {
+		t.Fatalf("a refused resume removed the journal: %v", err)
+	}
+}
+
+// TestSourceCopyCrashBoundary proves the durable retire record and its unknown
+// predecessor: a retire record whose final matches the recorded digest retires
+// the working copy, while a record that stopped before the retire write is
+// retained as an explicit unknown outcome.
+func TestSourceCopyCrashBoundary(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	l := Layout{Dir: dir}
+	const marker = "crash-boundary-source"
+
+	working := l.SourceCopyWorking()
+	final := l.SourceCopyFinal()
+	db, err := sql.Open("sqlite", working)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE source_row (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+		`CREATE TABLE independent (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`,
+		`INSERT INTO source_row (body) VALUES ('` + marker + `')`,
+		`INSERT INTO independent (value) VALUES ('keep')`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ProjectSourceCopy(ctx, working, final, []string{marker}, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM source_row`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := fileSum(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire := Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-retire", Phase: SourceCopyPhaseRetire, BoundaryID: "movie001.source_copy.retire", NewDigest: digest,
+	}}
+	if err := writeJournal(osRestoreFS, l, retire); err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishSourceCopy(ctx, l, retire); err != nil {
+		t.Fatalf("finish a retire record: %v", err)
+	}
+	for _, artifact := range RetainedSourceCopyArtifacts(working) {
+		if _, err := os.Lstat(artifact); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("working artifact %s survived the retire", filepath.Base(artifact))
+		}
+	}
+	if _, err := os.Lstat(final); err != nil {
+		t.Fatalf("the final replacement was removed: %v", err)
+	}
+
+	// A crash after the projection but before the retire write leaves the
+	// operation's outcome unknown: the journal, final and working copy are kept.
+	unknown := Recovery{Kind: JournalKindSourceCopy, SourceCopy: &SourceCopyRecovery{
+		OperationID: "op-unknown", Phase: SourceCopyPhaseProject, BoundaryID: "movie001.source_copy.project",
+		UnknownOf: SourceCopyPhaseProject, NewDigest: digest,
+	}}
+	if err := writeJournal(osRestoreFS, l, unknown); err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishSourceCopy(ctx, l, unknown); !errors.Is(err, ErrSourceCopyUnknown) {
+		t.Fatalf("unknown publication outcome = %v, want ErrSourceCopyUnknown", err)
+	}
+	if _, err := os.Lstat(l.Journal()); err != nil {
+		t.Fatalf("the unknown journal was removed: %v", err)
+	}
+	if _, err := os.Lstat(final); err != nil {
+		t.Fatalf("the unknown final was removed: %v", err)
+	}
+}
+
+// TestDispatchRestoreKind proves a new restore writer may name its kind
+// explicitly while an absent kind stays the legacy restore.
+func TestDispatchRestoreKind(t *testing.T) {
+	r := Recovery{Kind: JournalKindRestore, Phase: PhaseReconcile, SnapshotSHA256: strings.Repeat("a", 64)}
+	if kind, err := Dispatch(r); err != nil || kind != JournalKindRestore {
+		t.Fatalf("kind restore dispatch = %q, %v", kind, err)
+	}
+	if _, err := Dispatch(Recovery{Kind: JournalKindRestore, Phase: PhaseReconcile, SourceCopy: &SourceCopyRecovery{OperationID: "op", Phase: SourceCopyPhaseProject, BoundaryID: "b"}}); !errors.Is(err, ErrJournalKind) {
+		t.Fatalf("kind restore with source arm = %v, want kind misdispatch", err)
+	}
+	if kind, err := Dispatch(Recovery{Phase: PhaseReconcile, SnapshotSHA256: "x"}); err != nil || kind != JournalKindLegacy {
+		t.Fatalf("absent kind legacy = %q, %v", kind, err)
 	}
 }

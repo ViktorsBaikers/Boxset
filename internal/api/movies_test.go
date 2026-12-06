@@ -1,0 +1,306 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/metadata"
+)
+
+type movieFake struct {
+	fakeService
+	detail    library.MovieDetail
+	libraries []library.LibraryInfo
+	list      []library.MovieSummary
+	keyErr    error
+	facts     metadata.MovieFacts
+	added     library.AddMovieRequest
+	tagged    string
+	search    []metadata.SearchResult
+	more      bool
+	query     library.MovieQuery
+}
+
+func (f *movieFake) ListLibraries(context.Context) ([]library.LibraryInfo, error) {
+	return f.libraries, nil
+}
+
+func (f *movieFake) ListMovies(_ context.Context, q library.MovieQuery) ([]library.MovieSummary, int64, bool, error) {
+	f.query = q
+	return f.list, int64(len(f.list)), f.more, nil
+}
+
+func (f *movieFake) AddMovie(_ context.Context, req library.AddMovieRequest) (library.MovieDetail, error) {
+	f.added = req
+	return f.detail, nil
+}
+
+func (f *movieFake) MovieDetail(context.Context, int64) (library.MovieDetail, error) {
+	return f.detail, nil
+}
+func (f *movieFake) TagMovie(_ context.Context, _ int64, name string) (library.MovieTag, error) {
+	f.tagged = name
+	return library.MovieTag{ID: 1, Name: name}, nil
+}
+func (f *movieFake) UntagMovie(context.Context, int64, string) error { return nil }
+func (f *movieFake) DeleteUnusedTag(context.Context, string) error   { return nil }
+func (f *movieFake) MetadataStatus(context.Context) (metadata.KeyStatus, error) {
+	return metadata.KeyStatus{Configured: true, Masked: "••••abcd", Source: "stored"}, nil
+}
+func (f *movieFake) SaveMetadataKey(context.Context, string) (metadata.KeyStatus, error) {
+	if f.keyErr != nil {
+		return metadata.KeyStatus{}, f.keyErr
+	}
+	return metadata.KeyStatus{Configured: true, Masked: "••••abcd", Source: "stored"}, nil
+}
+func (f *movieFake) SearchMovies(context.Context, string) ([]metadata.SearchResult, error) {
+	return f.search, nil
+}
+func (f *movieFake) MovieFacts(context.Context, int64) (metadata.MovieFacts, error) {
+	if f.keyErr != nil {
+		return metadata.MovieFacts{}, f.keyErr
+	}
+	return f.facts, nil
+}
+
+func movieServer(t *testing.T, svc *movieFake, rights ...string) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	New(mux, svc)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: rights})))
+	}))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func getJSON(t *testing.T, url string, target any) int {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if target != nil {
+		if err := json.NewDecoder(resp.Body).Decode(target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return resp.StatusCode
+}
+
+func summary(name string) library.MovieSummary {
+	return library.MovieSummary{ID: 7, Name: name, MetadataState: "known", Revision: 1, SlotID: 9,
+		Profile: "HD-1080p", Monitored: true, MediaState: "missing"}
+}
+
+func TestMovieReadProjection(t *testing.T) {
+	// A healthy eligible name is served without an unavailable reason, and the
+	// detail carries its independent files, quality, history, tags and why.
+	absent := summary("")
+	absent.NameUnavailableReason = "source_unavailable"
+	absent.MetadataState = "stale"
+	f := &movieFake{detail: library.MovieDetail{
+		MovieSummary: absent,
+		Files:        []library.MovieFile{{ID: 3, RootKey: "movies", RelativePath: "The Matrix (1999)/The Matrix.mkv", SizeBytes: 1000, Quality: "Bluray-1080p", Edition: "Extended", ReleaseGroup: "GRP"}},
+		History:      []library.MovieHistoryEntry{{ID: 4, Kind: "added", Detail: "publisher=603", CreatedAt: 1}},
+		Tags:         []library.MovieTag{{ID: 5, Name: "rewatch", CreatedAt: 1}},
+	}}
+	ts := movieServer(t, f, auth.RightLibraryRead)
+	var got MovieDetail
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7", &got); code != http.StatusOK {
+		t.Fatalf("detail status = %d", code)
+	}
+	if got.NameUnavailableReason != "source_unavailable" || got.Name != "" || got.MediaState != "missing" || got.Revision != 1 {
+		t.Fatalf("detail = %+v", got.Movie)
+	}
+	if len(got.Files) != 1 || got.Files[0].Quality != "Bluray-1080p" || got.Files[0].Edition != "Extended" || got.Files[0].ReleaseGroup != "GRP" {
+		t.Fatalf("files = %+v", got.Files)
+	}
+	if len(got.History) != 1 || got.History[0].Detail != "publisher=603" {
+		t.Fatalf("history = %+v", got.History)
+	}
+	if len(got.Tags) != 1 || got.Tags[0].Name != "rewatch" {
+		t.Fatalf("tags = %+v", got.Tags)
+	}
+	if len(got.Reasons) == 0 || !slices.Contains(got.Reasons, MovieReasonSourceUnavailable) || !slices.Contains(got.Reasons, MovieReasonMetadataStale) || !slices.Contains(got.Reasons, MovieReasonMediaMissing) {
+		t.Fatalf("reasons = %+v", got.Reasons)
+	}
+
+	// Each absent-name cause is served as both the scalar and the Reasons entry.
+	for _, cause := range []MovieReason{MovieReasonSourceUnavailable, MovieReasonRightsUnavailable, MovieReasonIdentityConflict} {
+		absent := summary("")
+		absent.NameUnavailableReason = string(cause)
+		f := &movieFake{detail: library.MovieDetail{MovieSummary: absent}}
+		ts := movieServer(t, f, auth.RightLibraryRead)
+		var body MovieDetail
+		if code := getJSON(t, ts.URL+"/api/v1/movies/7", &body); code != http.StatusOK {
+			t.Fatalf("%s absent detail status = %d", cause, code)
+		}
+		if body.NameUnavailableReason != string(cause) || !slices.Contains(body.Reasons, cause) {
+			t.Fatalf("%s absent detail = %+v reasons %+v", cause, body.Movie, body.Reasons)
+		}
+	}
+
+	// A present eligible name is served without an unavailable reason, in the
+	// scalar and in Reasons, even when a stale cause survives on the stored row.
+	for _, cause := range []MovieReason{MovieReasonSourceUnavailable, MovieReasonRightsUnavailable, MovieReasonIdentityConflict} {
+		healthy := summary("The Matrix")
+		healthy.NameUnavailableReason = string(cause)
+		h := &movieFake{detail: library.MovieDetail{MovieSummary: healthy}}
+		healthyServer := movieServer(t, h, auth.RightLibraryRead)
+		var healthyBody MovieDetail
+		if code := getJSON(t, healthyServer.URL+"/api/v1/movies/7", &healthyBody); code != http.StatusOK {
+			t.Fatalf("%s healthy detail status = %d", cause, code)
+		}
+		if healthyBody.Name != "The Matrix" || healthyBody.NameUnavailableReason != "" || slices.Contains(healthyBody.Reasons, cause) {
+			t.Fatalf("%s healthy detail = %+v reasons %+v, want a name and no name cause", cause, healthyBody.Movie, healthyBody.Reasons)
+		}
+	}
+}
+
+// TestListLibrariesWire proves the add flow's library choice is a real body,
+// not an empty placeholder.
+func TestListLibrariesWire(t *testing.T) {
+	f := &movieFake{libraries: []library.LibraryInfo{{ID: 7, Name: "Movies"}}}
+	ts := movieServer(t, f, auth.RightLibraryRead)
+	var got []Library
+	if code := getJSON(t, ts.URL+"/api/v1/libraries", &got); code != http.StatusOK || len(got) != 1 || got[0].ID != 7 || got[0].Name != "Movies" {
+		t.Fatalf("libraries = %d %+v", code, got)
+	}
+}
+
+func TestMovieListAndAddWire(t *testing.T) {
+	f := &movieFake{
+		list:   []library.MovieSummary{summary("The Matrix")},
+		detail: library.MovieDetail{MovieSummary: summary("The Matrix")},
+		facts:  metadata.MovieFacts{TMDBID: 603, Title: "The Matrix"},
+	}
+	ts := movieServer(t, f, auth.RightLibraryRead, auth.RightLibraryManage)
+	var page MoviePage
+	if code := getJSON(t, ts.URL+"/api/v1/movies", &page); code != http.StatusOK || len(page.Items) != 1 || page.Total != 1 {
+		t.Fatalf("list = %d %+v", code, page)
+	}
+	if page.Next != nil {
+		t.Fatalf("next on a complete page = %v", *page.Next)
+	}
+	f.more = true
+	if code := getJSON(t, ts.URL+"/api/v1/movies", &page); code != http.StatusOK || page.Next == nil || *page.Next != 7 {
+		t.Fatalf("paged list = %d %+v, want next 7", code, page)
+	}
+	body := `{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","monitored":true}`
+	resp, err := http.Post(ts.URL+"/api/v1/movies", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("add status = %d", resp.StatusCode)
+	}
+	if f.added.Facts.TMDBID != 603 || f.added.Profile != "HD-1080p" || !f.added.Monitored {
+		t.Fatalf("add request = %+v", f.added)
+	}
+}
+
+// TestMovieListFilters proves the four REQ-006 filters reach the service from the
+// HTTP query, and an omitted filter applies none.
+func TestMovieListFilters(t *testing.T) {
+	f := &movieFake{list: []library.MovieSummary{summary("The Matrix")}}
+	ts := movieServer(t, f, auth.RightLibraryRead)
+	if code := getJSON(t, ts.URL+"/api/v1/movies?monitored=true&missing=true&onDisk=true&downloading=true", nil); code != http.StatusOK {
+		t.Fatalf("filtered list status = %d", code)
+	}
+	if f.query.Monitored == nil || !*f.query.Monitored || !f.query.Missing || !f.query.OnDisk || !f.query.Downloading {
+		t.Fatalf("query filters = %+v, want all four set", f.query)
+	}
+	if code := getJSON(t, ts.URL+"/api/v1/movies", nil); code != http.StatusOK {
+		t.Fatalf("unfiltered list status = %d", code)
+	}
+	if f.query.Monitored != nil || f.query.Missing || f.query.OnDisk || f.query.Downloading {
+		t.Fatalf("query without filters = %+v, want none set", f.query)
+	}
+}
+
+func TestMediaDecimalWire(t *testing.T) {
+	const big = int64(9007199254740993) // 2^53 + 1
+	s := summary("The Matrix")
+	s.ID = big
+	s.SizeBytes = big
+	f := &movieFake{detail: library.MovieDetail{MovieSummary: s}}
+	ts := movieServer(t, f, auth.RightLibraryRead)
+	resp, err := http.Get(ts.URL + "/api/v1/movies/" + strconv.FormatInt(big, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	dec := json.NewDecoder(resp.Body)
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil {
+		t.Fatal(err)
+	}
+	// Identity and byte counts stay exact decimal64 tokens, never rounded through
+	// a float or coerced to a string with a different meaning.
+	for _, key := range []string{"id", "sizeBytes"} {
+		number, ok := raw[key].(json.Number)
+		if !ok || number.String() != "9007199254740993" {
+			t.Fatalf("%s = %#v, want exact json.Number 9007199254740993", key, raw[key])
+		}
+	}
+}
+
+func TestMetadataKeyRefusals(t *testing.T) {
+	f := &movieFake{}
+	ts := movieServer(t, f, auth.RightProvidersManage)
+	body := `{"key":"0123456789abcdef0123456789abcdef"}`
+	req, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/settings/metadata", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&saved); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid key status = %d", resp.StatusCode)
+	}
+	if saved["masked"] != "••••abcd" || saved["key"] != nil || strings.Contains(fmt.Sprint(saved), "0123456789abcdef") {
+		t.Fatalf("saved metadata body = %v, want only the mask", saved)
+	}
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{metadata.ErrKeyInvalid, "metadata_key_invalid"},
+		{metadata.ErrKeyMissing, "metadata_key_missing"},
+		{metadata.ErrKeyUnreadable, "metadata_key_unreadable"},
+	} {
+		f.keyErr = tc.err
+		req, _ = http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/settings/metadata", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var problem map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if problem["code"] != tc.code {
+			t.Fatalf("%v body code = %v, want %s", tc.err, problem, tc.code)
+		}
+	}
+}

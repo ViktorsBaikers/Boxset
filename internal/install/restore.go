@@ -84,17 +84,145 @@ const (
 const recoverystamp = snapshotStamp
 
 // Recovery is the durable record of one restore, written before the recovery
-// copy exists and kept until reconciliation committed.
+// copy exists and kept until reconciliation committed. Kind is empty for the
+// unchanged legacy restore journal; "source-copy" selects the typed source-copy
+// arm and is never passed to the legacy restore or auth callback.
 type Recovery struct {
-	Phase          Phase  `json:"phase"`
-	SnapshotSHA256 string `json:"snapshot_sha256"`
-	RecoveryPath   string `json:"recovery_path"`
-	RecoverySHA256 string `json:"recovery_sha256"`
-	Epoch          int64  `json:"epoch"`
+	Phase          Phase               `json:"phase"`
+	SnapshotSHA256 string              `json:"snapshot_sha256"`
+	RecoveryPath   string              `json:"recovery_path"`
+	RecoverySHA256 string              `json:"recovery_sha256"`
+	Epoch          int64               `json:"epoch"`
+	Kind           string              `json:"kind,omitempty"`
+	SourceCopy     *SourceCopyRecovery `json:"source_copy,omitempty"`
+}
+
+// Journal record kinds. The zero value is the unchanged legacy restore.
+const (
+	JournalKindLegacy     = ""
+	JournalKindRestore    = "restore"
+	JournalKindSourceCopy = "source-copy"
+	// MaxJournalBytes bounds one decoded journal record. The source-copy arm is
+	// at most 64 KiB; the legacy record stays far below it.
+	MaxJournalBytes = 64 << 10
+)
+
+// Source-copy journal phases. They are distinct from the legacy restore phases:
+// a source-copy record never enters the legacy replacement machine.
+const (
+	SourceCopyPhaseClassify = "classify"
+	SourceCopyPhaseProject  = "project"
+	SourceCopyPhaseValidate = "validate"
+	SourceCopyPhasePublish  = "publish"
+	SourceCopyPhaseRetire   = "retire"
+)
+
+var (
+	// ErrJournalInvalid: the journal bytes do not decode as one complete record.
+	ErrJournalInvalid = errors.New("install: restore journal: invalid record")
+	// ErrJournalKind: the record names a kind this path does not handle.
+	ErrJournalKind = errors.New("install: restore journal: kind misdispatch")
+	// ErrSourceCopyUnavailable: a source-copy journal is present but no handler
+	// that owns its paths is composed, so nothing is discarded or guessed at.
+	ErrSourceCopyUnavailable = errors.New("install: source_copy_unavailable: no source-copy handler is composed")
+	// ErrSourceCopyMismatch: the record does not belong to the source-copy path.
+	ErrSourceCopyMismatch = errors.New("install: source_copy_mismatch: the journal is not a source-copy record")
+	// ErrSourceCopyUnknown: a source-copy operation stopped before its durable
+	// retire record, so the publication outcome is unknown. The journal and every
+	// owned artifact are retained; nothing is guessed or re-run blindly.
+	ErrSourceCopyUnknown = errors.New("install: source_copy_unknown: the source-copy publication outcome is unknown")
+	// ErrSourceCopyPreflight: the layout does not hold a regular working copy, or
+	// the final replacement already exists, so this publication must not start.
+	// Nothing is journaled or written.
+	ErrSourceCopyPreflight = errors.New("install: source_copy_preflight: the source-copy paths are not ready for publication")
+)
+
+// SourceCopyRecovery is the typed source-copy arm. It records only bounded
+// non-secret operation identity and classified state; it never carries source
+// payload, a raw path, a title, a URL, a key or a credential.
+type SourceCopyRecovery struct {
+	OperationID string `json:"operation_id"`
+	Phase       string `json:"phase"`
+	BoundaryID  string `json:"boundary_id"`
+	Reason      string `json:"reason,omitempty"`
+	// UnknownOf names the phase whose durable outcome is unknown. A record that
+	// carries it is retained and refused by the resume handler, never replayed
+	// as if its publication had completed.
+	UnknownOf string   `json:"unknown_of,omitempty"`
+	OldDigest string   `json:"old_digest,omitempty"`
+	NewDigest string   `json:"new_digest,omitempty"`
+	Holders   []string `json:"holders,omitempty"`
+}
+
+// Validate accepts one source-copy phase and its required non-secret fields.
+func (s SourceCopyRecovery) Validate() error {
+	if len(s.OperationID) < 1 || len(s.OperationID) > 128 || len(s.BoundaryID) < 1 || len(s.BoundaryID) > 128 {
+		return fmt.Errorf("%w: source-copy operation or boundary missing", ErrJournalInvalid)
+	}
+	switch s.Phase {
+	case SourceCopyPhaseClassify, SourceCopyPhaseProject, SourceCopyPhaseValidate, SourceCopyPhasePublish, SourceCopyPhaseRetire:
+	default:
+		return fmt.Errorf("%w: source-copy phase %q", ErrJournalInvalid, s.Phase)
+	}
+	if len(s.OldDigest) > 64 || len(s.NewDigest) > 64 || len(s.Holders) > 64 {
+		return fmt.Errorf("%w: source-copy arm overbound", ErrJournalInvalid)
+	}
+	if s.UnknownOf != "" {
+		valid := false
+		for _, phase := range []string{SourceCopyPhaseClassify, SourceCopyPhaseProject, SourceCopyPhaseValidate, SourceCopyPhasePublish, SourceCopyPhaseRetire} {
+			if s.UnknownOf == phase {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return fmt.Errorf("%w: source-copy unknown phase %q", ErrJournalInvalid, s.UnknownOf)
+		}
+	}
+	return nil
+}
+
+// KindOf is the record's declared journal kind. The zero value is the legacy
+// restore; a source-copy record always names its kind and is never inferred
+// from the arm it carries.
+func (r Recovery) KindOf() string { return r.Kind }
+
+// Dispatch validates the record and returns the path it belongs to. A
+// source-copy record must carry its arm and no legacy replacement fields; a
+// legacy record must carry no source-copy arm, so an absent kind plus an arm
+// is refused instead of being guessed at.
+func Dispatch(r Recovery) (string, error) {
+	switch r.Kind {
+	case JournalKindLegacy, JournalKindRestore:
+		if r.SourceCopy != nil {
+			return "", fmt.Errorf("%w: absent kind carries a source-copy arm", ErrJournalKind)
+		}
+		if r.Phase != PhaseBeforeReplace && r.Phase != PhaseReconcile {
+			return "", fmt.Errorf("%w: legacy phase %q", ErrJournalInvalid, r.Phase)
+		}
+		return r.Kind, nil
+	case JournalKindSourceCopy:
+		if r.SourceCopy == nil {
+			return "", fmt.Errorf("%w: source-copy record has no arm", ErrJournalInvalid)
+		}
+		if r.Phase != "" || r.SnapshotSHA256 != "" || r.RecoveryPath != "" || r.RecoverySHA256 != "" {
+			return "", fmt.Errorf("%w: source-copy record carries legacy fields", ErrJournalKind)
+		}
+		if err := r.SourceCopy.Validate(); err != nil {
+			return "", err
+		}
+		return JournalKindSourceCopy, nil
+	}
+	return "", fmt.Errorf("%w: unknown kind %q", ErrJournalKind, r.Kind)
 }
 
 // Journal is the restore journal of the data directory.
 func (l Layout) Journal() string { return filepath.Join(l.Dir, "restore.journal") }
+
+// SourceCopyWorking is the owned staging copy a source-copy operation projects
+// from; SourceCopyFinal is the validated replacement it publishes separately.
+func (l Layout) SourceCopyWorking() string { return filepath.Join(l.Dir, ".source-copy-working.db") }
+func (l Layout) SourceCopyFinal() string   { return filepath.Join(l.Dir, ".source-copy-final.db") }
 
 // RestoreStaged is where the snapshot is staged before it replaces the database.
 func (l Layout) RestoreStaged() string { return filepath.Join(l.Dir, ".restore.db") }
@@ -219,6 +347,10 @@ type RestoreOptions struct {
 	// Snapshot publishes the pre-migration snapshot a restored file needs before
 	// it is migrated. Nil refuses such a migration with store.ErrBackupRequired.
 	Snapshot func(ctx context.Context, l Layout, p store.Pending) error
+	// SourceCopy finishes one interrupted source-copy journal record. Nil is the
+	// mapped refusal ErrSourceCopyUnavailable: a source-copy record is never
+	// handed to the legacy replacement machine.
+	SourceCopy func(ctx context.Context, l Layout, r Recovery) error
 	// Log receives the fixed restore observations; it must be a redacting logger.
 	Log *slog.Logger
 
@@ -247,6 +379,7 @@ type restoreFS struct {
 	syncDir           func(path string) error
 	rename            func(oldpath, newpath string) error
 	lstat             func(path string) (os.FileInfo, error)
+	readFile          func(path string, max int64) ([]byte, error)
 	now               func() time.Time
 	beforeReplacement func() error // test seam: after the recovery copy, before the committed replacement
 	afterReplacement  func() error // test seam: after the replacement, before the pre-ready Write
@@ -259,6 +392,7 @@ var osRestoreFS = restoreFS{
 	syncDir:          syncDir,
 	rename:           os.Rename,
 	lstat:            os.Lstat,
+	readFile:         readBoundedFile,
 	now:              time.Now,
 }
 
@@ -436,6 +570,139 @@ func Restore(ctx context.Context, l Layout, snapshot string, opts RestoreOptions
 	return out, nil
 }
 
+// PublishSourceCopy is the production writer of one source-copy operation. It
+// records the operation before the projection starts, advances the record to
+// retire after the residue-refusing publication, retires the owned working copy
+// and clears the journal once the operation committed. A crash at any point
+// leaves the record Resume dispatches to its handler.
+//
+// shortcut: no production flow produces a source copy yet, so this writer is
+// verified by TestPublishSourceCopyWritesAndClearsJournal but trigger-deferred;
+// the first producer is later ingestion/refresh (008/011/M15), and it must call
+// this writer rather than invent a second publication path.
+func PublishSourceCopy(ctx context.Context, l Layout, markers []string, record Recovery, project func(*sql.Tx) error) error {
+	workingPath := l.SourceCopyWorking()
+	destPath := l.SourceCopyFinal()
+	record.Kind = JournalKindSourceCopy
+	if record.SourceCopy == nil {
+		return fmt.Errorf("%w: a source-copy publication needs its arm", ErrSourceCopyMismatch)
+	}
+	if len(markers) == 0 {
+		return fmt.Errorf("%w: a source-copy publication needs at least one marker", ErrSourceCopyMismatch)
+	}
+	for _, marker := range markers {
+		if strings.TrimSpace(marker) == "" {
+			return fmt.Errorf("%w: a source-copy publication needs non-blank markers", ErrSourceCopyMismatch)
+		}
+	}
+	record.SourceCopy.UnknownOf = SourceCopyPhaseProject
+	if kind, err := Dispatch(record); err != nil || kind != JournalKindSourceCopy {
+		return errors.Join(ErrSourceCopyMismatch, err)
+	}
+	if err := osRestoreFS.requireNamespace(); err != nil {
+		return err
+	}
+	if _, err := osRestoreFS.lstat(destPath); err == nil {
+		return fmt.Errorf("%w: the final replacement already exists", ErrSourceCopyPreflight)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %v", ErrSourceCopyPreflight, err)
+	}
+	if info, err := osRestoreFS.lstat(workingPath); err != nil {
+		return fmt.Errorf("%w: the working copy: %v", ErrSourceCopyPreflight, err)
+	} else if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: the working copy is not a regular file", ErrSourceCopyPreflight)
+	}
+	if err := writeJournal(osRestoreFS, l, record); err != nil {
+		return err
+	}
+	if err := ProjectSourceCopy(ctx, workingPath, destPath, markers, project); err != nil {
+		return err
+	}
+	// The final replacement must be durable before the working copy is retired:
+	// file bytes, then the directory entry.
+	if err := osRestoreFS.syncFile(destPath); err != nil {
+		return err
+	}
+	if err := osRestoreFS.syncDir(filepath.Dir(destPath)); err != nil {
+		return err
+	}
+	digest, err := fileSum(destPath)
+	if err != nil {
+		return err
+	}
+	record.SourceCopy.UnknownOf = ""
+	record.SourceCopy.NewDigest = digest
+	record.SourceCopy.Phase = SourceCopyPhaseRetire
+	if err := writeJournal(osRestoreFS, l, record); err != nil {
+		return err
+	}
+	if err := RetireSourceCopyWorking(workingPath, markers...); err != nil {
+		return err
+	}
+	if err := osRestoreFS.syncDir(filepath.Dir(workingPath)); err != nil {
+		return err
+	}
+	return clearJournal(osRestoreFS, l)
+}
+
+// FinishSourceCopy is the production resume handler of a source-copy journal.
+// A retire record names a fully validated final replacement: the final must still
+// hash to the recorded digest, then the owned working copy is retired. A record
+// that stopped earlier has an unknown publication outcome; it is retained with
+// ErrSourceCopyUnknown and no artifact is guessed at or re-run.
+func FinishSourceCopy(ctx context.Context, l Layout, r Recovery) error {
+	if r.KindOf() != JournalKindSourceCopy || r.SourceCopy == nil {
+		return ErrSourceCopyMismatch
+	}
+	arm := r.SourceCopy
+	if arm.UnknownOf != "" {
+		return fmt.Errorf("%w: stopped in %s", ErrSourceCopyUnknown, arm.UnknownOf)
+	}
+	if arm.Phase != SourceCopyPhaseRetire {
+		return fmt.Errorf("%w: phase %s", ErrSourceCopyUnknown, arm.Phase)
+	}
+	if arm.NewDigest == "" {
+		return fmt.Errorf("%w: no final digest", ErrSourceCopyUnknown)
+	}
+	final := l.SourceCopyFinal()
+	if _, err := os.Lstat(final); err != nil {
+		return fmt.Errorf("%w: %v", ErrSourceCopyUnknown, err)
+	}
+	for _, sidecar := range RetainedSourceCopyArtifacts(final)[1:] {
+		switch _, err := os.Lstat(sidecar); {
+		case err == nil:
+			return fmt.Errorf("%w: retained final sidecar %s", ErrSourceCopyUnknown, filepath.Base(sidecar))
+		case !errors.Is(err, os.ErrNotExist):
+			return fmt.Errorf("%w: %v", ErrSourceCopyUnknown, err)
+		}
+	}
+	digest, err := fileSum(final)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSourceCopyUnknown, err)
+	}
+	if digest != arm.NewDigest {
+		return fmt.Errorf("%w: final digest does not match", ErrSourceCopyUnknown)
+	}
+	if err := verify(ctx, final); err != nil {
+		return fmt.Errorf("%w: %v", ErrSourceCopyUnknown, err)
+	}
+	if err := RetireSourceCopyWorking(l.SourceCopyWorking()); err != nil {
+		return fmt.Errorf("%w: retire: %w", ErrSourceCopyUnknown, err)
+	}
+	if err := osRestoreFS.syncDir(l.Dir); err != nil {
+		return fmt.Errorf("%w: sync: %w", ErrSourceCopyUnknown, err)
+	}
+	return nil
+}
+
+// clearJournal removes the journal the caller's operation completed.
+func clearJournal(fsys restoreFS, l Layout) error {
+	if err := removeIfPresent(l.Journal()); err != nil {
+		return err
+	}
+	return fsys.syncDir(l.Dir)
+}
+
 // Resume finishes or discards the restore a journal records. The caller holds
 // the lifetime lock. Where the platform has no namespace barrier every journal is
 // refused before it is read, so nothing is discarded or resumed there.
@@ -450,6 +717,25 @@ func Resume(ctx context.Context, l Layout, opts RestoreOptions) (out Recovery, e
 	out, ok, err := readJournal(opts.fs, l)
 	if err != nil || !ok {
 		return out, err
+	}
+	kind, err := Dispatch(out)
+	if err != nil {
+		return out, fmt.Errorf("install: resume: %w", err)
+	}
+	if kind == JournalKindSourceCopy {
+		// A source-copy record names its own phases and never enters the legacy
+		// replacement machine. The handler that owns the operation's paths
+		// completes it; without one the record is refused, not discarded.
+		if opts.SourceCopy == nil {
+			return out, ErrSourceCopyUnavailable
+		}
+		if err := opts.SourceCopy(ctx, l, out); err != nil {
+			return out, err
+		}
+		if err := removeIfPresent(l.Journal()); err != nil {
+			return out, fmt.Errorf("install: resume: %w", err)
+		}
+		return out, opts.fs.syncDir(l.Dir)
 	}
 	switch out.Phase {
 	case PhaseBeforeReplace:
@@ -654,9 +940,15 @@ func vacuumInto(ctx context.Context, src, dest string) error {
 // writeJournal replaces the restore journal atomically: the bytes are flushed
 // before the name exists and the directory is flushed after it does.
 func writeJournal(fsys restoreFS, l Layout, r Recovery) error {
+	if _, err := Dispatch(r); err != nil {
+		return err
+	}
 	body, err := json.Marshal(r)
 	if err != nil {
 		return err
+	}
+	if len(body)+1 > MaxJournalBytes {
+		return fmt.Errorf("%w: journal record exceeds %d bytes", ErrJournalInvalid, MaxJournalBytes)
 	}
 	tmp := l.Journal() + ".tmp"
 	if err := os.WriteFile(tmp, append(body, '\n'), 0o600); err != nil {
@@ -671,7 +963,35 @@ func writeJournal(fsys restoreFS, l Layout, r Recovery) error {
 	return fsys.syncDir(l.Dir)
 }
 
-// readJournal returns the journal of l, and whether there is one.
+// decodeJournal strictly decodes one record. An unknown field, a trailing
+// token, an over-bound body, or a kind/arm mismatch is refused before any
+// cleanup or callback runs.
+func decodeJournal(body []byte) (Recovery, error) {
+	var r Recovery
+	if len(body) == 0 || len(body) > MaxJournalBytes {
+		return r, fmt.Errorf("%w: %d bytes", ErrJournalInvalid, len(body))
+	}
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return r, fmt.Errorf("%w: %v", ErrJournalInvalid, err)
+	}
+	if dec.More() {
+		return r, fmt.Errorf("%w: trailing token", ErrJournalInvalid)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return r, fmt.Errorf("%w: trailing data", ErrJournalInvalid)
+	}
+	if _, err := Dispatch(r); err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
+// readJournal returns the journal of l, and whether there is one. The bytes are
+// read through the platform seam and bounded before any decode runs, so an
+// oversized journal is refused without being held whole.
 func readJournal(fsys restoreFS, l Layout) (r Recovery, ok bool, err error) {
 	info, err := fsys.lstat(l.Journal())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -683,17 +1003,33 @@ func readJournal(fsys restoreFS, l Layout) (r Recovery, ok bool, err error) {
 	if !info.Mode().IsRegular() {
 		return r, false, fmt.Errorf("install: restore journal: %s is not a regular file", l.Journal())
 	}
-	body, err := os.ReadFile(l.Journal())
+	body, err := fsys.readFile(l.Journal(), MaxJournalBytes)
 	if err != nil {
 		return r, false, fmt.Errorf("install: restore journal: %w", err)
 	}
-	if err := json.Unmarshal(body, &r); err != nil {
-		return r, false, fmt.Errorf("install: restore journal: %w", err)
-	}
-	if r.Phase != PhaseBeforeReplace && r.Phase != PhaseReconcile {
-		return r, false, fmt.Errorf("install: restore journal: unknown phase %q", r.Phase)
+	r, err = decodeJournal(body)
+	if err != nil {
+		return Recovery{}, false, fmt.Errorf("install: restore journal: %w", err)
 	}
 	return r, true, nil
+}
+
+// readBoundedFile is the production journal read: it opens the name and reads
+// at most max+1 bytes, so one byte past the bound is enough to refuse it.
+func readBoundedFile(path string, max int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	body, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > max {
+		return nil, fmt.Errorf("%w: journal exceeds %d bytes", ErrJournalInvalid, max)
+	}
+	return body, nil
 }
 
 // dropLog removes the write-ahead log and the shared-memory file a stopped write

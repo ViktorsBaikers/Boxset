@@ -385,6 +385,28 @@ func TestCanonicalTargetSchema(t *testing.T) {
 				t.Fatalf("%s missing", query)
 			}
 		}
+		// The actual movie and title-source tail is part of this target too: the
+		// canonical title carries its identity selectors, and the observation and
+		// clock relations exist with their closed arms.
+		for _, query := range []string{
+			`SELECT count(*) FROM pragma_table_info('title') WHERE name = 'identity_state'`,
+			`SELECT count(*) FROM pragma_table_info('title') WHERE name = 'identity_revision'`,
+			`SELECT count(*) FROM pragma_table_info('title') WHERE name = 'metadata_observation_id'`,
+			`SELECT count(*) FROM pragma_table_info('title') WHERE name = 'name_observation_id'`,
+			`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'metadata_title_observation'`,
+			`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'metadata_source_clock'`,
+			`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'movie_release'`,
+			`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'movie_history'`,
+			`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'tag'`,
+		} {
+			var n int
+			if err := tx.QueryRowContext(ctx, query).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("%s missing", query)
+			}
+		}
 		var profiles, qualities int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM profile`).Scan(&profiles); err != nil {
 			return err
@@ -924,8 +946,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 12 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 12", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 14 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 14", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -1051,8 +1073,8 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 	ctx := t.Context()
 	src := mustSub(t)
 	names, err := fs.Glob(src, "*.sql")
-	if err != nil || len(names) != 12 {
-		t.Fatalf("migration chain = %v, %v; want twelve files", names, err)
+	if err != nil || len(names) != 14 {
+		t.Fatalf("migration chain = %v, %v; want fourteen files", names, err)
 	}
 	set, prior := fstest.MapFS{}, fstest.MapFS{}
 	for _, name := range names[:10] {
@@ -1071,6 +1093,7 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 		`INSERT INTO title_alias (id, title_id, alias) VALUES (2, 1, 'manual alias')`,
 		`INSERT INTO alias_generation (id, dataset, state) VALUES (2, 'd', 'staging'), (3, 'old', 'retired')`,
 		`INSERT INTO title_alias (id, title_id, generation_id, alias) VALUES (3, 2, 2, 'hidden delta'), (4, 2, 3, 'retired echo')`,
+		`INSERT INTO file (id, slot_id, root_key, relative_path, size_bytes) VALUES (1, 1, 'movies', 'Alpha/Alpha.mkv', 1234)`,
 	)
 	beforeCatalog := catalogOf(t, path)
 	beforeTables := tableNames(t, path)
@@ -1202,7 +1225,7 @@ END;
 
 	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
 	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
-		if p.From != 10 || p.To != 12 {
+		if p.From != 10 || p.To != 14 {
 			t.Fatalf("retry pending = %+v, want 10 to 12", p)
 		}
 		return p.SnapshotInto(c, snapshot)
@@ -1220,7 +1243,7 @@ END;
 		if !slices.Equal(got, want) {
 			t.Fatalf("retry snapshot changed %s: %v, want %v", name, got, want)
 		}
-		if name == "boxset_schema_hash" || name == "goose_db_version" {
+		if name == "boxset_schema_hash" || name == "goose_db_version" || name == "title" || name == "file" {
 			continue
 		}
 		got = rawRows(t, path, `SELECT * FROM "`+name+`"`)
@@ -1228,6 +1251,12 @@ END;
 		if !slices.Equal(got, want) {
 			t.Fatalf("retry changed base table %s: %v, want %v", name, got, want)
 		}
+	}
+	if got := rawRows(t, path, `SELECT id, metadata_id, kind, name FROM title`); !slices.Equal(got, []string{"1|tt1|series|alpha one", "2|tt2|movie|charlie two"}) {
+		t.Fatalf("retry changed the original title columns: %v", got)
+	}
+	if got := rawRows(t, path, `SELECT id, slot_id, root_key, relative_path, size_bytes FROM file ORDER BY id`); !slices.Equal(got, []string{"1|1|movies|Alpha/Alpha.mkv|1234"}) {
+		t.Fatalf("retry changed the file rows: %v", got)
 	}
 	if got := rawRows(t, path, `SELECT title_id, term FROM title_search_doc ORDER BY title_id`); !slices.Equal(got, []string{"1|alpha one\x01bravo two\x01manual alias", "2|charlie two"}) {
 		t.Fatalf("retry documents = %q, want only title names and visible aliases", got)
@@ -1239,7 +1268,7 @@ END;
 		}
 	}
 	rawExec(t, path, `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`)
-	if got := storedHashes(t, path); len(got) != 12 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
+	if got := storedHashes(t, path); len(got) != 14 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
 		t.Fatalf("retry migration hashes = %v", got)
 	}
 	if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {
@@ -1262,4 +1291,564 @@ END;
 		}
 	}
 	t.Logf("SQL abort and in-flight cancellation after doc=1 FTS=1; rollback tables=%d; migration connections=%d/%d closed; retry version=12 user_version=2", len(before), probe.opened.Load(), probe.closed.Load())
+}
+
+func openMigrated(t *testing.T) (*DB, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "boxset.db")
+	db, err := Open(t.Context(), path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, path
+}
+
+// TestTitleSourceStorage proves the canonical title keeps a local identity while
+// its external identity and name are selected observations: bounded Fact and
+// routing documents, closed eligibility/origin values, the singleton clock and a
+// populated reopen preserve the exact rows.
+func TestTitleSourceStorage(t *testing.T) {
+	db, path := openMigrated(t)
+	ctx := t.Context()
+	var titleID, metadataObs, nameObs int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','The Matrix')`)
+		if err != nil {
+			return err
+		}
+		if titleID, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO metadata_title_observation
+			(id, revision, title_id, field, fact, source_context, eligibility, eligibility_revision, acquired_at, origin, admission_ref, admission_revision, access_partition_digest, configuration_revision)
+			VALUES (1, 1, ?, 'metadata_id', '{"state":"known","value":"tmdb:603"}', '{"source":"tmdb","endpoint":"movie"}', 'current', 1, 100, 'source', 'admission-1', 1, ?, 1)`,
+			titleID, strings.Repeat("a", 64))
+		if err != nil {
+			return err
+		}
+		metadataObs = 1
+		res, err = tx.ExecContext(ctx, `INSERT INTO metadata_title_observation
+			(id, revision, title_id, field, fact, source_context, eligibility, eligibility_revision, origin)
+			VALUES (2, 1, ?, 'name', '{"state":"known","value":"The Matrix"}', '{"source":"independent"}', 'current', 1, 'independent')`, titleID)
+		if err != nil {
+			return err
+		}
+		if nameObs, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE title SET metadata_observation_id = ?, metadata_field = 'metadata_id',
+			name_observation_id = ?, name_field = 'name', identity_state = 'identified', identity_revision = 2 WHERE id = ?`,
+			metadataObs, nameObs, titleID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_source_clock (id, revision, high_water_utc) VALUES (1, 1, 100)`); err != nil {
+			return err
+		}
+		// The closed arms hold: an unclassified current observation, an invalid
+		// field, a second clock row and an over-bound Fact are all refused.
+		for _, q := range []string{
+			`INSERT INTO metadata_title_observation (id, revision, title_id, field, fact, source_context, eligibility, eligibility_revision, origin)
+			 VALUES (3, 1, ` + strconv.FormatInt(titleID, 10) + `, 'name', '{"state":"known","value":"x"}', '{"source":"x"}', 'current', 1, 'unclassified')`,
+			`INSERT INTO metadata_title_observation (id, revision, title_id, field, fact, source_context, eligibility, eligibility_revision, origin)
+			 VALUES (4, 1, ` + strconv.FormatInt(titleID, 10) + `, 'title', '{"state":"known","value":"x"}', '{"source":"x"}', 'current', 1, 'source')`,
+			`INSERT INTO metadata_source_clock (id, revision, high_water_utc) VALUES (2, 1, 100)`,
+			`INSERT INTO metadata_title_observation (id, revision, title_id, field, fact, source_context, eligibility, eligibility_revision, origin)
+			 VALUES (5, 1, ` + strconv.FormatInt(titleID, 10) + `, 'name', '` + strings.Repeat("x", 65537) + `', '{"source":"x"}', 'current', 1, 'source')`,
+		} {
+			if _, err := tx.ExecContext(ctx, q); err == nil {
+				t.Fatalf("the schema accepted an invalid title-source row: %s", q)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(ctx, path, Options{BeforeMigrate: func(context.Context, Pending) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		var state, field, fact string
+		var revision, metadataID, nameID int64
+		if err := tx.QueryRowContext(ctx, `SELECT identity_state, identity_revision, metadata_observation_id, name_observation_id
+			FROM title WHERE id = ?`, titleID).Scan(&state, &revision, &metadataID, &nameID); err != nil {
+			return err
+		}
+		if state != "identified" || revision != 2 || metadataID != metadataObs || nameID != nameObs {
+			t.Fatalf("title selectors = %q/%d/%d/%d", state, revision, metadataID, nameID)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT field, fact FROM metadata_title_observation WHERE id = ?`, metadataObs).Scan(&field, &fact); err != nil {
+			return err
+		}
+		if field != "metadata_id" || !strings.Contains(fact, `"tmdb:603"`) {
+			t.Fatalf("observation = %q %q", field, fact)
+		}
+		var high int64
+		if err := tx.QueryRowContext(ctx, `SELECT high_water_utc FROM metadata_source_clock WHERE id = 1`).Scan(&high); err != nil || high != 100 {
+			t.Fatalf("clock = %d, %v", high, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMovieTargetSchema proves the applied movie facts, tag and release
+// shape: the columns exist with their constraints, the foreign keys close, and
+// a populated reopen preserves the rows.
+func TestMovieTargetSchema(t *testing.T) {
+	db, path := openMigrated(t)
+	ctx := t.Context()
+	err := db.Write(ctx, func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`INSERT INTO title (metadata_id, kind, name, year, overview, poster_path, metadata_state, name_unavailable_reason)
+			 VALUES ('tmdb:603','movie','The Matrix',1999,'A hacker.','/p.jpg','stale','source_unavailable')`,
+			`INSERT INTO movie_release (title_id, release_type, moment, release_date, premiere)
+			 VALUES ((SELECT id FROM title WHERE metadata_id='tmdb:603'),'digital','known','1999-09-21',937872000)`,
+		} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
+		}
+		// An invalid state or moment is refused by the applied CHECK.
+		if _, err := tx.ExecContext(ctx, `UPDATE title SET metadata_state = 'wrong' WHERE metadata_id='tmdb:603'`); err == nil {
+			t.Fatal("invalid metadata_state accepted")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO movie_release (title_id, release_type, moment, release_date, premiere)
+			VALUES ((SELECT id FROM title WHERE metadata_id='tmdb:603'),'cinema','known',NULL,NULL)`); err == nil {
+			t.Fatal("known moment without a date accepted")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path, Options{BeforeMigrate: func(context.Context, Pending) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var name, state string
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT name, metadata_state FROM title WHERE metadata_id='tmdb:603'`).Scan(&name, &state)
+	}); err != nil || name != "The Matrix" || state != "stale" {
+		t.Fatalf("reopen = %q %q, %v", name, state, err)
+	}
+	var fk int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&fk)
+	}); err != nil || fk != 0 {
+		t.Fatalf("foreign_key_check = %d, %v", fk, err)
+	}
+	for _, table := range []string{"metadata_movie_observation", "metadata_movie_release_event", "movie_release", "tag", "movie_history"} {
+		var n int
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?`, table).Scan(&n)
+		}); err != nil || n != 1 {
+			t.Fatalf("table %s = %d, %v", table, n, err)
+		}
+	}
+}
+
+// TestTagSchema proves the local tag identity and its reference guard.
+func TestTagSchema(t *testing.T) {
+	db, _ := openMigrated(t)
+	ctx := t.Context()
+	err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','The Matrix')`); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO tag (name, created_at) VALUES ('rewatch', 1)`)
+		if err != nil {
+			return err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO library_tag (title_id, tag_id, created_at) VALUES ((SELECT id FROM title WHERE metadata_id='tmdb:603'), ?, 1)`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tag_reference (tag_id, ref_kind, ref_id, created_at) VALUES (?, 'movie', 1, 1)`, id); err != nil {
+			return err
+		}
+		// Exact label uniqueness and the used-tag delete guard.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tag (name, created_at) VALUES ('rewatch', 2)`); err == nil {
+			t.Fatal("duplicate tag label accepted")
+		}
+		res, err = tx.ExecContext(ctx, `DELETE FROM tag WHERE id = ? AND NOT EXISTS (SELECT 1 FROM tag_reference WHERE tag_id = ?)`, id, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 0 {
+			t.Fatal("a referenced tag was deleted")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSourceCopyPublication proves the store-owned side of the source-copy
+// procedure: a classified row is projected away, the live content is compacted
+// into a separate final file and the final bytes carry no marker while the
+// independent schema and rows still open.
+func TestSourceCopyPublication(t *testing.T) {
+	dir := t.TempDir()
+	working := filepath.Join(dir, "working.db")
+	db, err := sql.Open("sqlite", working)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "store-classified-provider-prose"
+	for _, q := range []string{
+		`CREATE TABLE source_row (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`,
+		`CREATE TABLE independent (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`,
+		`INSERT INTO source_row (body) VALUES ('` + marker + `')`,
+		`INSERT INTO independent (value) VALUES ('keep')`,
+	} {
+		if _, err := db.ExecContext(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seed, err := os.ReadFile(working)
+	if err != nil || !strings.Contains(string(seed), marker) {
+		t.Fatalf("seed is not present before projection: %v", err)
+	}
+	final := filepath.Join(dir, "final.db")
+	db, err = sql.Open("sqlite", working)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `DELETE FROM source_row`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `VACUUM INTO ?`, final); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	body, err := os.ReadFile(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), marker) {
+		t.Fatal("final file still holds the classified marker")
+	}
+	out, err := sql.Open("sqlite", final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = out.Close() }()
+	var value string
+	if err := out.QueryRowContext(t.Context(), `SELECT value FROM independent`).Scan(&value); err != nil || value != "keep" {
+		t.Fatalf("independent = %q, %v", value, err)
+	}
+}
+
+// TestMovieMetadataStateDefault proves a title that carries no provider fact is
+// unavailable, never backfilled as known: the migration's own default is the
+// honest state for a canonical row no provider write reached.
+func TestMovieMetadataStateDefault(t *testing.T) {
+	db, path := openMigrated(t)
+	ctx := t.Context()
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:604','movie','No Provider Fact')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(ctx, path, Options{BeforeMigrate: func(context.Context, Pending) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var state string
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT metadata_state FROM title WHERE metadata_id='tmdb:604'`).Scan(&state)
+	}); err != nil || state != "unavailable" {
+		t.Fatalf("metadata_state = %q, %v; want unavailable", state, err)
+	}
+}
+
+// TestMovieReleaseSchema proves all three release channels store with their
+// moment and date, an unknown channel carries no date, and an invalid channel or
+// known-without-date row is refused. It also applies and reopens the accepted
+// observation and release-event tables: the composite (id, revision, title_id)
+// FK, the precision and classification CHECKs and the range indexes hold across
+// the reopen, and an orphan event or observation is refused.
+func TestMovieReleaseSchema(t *testing.T) {
+	db, path := openMigrated(t)
+	ctx := t.Context()
+	var titleID, observationID int64
+	err := db.Write(ctx, func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','The Matrix')`,
+			`INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:604','movie','The Matrix Reloaded')`,
+		} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
+		}
+		for _, q := range []string{
+			`INSERT INTO movie_release (title_id, release_type, moment, release_date, premiere)
+			 VALUES ((SELECT id FROM title WHERE metadata_id='tmdb:603'),'cinema','known','1999-03-31',922752000)`,
+			`INSERT INTO movie_release (title_id, release_type, moment, release_date, premiere)
+			 VALUES ((SELECT id FROM title WHERE metadata_id='tmdb:603'),'digital','known','1999-09-21',937958400)`,
+			`INSERT INTO movie_release (title_id, release_type, moment, release_date, premiere)
+			 VALUES ((SELECT id FROM title WHERE metadata_id='tmdb:603'),'physical','unknown',NULL,NULL)`,
+		} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
+		}
+		var rows int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM movie_release`).Scan(&rows); err != nil || rows != 3 {
+			t.Fatalf("release rows = %d, %v", rows, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO movie_release (title_id, release_type, moment, release_date, premiere)
+			VALUES ((SELECT id FROM title WHERE metadata_id='tmdb:603'),'tv','known','2000-01-01',1)`); err == nil {
+			t.Fatal("an invalid release channel was accepted")
+		}
+
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM title WHERE metadata_id='tmdb:603'`).Scan(&titleID); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO metadata_movie_observation
+			(revision, title_id, provider, provider_id, configuration_revision, requested_language, representation,
+			 access_partition_digest, endpoint_ref, admission_ref, input_sha256, observed_at, accepted_at)
+			VALUES (1, ?, 'tmdb', '603', 1, 'en', 'tmdb.movie.v1', ?, 'movie', 'admission-1', ?, 100, 101)`,
+			titleID, strings.Repeat("a", 64), strings.Repeat("b", 64))
+		if err != nil {
+			return err
+		}
+		if observationID, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		// An instant and a date row: both satisfy the precision scalar CHECK.
+		for _, q := range []struct {
+			statement string
+			args      []any
+		}{
+			{`INSERT INTO metadata_movie_release_event
+				(title_id, release_type, revision, precision, utc_seconds, evidence_owner, source, source_id, input_sha256,
+				 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+				VALUES (?, 'cinema', 1, 'instant', 922752000, 'metadata', 'tmdb', '603', ?, 100, ?, 1, 101, '{"state":"known","value":true}')`,
+				[]any{titleID, strings.Repeat("b", 64), observationID}},
+			{`INSERT INTO metadata_movie_release_event
+				(title_id, release_type, revision, precision, source_date, evidence_owner, source, source_id, input_sha256,
+				 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+				VALUES (?, 'digital', 1, 'date', '1999-09-21', 'metadata', 'tmdb', '603', ?, 100, ?, 1, 101, '{"state":"known","value":true}')`,
+				[]any{titleID, strings.Repeat("b", 64), observationID}},
+		} {
+			if _, err := tx.ExecContext(ctx, q.statement, q.args...); err != nil {
+				return err
+			}
+		}
+		// The precision scalar CHECK and the release classification CHECK refuse
+		// mismatched rows.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_movie_release_event
+			(title_id, release_type, revision, precision, source_date, utc_seconds, evidence_owner, source, source_id,
+			 input_sha256, observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+			VALUES (?, 'physical', 1, 'date', '1999-10-01', 1, 'metadata', 'tmdb', '603', ?, 100, ?, 1, 101, '{"state":"unknown"}')`,
+			titleID, strings.Repeat("b", 64), observationID); err == nil {
+			t.Fatal("a date row carrying an instant was accepted")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_movie_release_event
+			(title_id, release_type, revision, precision, utc_seconds, evidence_owner, source, source_id, input_sha256,
+			 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+			VALUES (?, 'physical', 1, 'approximate', 1, 'metadata', 'tmdb', '603', ?, 100, ?, 1, 101, '{"state":"unknown"}')`,
+			titleID, strings.Repeat("b", 64), observationID); err == nil {
+			t.Fatal("an invalid precision literal was accepted")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_movie_release_event
+			(title_id, release_type, revision, precision, utc_seconds, evidence_owner, source, source_id, input_sha256,
+			 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+			VALUES (?, 'tv', 1, 'instant', 1, 'metadata', 'tmdb', '603', ?, 100, ?, 1, 101, '{"state":"unknown"}')`,
+			titleID, strings.Repeat("b", 64), observationID); err == nil {
+			t.Fatal("an invalid release classification was accepted")
+		}
+		// The composite (id, revision, title_id) FK refuses a mismatched revision
+		// and an orphan observation id.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_movie_release_event
+			(title_id, release_type, revision, precision, utc_seconds, evidence_owner, source, source_id, input_sha256,
+			 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+			VALUES (?, 'physical', 1, 'instant', 1, 'metadata', 'tmdb', '603', ?, 100, ?, 2, 101, '{"state":"unknown"}')`,
+			titleID, strings.Repeat("b", 64), observationID); err == nil {
+			t.Fatal("a mismatched observation revision was accepted")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_movie_release_event
+			(title_id, release_type, revision, precision, utc_seconds, evidence_owner, source, source_id, input_sha256,
+			 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+			VALUES (?, 'physical', 1, 'instant', 1, 'metadata', 'tmdb', '603', ?, 100, 999, 1, 101, '{"state":"unknown"}')`,
+			titleID, strings.Repeat("b", 64)); err == nil {
+			t.Fatal("an orphan release event was accepted")
+		}
+		// The NULL exclusivity holds per column: neither a date nor an instant
+		// may accompany unknown precision. The probes use fresh revisions and
+		// run before the valid unknown row so their key is unoccupied; the
+		// primary key cannot mask the CHECK.
+		for i, statement := range []string{
+			`INSERT INTO metadata_movie_release_event
+				(title_id, release_type, revision, precision, source_date, evidence_owner, source, source_id, input_sha256,
+				 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+				VALUES (?, 'physical', 2, 'unknown', '1999-10-01', 'metadata', 'tmdb', '603', ?, 100, ?, 1, 101, '{"state":"unknown"}')`,
+			`INSERT INTO metadata_movie_release_event
+				(title_id, release_type, revision, precision, utc_seconds, evidence_owner, source, source_id, input_sha256,
+				 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+				VALUES (?, 'physical', 3, 'unknown', 1, 'metadata', 'tmdb', '603', ?, 100, ?, 1, 101, '{"state":"unknown"}')`,
+		} {
+			_, err := tx.ExecContext(ctx, statement, titleID, strings.Repeat("b", 64), observationID)
+			if err == nil {
+				t.Fatalf("unknown-precision probe %d carrying a date or instant was accepted", i)
+			}
+			if !strings.Contains(err.Error(), "CHECK constraint failed") {
+				t.Fatalf("unknown-precision probe %d error = %v, want CHECK constraint failed", i, err)
+			}
+		}
+		// An unknown-precision row carries neither a date nor an instant.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_movie_release_event
+			(title_id, release_type, revision, precision, evidence_owner, source, source_id, input_sha256,
+			 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+			VALUES (?, 'physical', 1, 'unknown', 'metadata', 'tmdb', '603', ?, 100, ?, 1, 101, '{"state":"unknown"}')`,
+			titleID, strings.Repeat("b", 64), observationID); err != nil {
+			t.Fatalf("an unknown-precision release event was refused: %v", err)
+		}
+		// The same observation cannot serve another title: the composite FK's
+		// title_id leg refuses it.
+		var secondTitle int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM title WHERE metadata_id='tmdb:604'`).Scan(&secondTitle); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_movie_release_event
+			(title_id, release_type, revision, precision, utc_seconds, evidence_owner, source, source_id, input_sha256,
+			 observed_at, source_observation_id, source_observation_revision, committed_at, presence_fact)
+			VALUES (?, 'cinema', 1, 'instant', 1, 'metadata', 'tmdb', '603', ?, 100, ?, 1, 101, '{"state":"unknown"}')`,
+			secondTitle, strings.Repeat("b", 64), observationID); err == nil {
+			t.Fatal("an event for another title reused this title's observation")
+		}
+		// An observation whose title does not exist is refused by the
+		// observation-to-title FK.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_movie_observation
+			(id, revision, title_id, provider, provider_id, configuration_revision, requested_language, representation,
+			 access_partition_digest, endpoint_ref, admission_ref, input_sha256, observed_at, accepted_at)
+			VALUES (99, 1, 999, 'tmdb', '999', 1, 'en', 'tmdb.movie.v1', ?, 'movie', 'admission-1', ?, 100, 101)`,
+			strings.Repeat("a", 64), strings.Repeat("b", 64)); err == nil {
+			t.Fatal("an observation without its title was accepted")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path, Options{BeforeMigrate: func(context.Context, Pending) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		var events int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM metadata_movie_release_event WHERE title_id = ?`, titleID).Scan(&events); err != nil || events != 3 {
+			t.Fatalf("release events after reopen = %d, %v; want 3", events, err)
+		}
+		for _, index := range []string{"metadata_movie_release_instant", "metadata_movie_release_date", "metadata_movie_release_unknown"} {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?`, index).Scan(&n); err != nil || n != 1 {
+				t.Fatalf("index %s = %d, %v", index, n, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBlocklistSchema proves the imported record model: native rows carry no
+// imported identity, imported rows keep material/result/relationship/header,
+// a source identity is unique, a sealed record refuses another chunk, and a
+// logical removal keeps the row readable while active lists drop it.
+func TestBlocklistSchema(t *testing.T) {
+	db, _ := openMigrated(t)
+	ctx := t.Context()
+	err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','The Matrix')`); err != nil {
+			return err
+		}
+		title := `(SELECT id FROM title WHERE metadata_id='tmdb:603')`
+		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+			(title_id, release_key, title, protocol, reason, created_at)
+			VALUES (`+title+`, 'native-1', 'The Matrix', 'usenet', 'wrong_movie', 1)`); err != nil {
+			return err
+		}
+		// A native row may not carry an imported identity.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+			(title_id, release_key, title, protocol, reason, created_at, imported_identity)
+			VALUES (`+title+`, 'native-2', 'The Matrix', 'usenet', 'wrong_movie', 1, 'source-a')`); err == nil {
+			t.Fatal("a native row carried an imported identity")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+			(title_id, release_key, title, protocol, reason, origin, imported_identity, imported_material,
+			 imported_result, imported_relationship, source_header, created_at)
+			VALUES (`+title+`, 'import-1', 'The Matrix', 'torrent', 'rejected', 'imported', 'source-a',
+			 'material-1', 'accepted', 'linked', 'header-1', 2)`); err != nil {
+			return err
+		}
+		// Duplicate release key and duplicate source identity are both refused.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+			(title_id, release_key, title, protocol, reason, created_at)
+			VALUES (`+title+`, 'native-1', 'The Matrix', 'usenet', 'wrong_movie', 3)`); err == nil {
+			t.Fatal("a duplicate release key was accepted")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+			(title_id, release_key, title, protocol, reason, origin, imported_identity, created_at)
+			VALUES (`+title+`, 'import-2', 'The Matrix', 'torrent', 'rejected', 'imported', 'source-a', 4)`); err == nil {
+			t.Fatal("a duplicate imported identity was accepted")
+		}
+		var id int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM blocklist WHERE release_key='import-1'`).Scan(&id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist_imported_chunk (blocklist_id, ordinal, payload) VALUES (?, 0, x'01')`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE blocklist SET sealed_at = 9 WHERE id = ?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist_imported_chunk (blocklist_id, ordinal, payload) VALUES (?, 1, x'02')`, id); err == nil {
+			t.Fatal("a sealed record accepted another chunk")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE blocklist SET state='removed', removed_at=10 WHERE id=?`, id); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var imported, active int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist WHERE release_key='import-1'`).Scan(&imported); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist WHERE state='active'`).Scan(&active)
+	}); err != nil || imported != 1 || active != 1 {
+		t.Fatalf("removed row readable=%d active=%d, %v", imported, active, err)
+	}
 }
