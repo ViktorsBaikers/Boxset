@@ -227,6 +227,29 @@ func TestRevalidateCurrentAuthority(t *testing.T) {
 	}
 }
 
+// TestRevalidateRefusesOneMissingAcceptedRight proves the collapsed single
+// decision still fails closed when the current role drops only one right of the
+// accepted set while the others remain: a cookie session minted as Admin, then
+// downgraded to a role that still holds the rest, is refused.
+func TestRevalidateRefusesOneMissingAcceptedRight(t *testing.T) {
+	ctx := t.Context()
+	f := newRevalidateFixture(t)
+	ref := SessionRef(f.admin)
+	// The guard accepted a three-right subset; the current role must still hold
+	// all of them for the stream to continue. The dropped right sorts between
+	// the two it keeps, so a check of only the first or last right cannot pass.
+	ref.rights = rightsKey([]string{RightLibraryRead, RightRequestsApprove, RightStatusRead})
+	if principal, _, err := Revalidate(ctx, f.db, ref, f.now, authority()); err != nil || !principal.Has(RightStatusRead) {
+		t.Fatalf("current admin subset = %+v, %v", principal, err)
+	}
+	if _, err := UpdateUser(ctx, f.db, f.admin.User.ID, UserPatch{ExpectedRevision: f.admin.User.Revision, Role: ptrValue(RoleMember)}); err != nil {
+		t.Fatalf("downgrade: %v", err)
+	}
+	if _, _, err := Revalidate(ctx, f.db, ref, f.now, authority()); err == nil {
+		t.Fatal("a session missing one accepted right stayed current")
+	}
+}
+
 // bypassTestConfig is one published direct-peer configuration with the
 // revisions and digest the Recheck snapshot comparison needs.
 func bypassTestConfig(local, trusted []netip.Prefix) BypassConfig {

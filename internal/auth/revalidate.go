@@ -149,14 +149,19 @@ func Revalidate(ctx context.Context, db *store.DB, ref CredentialRef, now time.T
 		if err != nil {
 			return err
 		}
-		actor := ref.actor()
-		for _, right := range accepted {
-			p, err := actor.Recheck(ctx, q, right, now, current)
-			if err != nil {
-				return err
-			}
-			principal = p
+		// One current-authority read decides the credential. The accepted set is
+		// then clamped against the rights that decision returned, so a role or
+		// scope that dropped even one accepted right fails the grant closed.
+		p, err := ref.actor().Recheck(ctx, q, "", now, current)
+		if err != nil {
+			return err
 		}
+		for _, right := range accepted {
+			if !slices.Contains(p.Rights, right) {
+				return ErrForbidden
+			}
+		}
+		principal = p
 		return nil
 	})
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrForbidden) {

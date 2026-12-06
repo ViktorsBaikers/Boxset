@@ -6645,7 +6645,6 @@ func launchWaitAwaitError(t *testing.T, failStart bool) error {
 		t.Fatal(err)
 	}
 	block := make(chan struct{})
-	t.Cleanup(func() { close(block) })
 	var diagnosticW *os.File
 	created := 0
 	writes := 0
@@ -6707,8 +6706,27 @@ func launchWaitAwaitError(t *testing.T, failStart bool) error {
 		h.checker = checker
 	}
 	t.Cleanup(func() {
+		// The held path leaves runner action goroutines pending until process
+		// exit. Release the blockers this test owns and let those actions finish
+		// before reading or closing the pipes they also close.
+		close(block)
 		if diagnosticW != nil {
 			_ = diagnosticW.Close()
+		}
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for phase := range h.actions {
+			operation := &h.actions[phase]
+			if !operation.pending || operation.done == nil {
+				continue
+			}
+			select {
+			case operation.result = <-operation.done:
+				operation.pending = false
+			case <-deadline.C:
+				t.Errorf("runner action %d stayed pending after release", phase)
+				return
+			}
 		}
 		for _, pipe := range h.pipes {
 			if pipe == nil {

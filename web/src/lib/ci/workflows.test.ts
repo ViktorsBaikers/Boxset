@@ -320,6 +320,7 @@ build)
   [ "$CGO_ENABLED" = 0 ] || exit 1
   [ "$FIXTURE_GO_BUILD_MODE" = ok ] || exit 1
   if [ "$FIXTURE_GO_FAIL_TARGET" = "$GOOS/$GOARCH" ]; then exit 1; fi
+  printf '%s' "$*" | grep -q -- '-tags=nodynamic' || exit 1
   out=''; prev=''
   for a in "$@"; do
     if [ "$prev" = -o ]; then out=$a; fi
@@ -333,6 +334,7 @@ build)
   exit 0;;
 version)
   printf 'build\tCGO_ENABLED=%s\n' "$FIXTURE_GO_CGO"
+  printf 'build\t-tags=nodynamic\n'
   exit 0;;
 vet)
   [ "$FIXTURE_GO_VET_MODE" = ok ] || exit 1

@@ -80,6 +80,9 @@ export default defineConfig({
 	// Keep component IDs logical so relative generated imports reach the .svelte-kit volume.
 	// Native config imports use Bun's default canonicalization before this option is loaded.
 	resolve: { preserveSymlinks: true },
+	// The test-only transitive package ships a legacy-mode component; pre-bundling it crashes the
+	// dev optimizer under runes, so it stays out of dependency optimization.
+	optimizeDeps: { exclude: ['@testing-library/svelte-core'] },
 	plugins: [
 		tailwindcss(),
 		sveltekit({
