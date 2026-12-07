@@ -23,6 +23,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/bounded"
+	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
@@ -531,6 +532,21 @@ func (s *Server) MovieDetail(ctx context.Context, id int64) (library.MovieDetail
 		return library.MovieDetail{}, api.NewProblem(503, "recovering")
 	}
 	return b.Library.MovieDetail(ctx, id)
+}
+
+// MovieDecision reads the latest persisted decision pass beside one movie.
+func (s *Server) MovieDecision(ctx context.Context, id int64) (decision.MovieDecision, error) {
+	b := s.backend.Load()
+	if b == nil || b.DB == nil {
+		return decision.MovieDecision{}, api.NewProblem(503, "recovering")
+	}
+	var out decision.MovieDecision
+	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = decision.ReadLatestMovieDecision(ctx, tx, id)
+		return err
+	})
+	return out, err
 }
 
 // TagMovie attaches one local tag.

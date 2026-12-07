@@ -314,6 +314,26 @@ export interface components {
             password: string;
             username: string;
         };
+        DecisionCandidate: {
+            decisionCode: string;
+            decisionType: string;
+            /** @enum {string} */
+            outcome: "accepted" | "rejected" | "review";
+            /** Format: int64 */
+            rank?: number;
+            releaseRef: string;
+        };
+        DecisionTrace: {
+            code: string;
+            detail: string;
+            /** Format: int64 */
+            ordinal: number;
+            /** @enum {string} */
+            outcome: "accept" | "reject" | "review";
+            /** @enum {string} */
+            specType: "allowed" | "cutoff" | "size" | "already_have" | "blocklist" | "minimum_availability" | "file";
+            subject?: string;
+        };
         EventHello: {
             /** @enum {string} */
             credential: "cookie" | "key" | "local_bypass";
@@ -437,7 +457,22 @@ export interface components {
             /** Format: int64 */
             year?: number;
         };
+        MovieDecision: {
+            candidates: components["schemas"]["DecisionCandidate"][];
+            /** Format: int64 */
+            committedAt: number;
+            /** @enum {string} */
+            kind: "release" | "file";
+            /** Format: int64 */
+            passId: number;
+            /** Format: int64 */
+            slotId: number;
+            /** Format: int64 */
+            titleId: number;
+            traces: components["schemas"]["DecisionTrace"][];
+        };
         MovieDetail: {
+            decision?: components["schemas"]["MovieDecision"];
             files: components["schemas"]["MovieFile"][];
             history: components["schemas"]["MovieHistoryEntry"][];
             /** Format: int64 */

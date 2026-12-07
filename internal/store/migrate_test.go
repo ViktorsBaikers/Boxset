@@ -946,8 +946,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 14 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 14", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 15 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 15", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -1073,8 +1073,8 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 	ctx := t.Context()
 	src := mustSub(t)
 	names, err := fs.Glob(src, "*.sql")
-	if err != nil || len(names) != 14 {
-		t.Fatalf("migration chain = %v, %v; want fourteen files", names, err)
+	if err != nil || len(names) != 15 {
+		t.Fatalf("migration chain = %v, %v; want fifteen files", names, err)
 	}
 	set, prior := fstest.MapFS{}, fstest.MapFS{}
 	for _, name := range names[:10] {
@@ -1225,8 +1225,8 @@ END;
 
 	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
 	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
-		if p.From != 10 || p.To != 14 {
-			t.Fatalf("retry pending = %+v, want 10 to 12", p)
+		if p.From != 10 || p.To != 15 {
+			t.Fatalf("retry pending = %+v, want 10 to 15", p)
 		}
 		return p.SnapshotInto(c, snapshot)
 	}})
@@ -1268,7 +1268,7 @@ END;
 		}
 	}
 	rawExec(t, path, `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`)
-	if got := storedHashes(t, path); len(got) != 14 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
+	if got := storedHashes(t, path); len(got) != 15 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
 		t.Fatalf("retry migration hashes = %v", got)
 	}
 	if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {
@@ -1850,5 +1850,389 @@ func TestBlocklistSchema(t *testing.T) {
 		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist WHERE state='active'`).Scan(&active)
 	}); err != nil || imported != 1 || active != 1 {
 		t.Fatalf("removed row readable=%d active=%d, %v", imported, active, err)
+	}
+}
+
+// decisionExecErr runs one statement in a writer transaction and returns its
+// error, so a constraint mutant is observed without changing the file.
+func decisionExecErr(t *testing.T, db *DB, stmt string, args ...any) error {
+	t.Helper()
+	return db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), stmt, args...)
+		return err
+	})
+}
+
+// TestDecisionSchema applies the decision migration over 00001..00014 with a
+// populated title/slot/rollup/file graph, checks the complete table, key and
+// index inventory, refuses each cross-pass/cross-slot and rank/subject mutant,
+// and proves a failed pass transaction leaves every prior row unchanged across
+// reopen.
+func TestDecisionSchema(t *testing.T) {
+	ctx := t.Context()
+	path := newPath(t)
+	db := openStore(t, path, Options{})
+	var slot1, slot2, file1, file2 int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:1','movie','One')`)
+		if err != nil {
+			return err
+		}
+		title1, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if res, err = tx.ExecContext(ctx, `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', 0)`, title1); err != nil {
+			return err
+		}
+		if slot1, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if res, err = tx.ExecContext(ctx, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes, quality)
+			VALUES (?, 'movies', 'One.mkv', 10, 'bluray-1080p')`, slot1); err != nil {
+			return err
+		}
+		if file1, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if res, err = tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:2','movie','Two')`); err != nil {
+			return err
+		}
+		title2, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if res, err = tx.ExecContext(ctx, `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', 0)`, title2); err != nil {
+			return err
+		}
+		if slot2, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if res, err = tx.ExecContext(ctx, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes, quality)
+			VALUES (?, 'movies', 'Two.mkv', 10, 'bluray-1080p')`, slot2); err != nil {
+			return err
+		}
+		if file2, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		for _, stmt := range []string{
+			`INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at)
+			 VALUES (1,'release',` + fmt.Sprint(title1) + `,` + fmt.Sprint(slot1) + `,1,'` + strings.Repeat("a", 64) + `',1,1)`,
+			`INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at)
+			 VALUES (2,'release',` + fmt.Sprint(title1) + `,` + fmt.Sprint(slot1) + `,1,'` + strings.Repeat("b", 64) + `',1,2)`,
+			`INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at)
+			 VALUES (3,'release',` + fmt.Sprint(title1) + `,` + fmt.Sprint(slot1) + `,1,'` + strings.Repeat("c", 64) + `',0,3)`,
+			`INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at)
+			 VALUES (4,'release',` + fmt.Sprint(title2) + `,` + fmt.Sprint(slot2) + `,1,'` + strings.Repeat("d", 64) + `',0,4)`,
+			`INSERT INTO decision_candidate (id,pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input)
+			 VALUES (1,1,1,'accepted','allowed','accepted','ref-a','{}')`,
+			`INSERT INTO decision_candidate (id,pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input)
+			 VALUES (2,2,1,'accepted','allowed','accepted','ref-b','{}')`,
+			`INSERT INTO decision_file_evaluation (id,pass_id,file_id,slot_id,outcome,code,evaluated_at)
+			 VALUES (1,1,` + fmt.Sprint(file1) + `,` + fmt.Sprint(slot1) + `,'accept','file_quality_allowed',1)`,
+			`INSERT INTO decision_file_evaluation (id,pass_id,file_id,slot_id,outcome,code,evaluated_at)
+			 VALUES (2,2,` + fmt.Sprint(file1) + `,` + fmt.Sprint(slot1) + `,'accept','file_quality_allowed',1)`,
+			`INSERT INTO decision_trace (pass_id,candidate_id,evaluation_id,ordinal,spec_type,outcome,code,detail,created_at)
+			 VALUES (1,1,NULL,1,'allowed','accept','quality_allowed','{}',1)`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("%s: %w", stmt, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh apply followed by reopen: the decision tables and the composite file
+	// parent are physical, and the stored graph survives.
+	closeIt(t, db)
+	db = openStore(t, path, Options{})
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`SELECT count(*) FROM decision_pass`,
+			`SELECT count(*) FROM decision_candidate`,
+			`SELECT count(*) FROM decision_file_evaluation`,
+			`SELECT count(*) FROM decision_trace`,
+			`SELECT count(*) FROM pragma_foreign_key_check`,
+			`SELECT integrity_check FROM pragma_integrity_check`,
+		} {
+			var got string
+			if err := tx.QueryRowContext(ctx, q).Scan(&got); err != nil {
+				return fmt.Errorf("%s: %w", q, err)
+			}
+			want := map[string]string{
+				`SELECT count(*) FROM decision_pass`:                 "4",
+				`SELECT count(*) FROM decision_candidate`:            "2",
+				`SELECT count(*) FROM decision_file_evaluation`:      "2",
+				`SELECT count(*) FROM decision_trace`:                "1",
+				`SELECT count(*) FROM pragma_foreign_key_check`:      "0",
+				`SELECT integrity_check FROM pragma_integrity_check`: "ok",
+			}[q]
+			if got != want {
+				t.Fatalf("%s = %s, want %s", q, got, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Complete column inventory: a dropped, retyped or re-defaulted projection is
+	// a changed schema.
+	wantInfo := map[string][]string{
+		"decision_pass": {
+			"0|id|INTEGER|0||1",
+			"1|kind|TEXT|1||0",
+			"2|title_id|INTEGER|1||0",
+			"3|slot_id|INTEGER|1||0",
+			"4|profile_revision|INTEGER|1||0",
+			"5|input_digest|TEXT|1||0",
+			"6|candidate_count|INTEGER|1||0",
+			"7|committed_at|INTEGER|1||0",
+		},
+		"decision_candidate": {
+			"0|id|INTEGER|0||1",
+			"1|pass_id|INTEGER|1||0",
+			"2|rank|INTEGER|0||0",
+			"3|outcome|TEXT|1||0",
+			"4|decision_type|TEXT|1||0",
+			"5|decision_code|TEXT|1||0",
+			"6|release_ref|TEXT|1||0",
+			"7|rank_input|TEXT|1||0",
+		},
+		"decision_file_evaluation": {
+			"0|id|INTEGER|0||1",
+			"1|pass_id|INTEGER|1||0",
+			"2|file_id|INTEGER|1||0",
+			"3|slot_id|INTEGER|1||0",
+			"4|outcome|TEXT|1||0",
+			"5|code|TEXT|1||0",
+			"6|evaluated_at|INTEGER|1||0",
+		},
+		"decision_trace": {
+			"0|id|INTEGER|0||1",
+			"1|pass_id|INTEGER|1||0",
+			"2|candidate_id|INTEGER|0||0",
+			"3|evaluation_id|INTEGER|0||0",
+			"4|ordinal|INTEGER|1||0",
+			"5|spec_type|TEXT|1||0",
+			"6|outcome|TEXT|1||0",
+			"7|code|TEXT|1||0",
+			"8|detail|TEXT|1||0",
+			"9|created_at|INTEGER|1||0",
+		},
+	}
+	for table, want := range wantInfo {
+		got := rawRows(t, path, `SELECT cid, name, type, "notnull", COALESCE(dflt_value, ''), pk FROM pragma_table_info('`+table+`')`)
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s columns = %v, want %v", table, got, want)
+		}
+	}
+	// Exact index inventory: every named index, every unique-constraint
+	// autoindex with its unique/origin/partial flags, and no extra index.
+	wantIndexes := map[string][]string{
+		"decision_pass": {
+			"decision_pass_slot|0|c|0",
+			"sqlite_autoindex_decision_pass_1|1|u|0",
+		},
+		"decision_candidate": {
+			"decision_candidate_rank|1|c|1",
+			"decision_candidate_release|0|c|0",
+			"sqlite_autoindex_decision_candidate_1|1|u|0",
+			"sqlite_autoindex_decision_candidate_2|1|u|0",
+		},
+		"decision_file_evaluation": {
+			"sqlite_autoindex_decision_file_evaluation_1|1|u|0",
+			"sqlite_autoindex_decision_file_evaluation_2|1|u|0",
+		},
+		"decision_trace": {
+			"decision_trace_candidate|0|c|0",
+			"decision_trace_evaluation|0|c|0",
+			"sqlite_autoindex_decision_trace_1|1|u|0",
+		},
+	}
+	for table, want := range wantIndexes {
+		got := rawRows(t, path, `SELECT name, "unique", origin, partial FROM pragma_index_list('`+table+`')`)
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s indexes = %v, want %v", table, got, want)
+		}
+	}
+	if got := rawRows(t, path, `SELECT name, "unique" FROM pragma_index_list('file') WHERE name = 'file_slot_identity'`); !slices.Equal(got, []string{"file_slot_identity|1"}) {
+		t.Fatalf("file_slot_identity = %v, want unique", got)
+	}
+	// Every declared foreign key, its columns and its update/delete action.
+	wantForeignKeys := map[string][]string{
+		"decision_pass": {
+			"slot|slot_id|id|NO ACTION|CASCADE",
+			"slot|slot_id|id|NO ACTION|NO ACTION",
+			"slot|title_id|title_id|NO ACTION|NO ACTION",
+			"title|title_id|id|NO ACTION|CASCADE",
+		},
+		"decision_candidate": {
+			"decision_pass|pass_id|id|NO ACTION|CASCADE",
+		},
+		"decision_file_evaluation": {
+			"decision_pass|pass_id|id|NO ACTION|CASCADE",
+			"decision_pass|pass_id|id|NO ACTION|NO ACTION",
+			"decision_pass|slot_id|slot_id|NO ACTION|NO ACTION",
+			"file|file_id|id|NO ACTION|CASCADE",
+			"file|file_id|id|NO ACTION|NO ACTION",
+			"file|slot_id|slot_id|NO ACTION|NO ACTION",
+			"slot|slot_id|id|NO ACTION|CASCADE",
+		},
+		"decision_trace": {
+			"decision_candidate|candidate_id|id|NO ACTION|NO ACTION",
+			"decision_candidate|pass_id|pass_id|NO ACTION|NO ACTION",
+			"decision_file_evaluation|evaluation_id|id|NO ACTION|NO ACTION",
+			"decision_file_evaluation|pass_id|pass_id|NO ACTION|NO ACTION",
+			"decision_pass|pass_id|id|NO ACTION|CASCADE",
+		},
+	}
+	for table, want := range wantForeignKeys {
+		got := rawRows(t, path, `SELECT "table", "from", "to", on_update, on_delete FROM pragma_foreign_key_list('`+table+`')`)
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s foreign keys = %v, want %v", table, got, want)
+		}
+	}
+	// The complete CHECK inventory is present in the DDL, so no constraint can
+	// be relaxed without changing this assertion.
+	for table, fragments := range map[string][]string{
+		"decision_pass": {
+			"CHECK (id > 0)",
+			"CHECK (kind IN ('release', 'file'))",
+			"CHECK (profile_revision > 0)",
+			"CHECK (length(input_digest) = 64 AND input_digest NOT GLOB '*[^0-9a-f]*')",
+			"CHECK (candidate_count >= 0)",
+		},
+		"decision_candidate": {
+			"CHECK (id > 0)",
+			"CHECK (rank IS NULL OR rank > 0)",
+			"CHECK (outcome IN ('accepted', 'rejected', 'review'))",
+			"CHECK (length(decision_type) BETWEEN 1 AND 64)",
+			"CHECK (length(decision_code) BETWEEN 1 AND 64)",
+			"CHECK (length(release_ref) BETWEEN 1 AND 512)",
+			"CHECK (json_valid(rank_input))",
+			"CHECK ((outcome = 'accepted') = (rank IS NOT NULL))",
+		},
+		"decision_file_evaluation": {
+			"CHECK (id > 0)",
+			"CHECK (outcome IN ('accept', 'reject', 'review'))",
+			"CHECK (length(code) BETWEEN 1 AND 64)",
+		},
+		"decision_trace": {
+			"CHECK (id > 0)",
+			"CHECK (ordinal > 0)",
+			"CHECK (spec_type IN ('allowed', 'cutoff', 'size', 'already_have', 'blocklist', 'minimum_availability', 'file'))",
+			"CHECK (outcome IN ('accept', 'reject', 'review'))",
+			"CHECK (length(code) BETWEEN 1 AND 64)",
+			"CHECK (length(CAST(detail AS BLOB)) <= 4096)",
+			"CHECK ((candidate_id IS NULL) <> (evaluation_id IS NULL))",
+		},
+	} {
+		ddl := strings.Join(rawRows(t, path, `SELECT sql FROM sqlite_schema WHERE name = '`+table+`'`), "")
+		for _, fragment := range fragments {
+			if !strings.Contains(ddl, fragment) {
+				t.Fatalf("%s DDL lacks %q", table, fragment)
+			}
+		}
+	}
+
+	// Each mutant is refused by a constraint, not by application code, and the
+	// exact constraint error names the rule that refused it.
+	mutants := []struct {
+		name string
+		want string
+		stmt string
+	}{
+		{"trace with both subjects", "CHECK constraint failed: (candidate_id IS NULL) <> (evaluation_id IS NULL) (275)", `INSERT INTO decision_trace (pass_id,candidate_id,evaluation_id,ordinal,spec_type,outcome,code,detail,created_at) VALUES (1,1,1,2,'allowed','accept','x','{}',1)`},
+		{"trace with neither subject", "CHECK constraint failed: (candidate_id IS NULL) <> (evaluation_id IS NULL) (275)", `INSERT INTO decision_trace (pass_id,candidate_id,evaluation_id,ordinal,spec_type,outcome,code,detail,created_at) VALUES (1,NULL,NULL,2,'allowed','accept','x','{}',1)`},
+		{"accepted candidate without rank", "CHECK constraint failed: (outcome = 'accepted') = (rank IS NOT NULL) (275)", `INSERT INTO decision_candidate (pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input) VALUES (1,NULL,'accepted','allowed','x','ref-c','{}')`},
+		{"ranked rejected candidate", "CHECK constraint failed: (outcome = 'accepted') = (rank IS NOT NULL) (275)", `INSERT INTO decision_candidate (pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input) VALUES (1,2,'rejected','allowed','x','ref-c','{}')`},
+		{"duplicate rank in one pass", "UNIQUE constraint failed: decision_candidate.pass_id, decision_candidate.rank (2067)", `INSERT INTO decision_candidate (pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input) VALUES (1,1,'accepted','allowed','x','ref-c','{}')`},
+		{"duplicate release_ref in one pass", "UNIQUE constraint failed: decision_candidate.pass_id, decision_candidate.release_ref (2067)", `INSERT INTO decision_candidate (pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input) VALUES (1,2,'accepted','allowed','x','ref-a','{}')`},
+		{"candidate FK to absent pass", "FOREIGN KEY constraint failed (787)", `INSERT INTO decision_candidate (pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input) VALUES (99,1,'accepted','allowed','x','ref-c','{}')`},
+		{"trace binding another pass candidate", "FOREIGN KEY constraint failed (787)", `INSERT INTO decision_trace (pass_id,candidate_id,ordinal,spec_type,outcome,code,detail,created_at) VALUES (1,2,2,'allowed','accept','x','{}',1)`},
+		{"trace binding another pass evaluation", "FOREIGN KEY constraint failed (787)", `INSERT INTO decision_trace (pass_id,evaluation_id,ordinal,spec_type,outcome,code,detail,created_at) VALUES (1,2,2,'file','accept','x','{}',1)`},
+		{"evaluation binding another slot file", "FOREIGN KEY constraint failed (787)", `INSERT INTO decision_file_evaluation (pass_id,file_id,slot_id,outcome,code,evaluated_at) VALUES (3,` + fmt.Sprint(file2) + `,` + fmt.Sprint(slot1) + `,'accept','x',1)`},
+		{"evaluation slot differs from pass", "FOREIGN KEY constraint failed (787)", `INSERT INTO decision_file_evaluation (pass_id,file_id,slot_id,outcome,code,evaluated_at) VALUES (4,` + fmt.Sprint(file1) + `,` + fmt.Sprint(slot1) + `,'accept','x',1)`},
+		{"evaluation FK to absent file", "FOREIGN KEY constraint failed (787)", `INSERT INTO decision_file_evaluation (pass_id,file_id,slot_id,outcome,code,evaluated_at) VALUES (3,99,` + fmt.Sprint(slot1) + `,'accept','x',1)`},
+		{"invalid rank_input", "CHECK constraint failed: json_valid(rank_input) (275)", `INSERT INTO decision_candidate (pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input) VALUES (1,2,'accepted','allowed','x','ref-c','not-json')`},
+		{"duplicate trace ordinal", "UNIQUE constraint failed: decision_trace.pass_id, decision_trace.ordinal (2067)", `INSERT INTO decision_trace (pass_id,candidate_id,ordinal,spec_type,outcome,code,detail,created_at) VALUES (1,1,1,'allowed','accept','x','{}',1)`},
+		{"second evaluation for one pass", "UNIQUE constraint failed: decision_file_evaluation.pass_id (2067)", `INSERT INTO decision_file_evaluation (pass_id,file_id,slot_id,outcome,code,evaluated_at) VALUES (1,` + fmt.Sprint(file1) + `,` + fmt.Sprint(slot1) + `,'accept','x',1)`},
+		{"zero pass id", "CHECK constraint failed: id > 0 (275)", `INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at) VALUES (0,'release',(SELECT title_id FROM decision_pass WHERE id=1),(SELECT slot_id FROM decision_pass WHERE id=1),1,'` + strings.Repeat("e", 64) + `',0,1)`},
+		{"invalid pass kind", "CHECK constraint failed: kind IN ('release', 'file') (275)", `INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at) VALUES (20,'other',(SELECT title_id FROM decision_pass WHERE id=1),(SELECT slot_id FROM decision_pass WHERE id=1),1,'` + strings.Repeat("e", 64) + `',0,1)`},
+		{"invalid candidate outcome", "CHECK constraint failed: outcome IN ('accepted', 'rejected', 'review') (275)", `INSERT INTO decision_candidate (pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input) VALUES (1,NULL,'maybe','allowed','x','ref-c','{}')`},
+		{"invalid trace spec_type", "CHECK constraint failed: spec_type IN ('allowed', 'cutoff', 'size', 'already_have', 'blocklist', 'minimum_availability', 'file') (275)", `INSERT INTO decision_trace (pass_id,candidate_id,ordinal,spec_type,outcome,code,detail,created_at) VALUES (1,1,3,'other','accept','x','{}',1)`},
+		{"short input digest", "CHECK constraint failed: length(input_digest) = 64 AND input_digest NOT GLOB '*[^0-9a-f]*' (275)", `INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at) VALUES (21,'release',(SELECT title_id FROM decision_pass WHERE id=1),(SELECT slot_id FROM decision_pass WHERE id=1),1,'` + strings.Repeat("e", 63) + `',0,1)`},
+		{"oversized trace detail", "CHECK constraint failed: length(CAST(detail AS BLOB)) <= 4096 (275)", `INSERT INTO decision_trace (pass_id,candidate_id,ordinal,spec_type,outcome,code,detail,created_at) VALUES (1,1,4,'allowed','accept','x','` + strings.Repeat("x", 4097) + `',1)`},
+		{"negative candidate count", "CHECK constraint failed: candidate_count >= 0 (275)", `INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at) VALUES (22,'release',(SELECT title_id FROM decision_pass WHERE id=1),(SELECT slot_id FROM decision_pass WHERE id=1),1,'` + strings.Repeat("e", 64) + `',-1,1)`},
+		{"zero profile revision", "CHECK constraint failed: profile_revision > 0 (275)", `INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at) VALUES (23,'release',(SELECT title_id FROM decision_pass WHERE id=1),(SELECT slot_id FROM decision_pass WHERE id=1),0,'` + strings.Repeat("e", 64) + `',0,1)`},
+		{"trace to absent pass", "FOREIGN KEY constraint failed (787)", `INSERT INTO decision_trace (pass_id,candidate_id,ordinal,spec_type,outcome,code,detail,created_at) VALUES (99,1,1,'allowed','accept','x','{}',1)`},
+		{"evaluation to absent pass", "FOREIGN KEY constraint failed (787)", `INSERT INTO decision_file_evaluation (pass_id,file_id,slot_id,outcome,code,evaluated_at) VALUES (99,` + fmt.Sprint(file1) + `,` + fmt.Sprint(slot1) + `,'accept','x',1)`},
+	}
+	for _, mutant := range mutants {
+		err := decisionExecErr(t, db, mutant.stmt)
+		if err == nil {
+			t.Fatalf("mutant %q was accepted", mutant.name)
+		}
+		if !strings.Contains(err.Error(), mutant.want) {
+			t.Fatalf("mutant %q error = %q, want %q", mutant.name, err.Error(), mutant.want)
+		}
+	}
+
+	// A failed pass transaction writes nothing and preserves the prior rows,
+	// candidate ranks and trace ordinals across reopen.
+	beforePasses := func() int {
+		var n int
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT count(*) FROM decision_pass`).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}()
+	beforeTraces := rawRows(t, path, `SELECT pass_id || '|' || ordinal FROM decision_trace ORDER BY pass_id, ordinal`)
+	if len(beforeTraces) == 0 {
+		t.Fatal("the seeded run holds no trace")
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at)
+			VALUES (10,'release',(SELECT title_id FROM decision_pass WHERE id=1),(SELECT slot_id FROM decision_pass WHERE id=1),1,'`+strings.Repeat("c", 64)+`',1,10)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO decision_trace (pass_id,candidate_id,ordinal,spec_type,outcome,code,detail,created_at)
+			VALUES (1,1,2,'allowed','accept','temporary','{}',1)`); err != nil {
+			return err
+		}
+		return errInjected
+	}); !errors.Is(err, errInjected) {
+		t.Fatalf("failed pass transaction = %v, want the injected error", err)
+	}
+	closeIt(t, db)
+	db = openStore(t, path, Options{})
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		if got := rowCount(t, tx, "decision_pass"); got != beforePasses {
+			t.Fatalf("failed pass left %d passes, want %d", got, beforePasses)
+		}
+		if got := rowCount(t, tx, "decision_candidate"); got != 2 {
+			t.Fatalf("failed pass changed candidates: %d", got)
+		}
+		if got := rowCount(t, tx, "decision_trace"); got != len(beforeTraces) {
+			t.Fatalf("failed pass changed traces: %d, want %d", got, len(beforeTraces))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if after := rawRows(t, path, `SELECT pass_id || '|' || ordinal FROM decision_trace ORDER BY pass_id, ordinal`); !slices.Equal(after, beforeTraces) {
+		t.Fatalf("failed pass changed trace ordinals: %v, want %v", after, beforeTraces)
 	}
 }

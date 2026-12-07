@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 )
@@ -28,6 +29,7 @@ type movieFake struct {
 	search    []metadata.SearchResult
 	more      bool
 	query     library.MovieQuery
+	decision  decision.MovieDecision
 }
 
 func (f *movieFake) ListLibraries(context.Context) ([]library.LibraryInfo, error) {
@@ -46,6 +48,13 @@ func (f *movieFake) AddMovie(_ context.Context, req library.AddMovieRequest) (li
 
 func (f *movieFake) MovieDetail(context.Context, int64) (library.MovieDetail, error) {
 	return f.detail, nil
+}
+
+func (f *movieFake) MovieDecision(context.Context, int64) (decision.MovieDecision, error) {
+	if f.decision.PassID == 0 {
+		return decision.MovieDecision{}, decision.ErrNoDecision
+	}
+	return f.decision, nil
 }
 func (f *movieFake) TagMovie(_ context.Context, _ int64, name string) (library.MovieTag, error) {
 	f.tagged = name
@@ -115,6 +124,10 @@ func TestMovieReadProjection(t *testing.T) {
 		History:      []library.MovieHistoryEntry{{ID: 4, Kind: "added", Detail: "publisher=603", CreatedAt: 1}},
 		Tags:         []library.MovieTag{{ID: 5, Name: "rewatch", CreatedAt: 1}},
 	}}
+	f.decision = decision.MovieDecision{PassID: 11, Kind: "release", TitleID: 7, SlotID: 9, CommittedAt: 2,
+		Candidates: []decision.WhyCandidate{{ReleaseRef: "ref-a", Outcome: "accepted", DecisionType: "allowed", DecisionCode: "accepted"}},
+		Traces:     []decision.WhyTrace{{Ordinal: 1, SpecType: "allowed", Outcome: "accept", Code: "quality_allowed", Detail: "{}"}},
+	}
 	ts := movieServer(t, f, auth.RightLibraryRead)
 	var got MovieDetail
 	if code := getJSON(t, ts.URL+"/api/v1/movies/7", &got); code != http.StatusOK {
@@ -134,6 +147,9 @@ func TestMovieReadProjection(t *testing.T) {
 	}
 	if len(got.Reasons) == 0 || !slices.Contains(got.Reasons, MovieReasonSourceUnavailable) || !slices.Contains(got.Reasons, MovieReasonMetadataStale) || !slices.Contains(got.Reasons, MovieReasonMediaMissing) {
 		t.Fatalf("reasons = %+v", got.Reasons)
+	}
+	if got.Decision == nil || got.Decision.PassID != 11 || len(got.Decision.Candidates) != 1 || got.Decision.Candidates[0].ReleaseRef != "ref-a" || len(got.Decision.Traces) != 1 || got.Decision.Traces[0].Code != "quality_allowed" {
+		t.Fatalf("decision = %+v", got.Decision)
 	}
 
 	// Each absent-name cause is served as both the scalar and the Reasons entry.

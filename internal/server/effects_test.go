@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -18,8 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -273,6 +276,120 @@ func TestEffectsMutationSendsFromAnAttempt(t *testing.T) {
 	}
 	if got := served.Load(); got != 1 {
 		t.Fatalf("the peer served %d requests, want the attempt's one send", got)
+	}
+}
+
+// TestMovieDecisionWireFromStore reads the persisted decision through the real
+// store and the HTTP projection: every mapped field, trace order, and the
+// no-decision omission.
+func TestMovieDecisionWireFromStore(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	b := *in.s.backend.Load()
+	b.Library = library.New(in.db)
+	in.s.Attach(b)
+	var withDecision, withoutDecision, slotID int64
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(t.Context(), `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:1','movie','One')`)
+		if err != nil {
+			return err
+		}
+		if withDecision, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		res, err = tx.ExecContext(t.Context(), `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'any', 1, 'local', 1, 'en', 'en', 'missing', 0)`, withDecision)
+		if err != nil {
+			return err
+		}
+		if slotID, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		res, err = tx.ExecContext(t.Context(), `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:2','movie','Two')`)
+		if err != nil {
+			return err
+		}
+		if withoutDecision, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(t.Context(), `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'any', 1, 'local', 1, 'en', 'en', 'missing', 0)`, withoutDecision); err != nil {
+			return err
+		}
+		const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		if _, err = tx.ExecContext(t.Context(), `INSERT INTO decision_pass (id,kind,title_id,slot_id,profile_revision,input_digest,candidate_count,committed_at)
+			VALUES (1,'release',?,?,1,?,2,123)`, withDecision, slotID, digest); err != nil {
+			return err
+		}
+		for _, candidate := range []struct {
+			ref  string
+			rank int
+		}{{"ref-late", 2}, {"ref-first", 1}} {
+			if _, err = tx.ExecContext(t.Context(), `INSERT INTO decision_candidate (pass_id,rank,outcome,decision_type,decision_code,release_ref,rank_input)
+				VALUES (1,?, 'accepted','allowed','accepted',?,'{}')`, candidate.rank, candidate.ref); err != nil {
+				return err
+			}
+		}
+		for _, trace := range []struct {
+			ordinal  int
+			ref      string
+			specType string
+			outcome  string
+			code     string
+			detail   string
+		}{
+			{2, "ref-first", "size", "accept", "size_in_bounds", `{"size":8589934592}`},
+			{1, "ref-first", "allowed", "accept", "quality_allowed", `{"quality":"bluray-1080p"}`},
+		} {
+			if _, err = tx.ExecContext(t.Context(), `INSERT INTO decision_trace (pass_id,candidate_id,ordinal,spec_type,outcome,code,detail,created_at)
+				VALUES (1,(SELECT id FROM decision_candidate WHERE pass_id=1 AND release_ref=?),?,?,?,?,?,1)`,
+				trace.ref, trace.ordinal, trace.specType, trace.outcome, trace.code, trace.detail); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	header := cookie.Name + "=" + cookie.Value
+	w := request(in.h, "GET", "/api/v1/movies/"+strconv.FormatInt(withDecision, 10), "", "Cookie", header)
+	if w.Code != http.StatusOK {
+		t.Fatalf("detail = %d %s", w.Code, w.Body.String())
+	}
+	var detail api.MovieDetail
+	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	decision := detail.Decision
+	if decision == nil || decision.PassID != 1 || decision.Kind != "release" || decision.TitleID != withDecision ||
+		decision.SlotID != slotID || decision.CommittedAt != 123 {
+		t.Fatalf("decision = %+v", decision)
+	}
+	if len(decision.Candidates) != 2 || decision.Candidates[0].ReleaseRef != "ref-first" ||
+		decision.Candidates[0].Rank == nil || *decision.Candidates[0].Rank != 1 ||
+		decision.Candidates[0].Outcome != "accepted" || decision.Candidates[0].DecisionType != "allowed" ||
+		decision.Candidates[0].DecisionCode != "accepted" ||
+		decision.Candidates[1].ReleaseRef != "ref-late" || decision.Candidates[1].Rank == nil ||
+		*decision.Candidates[1].Rank != 2 {
+		t.Fatalf("candidates = %+v", decision.Candidates)
+	}
+	if len(decision.Traces) != 2 || decision.Traces[0].Ordinal != 1 || decision.Traces[1].Ordinal != 2 ||
+		decision.Traces[0].Subject != "ref-first" || decision.Traces[0].SpecType != "allowed" ||
+		decision.Traces[0].Outcome != "accept" || decision.Traces[0].Code != "quality_allowed" ||
+		decision.Traces[0].Detail != `{"quality":"bluray-1080p"}` ||
+		decision.Traces[1].SpecType != "size" || decision.Traces[1].Code != "size_in_bounds" {
+		t.Fatalf("traces = %+v", decision.Traces)
+	}
+
+	w = request(in.h, "GET", "/api/v1/movies/"+strconv.FormatInt(withoutDecision, 10), "", "Cookie", header)
+	if w.Code != http.StatusOK {
+		t.Fatalf("no-decision detail = %d %s", w.Code, w.Body.String())
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := raw["decision"]; present {
+		t.Fatalf("no-decision body carried a decision: %s", w.Body.String())
 	}
 }
 

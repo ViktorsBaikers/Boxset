@@ -8,6 +8,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 )
@@ -32,6 +33,12 @@ type MetadataService interface {
 	SaveMetadataKey(context.Context, string) (metadata.KeyStatus, error)
 	SearchMovies(context.Context, string) ([]metadata.SearchResult, error)
 	MovieFacts(context.Context, int64) (metadata.MovieFacts, error)
+}
+
+// DecisionService is the current-authorized decision projection beside a movie.
+// A composition that does not attach it simply serves no decision block.
+type DecisionService interface {
+	MovieDecision(context.Context, int64) (decision.MovieDecision, error)
 }
 
 // Movie is one Library row.
@@ -100,10 +107,41 @@ type Library struct {
 // MovieDetail is the detail page's complete response.
 type MovieDetail struct {
 	Movie
-	Files   []MovieFile         `json:"files" nullable:"false"`
-	History []MovieHistoryEntry `json:"history" nullable:"false"`
-	Tags    []Tag               `json:"tags" nullable:"false"`
-	Reasons []MovieReason       `json:"reasons" nullable:"false" enum:"source_unavailable,rights_unavailable,identity_conflict,metadata_stale,metadata_unavailable,media_missing"`
+	Files    []MovieFile         `json:"files" nullable:"false"`
+	History  []MovieHistoryEntry `json:"history" nullable:"false"`
+	Tags     []Tag               `json:"tags" nullable:"false"`
+	Reasons  []MovieReason       `json:"reasons" nullable:"false" enum:"source_unavailable,rights_unavailable,identity_conflict,metadata_stale,metadata_unavailable,media_missing"`
+	Decision *MovieDecision      `json:"decision,omitempty"`
+}
+
+// MovieDecision is the latest persisted decision pass for one movie.
+type MovieDecision struct {
+	PassID      int64               `json:"passId" minimum:"1"`
+	Kind        string              `json:"kind" enum:"release,file"`
+	TitleID     int64               `json:"titleId" minimum:"1"`
+	SlotID      int64               `json:"slotId" minimum:"1"`
+	CommittedAt int64               `json:"committedAt"`
+	Candidates  []DecisionCandidate `json:"candidates" nullable:"false"`
+	Traces      []DecisionTrace     `json:"traces" nullable:"false"`
+}
+
+// DecisionCandidate is one release candidate of a decision pass.
+type DecisionCandidate struct {
+	ReleaseRef   string `json:"releaseRef"`
+	Rank         *int64 `json:"rank,omitempty" minimum:"1"`
+	Outcome      string `json:"outcome" enum:"accepted,rejected,review"`
+	DecisionType string `json:"decisionType"`
+	DecisionCode string `json:"decisionCode"`
+}
+
+// DecisionTrace is one ordered spec observation of a decision pass.
+type DecisionTrace struct {
+	Ordinal  int64  `json:"ordinal" minimum:"1"`
+	Subject  string `json:"subject,omitempty"`
+	SpecType string `json:"specType" enum:"allowed,cutoff,size,already_have,blocklist,minimum_availability,file"`
+	Outcome  string `json:"outcome" enum:"accept,reject,review"`
+	Code     string `json:"code"`
+	Detail   string `json:"detail"`
 }
 
 // LibraryListOutput is every configured library.
@@ -300,7 +338,18 @@ func (h *handlers) movieDetail(ctx context.Context, in *MovieInput) (*MovieOutpu
 	if err != nil {
 		return nil, movieProblem(err)
 	}
-	return &MovieOutput{Body: apiMovieDetail(d)}, nil
+	body := apiMovieDetail(d)
+	if ds, ok := h.svc.(DecisionService); ok {
+		decisionView, err := ds.MovieDecision(ctx, in.ID)
+		switch {
+		case err == nil:
+			body.Decision = apiDecision(decisionView)
+		case errors.Is(err, decision.ErrNoDecision):
+		default:
+			return nil, movieProblem(err)
+		}
+	}
+	return &MovieOutput{Body: body}, nil
 }
 
 func (h *handlers) tagMovie(ctx context.Context, in *TagInput) (*TagOutput, error) {
@@ -501,6 +550,27 @@ func apiMovieDetail(d library.MovieDetail) MovieDetail {
 	}
 	for _, t := range d.Tags {
 		out.Tags = append(out.Tags, Tag{ID: t.ID, Name: t.Name, CreatedAt: t.CreatedAt})
+	}
+	return out
+}
+
+func apiDecision(d decision.MovieDecision) *MovieDecision {
+	out := &MovieDecision{
+		PassID: d.PassID, Kind: d.Kind, TitleID: d.TitleID, SlotID: d.SlotID, CommittedAt: d.CommittedAt,
+		Candidates: make([]DecisionCandidate, 0, len(d.Candidates)),
+		Traces:     make([]DecisionTrace, 0, len(d.Traces)),
+	}
+	for _, c := range d.Candidates {
+		out.Candidates = append(out.Candidates, DecisionCandidate{
+			ReleaseRef: c.ReleaseRef, Rank: c.Rank, Outcome: c.Outcome,
+			DecisionType: c.DecisionType, DecisionCode: c.DecisionCode,
+		})
+	}
+	for _, t := range d.Traces {
+		out.Traces = append(out.Traces, DecisionTrace{
+			Ordinal: t.Ordinal, Subject: t.Subject, SpecType: t.SpecType,
+			Outcome: t.Outcome, Code: t.Code, Detail: t.Detail,
+		})
 	}
 	return out
 }
