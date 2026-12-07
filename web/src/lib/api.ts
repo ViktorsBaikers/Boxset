@@ -18,6 +18,15 @@ export type Library = components['schemas']['Library'];
 export type MovieReason = components['schemas']['MovieDetail']['reasons'][number];
 export type MovieTag = components['schemas']['Tag'];
 export type MetadataStatus = components['schemas']['MetadataStatus'];
+export type Indexer = components['schemas']['Indexer'];
+export type IndexerInput = components['schemas']['IndexerInput'];
+export type IndexerField = components['schemas']['IndexerField'];
+export type IndexerSettings = components['schemas']['IndexerSettings'];
+export type IndexerCapability = components['schemas']['IndexerCapability'];
+export type IndexerStatus = components['schemas']['IndexerStatus'];
+export type IndexerTest = components['schemas']['IndexerTest'];
+export type IndexerPull = components['schemas']['IndexerPull'];
+export type IndexerPullResult = components['schemas']['IndexerPullResult'];
 export type SearchResult = components['schemas']['SearchResult'];
 export type ValidationField = keyof Credentials;
 
@@ -278,6 +287,7 @@ export type EventsFrame =
 	| { id: string; event: 'job'; data: components['schemas']['EventJob'] }
 	| { id: string; event: 'users'; data: components['schemas']['EventUsers'] }
 	| { id: string; event: 'movie'; data: components['schemas']['EventMovie'] }
+	| { id: string; event: 'indexers'; data: components['schemas']['EventIndexers'] }
 	| { id: string; event: 'system'; data: components['schemas']['EventSystem'] };
 
 // The identity a tab confirms its shared stream with: exactly the values its own
@@ -370,6 +380,12 @@ function frame(event: string, value: unknown): EventsFrame | undefined {
 			if (typeof movie?.id !== 'number' || typeof movie.collectionRevision !== 'number')
 				return undefined;
 			return { id: '', event: 'movie', data: movie };
+		}
+		case 'indexers': {
+			const indexers = value as components['schemas']['EventIndexers'] | undefined;
+			if (typeof indexers?.indexerId !== 'number' || typeof indexers.change !== 'string')
+				return undefined;
+			return { id: '', event: 'indexers', data: indexers };
 		}
 		case 'system': {
 			const system = value as components['schemas']['EventSystem'] | undefined;
@@ -480,4 +496,97 @@ export async function* eventsStream(
 	} finally {
 		void reader.cancel().catch(() => {});
 	}
+}
+
+export async function indexers(signal?: AbortSignal): Promise<Indexer[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/indexers', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function createIndexer(input: IndexerInput): Promise<Indexer> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/indexers', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function updateIndexer(id: number, input: IndexerInput): Promise<Indexer> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/indexers/{id}', { params: { path: { id } }, body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function deleteIndexer(id: number): Promise<void> {
+	let result;
+	try {
+		result = await client.DELETE('/api/v1/indexers/{id}', { params: { path: { id } } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.response.status === 204) return;
+	throw failure(result.response, result.error);
+}
+
+export async function testIndexer(id: number): Promise<IndexerTest> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/indexers/{id}/test', { params: { path: { id } } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function pullIndexers(input: IndexerPull): Promise<IndexerPullResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/indexers/pull', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function indexerSettings(signal?: AbortSignal): Promise<IndexerSettings> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/indexers', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function saveIndexerSettings(
+	rssMinutes: number,
+	expectedRevision: number
+): Promise<IndexerSettings> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/settings/indexers', {
+			body: { rssMinutes, expectedRevision }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
 }

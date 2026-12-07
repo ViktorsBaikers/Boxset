@@ -4,17 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/parse"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -33,6 +37,7 @@ type Effects struct {
 	Sessions *auth.Sessions
 	Keys     *auth.Keys
 	Hub      *events.Hub
+	Indexer  *indexer.Source
 	Log      *slog.Logger
 }
 
@@ -76,6 +81,13 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 			}
 		}
 	}
+	var engine *decision.Engine
+	parser, err := parse.NewParser(parse.Options{Now: cfg.Now, Location: time.UTC})
+	if err != nil {
+		return nil, err
+	}
+	engine = decision.NewEngine(parser, cfg.Now)
+	var source *indexer.Source
 	runtime, err := jobs.New(db, jobs.Config{
 		Now:     cfg.Now,
 		After:   cfg.After,
@@ -91,7 +103,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 			log.Warn("job runtime", append([]any{"reason", reason}, kv...)...)
 		},
 		Zone: installZone(log),
-	}, []jobs.Handler{jobs.PurgeHandler(lib), jobs.PruneHandler(db)})
+	}, []jobs.Handler{jobs.PurgeHandler(lib), jobs.PruneHandler(db), rssHandler(func() *indexer.Source { return source }, db, engine, parser)})
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +119,18 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Version:        cfg.Version,
 		Transport:      cfg.Outbound.Transport,
 		ForbiddenHosts: cfg.Outbound.ForbiddenHosts,
+		Budget:         budgetStore{db: db},
 	})
+	if err := client.RestoreBudget(context.Background()); err != nil {
+		return nil, err
+	}
+	source = indexer.New(db, client, secret.New(db, cfg.DataDir), indexer.Config{Now: cfg.Now, Log: log})
+	// An installation that configured a source before this build has no RSS
+	// schedule row yet. Seeding it here composes the one schedule a restart keeps:
+	// an existing row is left untouched, so the stored instant is not rewritten.
+	if err := seedRSSSchedule(db, now); err != nil {
+		return nil, err
+	}
 	// The ready-time installation identity: the same read the cookie name and the
 	// cursors use, so a hello frame and a session response name the same install.
 	var installID string
@@ -147,8 +170,73 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Sessions: setup.Sessions(),
 		Keys:     setup.Sessions().Keys(),
 		Hub:      hub,
+		Indexer:  source,
 		Log:      log,
 	}, nil
+}
+
+// budgetStore persists the outbound limiter cache in the installation store.
+type budgetStore struct{ db *store.DB }
+
+func (b budgetStore) LoadBudget(ctx context.Context) ([]outbound.BudgetRecord, error) {
+	var out []outbound.BudgetRecord
+	err := b.db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT key, policy_kind, configured, rate_limit, burst, tokens,
+			last_used_ms, hold_until_ms, window_s, revision FROM outbound_budget`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var record outbound.BudgetRecord
+			var configured int64
+			if err := rows.Scan(&record.Key, &record.PolicyKind, &configured, &record.Limit,
+				&record.Burst, &record.Tokens, &record.LastUsed, &record.HoldUntil,
+				&record.Window, &record.Revision); err != nil {
+				return err
+			}
+			record.Configured = configured == 1
+			out = append(out, record)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (b budgetStore) SaveBudget(ctx context.Context, record outbound.BudgetRecord) error {
+	kind := record.PolicyKind
+	if kind == "" {
+		kind = "own"
+	}
+	return b.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO outbound_budget
+			(key, policy_kind, configured, rate_limit, burst, tokens, last_used_ms, hold_until_ms, window_s, revision, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (key) DO UPDATE SET
+				policy_kind = excluded.policy_kind, configured = excluded.configured,
+				rate_limit = excluded.rate_limit, burst = excluded.burst, tokens = excluded.tokens,
+				last_used_ms = excluded.last_used_ms, hold_until_ms = excluded.hold_until_ms,
+				window_s = excluded.window_s, revision = excluded.revision,
+				updated_at = excluded.updated_at`,
+			record.Key, kind, boolInt(record.Configured), record.Limit, record.Burst, record.Tokens,
+			record.LastUsed, record.HoldUntil, record.Window, record.Revision, time.Now().Unix())
+		return err
+	})
+}
+
+func (b budgetStore) DeleteBudget(ctx context.Context, key string) error {
+	return b.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM outbound_budget WHERE key = ?`, key)
+		return err
+	})
+}
+
+// boolInt is SQLite's boolean representation for this owner's raw statements.
+func boolInt(value bool) int64 {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 // installZone is the zone the installation's daily rules keep their wall clock
@@ -178,4 +266,162 @@ func stopDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
 		return context.WithDeadline(ctx, deadline.Add(-2*time.Second))
 	}
 	return context.WithCancel(ctx)
+}
+
+// KindIndexerRSS is the scheduled configured RSS pass.
+const KindIndexerRSS = "indexer.rss"
+
+const (
+	rssMaxAttempts  = 3
+	rssDeadline     = 60 * time.Second
+	rssIntervalSecs = indexer.RSSIntervalSeconds
+)
+
+// seedRSSSchedule writes the RSS schedule once when an installation already has
+// a configured source but no schedule row, which is what an upgrade from a build
+// without the row looks like. The insert is keyed by name, so a restart keeps
+// the stored next-due instant and a fresh install seeds on its first source.
+func seedRSSSchedule(db *store.DB, now func() time.Time) error {
+	return db.Write(context.Background(), func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		sources, err := q.ListIndexers(context.Background())
+		if err != nil || len(sources) == 0 {
+			return err
+		}
+		_, err = q.InsertScheduleIfAbsent(context.Background(), storedb.InsertScheduleIfAbsentParams{
+			Name: KindIndexerRSS, Kind: KindIndexerRSS, Rule: "interval",
+			IntervalS: sql.NullInt64{Int64: rssIntervalSecs, Valid: true},
+			NextDueAt: now().Unix(),
+		})
+		return err
+	})
+}
+
+// rssHandler runs each enabled source's bounded RSS pass and hands the retained
+// releases to the one production decision engine. One source failing records that
+// source's status and leaves its siblings running; it never becomes a no_result.
+func rssHandler(source func() *indexer.Source, db *store.DB, engine *decision.Engine, parser *parse.Parser) jobs.Handler {
+	return jobs.Handler{
+		Kind:        KindIndexerRSS,
+		Class:       jobs.ClassOptional,
+		Lane:        jobs.LaneBackground,
+		RunNow:      true,
+		MaxAttempts: rssMaxAttempts,
+		Deadline:    rssDeadline,
+		Run: func(ctx context.Context, attempt *jobs.Attempt) jobs.Outcome {
+			owner := source()
+			if owner == nil {
+				return jobs.Outcome{Result: jobs.Failed, Reason: "indexer_unavailable"}
+			}
+			settings, err := owner.Settings(ctx)
+			if err != nil {
+				return jobs.Outcome{Result: jobs.Retry, Reason: "rss_settings_unavailable"}
+			}
+			if _, enabled := indexer.RSSMinutes(settings.Minutes); !enabled {
+				return jobs.Outcome{Result: jobs.Succeeded, Reason: "rss_disabled"}
+			}
+			sources, err := owner.List(ctx)
+			if err != nil {
+				return jobs.Outcome{Result: jobs.Retry, Reason: "rss_sources_unavailable"}
+			}
+			var park func(context.Context, func(context.Context) error) error
+			if attempt != nil {
+				park = attempt.Wait
+			}
+			decided := 0
+			failed := 0
+			for _, configured := range sources {
+				if !configured.Enabled {
+					continue
+				}
+				result, err := owner.RSS(ctx, configured.ID, settings.Minutes, park)
+				if errors.Is(err, indexer.ErrSourceUnhealthy) {
+					// A source that recorded a failure is not a clean skip: the pass
+					// stays incomplete until that source recovers.
+					failed++
+					continue
+				}
+				if errors.Is(err, indexer.ErrSourceDisabled) {
+					// A source that was never tested, or whose configuration
+					// forbids use, is skipped for this pass instead of failing
+					// every pass until it recovers.
+					continue
+				}
+				if err != nil {
+					failed++
+					continue
+				}
+				good, bad := decideRSS(ctx, db, owner, engine, parser, configured.ID, result.Releases)
+				decided += good
+				failed += bad
+			}
+			params := map[string]string{"decided": fmt.Sprint(decided), "failed": fmt.Sprint(failed)}
+			if failed > 0 {
+				return jobs.Outcome{Result: jobs.Retry, Reason: "rss_incomplete", Params: params}
+			}
+			return jobs.Outcome{Result: jobs.Succeeded, Reason: "rss_complete", Params: params}
+		},
+	}
+}
+
+// decideRSS resolves each retained release's namespaced identity to one
+// canonical movie title and commits the pass per title in its own transaction.
+// A release whose identity is missing, invalid or in conflict reaches no title
+// and is never selected; its evidence stays retained.
+func decideRSS(ctx context.Context, db *store.DB, owner *indexer.Source, engine *decision.Engine, parser *parse.Parser, sourceID indexer.SourceID, releases []indexer.Release) (int, int) {
+	decided, failed := 0, 0
+	byTitle := map[int64][]decision.Release{}
+	for _, release := range releases {
+		var target decision.ReleaseTarget
+		err := db.Read(ctx, func(tx *sql.Tx) error {
+			var err error
+			target, err = decision.ResolveReleaseTarget(ctx, tx, parser, decision.RetainedRelease{
+				Ref:   release.Ref.Key,
+				Title: release.Title,
+				Movie: identityFact(release.ProviderIdentities.Movie),
+				IMDB:  identityFact(release.ProviderIdentities.IMDB),
+				TVDB:  identityFact(release.ProviderIdentities.TVDB),
+			})
+			return err
+		})
+		if err != nil {
+			// A target read that failed is not identity absence: the pass keeps the
+			// failure so it never reports a clean completion.
+			failed++
+			owner.RecordFailure(ctx, sourceID, "decision_read_failed")
+			continue
+		}
+		if target.TitleID == 0 {
+			continue
+		}
+		byTitle[target.TitleID] = append(byTitle[target.TitleID], decision.Release{
+			Ref: release.Ref.Key, Title: release.Title, Protocol: release.Protocol,
+			IndexerPriority: release.IndexerPriority, Seeders: release.Seeders.Value,
+			Peers: release.Peers.Value, AgeDays: release.AgeDays, SizeBytes: release.SizeBytes,
+		})
+	}
+	for titleID, candidates := range byTitle {
+		err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := engine.Decide(ctx, tx, decision.DecideRequest{TitleID: titleID, Releases: candidates})
+			return err
+		})
+		if err != nil {
+			// A failed commit leaves no pass row; the source records that its good
+			// item was not decided instead of reporting a clean pass.
+			failed++
+			owner.RecordFailure(ctx, sourceID, "decision_commit_failed")
+			continue
+		}
+		decided++
+	}
+	return decided, failed
+}
+
+// identityFact carries one retained provider fact into the decision owner's
+// identity shape: its exact state, printed value and observation source.
+func identityFact[T any](fact *indexer.Fact[T]) *decision.IdentityFact {
+	if fact == nil {
+		return nil
+	}
+	return &decision.IdentityFact{State: string(fact.State), Value: fmt.Sprint(fact.Value), Source: fact.Source}
 }

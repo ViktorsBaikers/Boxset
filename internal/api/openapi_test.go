@@ -215,6 +215,39 @@ var expected = map[string]struct {
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
 		"404": {"tag_not_found"}, "409": {"tag_in_use"}, "422": {"validation_failed"}, "500": {"internal_error"},
 	}},
+	"GET /api/v1/indexers": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/indexers": {ClassPrincipal, auth.RightProvidersManage, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"409": {"indexer_exists"}, "413": {"body_too_large"}, "422": {"validation_failed", "indexer_test_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"PATCH /api/v1/indexers/{id}": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"indexer_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed", "indexer_test_failed"},
+		"500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"DELETE /api/v1/indexers/{id}": {ClassPrincipal, auth.RightProvidersManage, "204", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"indexer_not_found"}, "409": {"indexer_in_use"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/indexers/{id}/test": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"indexer_not_found"}, "422": {"indexer_test_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/indexers/pull": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"413": {"body_too_large"}, "422": {"validation_failed"}, "502": {"indexer_pull_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/settings/indexers": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"PATCH /api/v1/settings/indexers": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"GET /api/v1/settings/metadata": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"500": {"internal_error"}, "503": {"draining", "recovering"},

@@ -184,6 +184,55 @@ func TestMovieReadProjection(t *testing.T) {
 	}
 }
 
+// TestReleaseIdentityConsumer proves the movie read consumer keeps two
+// same-name titles separate by ID, projects an identity-review decision without
+// inventing an accepted release, and requires the read right before disclosure.
+func TestReleaseIdentityConsumer(t *testing.T) {
+	first := summary("The Matrix")
+	first.ID = 7
+	second := summary("The Matrix")
+	second.ID = 8
+	first.NameUnavailableReason = ""
+	f := &movieFake{
+		list:   []library.MovieSummary{first, second},
+		detail: library.MovieDetail{MovieSummary: first},
+	}
+	f.decision = decision.MovieDecision{
+		PassID: 21, Kind: "release", TitleID: 7, SlotID: 9, CommittedAt: 3,
+		Candidates: []decision.WhyCandidate{{ReleaseRef: "tmdb-603", Outcome: "review", DecisionType: "allowed", DecisionCode: "identity_conflict"}},
+		Traces:     []decision.WhyTrace{{Ordinal: 1, Subject: "tmdb-603", SpecType: "allowed", Outcome: "review", Code: "identity_conflict", Detail: `{"reason":"two ids disagree"}`}},
+	}
+	ts := movieServer(t, f, auth.RightLibraryRead)
+	var page MoviePage
+	if code := getJSON(t, ts.URL+"/api/v1/movies", &page); code != http.StatusOK {
+		t.Fatalf("list status = %d", code)
+	}
+	if len(page.Items) != 2 || page.Items[0].Name != page.Items[1].Name || page.Items[0].ID == page.Items[1].ID {
+		t.Fatalf("same-name titles = %+v, want two distinct ids", page.Items)
+	}
+
+	var detail MovieDetail
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7", &detail); code != http.StatusOK {
+		t.Fatalf("detail status = %d", code)
+	}
+	if detail.Decision == nil || len(detail.Decision.Candidates) != 1 ||
+		detail.Decision.Candidates[0].Outcome != "review" ||
+		detail.Decision.Candidates[0].DecisionCode != "identity_conflict" ||
+		len(detail.Decision.Traces) != 1 || detail.Decision.Traces[0].Outcome != "review" {
+		t.Fatalf("identity decision = %+v", detail.Decision)
+	}
+
+	denied := movieServer(t, f, auth.RightStatusRead)
+	resp, err := http.Get(denied.URL + "/api/v1/movies/7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("detail without library:read = %d, want 403", resp.StatusCode)
+	}
+}
+
 // TestListLibrariesWire proves the add flow's library choice is a real body,
 // not an empty placeholder.
 func TestListLibrariesWire(t *testing.T) {

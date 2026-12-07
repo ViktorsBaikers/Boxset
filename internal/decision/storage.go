@@ -10,9 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
+	"github.com/ViktorsBaikers/Boxset/internal/parse"
 )
 
 // MovieState is one authorized movie read: the canonical identity, its primary
@@ -359,4 +362,175 @@ func ReadLatestMovieDecision(ctx context.Context, tx *sql.Tx, titleID int64) (Mo
 		out.Traces = append(out.Traces, t)
 	}
 	return out, trows.Err()
+}
+
+// IdentityFact is one retained provider fact of a release body. Value is the
+// exact string the source printed: numeric IDs are parsed by the consumer, so a
+// leading zero or an overflow never becomes a title.
+type IdentityFact struct {
+	State  string `json:"state"`
+	Value  string `json:"-"`
+	Source string `json:"source"`
+}
+
+// RetainedRelease is the namespaced identity evidence of one persisted release.
+// The decision owner consumes this shape from the canonical Release JSON; it
+// never invents a namespace or a missing value.
+type RetainedRelease struct {
+	Ref   string
+	Title string
+	Movie *IdentityFact
+	IMDB  *IdentityFact
+	TVDB  *IdentityFact
+}
+
+// ReleaseTarget is the canonical title a retained release resolves to, or the
+// review reason when its evidence does not name exactly one title.
+type ReleaseTarget struct {
+	TitleID int64
+	Reason  string
+}
+
+// releaseBody is the subset of the canonical Release JSON the decision owner
+// reads. The body is written by the source owner, so its field names are the
+// contract; a missing or malformed fact stays absent.
+type releaseBody struct {
+	Ref struct {
+		Key string `json:"key"`
+	} `json:"ref"`
+	Title              string `json:"title"`
+	ProviderIdentities struct {
+		Movie *releaseFact `json:"movie"`
+		IMDB  *releaseFact `json:"imdb"`
+		TVDB  *releaseFact `json:"tvdb"`
+	} `json:"providerIdentities"`
+}
+
+type releaseFact struct {
+	State  string          `json:"state"`
+	Value  json.RawMessage `json:"value"`
+	Source string          `json:"source"`
+}
+
+func (f *releaseFact) identityFact() *IdentityFact {
+	if f == nil {
+		return nil
+	}
+	value := strings.TrimSpace(string(f.Value))
+	value = strings.Trim(value, `"`)
+	return &IdentityFact{State: f.State, Value: value, Source: f.Source}
+}
+
+// DecodeRetainedRelease reads the identity evidence of one persisted Release
+// body. A body that is not valid JSON is refused: it cannot become a title.
+func DecodeRetainedRelease(body string) (RetainedRelease, error) {
+	var stored releaseBody
+	if err := json.Unmarshal([]byte(body), &stored); err != nil {
+		return RetainedRelease{}, err
+	}
+	return RetainedRelease{
+		Ref:   stored.Ref.Key,
+		Title: stored.Title,
+		Movie: stored.ProviderIdentities.Movie.identityFact(),
+		IMDB:  stored.ProviderIdentities.IMDB.identityFact(),
+		TVDB:  stored.ProviderIdentities.TVDB.identityFact(),
+	}, nil
+}
+
+// ResolveReleaseTarget maps one retained release's namespaced facts to one
+// canonical movie title. A known TMDB, IMDb or TVDB fact resolves only in its
+// own namespace and only to a movie title; facts that disagree, an invalid or
+// malformed value, or a parsed release title that names another title all
+// return a review reason and no title, never a title-only fallback.
+func ResolveReleaseTarget(ctx context.Context, tx *sql.Tx, parser *parse.Parser, release RetainedRelease) (ReleaseTarget, error) {
+	type resolved struct {
+		titleID int64
+		name    string
+	}
+	var found []resolved
+	for _, candidate := range []struct {
+		namespace string
+		fact      *IdentityFact
+		validate  func(string) (string, bool)
+	}{
+		{namespace: "tmdb", fact: release.Movie, validate: positiveInt},
+		{namespace: "imdb", fact: release.IMDB, validate: imdbID},
+		{namespace: "tvdb", fact: release.TVDB, validate: positiveInt},
+	} {
+		if candidate.fact == nil {
+			continue
+		}
+		switch candidate.fact.State {
+		case "known":
+			value, ok := candidate.validate(candidate.fact.Value)
+			if !ok {
+				return ReleaseTarget{Reason: "identity_invalid"}, nil
+			}
+			var titleID int64
+			var name string
+			err := tx.QueryRowContext(ctx, `SELECT id, name FROM title WHERE metadata_id = ? AND kind = 'movie'`,
+				candidate.namespace+":"+value).Scan(&titleID, &name)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return ReleaseTarget{}, err
+			}
+			found = append(found, resolved{titleID: titleID, name: name})
+		case "unknown":
+			// An unobserved namespace is absence, not a conflict.
+		case "conflict":
+			return ReleaseTarget{Reason: "identity_conflict"}, nil
+		default:
+			return ReleaseTarget{Reason: "identity_invalid"}, nil
+		}
+	}
+	switch len(found) {
+	case 0:
+		return ReleaseTarget{Reason: "identity_missing"}, nil
+	default:
+		for _, other := range found[1:] {
+			if other.titleID != found[0].titleID {
+				return ReleaseTarget{Reason: "identity_conflict"}, nil
+			}
+		}
+	}
+	parsed, err := parser.ParseTitle(ctx, release.Title, parse.KindMovie)
+	if err != nil || parsed.Movie == nil {
+		return ReleaseTarget{Reason: "title_unparsed"}, nil
+	}
+	names := append([]string{parsed.Movie.OriginalTitle}, parsed.Movie.MovieTitles...)
+	for _, name := range names {
+		if strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(found[0].name)) {
+			return ReleaseTarget{TitleID: found[0].titleID}, nil
+		}
+	}
+	return ReleaseTarget{Reason: "title_conflict"}, nil
+}
+
+// positiveInt admits a positive decimal ID with no leading zero, so a value the
+// source printed ambiguously never matches a title.
+func positiveInt(value string) (string, bool) {
+	if value == "" || value[0] == '0' {
+		return "", false
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed <= 0 {
+		return "", false
+	}
+	return strconv.FormatInt(parsed, 10), true
+}
+
+// imdbID admits the recorded IMDb grammar: "tt" and 7 to 10 digits.
+func imdbID(value string) (string, bool) {
+	digits, ok := strings.CutPrefix(value, "tt")
+	if !ok || len(digits) < 7 || len(digits) > 10 {
+		return "", false
+	}
+	for _, digit := range digits {
+		if digit < '0' || digit > '9' {
+			return "", false
+		}
+	}
+	return value, true
 }

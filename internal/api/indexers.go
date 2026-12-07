@@ -1,0 +1,359 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/danielgtaylor/huma/v2"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/indexer"
+)
+
+// Indexer is one configured source as the settings surface reads it. The API key
+// never appears: masked names the retained credential only.
+type Indexer struct {
+	ID                 int64  `json:"id" minimum:"1"`
+	Key                string `json:"key" minLength:"1" maxLength:"128"`
+	Name               string `json:"name" minLength:"1" maxLength:"256"`
+	Kind               string `json:"kind" enum:"newznab,torznab"`
+	BaseURL            string `json:"baseUrl" minLength:"1" maxLength:"2048"`
+	APIPath            string `json:"apiPath" minLength:"1" maxLength:"512"`
+	Masked             string `json:"masked" maxLength:"32"`
+	Unreadable         bool   `json:"unreadable,omitempty"`
+	Enabled            bool   `json:"enabled"`
+	Priority           int    `json:"priority" minimum:"1" maximum:"1000"`
+	ConfigRevision     int64  `json:"configRevision" minimum:"1"`
+	CapabilityRevision int64  `json:"capabilityRevision" minimum:"0"`
+	APILimit           uint32 `json:"apiLimit" minimum:"1" maximum:"1000000"`
+	APIWindowSeconds   uint32 `json:"apiWindowSeconds" minimum:"1" maximum:"604800"`
+	GrabLimit          uint32 `json:"grabLimit" minimum:"1" maximum:"1000000"`
+	GrabWindowSeconds  uint32 `json:"grabWindowSeconds" minimum:"1" maximum:"604800"`
+}
+
+// IndexerInput is one create or CAS edit.
+type IndexerInput struct {
+	Key               string `json:"key,omitempty" maxLength:"128"`
+	Name              string `json:"name" minLength:"1" maxLength:"256"`
+	Kind              string `json:"kind" enum:"newznab,torznab"`
+	BaseURL           string `json:"baseUrl" minLength:"1" maxLength:"2048"`
+	APIPath           string `json:"apiPath,omitempty" maxLength:"512"`
+	APIKey            string `json:"apiKey,omitempty" maxLength:"512"`
+	Enabled           bool   `json:"enabled"`
+	APILimit          uint32 `json:"apiLimit" minimum:"1" maximum:"1000000"`
+	APIWindowSeconds  uint32 `json:"apiWindowSeconds" minimum:"1" maximum:"604800"`
+	GrabLimit         uint32 `json:"grabLimit" minimum:"1" maximum:"1000000"`
+	GrabWindowSeconds uint32 `json:"grabWindowSeconds" minimum:"1" maximum:"604800"`
+	ExpectedRevision  int64  `json:"expectedRevision,omitempty" minimum:"0"`
+}
+
+// IndexerID is one source addressed by id.
+type IndexerID struct {
+	ID int64 `path:"id" minimum:"1"`
+}
+
+// IndexerCapability is the admitted knowledge of one source.
+type IndexerCapability struct {
+	Protocol       string   `json:"protocol" enum:"torrent,usenet"`
+	Representation string   `json:"representation" enum:"newznab,torznab,rss"`
+	SearchModes    []string `json:"searchModes"`
+	PageLimit      *uint16  `json:"pageLimit,omitempty"`
+}
+
+// IndexerStatus is one source's recorded health.
+type IndexerStatus struct {
+	State              string `json:"state" enum:"unknown,ok,failed,disabled"`
+	Reason             string `json:"reason" maxLength:"64"`
+	ConfigRevision     int64  `json:"configRevision" minimum:"1"`
+	CapabilityRevision int64  `json:"capabilityRevision" minimum:"0"`
+	LastTestAt         *int64 `json:"lastTestAt,omitempty"`
+	Revision           int64  `json:"revision" minimum:"1"`
+}
+
+// IndexerTest is one Test answer.
+type IndexerTest struct {
+	Capabilities IndexerCapability `json:"capabilities"`
+	Status       IndexerStatus     `json:"status"`
+}
+
+// IndexerPull is one one-shot Prowlarr pull.
+type IndexerPull struct {
+	BaseURL string `json:"baseUrl" minLength:"1" maxLength:"2048"`
+	APIKey  string `json:"apiKey,omitempty" maxLength:"512"`
+}
+
+// IndexerPullResult is what one pull added.
+type IndexerPullResult struct {
+	Added   int       `json:"added" minimum:"0"`
+	Skipped int       `json:"skipped" minimum:"0"`
+	Sources []Indexer `json:"sources"`
+}
+
+// IndexerField is one generated form field the settings surface renders.
+type IndexerField struct {
+	Name     string `json:"name" minLength:"1" maxLength:"64"`
+	Label    string `json:"label" minLength:"1" maxLength:"200"`
+	Kind     string `json:"kind" enum:"text,secret,number,boolean"`
+	Required bool   `json:"required"`
+}
+
+// IndexerRSS is the clamped RSS sync interval in minutes.
+type IndexerRSS struct {
+	Minutes  int   `json:"minutes"`
+	Clamped  int   `json:"clamped" minimum:"0" maximum:"500"`
+	Enabled  bool  `json:"enabled"`
+	Revision int64 `json:"revision" minimum:"1"`
+}
+
+// IndexerSettings is the generated indexer settings surface.
+type IndexerSettings struct {
+	Fields []IndexerField `json:"fields"`
+	RSS    IndexerRSS     `json:"rss"`
+}
+
+// IndexerSettingsPatch is one CAS edit of the RSS sync interval.
+type IndexerSettingsPatch struct {
+	RSSMinutes       int   `json:"rssMinutes" minimum:"-1000" maximum:"1000"`
+	ExpectedRevision int64 `json:"expectedRevision" minimum:"1"`
+}
+
+type IndexerListOutput struct {
+	Body []Indexer `nullable:"false"`
+}
+
+type IndexerOutput struct {
+	Body Indexer
+}
+
+type IndexerTestOutput struct {
+	Body IndexerTest
+}
+
+type IndexerPullOutput struct {
+	Body IndexerPullResult
+}
+
+type IndexerSettingsOutput struct {
+	Body IndexerSettings
+}
+
+// IndexerService is the configured-source capability the composition supplies.
+type IndexerService interface {
+	ListIndexers(context.Context) ([]Indexer, error)
+	SaveIndexer(context.Context, IndexerInput, int64) (Indexer, error)
+	DeleteIndexer(context.Context, int64) error
+	TestIndexer(context.Context, int64) (IndexerCapability, IndexerStatus, error)
+	PullIndexers(context.Context, IndexerPull) (IndexerPullResult, error)
+	IndexerSettings(context.Context) (IndexerSettings, error)
+	SaveIndexerSettings(context.Context, int64, int64) (IndexerSettings, error)
+}
+
+func (h *handlers) listIndexers(ctx context.Context, _ *struct{}) (*IndexerListOutput, error) {
+	if _, err := indexerCaller(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(IndexerService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	list, err := svc.ListIndexers(ctx)
+	if err != nil {
+		return nil, indexerProblem(err)
+	}
+	return &IndexerListOutput{Body: list}, nil
+}
+
+func (h *handlers) createIndexer(ctx context.Context, in *struct{ Body IndexerInput }) (*IndexerOutput, error) {
+	if _, err := indexerCaller(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(IndexerService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	saved, err := svc.SaveIndexer(ctx, in.Body, 0)
+	if err != nil {
+		return nil, indexerProblem(err)
+	}
+	return &IndexerOutput{Body: saved}, nil
+}
+
+func (h *handlers) updateIndexer(ctx context.Context, in *struct {
+	ID   int64 `path:"id" minimum:"1"`
+	Body IndexerInput
+}) (*IndexerOutput, error) {
+	if _, err := indexerCaller(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(IndexerService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	saved, err := svc.SaveIndexer(ctx, in.Body, in.ID)
+	if err != nil {
+		return nil, indexerProblem(err)
+	}
+	return &IndexerOutput{Body: saved}, nil
+}
+
+func (h *handlers) deleteIndexer(ctx context.Context, in *IndexerID) (*struct{}, error) {
+	if _, err := indexerCaller(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(IndexerService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	if err := svc.DeleteIndexer(ctx, in.ID); err != nil {
+		return nil, indexerProblem(err)
+	}
+	return nil, nil
+}
+
+func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTestOutput, error) {
+	if _, err := indexerCaller(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(IndexerService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	caps, status, err := svc.TestIndexer(ctx, in.ID)
+	if err != nil {
+		return nil, indexerProblem(err)
+	}
+	return &IndexerTestOutput{Body: IndexerTest{Capabilities: caps, Status: status}}, nil
+}
+
+func (h *handlers) pullIndexers(ctx context.Context, in *struct{ Body IndexerPull }) (*IndexerPullOutput, error) {
+	if _, err := indexerCaller(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(IndexerService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	result, err := svc.PullIndexers(ctx, in.Body)
+	if err != nil {
+		return nil, indexerProblem(err)
+	}
+	return &IndexerPullOutput{Body: result}, nil
+}
+
+func (h *handlers) getIndexerSettings(ctx context.Context, _ *struct{}) (*IndexerSettingsOutput, error) {
+	if _, err := indexerCaller(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(IndexerService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	settings, err := svc.IndexerSettings(ctx)
+	if err != nil {
+		return nil, indexerProblem(err)
+	}
+	return &IndexerSettingsOutput{Body: settings}, nil
+}
+
+func (h *handlers) saveIndexerSettings(ctx context.Context, in *struct{ Body IndexerSettingsPatch }) (*IndexerSettingsOutput, error) {
+	if _, err := indexerCaller(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(IndexerService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	settings, err := svc.SaveIndexerSettings(ctx, int64(in.Body.RSSMinutes), in.Body.ExpectedRevision)
+	if err != nil {
+		return nil, indexerProblem(err)
+	}
+	return &IndexerSettingsOutput{Body: settings}, nil
+}
+
+func indexerCaller(ctx context.Context) (auth.Principal, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return auth.Principal{}, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightProvidersManage) {
+		return auth.Principal{}, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	return p, nil
+}
+
+func indexerProblem(err error) error {
+	var problem *Problem
+	if errors.As(err, &problem) {
+		return err
+	}
+	switch {
+	case errors.Is(err, auth.ErrSessionInvalid):
+		return NewProblem(http.StatusUnauthorized, "credential_invalid")
+	case errors.Is(err, auth.ErrForbidden):
+		return NewProblem(http.StatusForbidden, "forbidden")
+	case errors.Is(err, indexer.ErrSourceNotFound):
+		return NewProblem(http.StatusNotFound, "indexer_not_found")
+	case errors.Is(err, indexer.ErrInvalidInput):
+		return NewProblem(http.StatusBadRequest, "body_invalid")
+	case errors.Is(err, indexer.ErrRevisionConflict):
+		return NewProblem(http.StatusConflict, "revision_conflict")
+	case errors.Is(err, indexer.ErrSourceInUse):
+		return NewProblem(http.StatusConflict, "indexer_in_use")
+	case errors.Is(err, indexer.ErrSourceExists):
+		return NewProblem(http.StatusConflict, "indexer_exists")
+	case errors.Is(err, indexer.ErrTestFailed):
+		return NewProblem(http.StatusUnprocessableEntity, "indexer_test_failed")
+	case errors.Is(err, indexer.ErrPullFailed):
+		return NewProblem(http.StatusBadGateway, "indexer_pull_failed")
+	case errors.Is(err, indexer.ErrSourceDisabled):
+		return NewProblem(http.StatusConflict, "indexer_disabled")
+	}
+	return NewProblem(http.StatusInternalServerError, "internal_error")
+}
+
+// indexerOperations registers the configured-source and indexer-settings surface.
+func indexerOperations(h *handlers) []operation {
+	return []operation{
+		{
+			op:       huma.Operation{OperationID: "listIndexers", Method: http.MethodGet, Path: Prefix + "/indexers", Summary: "List configured indexers", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listIndexers) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "createIndexer", Method: http.MethodPost, Path: Prefix + "/indexers", Summary: "Add a configured indexer", Tags: []string{"settings"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.createIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"indexer_exists"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "updateIndexer", Method: http.MethodPatch, Path: Prefix + "/indexers/{id}", Summary: "Edit a configured indexer", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.updateIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 409: {"revision_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "deleteIndexer", Method: http.MethodDelete, Path: Prefix + "/indexers/{id}", Summary: "Remove a configured indexer", Tags: []string{"settings"}, DefaultStatus: http.StatusNoContent},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.deleteIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 409: {"indexer_in_use"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "testIndexer", Method: http.MethodPost, Path: Prefix + "/indexers/{id}/test", Summary: "Test a configured indexer", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.testIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 422: {"indexer_test_failed"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "pullIndexers", Method: http.MethodPost, Path: Prefix + "/indexers/pull", Summary: "Pull indexers from Prowlarr", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.pullIndexers) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 413: {"body_too_large"}, 422: {"validation_failed"}, 502: {"indexer_pull_failed"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "getIndexerSettings", Method: http.MethodGet, Path: Prefix + "/settings/indexers", Summary: "Read indexer settings", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getIndexerSettings) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "saveIndexerSettings", Method: http.MethodPatch, Path: Prefix + "/settings/indexers", Summary: "Edit indexer settings", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.saveIndexerSettings) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"revision_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
+		},
+	}
+}

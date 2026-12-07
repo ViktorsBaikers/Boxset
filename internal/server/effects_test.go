@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,9 +25,14 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/decision"
+	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/parse"
+	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
@@ -393,6 +402,157 @@ func TestMovieDecisionWireFromStore(t *testing.T) {
 	}
 }
 
+// TestRSSDecidesRetainedReleases runs the real scheduled RSS handler over a
+// configured source and the production decision engine: good items are decided,
+// a malformed item is skipped, and the persisted decision joins the exact
+// retained release ref.
+func TestRSSDecidesRetainedReleases(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	feed := `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<item><title>Good.Movie.2024.1080p</title><link>https://peer/1</link><guid>g-1</guid>
+<newznab:attr name="size" value="1000"/><newznab:attr name="tmdbid" value="603"/></item>
+<item><title>Bad Item</title></item>
+</channel></rss>`
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, feed)
+	}))
+	defer peer.Close()
+	in := indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: peer.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}
+	saved, err := source.Save(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		return storedb.New(tx).UpsertIndexerStatus(ctx, storedb.UpsertIndexerStatusParams{
+			SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	in.ID, in.ExpectedRevision, in.APIKey, in.Enabled = saved.ID, saved.ConfigRevision, "", true
+	if saved, err = source.Save(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	var titleID int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','Good Movie')`)
+		if err != nil {
+			return err
+		}
+		if titleID, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'any', 1, 'local', 1, 'en', 'en', 'missing', 0)`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1000, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := decision.NewEngine(parser, func() time.Time { return time.Unix(1000, 0) })
+	outcome := rssHandler(func() *indexer.Source { return source }, db, engine, parser).Run(ctx, nil)
+	if outcome.Result != jobs.Succeeded || outcome.Reason != "rss_complete" {
+		t.Fatalf("rss outcome = %+v, want the one good source decided", outcome)
+	}
+	var passID, candidates, traces, releases int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM decision_pass WHERE title_id = ?`, titleID).Scan(&passID); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM decision_candidate WHERE pass_id = ? AND release_ref = ?`, passID, "g-1").Scan(&candidates); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM decision_trace WHERE pass_id = ? AND candidate_id IN (SELECT id FROM decision_candidate WHERE pass_id = ?)`, passID, passID).Scan(&traces); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM release_cache WHERE source_id = ?`, saved.ID).Scan(&releases)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if candidates != 1 || traces == 0 || releases != 1 {
+		t.Fatalf("pass=%d candidates=%d traces=%d releases=%d, want the one retained ref decided", passID, candidates, traces, releases)
+	}
+}
+
+// TestRSSScheduleComposition proves composition seeds the RSS schedule for a
+// source configured before this build, and a restart keeps the stored instant.
+func TestRSSScheduleComposition(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	client := outbound.New(outbound.Config{Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test"})
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{})
+	if _, err := source.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Model the upgrade: the configured source exists but no schedule row does.
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM schedule WHERE name = ?`, KindIndexerRSS)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := NewEffects(db, setup, ServeConfig{DataDir: dir, Version: "test", Now: func() time.Time { return time.Unix(1234, 0) }}, slog.New(slog.DiscardHandler), testCurrent{})
+	if err != nil {
+		t.Fatalf("first composition: %v", err)
+	}
+	if first.Jobs == nil {
+		t.Fatal("the first composition has no runtime")
+	}
+	var seeded storedb.Schedule
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		seeded, err = storedb.New(tx).GetScheduleByName(ctx, KindIndexerRSS)
+		return err
+	}); err != nil {
+		t.Fatalf("seeded schedule: %v", err)
+	}
+	if seeded.Kind != KindIndexerRSS || seeded.Rule != "interval" || !seeded.IntervalS.Valid ||
+		seeded.IntervalS.Int64 != 1800 || seeded.NextDueAt != 1234 {
+		t.Fatalf("seeded schedule = %+v, want the spec default 1800s", seeded)
+	}
+	// A restart seeds nothing new: the stored instant is kept, not rewritten.
+	if _, err := NewEffects(db, setup, ServeConfig{DataDir: dir, Version: "test", Now: func() time.Time { return time.Unix(9999, 0) }}, slog.New(slog.DiscardHandler), testCurrent{}); err != nil {
+		t.Fatalf("restart composition: %v", err)
+	}
+	var restarted storedb.Schedule
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		restarted, err = storedb.New(tx).GetScheduleByName(ctx, KindIndexerRSS)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.NextDueAt != seeded.NextDueAt || restarted.Revision != seeded.Revision {
+		t.Fatalf("restart rewrote the schedule: %+v, want %+v", restarted, seeded)
+	}
+}
+
 func TestCurrentAuthorityRevisionSources(t *testing.T) {
 	in, _ := signedIn(t, "")
 	first, ok := in.s.CurrentBypass()
@@ -438,5 +598,989 @@ func TestCurrentAuthorityRevisionSources(t *testing.T) {
 	w := request(in.h, "GET", "/api/v1/system/status", "")
 	if w.Code != 401 || code(t, w) != "credential_invalid" {
 		t.Fatalf("unpublished authority status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+// eventWorld is one real server whose stream hub revalidates to a fixed right
+// set, so the frame's right predicate is proved without a second user account.
+func eventWorld(t *testing.T, rights []string) (*installation, *http.Cookie, *httptest.Server, *events.Hub) {
+	t.Helper()
+	in, cookie := signedIn(t, "")
+	hub := events.New(events.Config{
+		Boot: "boot", InstallID: "0123456789ab", RestoreEpoch: 1, Now: time.Now,
+		Revalidate: func(context.Context, auth.CredentialRef) (auth.Principal, time.Time, error) {
+			return auth.Principal{Rights: rights}, time.Time{}, nil
+		},
+		Log: func(string, ...any) {},
+	})
+	b := *in.s.backend.Load()
+	b.Hub = hub
+	b.Indexer = indexer.New(in.db, outbound.New(outbound.Config{
+		Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test",
+	}), secret.New(in.db, filepath.Dir(in.path)), indexer.Config{})
+	in.s.Attach(b)
+	ts := httptest.NewServer(in.h)
+	t.Cleanup(ts.Close)
+	return in, cookie, ts, hub
+}
+
+type eventStream struct {
+	body   io.ReadCloser
+	reader *bufio.Reader
+}
+
+func openEventStream(t *testing.T, ts *httptest.Server, cookie *http.Cookie, lastID string) *eventStream {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Cookie", cookie.Name+"="+cookie.Value)
+	if lastID != "" {
+		req.Header.Set("Last-Event-ID", lastID)
+	}
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Fatalf("stream status = %d", resp.StatusCode)
+	}
+	stream := &eventStream{body: resp.Body, reader: bufio.NewReaderSize(resp.Body, 1<<16)}
+	t.Cleanup(func() { _ = stream.body.Close() })
+	return stream
+}
+
+func (s *eventStream) next(t *testing.T) (id, event, data string) {
+	t.Helper()
+	for {
+		line, err := s.reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read stream: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if event != "" {
+				return id, event, data
+			}
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "id: "):
+			id = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "event: "):
+			event = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			data = strings.TrimPrefix(line, "data: ")
+		}
+	}
+}
+
+func createIndexer(t *testing.T, ts *httptest.Server, cookie *http.Cookie, key, name string) {
+	t.Helper()
+	body := `{"key":"` + key + `","name":"` + name + `","kind":"newznab","baseUrl":"http://indexer.test","apiPath":"/api","apiKey":"secret-key","enabled":false,"apiLimit":10,"apiWindowSeconds":60,"grabLimit":5,"grabWindowSeconds":60}`
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/indexers", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Cookie", cookie.Name+"="+cookie.Value)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create indexer status = %d", resp.StatusCode)
+	}
+}
+
+// TestIndexerEventFrame proves the committed source change is published to a
+// provider-management stream live, replayed from the ring after reconnect, and
+// never delivered to a stream whose accepted rights do not reach it.
+func TestIndexerEventFrame(t *testing.T) {
+	_, cookie, ts, _ := eventWorld(t, []string{auth.RightStatusRead, auth.RightProvidersManage})
+	stream := openEventStream(t, ts, cookie, "")
+	helloID, hello, _ := stream.next(t)
+	if hello != "hello" {
+		t.Fatalf("first frame = %q, want hello", hello)
+	}
+	createIndexer(t, ts, cookie, "news", "News")
+	_, event, data := stream.next(t)
+	if event != events.NameIndexers || !strings.Contains(data, `"indexerId":1`) || !strings.Contains(data, `"change":"created"`) {
+		t.Fatalf("live frame = %q %s, want the created source", event, data)
+	}
+	_ = stream.body.Close()
+
+	createIndexer(t, ts, cookie, "other", "Other")
+	replay := openEventStream(t, ts, cookie, helloID)
+	if _, event, _ := replay.next(t); event != "hello" {
+		t.Fatalf("replay first frame = %q, want hello", event)
+	}
+	seen := 0
+	for seen < 2 {
+		_, event, data := replay.next(t)
+		if event != events.NameIndexers {
+			t.Fatalf("replay frame = %q %s, want only the missed source changes", event, data)
+		}
+		seen++
+	}
+	_ = replay.body.Close()
+
+	_, viewerCookie, viewerTS, viewerHub := eventWorld(t, []string{auth.RightStatusRead, auth.RightLibraryRead})
+	viewer := openEventStream(t, viewerTS, viewerCookie, "")
+	if _, event, _ := viewer.next(t); event != "hello" {
+		t.Fatalf("viewer first frame = %q, want hello", event)
+	}
+	createIndexer(t, viewerTS, viewerCookie, "viewer", "Viewer")
+	viewerHub.Publish(events.Event{Name: events.NameSystem, Payload: api.EventSystem{State: "draining"}})
+	_, event, data = viewer.next(t)
+	if event != events.NameSystem || strings.Contains(data, "indexer") {
+		t.Fatalf("viewer frame = %q %s, want the system frame and no source change", event, data)
+	}
+}
+
+// TestStartupToleratesCorruptKey proves seeding does not decrypt keys and a
+// corrupt key surfaces as unreadable instead of blocking composition.
+func TestStartupToleratesCorruptKey(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	source := indexer.New(db, outbound.New(outbound.Config{Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test"}),
+		secret.New(db, dir), indexer.Config{})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APIPath: "/api",
+		APIKey: "secret-key", APILimit: 1, APIWindowSeconds: 60, GrabLimit: 1, GrabWindowSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE secret SET nonce = X'000000000000000000000000' WHERE is_current = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	effects, err := NewEffects(db, setup, ServeConfig{DataDir: dir, Version: "test"}, slog.New(slog.DiscardHandler), testCurrent{})
+	if err != nil {
+		t.Fatalf("composition with a corrupt key: %v", err)
+	}
+	list, err := effects.Indexer.List(ctx)
+	if err != nil || len(list) != 1 || list[0].ID != saved.ID || !list[0].Unreadable {
+		t.Fatalf("list = %+v, %v, want the source marked unreadable", list, err)
+	}
+}
+
+// attachIndexerSource mounts a real configured-source owner on a signed-in
+// installation, so the settings route reads the store rather than a fixture.
+func attachIndexerSource(t *testing.T, in *installation) *indexer.Source {
+	t.Helper()
+	b := *in.s.backend.Load()
+	b.Indexer = indexer.New(in.db, outbound.New(outbound.Config{
+		Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test",
+	}), secret.New(in.db, filepath.Dir(in.path)), indexer.Config{})
+	in.s.Attach(b)
+	return b.Indexer
+}
+
+// TestIndexerSettingsClampFromStore drives the real settings route: a stored 5 is
+// served clamped to 10 and a stored 0 is disabled, with no fabricated value.
+func TestIndexerSettingsClampFromStore(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	attachIndexerSource(t, in)
+	header := cookie.Name + "=" + cookie.Value
+	for _, tc := range []struct {
+		stored, clamped int
+		enabled         bool
+	}{
+		{5, 10, true},
+		{0, 0, false},
+	} {
+		if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), `UPDATE indexer_settings SET rss_limit = ?, revision = 1 WHERE id = 1`, tc.stored)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w := request(in.h, "GET", "/api/v1/settings/indexers", "", "Cookie", header)
+		if w.Code != http.StatusOK {
+			t.Fatalf("stored %d settings = %d %s", tc.stored, w.Code, w.Body.String())
+		}
+		var settings api.IndexerSettings
+		if err := json.Unmarshal(w.Body.Bytes(), &settings); err != nil {
+			t.Fatal(err)
+		}
+		if settings.RSS.Minutes != tc.stored || settings.RSS.Clamped != tc.clamped || settings.RSS.Enabled != tc.enabled {
+			t.Fatalf("stored %d settings = %+v, want clamped %d enabled %v", tc.stored, settings.RSS, tc.clamped, tc.enabled)
+		}
+	}
+}
+
+// TestIndexerSettingsStaleSaveConflict proves a stale RSS save is a revision
+// conflict through the real API, not a missing source.
+func TestIndexerSettingsStaleSaveConflict(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	attachIndexerSource(t, in)
+	header := cookie.Name + "=" + cookie.Value
+	w := request(in.h, "PATCH", "/api/v1/settings/indexers", `{"rssMinutes":10,"expectedRevision":99}`, "Cookie", header)
+	if w.Code != http.StatusConflict || code(t, w) != "revision_conflict" {
+		t.Fatalf("stale settings save = %d %s, want 409 revision_conflict", w.Code, w.Body.String())
+	}
+}
+
+// TestIndexerSettingsSaveDrivesRSSSchedule proves the configured interval, not
+// the feed page size, rewrites the schedule row: five minutes is 600 seconds, a
+// zero disables it, and the default is the recorded 1800 seconds.
+func TestIndexerSettingsSaveDrivesRSSSchedule(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	attachIndexerSource(t, in)
+	header := cookie.Name + "=" + cookie.Value
+	read := func() storedb.Schedule {
+		t.Helper()
+		var row storedb.Schedule
+		if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+			var err error
+			row, err = storedb.New(tx).GetScheduleByName(t.Context(), KindIndexerRSS)
+			return err
+		}); err != nil {
+			t.Fatalf("read schedule: %v", err)
+		}
+		return row
+	}
+	for i, tc := range []struct {
+		minutes  int
+		interval int64
+	}{
+		{5, 600},
+		{30, 1800},
+	} {
+		w := request(in.h, "PATCH", "/api/v1/settings/indexers",
+			fmt.Sprintf(`{"rssMinutes":%d,"expectedRevision":%d}`, tc.minutes, i+1), "Cookie", header)
+		if w.Code != http.StatusOK {
+			t.Fatalf("save %d minutes = %d %s", tc.minutes, w.Code, w.Body.String())
+		}
+		row := read()
+		if !row.IntervalS.Valid || row.IntervalS.Int64 != tc.interval {
+			t.Fatalf("save %d minutes interval = %+v, want %d", tc.minutes, row.IntervalS, tc.interval)
+		}
+		want := time.Now().Unix() + tc.interval
+		if row.NextDueAt < want-60 || row.NextDueAt > want+60 {
+			t.Fatalf("save %d minutes next due = %d, want about %d", tc.minutes, row.NextDueAt, want)
+		}
+	}
+	w := request(in.h, "PATCH", "/api/v1/settings/indexers", `{"rssMinutes":0,"expectedRevision":3}`, "Cookie", header)
+	if w.Code != http.StatusOK {
+		t.Fatalf("disable = %d %s", w.Code, w.Body.String())
+	}
+	if row := read(); row.NextDueAt < 1<<61 {
+		t.Fatalf("disabled schedule = %+v, want it parked out of the due sweep", row)
+	}
+}
+
+// TestRSSScheduleSeedsOnCreateAfterComposition proves a source created after the
+// composition seeds the RSS schedule row at the spec default interval.
+func TestRSSScheduleSeedsOnCreateAfterComposition(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	effects, err := NewEffects(db, setup, ServeConfig{DataDir: dir, Version: "test", Now: func() time.Time { return time.Unix(1234, 0) }}, slog.New(slog.DiscardHandler), testCurrent{})
+	if err != nil {
+		t.Fatalf("composition: %v", err)
+	}
+	if _, err := effects.Indexer.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}); err != nil {
+		t.Fatalf("create after composition: %v", err)
+	}
+	var seeded storedb.Schedule
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		seeded, err = storedb.New(tx).GetScheduleByName(ctx, KindIndexerRSS)
+		return err
+	}); err != nil {
+		t.Fatalf("seeded schedule: %v", err)
+	}
+	if seeded.Kind != KindIndexerRSS || !seeded.IntervalS.Valid || seeded.IntervalS.Int64 != 1800 {
+		t.Fatalf("seeded schedule = %+v, want interval 1800", seeded)
+	}
+}
+
+// TestRSSSiblingIsolation proves one failing source beside a healthy one does not
+// fail the whole pass: the healthy source is decided and the result is
+// rss_incomplete.
+func TestRSSSiblingIsolation(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	client := outbound.New(outbound.Config{
+		Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test",
+	})
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("apikey") == "good-key" {
+			_, _ = fmt.Fprint(w, `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<item><title>Good.Movie.2024.1080p</title><link>https://peer/1</link><guid>g-1</guid>
+<newznab:attr name="tmdbid" value="603"/></item></channel></rss>`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `<rss><channel><item><title>unclosed`)
+	}))
+	defer peer.Close()
+	enable := func(key, name, apiKey string) indexer.Indexer {
+		t.Helper()
+		in := indexer.SaveInput{Key: key, Name: name, Kind: "newznab", BaseURL: peer.URL, APIPath: "/api",
+			APIKey: apiKey, APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60}
+		saved, err := source.Save(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			return storedb.New(tx).UpsertIndexerStatus(ctx, storedb.UpsertIndexerStatusParams{
+				SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision,
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		in.ID, in.ExpectedRevision, in.APIKey, in.Enabled = saved.ID, saved.ConfigRevision, "", true
+		saved, err = source.Save(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+	enable("bad", "Bad", "bad-key")
+	enable("good", "Good", "good-key")
+	var titleID int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','Good Movie')`)
+		if err != nil {
+			return err
+		}
+		if titleID, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'any', 1, 'local', 1, 'en', 'en', 'missing', 0)`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1000, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := decision.NewEngine(parser, func() time.Time { return time.Unix(1000, 0) })
+	outcome := rssHandler(func() *indexer.Source { return source }, db, engine, parser).Run(ctx, nil)
+	if outcome.Result != jobs.Retry || outcome.Reason != "rss_incomplete" {
+		t.Fatalf("outcome = %+v, want rss_incomplete from the sibling failure", outcome)
+	}
+	var passes int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM decision_pass WHERE title_id = ?`, titleID).Scan(&passes)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if passes != 1 {
+		t.Fatalf("decision passes = %d, want the healthy source's one", passes)
+	}
+}
+
+// TestBudgetSurvivesRealStoreRestart charges a configured policy through the
+// composition client, closes it, reopens on the same store and proves the retained
+// debt still waits.
+func TestBudgetSurvivesRealStoreRestart(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	var waits []time.Duration
+	now := time.Unix(1000, 0)
+	cfg := ServeConfig{
+		DataDir: dir, Version: "test",
+		Now: func() time.Time { return now },
+		After: func(d time.Duration) <-chan time.Time {
+			waits = append(waits, d)
+			now = now.Add(d)
+			ready := make(chan time.Time, 1)
+			ready <- now
+			return ready
+		},
+		Outbound: outbound.Config{Resolver: fixedResolver{"peer.test": {netip.MustParseAddr("127.0.0.1")}}},
+	}
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer peer.Close()
+	peerURL, err := url.Parse(peer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(peerURL.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := outbound.Op{
+		Name:   "budget.proof",
+		Target: &outbound.Target{ID: "peer", Origin: outbound.Origin{Scheme: "http", Host: "peer.test", Port: port}, Private: true},
+		Method: http.MethodGet,
+		URL:    &url.URL{Scheme: "http", Host: "peer.test:" + strconv.Itoa(port), Path: "/items"},
+		Safe:   true,
+		Budget: outbound.Budget{Indexer: "idx", Policy: &outbound.Policy{Kind: outbound.BudgetAPI, Limit: 1, WindowSeconds: 2, Revision: 1}},
+	}
+	first, err := NewEffects(db, setup, cfg, slog.New(slog.DiscardHandler), testCurrent{})
+	if err != nil {
+		t.Fatalf("first composition: %v", err)
+	}
+	if _, err := first.Outbound.Do(ctx, op, nil); err != nil {
+		t.Fatalf("first charge: %v", err)
+	}
+	if err := first.Outbound.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	now = now.Add(time.Second)
+	reopened, err := NewEffects(db, setup, cfg, slog.New(slog.DiscardHandler), testCurrent{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if _, err := reopened.Outbound.Do(ctx, op, nil); err != nil {
+		t.Fatalf("restarted charge: %v", err)
+	}
+	if len(waits) == 0 || waits[len(waits)-1] < time.Second {
+		t.Fatalf("restarted waits = %v, want the retained debt to delay the send", waits)
+	}
+	var rows int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM outbound_budget`).Scan(&rows)
+	}); err != nil || rows == 0 {
+		t.Fatalf("outbound_budget rows = %d, %v, want the retained entry", rows, err)
+	}
+}
+
+// TestBudgetSurvivesRealStoreRestartFractional charges a burst at a fractional
+// instant through the real store, reopens at the same instant and proves the
+// retained debt still delays the next send.
+func TestBudgetSurvivesRealStoreRestartFractional(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	var waits []time.Duration
+	now := time.Unix(1000, 0)
+	cfg := ServeConfig{
+		DataDir: dir, Version: "test",
+		Now: func() time.Time { return now },
+		After: func(d time.Duration) <-chan time.Time {
+			waits = append(waits, d)
+			now = now.Add(d)
+			ready := make(chan time.Time, 1)
+			ready <- now
+			return ready
+		},
+		Outbound: outbound.Config{Resolver: fixedResolver{"peer.test": {netip.MustParseAddr("127.0.0.1")}}},
+	}
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer peer.Close()
+	peerURL, err := url.Parse(peer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(peerURL.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := outbound.Op{
+		Name:   "budget.fraction",
+		Target: &outbound.Target{ID: "peer", Origin: outbound.Origin{Scheme: "http", Host: "peer.test", Port: port}, Private: true},
+		Method: http.MethodGet,
+		URL:    &url.URL{Scheme: "http", Host: "peer.test:" + strconv.Itoa(port), Path: "/items"},
+		Safe:   true,
+		Budget: outbound.Budget{Indexer: "fraction", Policy: &outbound.Policy{Kind: outbound.BudgetAPI, Limit: 40, WindowSeconds: 1, Revision: 1}},
+	}
+	first, err := NewEffects(db, setup, cfg, slog.New(slog.DiscardHandler), testCurrent{})
+	if err != nil {
+		t.Fatalf("first composition: %v", err)
+	}
+	now = now.Add(900 * time.Millisecond)
+	for range 40 {
+		if _, err := first.Outbound.Do(ctx, op, nil); err != nil {
+			t.Fatalf("burst charge: %v", err)
+		}
+	}
+	if err := first.Outbound.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	reopened, err := NewEffects(db, setup, cfg, slog.New(slog.DiscardHandler), testCurrent{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if _, err := reopened.Outbound.Do(ctx, op, nil); err != nil {
+		t.Fatalf("restarted charge: %v", err)
+	}
+	if len(waits) == 0 || waits[len(waits)-1] <= 0 {
+		t.Fatalf("restarted waits = %v, want the fractional debt to delay the send", waits)
+	}
+}
+
+// TestRSSDecisionCommitFailureRecordsStatus proves a good item that cannot be
+// decided does not report a clean pass and records the source failure.
+func TestRSSDecisionCommitFailureRecordsStatus(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	client := outbound.New(outbound.Config{Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test"})
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	feed := `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<item><title>Good.Movie.2024.1080p</title><link>https://peer/1</link><guid>g-1</guid>
+<newznab:attr name="tmdbid" value="603"/></item></channel></rss>`
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, feed)
+	}))
+	defer peer.Close()
+	in := indexer.SaveInput{Key: "news", Name: "News", Kind: "newznab", BaseURL: peer.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60}
+	saved, err := source.Save(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if err := storedb.New(tx).UpsertIndexerStatus(ctx, storedb.UpsertIndexerStatusParams{
+			SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision,
+		}); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','Good Movie')`); err != nil {
+			return err
+		}
+		var titleID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM title WHERE metadata_id = 'tmdb:603'`).Scan(&titleID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'missing-profile', 1, 'local', 1, 'en', 'en', 'missing', 0)`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	in.ID, in.ExpectedRevision, in.APIKey, in.Enabled = saved.ID, saved.ConfigRevision, "", true
+	if saved, err = source.Save(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1000, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := decision.NewEngine(parser, func() time.Time { return time.Unix(1000, 0) })
+	outcome := rssHandler(func() *indexer.Source { return source }, db, engine, parser).Run(ctx, nil)
+	if outcome.Result != jobs.Retry || outcome.Reason != "rss_incomplete" {
+		t.Fatalf("outcome = %+v, want a retry because the good item was not decided", outcome)
+	}
+	status, err := source.Status(ctx, saved.ID)
+	if err != nil || status.State != "failed" || status.Reason != "decision_commit_failed" {
+		t.Fatalf("status = %+v, %v, want failed decision_commit_failed", status, err)
+	}
+	// A later scheduled attempt must not report the recorded failure as a clean
+	// pass: the failed source is counted and the pass stays incomplete.
+	again := rssHandler(func() *indexer.Source { return source }, db, engine, parser).Run(ctx, nil)
+	if again.Result != jobs.Retry || again.Reason != "rss_incomplete" {
+		t.Fatalf("second attempt = %+v, want a non-success outcome for the failed source", again)
+	}
+	if again.Params["failed"] != "1" {
+		t.Fatalf("second attempt params = %v, want exactly one failed source", again.Params)
+	}
+}
+
+// TestRSSDecisionReadErrorIsFailure proves a target read error is counted as a
+// failure with a recorded reason, not treated as identity absence.
+func TestRSSDecisionReadErrorIsFailure(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	client := outbound.New(outbound.Config{Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test"})
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: "http://peer.test", APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1000, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Removing the target table makes the identity read fail while the status
+	// write still succeeds, so the recorded reason is observable.
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `ALTER TABLE title RENAME TO title_offline`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	releases := []indexer.Release{{
+		Ref: indexer.ReleaseRef{Key: "g-1"}, Title: "Good.Movie.2024.1080p",
+		ProviderIdentities: indexer.ProviderTitleIdentities{
+			Movie: &indexer.Fact[int64]{State: indexer.FactKnown, Value: 603, Source: "newznab"},
+		},
+	}}
+	decided, failed := decideRSS(ctx, db, source, decision.NewEngine(parser, func() time.Time { return time.Unix(1000, 0) }), parser, saved.ID, releases)
+	if decided != 0 || failed != 1 {
+		t.Fatalf("decided=%d failed=%d, want the read error counted as one failure", decided, failed)
+	}
+	status, err := source.Status(ctx, saved.ID)
+	if err != nil || status.State != "failed" || status.Reason != "decision_read_failed" {
+		t.Fatalf("status = %+v, %v, want failed decision_read_failed", status, err)
+	}
+}
+
+// TestScheduledRSSOnOneSlotRuntime proves the scheduled RSS pass reaches the peer
+// and commits decisions on a one-slot runtime: the attempt parks its slot for the
+// send and retakes it, so the send never waits for the attempt's own permit.
+func TestScheduledRSSOnOneSlotRuntime(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	feed := `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<item><title>The.Matrix.1999.1080p</title><link>https://peer/1</link><guid>g-1</guid>
+<newznab:attr name="tmdbid" value="603"/></item></channel></rss>`
+	var served atomic.Int64
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		served.Add(1)
+		_, _ = fmt.Fprint(w, feed)
+	}))
+	defer peer.Close()
+	peerURL, err := url.Parse(peer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(peerURL.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source *indexer.Source
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1000, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := decision.NewEngine(parser, func() time.Time { return time.Unix(1000, 0) })
+	runtime, err := jobs.New(db, jobs.Config{
+		BackgroundSlots: 1,
+		Log:             func(string, ...any) {},
+	}, []jobs.Handler{rssHandler(func() *indexer.Source { return source }, db, engine, parser)})
+	if err != nil {
+		t.Fatalf("jobs.New: %v", err)
+	}
+	client := outbound.New(outbound.Config{
+		Resolver: fixedResolver{"127.0.0.1": {netip.MustParseAddr("127.0.0.1")}},
+		Slot:     runtime.Slot,
+		Version:  "test",
+		Now:      func() time.Time { return time.Unix(1000, 0) },
+	})
+	source = indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: "http://127.0.0.1:" + strconv.Itoa(port),
+		APIPath: "/api", APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60,
+		GrabLimit: 5, GrabWindowSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if err := storedb.New(tx).UpsertIndexerStatus(ctx, storedb.UpsertIndexerStatusParams{
+			SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision,
+		}); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE indexer_config SET enabled = 1 WHERE id = ?`, int64(saved.ID)); err != nil {
+			return err
+		}
+		// The runtime's own due sweep would fire this source again; this proof
+		// drives exactly the one scheduled attempt it claims.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM schedule WHERE name = ?`, KindIndexerRSS); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','The Matrix')`); err != nil {
+			return err
+		}
+		var titleID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM title WHERE metadata_id = 'tmdb:603'`).Scan(&titleID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'any', 1, 'local', 1, 'en', 'en', 'missing', 0)`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		created, _, err := store.EnqueueJob(ctx, tx, store.JobIntent{
+			Kind:           KindIndexerRSS,
+			Class:          store.JobOptional,
+			Lane:           store.JobBackground,
+			DedupeKey:      "scheduled-rss-proof",
+			ConcurrencyKey: "scheduled-rss-proof",
+			MaxAttempts:    rssMaxAttempts,
+			DueAt:          time.Now().Add(-time.Minute).Unix(),
+		})
+		id = created
+		return err
+	}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if err := runtime.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close(context.Background())
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = runtime.Stop(stopCtx)
+	})
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		row, err := db.ReadJob(ctx, id)
+		if err != nil {
+			t.Fatalf("ReadJob: %v", err)
+		}
+		if row.State == store.JobSucceeded {
+			break
+		}
+		if row.State == store.JobReview || row.State == store.JobFailed {
+			t.Fatalf("scheduled RSS ended %s/%s with %d peer requests", row.State, row.ReasonCode, served.Load())
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scheduled RSS stayed %s/%s attempts=%d with %d peer requests", row.State, row.ReasonCode, row.Attempts, served.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if served.Load() == 0 {
+		t.Fatal("the scheduled RSS pass never reached the peer")
+	}
+	var passes int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM decision_pass WHERE title_id = (SELECT id FROM title WHERE metadata_id = 'tmdb:603')`).Scan(&passes)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if passes != 1 {
+		t.Fatalf("decision passes = %d, want the scheduled pass's one", passes)
+	}
+}
+
+// TestScheduledRSSSkipsDisabledSource proves a source whose recorded health no
+// longer permits use is skipped once instead of failing the whole campaign.
+func TestScheduledRSSSkipsDisabledSource(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := indexer.New(db, outbound.New(outbound.Config{Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test"}),
+		secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: "http://peer.test", APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE indexer_config SET enabled = 1 WHERE id = ?`, int64(saved.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1000, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome := rssHandler(func() *indexer.Source { return source }, db, decision.NewEngine(parser, func() time.Time { return time.Unix(1000, 0) }), parser).Run(ctx, nil)
+	if outcome.Result != jobs.Succeeded || outcome.Reason != "rss_complete" {
+		t.Fatalf("outcome = %+v, want the disabled source skipped", outcome)
+	}
+}
+
+// TestDecisionCandidateReleaseJoin proves each committed decision candidate names
+// the retained release_cache row of its pass.
+func TestDecisionCandidateReleaseJoin(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	feed := `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<item><title>The.Matrix.1999.1080p</title><link>https://peer/1</link><guid>g-1</guid>
+<newznab:attr name="tmdbid" value="603"/></item></channel></rss>`
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, feed)
+	}))
+	defer peer.Close()
+	client := outbound.New(outbound.Config{Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test"})
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: peer.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if err := storedb.New(tx).UpsertIndexerStatus(ctx, storedb.UpsertIndexerStatusParams{
+			SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision,
+		}); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE indexer_config SET enabled = 1 WHERE id = ?`, int64(saved.ID)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','The Matrix')`); err != nil {
+			return err
+		}
+		var titleID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM title WHERE metadata_id = 'tmdb:603'`).Scan(&titleID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'any', 1, 'local', 1, 'en', 'en', 'missing', 0)`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1000, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome := rssHandler(func() *indexer.Source { return source }, db, decision.NewEngine(parser, func() time.Time { return time.Unix(1000, 0) }), parser).Run(ctx, nil)
+	if outcome.Result != jobs.Succeeded {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	var joined, candidates int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM decision_candidate`).Scan(&candidates); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM decision_candidate c
+			JOIN release_cache r ON r.key = c.release_ref AND r.source_id = ?`, int64(saved.ID)).Scan(&joined)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if candidates == 0 || joined != candidates {
+		t.Fatalf("candidates=%d joined=%d, want every candidate joined to its retained release", candidates, joined)
+	}
+}
+
+// TestBudgetHoldSurvivesRealStoreRestart proves a stored Retry-After hold and its
+// millisecond instant survive a restart and still delay the next send.
+func TestBudgetHoldSurvivesRealStoreRestart(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var waits []time.Duration
+	now := time.Unix(1000, 0)
+	after := func(d time.Duration) <-chan time.Time {
+		waits = append(waits, d)
+		now = now.Add(d)
+		ready := make(chan time.Time, 1)
+		ready <- now
+		return ready
+	}
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer peer.Close()
+	peerURL, err := url.Parse(peer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(peerURL.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := outbound.Op{
+		Name:   "budget.hold",
+		Target: &outbound.Target{ID: "peer", Origin: outbound.Origin{Scheme: "http", Host: "peer.test", Port: port}, Private: true},
+		Method: http.MethodPost,
+		URL:    &url.URL{Scheme: "http", Host: "peer.test:" + strconv.Itoa(port), Path: "/items"},
+		Body:   `{"synthetic":true}`,
+		Budget: outbound.Budget{Indexer: "hold", Policy: &outbound.Policy{Kind: outbound.BudgetAPI, Limit: 1, WindowSeconds: 60, Revision: 1}},
+	}
+	first := outbound.New(outbound.Config{
+		Resolver: fixedResolver{"peer.test": {netip.MustParseAddr("127.0.0.1")}},
+		Slot:     func(context.Context) (func(), error) { return func() {}, nil },
+		Now:      func() time.Time { return now }, After: after, Version: "test", Budget: budgetStore{db: db},
+	})
+	if err := first.RestoreBudget(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Do(ctx, op, nil); err != nil {
+		t.Fatalf("first send: %v", err)
+	}
+	if err := first.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	holdUntil := now.Add(3600 * time.Second).UnixMilli()
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE outbound_budget SET hold_until_ms = ?`, holdUntil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reopened := outbound.New(outbound.Config{
+		Resolver: fixedResolver{"peer.test": {netip.MustParseAddr("127.0.0.1")}},
+		Slot:     func(context.Context) (func(), error) { return func() {}, nil },
+		Now:      func() time.Time { return now }, After: after, Version: "test", Budget: budgetStore{db: db},
+	})
+	if err := reopened.RestoreBudget(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close(context.Background()) }()
+	if _, err := reopened.Do(ctx, op, nil); err != nil {
+		t.Fatalf("restarted send: %v", err)
+	}
+	if len(waits) == 0 || waits[len(waits)-1] < 3600*time.Second {
+		t.Fatalf("restarted waits = %v, want the retained hold", waits)
 	}
 }

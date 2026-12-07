@@ -1,5 +1,5 @@
 import { afterAll, afterEach, expect, test, vi } from 'vitest';
-import { page } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { cleanup, render } from 'vitest-browser-svelte';
 import type { Snippet } from 'svelte';
 import Layout from '../+layout.svelte';
@@ -66,8 +66,49 @@ type Phase = {
 	profilesStatus?: number;
 	metadata?: () => Response;
 	saveMetadata?: () => Response;
+	indexers?: unknown[];
+	indexerSettings?: unknown;
+	saveIndexerSettings?: () => Response;
+	testIndexer?: () => Response;
+	denyIndexers?: boolean;
+	createIndexer?: (body: unknown) => Response;
+	updateIndexer?: (body: unknown) => Response;
 };
 const calls: string[] = [];
+
+const defaultIndexerSettings = {
+	fields: [
+		{ name: 'key', label: 'Key', kind: 'text', required: true },
+		{ name: 'name', label: 'Name', kind: 'text', required: true },
+		{ name: 'kind', label: 'Kind', kind: 'text', required: true },
+		{ name: 'baseUrl', label: 'Base URL', kind: 'text', required: true },
+		{ name: 'apiPath', label: 'API path', kind: 'text', required: false },
+		{ name: 'apiKey', label: 'API key', kind: 'secret', required: true },
+		{ name: 'enabled', label: 'Enabled', kind: 'boolean', required: false },
+		{ name: 'apiLimit', label: 'API limit', kind: 'number', required: true },
+		{ name: 'apiWindowSeconds', label: 'API window', kind: 'number', required: true },
+		{ name: 'grabLimit', label: 'Grab limit', kind: 'number', required: true },
+		{ name: 'grabWindowSeconds', label: 'Grab window', kind: 'number', required: true }
+	],
+	rss: { minutes: 30, clamped: 30, enabled: true, revision: 1 }
+};
+
+const configuredIndexer = {
+	id: 1,
+	key: 'news',
+	name: 'News',
+	kind: 'newznab',
+	baseUrl: 'http://indexer.test',
+	apiPath: '/api',
+	masked: '••••-key',
+	enabled: true,
+	configRevision: 2,
+	capabilityRevision: 1,
+	apiLimit: 1,
+	apiWindowSeconds: 60,
+	grabLimit: 1,
+	grabWindowSeconds: 60
+};
 
 function fixture(phase: Phase) {
 	http.fixture.handle = async (input, init) => {
@@ -96,6 +137,52 @@ function fixture(phase: Phase) {
 			return phase.metadata
 				? phase.metadata()
 				: Response.json({ configured: true, masked: '••••abcd', source: 'stored' });
+		}
+		if (
+			path === '/api/v1/indexers' ||
+			path.startsWith('/api/v1/indexers/') ||
+			path === '/api/v1/settings/indexers' ||
+			path.endsWith('/test')
+		) {
+			if (phase.denyIndexers)
+				return Response.json({ status: 403, code: 'forbidden' }, { status: 403 });
+			if (path === '/api/v1/settings/indexers') {
+				if (request.method === 'PATCH') {
+					return phase.saveIndexerSettings
+						? phase.saveIndexerSettings()
+						: Response.json(phase.indexerSettings ?? defaultIndexerSettings);
+				}
+				return Response.json(phase.indexerSettings ?? defaultIndexerSettings);
+			}
+			if (path.endsWith('/test')) {
+				return phase.testIndexer
+					? phase.testIndexer()
+					: Response.json({
+							capabilities: {
+								protocol: 'usenet',
+								representation: 'newznab',
+								searchModes: ['movie']
+							},
+							status: {
+								state: 'ok',
+								reason: '',
+								configRevision: 2,
+								capabilityRevision: 1,
+								revision: 2
+							}
+						});
+			}
+			if (request.method === 'POST') {
+				return phase.createIndexer
+					? phase.createIndexer(await request.json())
+					: Response.json(structuredClone(configuredIndexer), { status: 201 });
+			}
+			if (path.startsWith('/api/v1/indexers/') && request.method === 'PATCH') {
+				return phase.updateIndexer
+					? phase.updateIndexer(await request.json())
+					: Response.json(structuredClone(configuredIndexer));
+			}
+			return Response.json(phase.indexers ?? []);
 		}
 		throw new Error(`unexpected request: ${path}`);
 	};
@@ -231,4 +318,148 @@ test('an account without provider management never asks for the metadata key', a
 		.element(page.getByText('This account cannot change metadata settings.'))
 		.toBeVisible();
 	expect(calls).not.toContain('/api/v1/settings/metadata');
+});
+
+test('the settings route mounts the generated indexer form with its test states', async () => {
+	fixture({
+		session: confirmedSession([
+			'status:read',
+			'library:read',
+			'library:manage',
+			'providers:manage'
+		]),
+		indexers: [structuredClone(configuredIndexer)],
+		indexerSettings: {
+			fields: [],
+			rss: { minutes: 5, clamped: 10, enabled: true, revision: 1 }
+		}
+	});
+	await renderPage();
+	await expect.element(page.getByRole('heading', { name: 'Indexers' })).toBeVisible();
+	await expect.element(page.getByRole('heading', { name: 'News' })).toBeVisible();
+	await expect.element(page.getByText('Stored interval 5 min, served as 10 min.')).toBeVisible();
+	await expect.element(page.getByRole('button', { name: 'Add indexer' })).toBeVisible();
+	await page.getByRole('button', { name: 'Test News' }).click();
+	await expect.element(page.getByText('News answered: usenet newznab.')).toBeVisible();
+	expect(calls).toContain('/api/v1/settings/indexers');
+});
+
+test('the mounted route renders the backend-served fields including an unknown one', async () => {
+	fixture({
+		session: confirmedSession([
+			'status:read',
+			'library:read',
+			'library:manage',
+			'providers:manage'
+		]),
+		indexers: [],
+		indexerSettings: {
+			fields: [
+				{ name: 'key', label: 'Key', kind: 'text', required: true },
+				{ name: 'customThing', label: 'Custom Thing', kind: 'text', required: false }
+			],
+			rss: { minutes: 30, clamped: 30, enabled: true, revision: 1 }
+		}
+	});
+	await renderPage();
+	await expect.element(page.getByRole('textbox', { name: 'Key' })).toBeVisible();
+	await expect.element(page.getByRole('textbox', { name: 'Custom Thing' })).toBeVisible();
+});
+
+test('a refused indexer test keeps its own reason and a zero RSS interval stays disabled', async () => {
+	const rights = ['status:read', 'library:read', 'library:manage', 'providers:manage'];
+	fixture({
+		session: confirmedSession(rights),
+		indexers: [structuredClone(configuredIndexer)],
+		indexerSettings: {
+			fields: [],
+			rss: { minutes: 0, clamped: 0, enabled: false, revision: 1 }
+		},
+		testIndexer: () => Response.json({ status: 422, code: 'indexer_test_failed' }, { status: 422 })
+	});
+	await renderPage();
+	await expect
+		.element(page.getByText('RSS is disabled while the interval is zero or below.'))
+		.toBeVisible();
+	await page.getByRole('button', { name: 'Test News' }).click();
+	await expect.element(page.getByText('News failed: indexer_test_failed.')).toBeVisible();
+});
+
+test('an account without provider management sees the indexer refusal, never the form', async () => {
+	fixture({
+		session: confirmedSession(['status:read', 'library:read', 'library:manage']),
+		denyIndexers: true
+	});
+	await renderPage();
+	await expect.element(page.getByText('This account cannot manage indexers.')).toBeVisible();
+	expect(page.getByRole('button', { name: 'Add indexer' }).query()).toBeNull();
+	expect(calls).toContain('/api/v1/indexers');
+});
+
+test('the mounted form posts the required key and reports a refused create', async () => {
+	let body: unknown;
+	fixture({
+		session: confirmedSession([
+			'status:read',
+			'library:read',
+			'library:manage',
+			'providers:manage'
+		]),
+		createIndexer: (posted) => {
+			body = posted;
+			return Response.json(structuredClone(configuredIndexer), { status: 201 });
+		}
+	});
+	await renderPage();
+	await userEvent.fill(page.getByRole('textbox', { name: 'Key' }), 'news');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'News');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Base URL' }), 'http://indexer.test');
+	await userEvent.fill(page.getByLabelText('API key'), 'secret-key');
+	await page.getByRole('button', { name: 'Add indexer' }).click();
+	await expect.element(page.getByText('Saved News.')).toBeVisible();
+	expect(body).toMatchObject({ key: 'news', expectedRevision: 0 });
+
+	await cleanup();
+	calls.length = 0;
+	fixture({
+		session: confirmedSession([
+			'status:read',
+			'library:read',
+			'library:manage',
+			'providers:manage'
+		]),
+		createIndexer: () => Response.json({ status: 400, code: 'body_invalid' }, { status: 400 })
+	});
+	await renderPage();
+	await userEvent.fill(page.getByRole('textbox', { name: 'Key' }), 'news');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'News');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Base URL' }), 'http://indexer.test');
+	await userEvent.fill(page.getByLabelText('API key'), 'secret-key');
+	await page.getByRole('button', { name: 'Add indexer' }).click();
+	await expect.element(page.getByText('Check the indexer fields and try again.')).toBeVisible();
+});
+
+test('an indexer can be enabled after its Test', async () => {
+	let patched: unknown;
+	fixture({
+		session: confirmedSession([
+			'status:read',
+			'library:read',
+			'library:manage',
+			'providers:manage'
+		]),
+		indexers: [{ ...structuredClone(configuredIndexer), enabled: false }],
+		updateIndexer: (body) => {
+			patched = body;
+			return Response.json({ ...structuredClone(configuredIndexer), enabled: true });
+		}
+	});
+	await renderPage();
+	expect(page.getByRole('checkbox', { name: 'Enabled' }).query()).toBeNull();
+	await expect.element(page.getByRole('button', { name: 'Enable News' })).toBeVisible();
+	await page.getByRole('button', { name: 'Enable News' }).click();
+	await expect.element(page.getByText('Saved News.')).toBeVisible();
+	expect(patched).toMatchObject({ enabled: true, key: 'news', expectedRevision: 2 });
+	await expect.element(page.getByText('Enabled')).toBeVisible();
+	expect(page.getByRole('button', { name: 'Enable News' }).query()).toBeNull();
 });

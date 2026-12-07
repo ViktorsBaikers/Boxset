@@ -123,15 +123,15 @@ func New(mux *http.ServeMux, svc Service) (huma.API, []Route) {
 }
 
 // registerEvents puts every event component in the document explicitly: a
-// stream response has no JSON body to derive them from, so the five frame
-// payloads are registered by name and referenced from the stream's own 200
-// response, which is what keeps them in the document. The media type is the union
-// of those payloads and carries no type of its own, so the generated client types
+// stream response has no JSON body to derive them from, so the frame payloads
+// are registered by name and referenced from the stream's own 200 response,
+// which is what keeps them in the document. The media type is the union of
+// those payloads and carries no type of its own, so the generated client types
 // a frame as one of the components instead of an impossible intersection.
 func registerEvents(a huma.API) {
 	registry := a.OpenAPI().Components.Schemas
 	refs := make([]*huma.Schema, 0, 6)
-	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}} {
+	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}, EventIndexers{}} {
 		refs = append(refs, registry.Schema(reflect.TypeOf(payload), true, ""))
 	}
 	op := a.OpenAPI().Paths[Prefix+"/events"].Get
@@ -204,7 +204,7 @@ func register(a huma.API, o operation) Route {
 type handlers struct{ svc Service }
 
 func (h *handlers) operations() []operation {
-	return append(append(h.operationsBase(), profileOperations(h)...), movieOperations(h)...)
+	return append(append(append(h.operationsBase(), profileOperations(h)...), indexerOperations(h)...), movieOperations(h)...)
 }
 
 func (h *handlers) operationsBase() []operation {

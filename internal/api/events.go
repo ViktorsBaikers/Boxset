@@ -43,6 +43,14 @@ type EventMovie struct {
 	CollectionRevision int64 `json:"collectionRevision" minimum:"1"`
 }
 
+// EventIndexers is one committed change to the configured sources: the source
+// the change names, or zero for the installation-wide RSS setting, and what
+// changed so a settings reader invalidates its projection.
+type EventIndexers struct {
+	IndexerID int64  `json:"indexerId" minimum:"0"`
+	Change    string `json:"change" enum:"created,updated,deleted,settings"`
+}
+
 // EventsInput carries the client's cursor, the last frame it received. The value
 // is unbounded here: the server's own header bound already limits it, and a cursor
 // the hub cannot parse is the recorded resync{invalid_id} of the stream contract,

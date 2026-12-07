@@ -41,7 +41,7 @@ const hello: EventHello = {
 	rights: ['status:read']
 };
 
-type Name = 'access' | 'status' | 'users' | 'other';
+type Name = 'access' | 'status' | 'users' | 'other' | 'indexers';
 
 let queryClient: QueryClient;
 let channel: MessageChannel;
@@ -130,14 +130,15 @@ beforeEach(async () => {
 	queryClient = new QueryClient({
 		defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { retry: false } }
 	});
-	fetches = { access: 0, status: 0, users: 0, other: 0 };
+	fetches = { access: 0, status: 0, users: 0, other: 0, indexers: 0 };
 	// One query per key the test fabricates, including keys no route holds, so an
 	// invalidation of a key nothing subscribes to is visible as a bump.
 	const keys: Array<[Name, readonly unknown[]]> = [
 		['access', ['access', 0]],
 		['status', ['status']],
 		['users', ['users']],
-		['other', ['other']]
+		['other', ['other']],
+		['indexers', ['settings-indexers']]
 	];
 	for (const [name, queryKey] of keys) {
 		await queryClient.fetchQuery({
@@ -175,11 +176,16 @@ test('startEvents confirms exactly the identity it was handed, once', async () =
 test('a hello refetches the projection a route holds, and a job frame refetches nothing', async () => {
 	startEvents(identity, queryClient, channel.port1);
 	channel.port2.postMessage({ type: 'hello', hello });
-	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1, indexers: 1 });
 	channel.port2.postMessage({ type: 'frame', frame: frame('system', { state: 'ready' }) });
-	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1, indexers: 1 });
 	channel.port2.postMessage({ type: 'frame', frame: frame('users', { collectionRevision: 2 }) });
-	await expect.poll(counts).toEqual({ access: 4, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 4, status: 1, users: 1, other: 1, indexers: 1 });
+	channel.port2.postMessage({
+		type: 'frame',
+		frame: frame('indexers', { indexerId: 1, change: 'created' })
+	});
+	await expect.poll(counts).toEqual({ access: 4, status: 1, users: 1, other: 1, indexers: 2 });
 	channel.port2.postMessage({
 		type: 'frame',
 		frame: frame('job', {
@@ -191,7 +197,8 @@ test('a hello refetches the projection a route holds, and a job frame refetches 
 		access: 4,
 		status: 1,
 		users: 1,
-		other: 1
+		other: 1,
+		indexers: 2
 	});
 });
 
@@ -207,21 +214,21 @@ test('a frame during a write defers the refetch until the last write settles, fa
 	startEvents(identity, queryClient, channel.port1);
 	channel.port2.postMessage({ type: 'hello', hello });
 	await new Promise((resolve) => setTimeout(resolve, 100));
-	expect(counts()).toEqual({ access: 1, status: 1, users: 1, other: 1 });
+	expect(counts()).toEqual({ access: 1, status: 1, users: 1, other: 1, indexers: 1 });
 
 	reject(new Error('synthetic write failure'));
 	await expect.poll(() => queryClient.isMutating()).toBe(0);
 	expect(await settled).toBe('failed');
-	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1, indexers: 1 });
 });
 
 test('a changed identity clears the protected projection and confirms nothing new itself', async () => {
 	startEvents(identity, queryClient, channel.port1);
 	channel.port2.postMessage({ type: 'hello', hello });
-	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1, indexers: 1 });
 
 	channel.port2.postMessage({ type: 'identity-changed' });
-	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1, indexers: 1 });
 	// The client sends nothing on a hello or a refusal: it refetches and waits for its own
 	// fresh session response before it confirms anything again.
 	expect(received).toEqual([{ confirm: identity }]);
@@ -237,15 +244,15 @@ test('a changed identity clears the protected projection and confirms nothing ne
 test('a lost identity clears the protected projection for the route to redecide', async () => {
 	startEvents(identity, queryClient, channel.port1);
 	channel.port2.postMessage({ type: 'hello', hello });
-	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1, indexers: 1 });
 	channel.port2.postMessage({ type: 'identity-lost' });
-	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1, indexers: 1 });
 });
 
 test('a lost identity clears the protected projection before its refetch lands', async () => {
 	startEvents(identity, queryClient, channel.port1);
 	channel.port2.postMessage({ type: 'hello', hello });
-	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1, indexers: 1 });
 
 	// The refetch reads the cache at its own start: a cleared entry, never the
 	// projection the lost identity painted.
@@ -261,17 +268,17 @@ test('a lost identity clears the protected projection before its refetch lands',
 		}
 	});
 	channel.port2.postMessage({ type: 'identity-lost' });
-	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1, indexers: 1 });
 	expect(projected, 'the cleared projection was still in cache during the refetch').toBeUndefined();
 });
 
 test('a tab that lost its identity still leaves its port, so the same triple can reset', async () => {
 	startEvents(identity, queryClient, channel.port1);
 	channel.port2.postMessage({ type: 'hello', hello });
-	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1, indexers: 1 });
 	channel.port2.postMessage({ type: 'identity-lost' });
 	// The reset the loss triggers is the proof it was processed before the leave.
-	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1 });
+	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1, indexers: 1 });
 	// The lost identity clears the confirmation but not the port the worker holds: the
 	// leave still tells the worker to drop it, which is the reset the next confirm needs.
 	leaveEvents();

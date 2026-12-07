@@ -407,6 +407,49 @@ func TestCanonicalTargetSchema(t *testing.T) {
 				t.Fatalf("%s missing", query)
 			}
 		}
+		// The 00016 indexer/release tail is part of the fresh target too: every
+		// source, query, attempt, release and budget relation exists with the
+		// columns and unique keys its owner depends on.
+		for _, table := range []string{
+			"indexer_config", "indexer_settings", "indexer_capability", "indexer_status",
+			"indexer_search", "indexer_campaign", "indexer_query", "indexer_physical_attempt",
+			"release_artifact", "release_cache", "release_search_result", "outbound_budget",
+		} {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?`, table).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("00016 table %s missing", table)
+			}
+		}
+		for _, column := range []struct{ table, name string }{
+			{"indexer_config", "capability_revision"},
+			{"indexer_config", "api_limit"},
+			{"indexer_config", "grab_window_s"},
+			{"indexer_status", "last_test_at"},
+			{"indexer_query", "reason"},
+			{"indexer_physical_attempt", "response_digest"},
+			{"release_cache", "artifact_id"},
+			{"outbound_budget", "hold_until_ms"},
+		} {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, column.table, column.name).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("00016 column %s.%s missing", column.table, column.name)
+			}
+		}
+		for _, index := range []string{"indexer_config_enabled", "indexer_campaign_kind", "release_cache_search", "indexer_query_search"} {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = ?`, index).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("00016 index %s missing", index)
+			}
+		}
 		var profiles, qualities int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM profile`).Scan(&profiles); err != nil {
 			return err
@@ -946,8 +989,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 15 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 15", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 16 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 16", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -1073,8 +1116,8 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 	ctx := t.Context()
 	src := mustSub(t)
 	names, err := fs.Glob(src, "*.sql")
-	if err != nil || len(names) != 15 {
-		t.Fatalf("migration chain = %v, %v; want fifteen files", names, err)
+	if err != nil || len(names) != 16 {
+		t.Fatalf("migration chain = %v, %v; want sixteen files", names, err)
 	}
 	set, prior := fstest.MapFS{}, fstest.MapFS{}
 	for _, name := range names[:10] {
@@ -1225,8 +1268,8 @@ END;
 
 	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
 	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
-		if p.From != 10 || p.To != 15 {
-			t.Fatalf("retry pending = %+v, want 10 to 15", p)
+		if p.From != 10 || p.To != 16 {
+			t.Fatalf("retry pending = %+v, want 10 to 16", p)
 		}
 		return p.SnapshotInto(c, snapshot)
 	}})
@@ -1268,7 +1311,7 @@ END;
 		}
 	}
 	rawExec(t, path, `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`)
-	if got := storedHashes(t, path); len(got) != 15 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
+	if got := storedHashes(t, path); len(got) != 16 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
 		t.Fatalf("retry migration hashes = %v", got)
 	}
 	if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {

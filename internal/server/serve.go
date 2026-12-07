@@ -311,6 +311,7 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	backend.Hub = effects.Hub
 	backend.Library = effects.Library
 	backend.Metadata = effects.Metadata
+	backend.Indexer = effects.Indexer
 	backend.DB = db
 	srv.Attach(backend)
 

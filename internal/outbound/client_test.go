@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -953,4 +954,160 @@ func (r *recorder) requests() []sentRequest {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.sent)
+}
+
+// policyOp is one source read under a configured allowance of kind.
+func policyOp(t *testing.T, srv *httptest.Server, indexer string, kind BudgetKind, limit, window uint32, revision int64) Op {
+	t.Helper()
+	op := opFor(t, srv)
+	op.Budget = Budget{Indexer: indexer, Policy: &Policy{Kind: kind, Limit: limit, WindowSeconds: window, Revision: revision}}
+	return op
+}
+
+// policyCharge charges op at hop and returns the wait it asked for.
+func policyCharge(t *testing.T, client *Client, op Op, hop *url.URL) time.Duration {
+	t.Helper()
+	delay, release, refusal := client.charge(op, hop, 0)
+	if refusal != nil {
+		t.Fatalf("charge under %+v: %v", op.Budget.Policy, refusal)
+	}
+	release()
+	return delay
+}
+
+// TestM06PhysicalBudget proves the configured source allowance is charged before
+// every physical send and that cache reclamation never replenishes debt.
+func TestM06PhysicalBudget(t *testing.T) {
+	t.Run("different api and grab policies keep separate allowances", func(t *testing.T) {
+		var served atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			served.Add(1)
+		}))
+		defer srv.Close()
+		clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+		client, _ := newClockClient(t, clock, loopbackResolver(), nil)
+		hop := mustURL(t, srv.URL+"/items")
+		api := policyOp(t, srv, "source-a", BudgetAPI, 1, 100, 1)
+		grab := policyOp(t, srv, "source-a", BudgetGrab, 1, 100, 1)
+
+		if delay := policyCharge(t, client, api, hop); delay != 0 {
+			t.Fatalf("first api charge waited %s", delay)
+		}
+		if delay := policyCharge(t, client, grab, hop); delay != 0 {
+			t.Fatalf("the grab allowance was spent by the api charge: waited %s", delay)
+		}
+		if delay := policyCharge(t, client, api, hop); delay <= 0 {
+			t.Fatalf("the second api charge waited %s, want the spent api token", delay)
+		}
+		if delay := policyCharge(t, client, grab, hop); delay <= 0 {
+			t.Fatalf("the second grab charge waited %s, want the spent grab token", delay)
+		}
+		if served.Load() != 0 {
+			t.Fatalf("charges dialed %d times, want none", served.Load())
+		}
+	})
+
+	t.Run("a policy edit keeps debt and same-revision changes refuse", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer srv.Close()
+		clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+		client, _ := newClockClient(t, clock, loopbackResolver(), nil)
+		hop := mustURL(t, srv.URL+"/items")
+		first := policyOp(t, srv, "source-b", BudgetAPI, 1, 100, 1)
+		if delay := policyCharge(t, client, first, hop); delay != 0 {
+			t.Fatalf("first charge waited %s", delay)
+		}
+		// Revision 2 widens the burst, but the spent token stays spent: a fresh
+		// limiter at this instant would admit at once.
+		edited := policyOp(t, srv, "source-b", BudgetAPI, 4, 100, 2)
+		if delay := policyCharge(t, client, edited, hop); delay <= 0 {
+			t.Fatalf("the widened burst refilled the spent token: waited %s", delay)
+		}
+		conflict := policyOp(t, srv, "source-b", BudgetAPI, 5, 100, 2)
+		_, _, refusal := client.charge(conflict, hop, 0)
+		if refusal == nil || refusal.Reason != ReasonPolicyConflict || refusal.Params["policy"] != "revision" {
+			t.Fatalf("a same-revision change = %v, want policy_conflict revision", refusal)
+		}
+		stale := policyOp(t, srv, "source-b", BudgetAPI, 1, 100, 1)
+		_, _, refusal = client.charge(stale, hop, 0)
+		if refusal == nil || refusal.Reason != ReasonPolicyConflict || refusal.Params["policy"] != "revision" {
+			t.Fatalf("a stale revision = %v, want policy_conflict revision", refusal)
+		}
+	})
+
+	t.Run("long_window_eviction keeps weekly debt", func(t *testing.T) {
+		var served atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			served.Add(1)
+			_, _ = fmt.Fprint(w, "ok")
+		}))
+		defer srv.Close()
+		clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+		client, _ := newClockClient(t, clock, loopbackResolver(), nil)
+		hop := mustURL(t, srv.URL+"/items")
+		source := policyOp(t, srv, "weekly", BudgetAPI, 1, 604800, 1)
+		if delay := policyCharge(t, client, source, hop); delay != 0 {
+			t.Fatalf("the weekly token waited %s", delay)
+		}
+		clock.advance(900 * time.Second)
+		// Fill the cache with justified keys that have also spent their allowance,
+		// accounting for the shared host ceiling key.
+		for i := 0; i < budgetKeys-2; i++ {
+			op := policyOp(t, srv, "pressure-"+strconv.Itoa(i), BudgetAPI, 1, 604800, 1)
+			policyCharge(t, client, op, hop)
+		}
+		if keys := client.budget.size(); keys != budgetKeys {
+			t.Fatalf("budget keys = %d, want the recorded %d", keys, budgetKeys)
+		}
+		fresh := policyOp(t, srv, "fresh-key", BudgetAPI, 1, 604800, 1)
+		_, _, refusal := client.charge(fresh, hop, 0)
+		if refusal == nil || refusal.Reason != ReasonBudgetExhausted || refusal.Params["limit"] != "budget_keys" {
+			t.Fatalf("a new key at the bound = %v, want budget_keys", refusal)
+		}
+		before := served.Load()
+		// The same source and kind through another accepted query: a fresh limiter
+		// would admit at once, but the retained weekly token is still spent.
+		other := policyOp(t, srv, "weekly", BudgetAPI, 1, 604800, 1)
+		other.URL = mustURL(t, srv.URL+"/items?q=second")
+		if _, err := client.Do(t.Context(), other, nil); err == nil {
+			t.Fatal("the second weekly query sent, want the retained debt to refuse it")
+		} else if refusal := wantError(t, err, ReasonBudgetExhausted); refusal.Params["wait"] == "" {
+			t.Fatalf("refusal = %+v, want the owed wait", refusal)
+		}
+		if served.Load() != before {
+			t.Fatalf("the refused query dialed %d times", served.Load()-before)
+		}
+		// A fully refilled, idle, hold-free key is safe to reclaim: recreating it
+		// cannot improve its allowance.
+		clock.advance(2 * 604800 * time.Second)
+		if keys := client.budget.size(); keys > budgetKeys {
+			t.Fatalf("budget keys = %d above the bound", keys)
+		}
+		refilled := policyOp(t, srv, "weekly", BudgetAPI, 1, 604800, 1)
+		if delay := policyCharge(t, client, refilled, hop); delay != 0 {
+			t.Fatalf("the refilled weekly token waited %s", delay)
+		}
+	})
+
+	t.Run("a hold on the own key does not hold a sibling policy", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer srv.Close()
+		clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+		client, _ := newClockClient(t, clock, loopbackResolver(), nil)
+		hop := mustURL(t, srv.URL+"/items")
+		api := policyOp(t, srv, "source-c", BudgetAPI, 10, 10, 1)
+		grab := policyOp(t, srv, "source-c", BudgetGrab, 10, 10, 1)
+		if delay := policyCharge(t, client, api, hop); delay != 0 {
+			t.Fatalf("the first api charge waited %s", delay)
+		}
+		if refusal := client.backoff(api, hop, http.StatusTooManyRequests, retryHeader(30), 1, 1, clock.now().Add(time.Hour)); refusal != nil {
+			t.Fatalf("backoff: %v", refusal)
+		}
+		if delay := policyCharge(t, client, grab, hop); delay != 0 {
+			t.Fatalf("the grab key waited %s behind the api hold", delay)
+		}
+		if delay := policyCharge(t, client, api, hop); delay < 30*time.Second {
+			t.Fatalf("the api key waited %s, want its own 30s hold", delay)
+		}
+	})
 }

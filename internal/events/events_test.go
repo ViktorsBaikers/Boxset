@@ -1006,7 +1006,7 @@ type document struct {
 
 type schema struct {
 	Ref                  string            `json:"$ref"`
-	Type                 string            `json:"type"`
+	Type                 json.RawMessage   `json:"type"`
 	Properties           map[string]schema `json:"properties"`
 	Items                *schema           `json:"items"`
 	Required             []string          `json:"required"`
@@ -1015,6 +1015,25 @@ type schema struct {
 	Minimum              *float64          `json:"minimum"`
 	AdditionalProperties json.RawMessage   `json:"additionalProperties"`
 	OneOf                []schema          `json:"oneOf"`
+}
+
+// typeName is the single concrete type of a schema. The document also carries
+// union types such as ["array","null"] for a nullable field; those name their
+// non-null member here, so the event payload checks keep one switch.
+func (s schema) typeName() string {
+	var one string
+	if err := json.Unmarshal(s.Type, &one); err == nil {
+		return one
+	}
+	var many []string
+	if err := json.Unmarshal(s.Type, &many); err == nil {
+		for _, name := range many {
+			if name != "null" {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 // validate checks one payload against its component, as a client's schema
@@ -1042,7 +1061,7 @@ func checkSchema(t *testing.T, doc document, path string, s schema, value any) {
 		checkSchema(t, doc, name, doc.Components.Schemas[name], value)
 		return
 	}
-	switch s.Type {
+	switch s.typeName() {
 	case "object":
 		object, ok := value.(map[string]any)
 		if !ok {
@@ -1103,7 +1122,7 @@ func checkSchema(t *testing.T, doc document, path string, s schema, value any) {
 		}
 		// A schema without a type constrains nothing here.
 	default:
-		t.Fatalf("%s: unhandled schema type %q", path, s.Type)
+		t.Fatalf("%s: unhandled schema type %q", path, s.typeName())
 	}
 }
 
@@ -1124,7 +1143,7 @@ func additionalSchema(t *testing.T, raw json.RawMessage) *schema {
 
 // schemaAccepts reports whether one option of a oneOf would accept value.
 func schemaAccepts(s schema, value any) bool {
-	switch s.Type {
+	switch s.typeName() {
 	case "string":
 		_, ok := value.(string)
 		return ok

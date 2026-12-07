@@ -37,10 +37,11 @@ const (
 
 // The event names a committed transition publishes.
 const (
-	NameJob    = "job"
-	NameUsers  = "users"
-	NameSystem = "system"
-	NameMovie  = "movie"
+	NameJob      = "job"
+	NameUsers    = "users"
+	NameSystem   = "system"
+	NameMovie    = "movie"
+	NameIndexers = "indexers"
 )
 
 // The refusal reasons the operation maps to a status.
@@ -411,6 +412,8 @@ func rightFor(name string) (string, bool) {
 		return auth.RightUsersRead, true
 	case NameMovie:
 		return auth.RightLibraryRead, true
+	case NameIndexers:
+		return auth.RightProvidersManage, true
 	case NameSystem:
 		return "", true
 	}

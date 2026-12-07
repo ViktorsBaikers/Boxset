@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
 	import { ApiError, session } from '../../lib/api';
+	import Indexers from '../../lib/settings/indexers.svelte';
 	import Metadata from '../../lib/settings/metadata.svelte';
 	import Profiles from '../../lib/settings/profiles.svelte';
 	import Status from '../../lib/ui/Status.svelte';
@@ -13,6 +14,15 @@
 		retry: false,
 		gcTime: 0,
 		staleTime: 0
+	}));
+	// The indexer frame invalidates this key; its data is only a refresh tick the
+	// mounted form watches, so the settings surface refetches through the same
+	// QueryClient every other projection uses.
+	const indexerRefresh = createQuery(() => ({
+		queryKey: ['settings-indexers'],
+		queryFn: () => Date.now(),
+		staleTime: Infinity,
+		initialData: 0
 	}));
 	const rights = $derived(current.data?.rights ?? []);
 	const canRead = $derived(rights.includes('library:read'));
@@ -39,5 +49,6 @@
 	{:else}
 		<Profiles editable={canManage} />
 		<Metadata editable={canProviders} />
+		<Indexers editable={canProviders} refresh={indexerRefresh.data} />
 	{/if}
 </main>

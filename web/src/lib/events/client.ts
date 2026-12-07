@@ -24,6 +24,7 @@ const affected: Record<EventsFrame['event'], readonly string[]> = {
 	job: [],
 	users: ['access'],
 	movie: ['library'],
+	indexers: ['settings-indexers'],
 	system: ['access']
 };
 const protectedKeys = new Set(['access', 'library']);

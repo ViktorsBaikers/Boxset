@@ -1,0 +1,204 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/indexer"
+)
+
+type indexerFake struct {
+	fakeService
+	list       []Indexer
+	saved      Indexer
+	input      IndexerInput
+	testCaps   IndexerCapability
+	testStatus IndexerStatus
+	testErr    error
+	pull       IndexerPullResult
+	pullErr    error
+	settings   IndexerSettings
+	saveErr    error
+	deleteErr  error
+}
+
+func (f *indexerFake) ListIndexers(context.Context) ([]Indexer, error) { return f.list, nil }
+func (f *indexerFake) SaveIndexer(_ context.Context, in IndexerInput, id int64) (Indexer, error) {
+	f.input = in
+	if f.saveErr != nil {
+		return Indexer{}, f.saveErr
+	}
+	saved := f.saved
+	saved.ID = id
+	return saved, nil
+}
+func (f *indexerFake) DeleteIndexer(context.Context, int64) error { return f.deleteErr }
+func (f *indexerFake) TestIndexer(context.Context, int64) (IndexerCapability, IndexerStatus, error) {
+	status := f.testStatus
+	if status.State == "" {
+		status = IndexerStatus{State: "ok"}
+	}
+	return f.testCaps, status, f.testErr
+}
+func (f *indexerFake) PullIndexers(context.Context, IndexerPull) (IndexerPullResult, error) {
+	return f.pull, f.pullErr
+}
+func (f *indexerFake) IndexerSettings(context.Context) (IndexerSettings, error) {
+	return f.settings, nil
+}
+func (f *indexerFake) SaveIndexerSettings(context.Context, int64, int64) (IndexerSettings, error) {
+	return f.settings, f.saveErr
+}
+
+func indexerServer(t *testing.T, svc *indexerFake, rights ...string) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	New(mux, svc)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: rights})))
+	}))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func doJSON(t *testing.T, method, url string, body any, target any) int {
+	t.Helper()
+	var reader *bytes.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = bytes.NewReader(encoded)
+	} else {
+		reader = bytes.NewReader(nil)
+	}
+	request, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if target != nil {
+		_ = json.NewDecoder(resp.Body).Decode(target)
+	}
+	return resp.StatusCode
+}
+
+// TestIndexerAPI proves the configured-source surface is guarded by
+// providers:manage, returns the masked credential and translates the source
+// failures to their documented problems.
+func TestIndexerAPI(t *testing.T) {
+	masked := Indexer{ID: 1, Key: "news", Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", Masked: "••••-key", ConfigRevision: 1}
+	fake := &indexerFake{
+		list:     []Indexer{masked},
+		saved:    masked,
+		testCaps: IndexerCapability{Protocol: "usenet", Representation: "newznab", SearchModes: []string{"movie"}},
+		settings: IndexerSettings{Fields: []IndexerField{{Name: "key", Label: "Key", Kind: "text", Required: true}, {Name: "name", Label: "Name", Kind: "text", Required: true}}, RSS: IndexerRSS{Minutes: 5, Clamped: 10, Enabled: true, Revision: 1}},
+	}
+	rights := []string{auth.RightProvidersManage}
+	ts := indexerServer(t, fake, rights...)
+
+	var list []Indexer
+	if code := getJSON(t, ts.URL+"/api/v1/indexers", &list); code != 200 || len(list) != 1 || list[0].Masked != "••••-key" {
+		t.Fatalf("list = %d %+v", code, list)
+	}
+	if strings.Contains(list[0].Masked, "secret") {
+		t.Fatal("the API returned a usable secret")
+	}
+
+	var created Indexer
+	code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers", IndexerInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APIKey: "secret-key",
+		APILimit: 1, APIWindowSeconds: 60, GrabLimit: 1, GrabWindowSeconds: 60,
+	}, &created)
+	if code != 201 || fake.input.APIKey != "secret-key" || created.Masked != "••••-key" {
+		t.Fatalf("create = %d %+v input=%+v", code, created, fake.input)
+	}
+
+	var test IndexerTest
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &test); code != 200 || test.Capabilities.Representation != "newznab" {
+		t.Fatalf("test = %d %+v", code, test)
+	}
+
+	var settings IndexerSettings
+	if code := doJSON(t, http.MethodGet, ts.URL+"/api/v1/settings/indexers", nil, &settings); code != 200 || settings.RSS.Clamped != 10 || len(settings.Fields) != 2 || settings.Fields[0].Name != "key" {
+		t.Fatalf("settings = %d %+v", code, settings)
+	}
+
+	fake.testErr = indexer.ErrTestFailed
+	var problem Problem
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &problem); code != 422 || problem.Code != "indexer_test_failed" {
+		t.Fatalf("failed test = %d %+v", code, problem)
+	}
+
+	fake.pullErr = indexer.ErrPullFailed
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull", IndexerPull{BaseURL: "http://prowlarr.test", APIKey: "k"}, &problem); code != 502 || problem.Code != "indexer_pull_failed" {
+		t.Fatalf("pull = %d %+v", code, problem)
+	}
+
+	fake.saveErr = indexer.ErrInvalidInput
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers", IndexerInput{Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APILimit: 1, APIWindowSeconds: 60, GrabLimit: 1, GrabWindowSeconds: 60}, &problem); code != 400 || problem.Code != "body_invalid" {
+		t.Fatalf("invalid create = %d %+v, want 400 body_invalid", code, problem)
+	}
+	fake.saveErr = indexer.ErrSourceExists
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers", IndexerInput{Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APILimit: 1, APIWindowSeconds: 60, GrabLimit: 1, GrabWindowSeconds: 60}, &problem); code != 409 || problem.Code != "indexer_exists" {
+		t.Fatalf("duplicate create = %d %+v, want 409 indexer_exists", code, problem)
+	}
+	fake.saveErr = indexer.ErrRevisionConflict
+	if code := doJSON(t, http.MethodPatch, ts.URL+"/api/v1/indexers/1", IndexerInput{Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APILimit: 1, APIWindowSeconds: 60, GrabLimit: 1, GrabWindowSeconds: 60}, &problem); code != 409 || problem.Code != "revision_conflict" {
+		t.Fatalf("stale edit = %d %+v, want 409 revision_conflict", code, problem)
+	}
+	if code := doJSON(t, http.MethodPatch, ts.URL+"/api/v1/settings/indexers", IndexerSettingsPatch{RSSMinutes: 10, ExpectedRevision: 99}, &problem); code != 409 || problem.Code != "revision_conflict" {
+		t.Fatalf("stale settings save = %d %+v, want 409 revision_conflict", code, problem)
+	}
+	fake.saveErr = indexer.ErrInvalidInput
+	if code := doJSON(t, http.MethodPatch, ts.URL+"/api/v1/indexers/1", IndexerInput{Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APILimit: 1, APIWindowSeconds: 60, GrabLimit: 1, GrabWindowSeconds: 60}, &problem); code != 400 || problem.Code != "body_invalid" {
+		t.Fatalf("duplicate name edit = %d %+v, want 400 body_invalid", code, problem)
+	}
+	fake.saveErr = nil
+	var keyless Indexer
+	if code := doJSON(t, http.MethodPatch, ts.URL+"/api/v1/indexers/1", IndexerInput{Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APILimit: 1, APIWindowSeconds: 60, GrabLimit: 1, GrabWindowSeconds: 60}, &keyless); code != 200 {
+		t.Fatalf("keyless patch = %d %+v, want the edit to reach the revision check", code, keyless)
+	}
+	fake.testErr = nil
+	fake.testStatus = IndexerStatus{State: "failed", Reason: "test_failed", ConfigRevision: 1, Revision: 2}
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &test); code != 200 || test.Status.Reason != "test_failed" {
+		t.Fatalf("failed test status = %d %+v, want the documented reason", code, test.Status)
+	}
+	fake.deleteErr = indexer.ErrSourceInUse
+	if code := doJSON(t, http.MethodDelete, ts.URL+"/api/v1/indexers/1", nil, &problem); code != 409 || problem.Code != "indexer_in_use" {
+		t.Fatalf("used delete = %d %+v, want 409 indexer_in_use", code, problem)
+	}
+}
+
+func TestIndexerAPIDenied(t *testing.T) {
+	fake := &indexerFake{list: []Indexer{{ID: 1, Key: "news", Name: "News"}}}
+	ts := indexerServer(t, fake, auth.RightLibraryRead)
+	var problem Problem
+	if code := doJSON(t, http.MethodGet, ts.URL+"/api/v1/indexers", nil, &problem); code != 403 || problem.Code != "forbidden" {
+		t.Fatalf("denied list = %d %+v", code, problem)
+	}
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &problem); code != 403 {
+		t.Fatalf("denied test = %d", code)
+	}
+}
+
+func TestIndexerAPIUnknownSource(t *testing.T) {
+	fake := &indexerFake{testErr: indexer.ErrSourceNotFound}
+	ts := indexerServer(t, fake, auth.RightProvidersManage)
+	var problem Problem
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/9/test", nil, &problem); code != 404 || problem.Code != "indexer_not_found" {
+		t.Fatalf("unknown source = %d %+v", code, problem)
+	}
+}

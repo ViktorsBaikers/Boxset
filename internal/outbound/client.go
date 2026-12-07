@@ -27,6 +27,7 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/ingest"
 	"github.com/ViktorsBaikers/Boxset/internal/redact"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -83,6 +84,9 @@ const (
 	ReasonQueueFull = "queue_full"
 	// ReasonBodyTooLarge is a safe op whose own body is past its cap.
 	ReasonBodyTooLarge = "body_too_large"
+	// ReasonPolicyConflict is a configured allowance the call cannot charge: an
+	// invalid, stale or same-revision-changed policy, refused before any send.
+	ReasonPolicyConflict = "policy_conflict"
 )
 
 // paramCredentialUnavailable is the fixed parameter of a credential the server
@@ -140,6 +144,12 @@ type Op struct {
 	ConfigRevision     int64
 	CredentialIdentity string
 
+	// BeforeSend runs after the budget and slot wait and immediately before each
+	// physical exchange. A source op uses it to recheck current configuration and
+	// durably reserve the send; a refusal sends nothing. Flight joiners do not run
+	// it, because only the leader exchanges.
+	BeforeSend func(context.Context) error
+
 	// Budget is this op's own allowance. An empty Indexer spends the host's.
 	Budget Budget
 	// Throttle classifies a Retry-After: ScopeHost makes every op to the host
@@ -170,6 +180,8 @@ type Config struct {
 	// outright, a hostname and each of its domain suffixes. Only digests are
 	// configured, so a forbidden name appears nowhere in the source.
 	ForbiddenHosts []string
+	// Budget persists the limiter cache. Nil keeps the cache in memory.
+	Budget BudgetStore
 }
 
 // flight is one merged safe read: the goroutine that spends its budget, the
@@ -236,8 +248,14 @@ func New(c Config) *Client {
 		client.forbidden[strings.ToLower(strings.TrimSpace(digest))] = struct{}{}
 	}
 	client.lifetime, client.endLifetime = context.WithCancel(context.Background())
-	client.budget = newBudget()
+	client.budget = newBudget(c.Budget)
 	return client
+}
+
+// RestoreBudget rehydrates the durable limiter cache. A composition calls it
+// before the first send, so a restart never refills debt or drops a hold.
+func (c *Client) RestoreBudget(ctx context.Context) error {
+	return c.budget.restore(ctx)
 }
 
 // Response is a successful call: the peer's status, its header and the body read
@@ -595,7 +613,9 @@ func (c *Client) backoff(op Op, hop *url.URL, status int, header http.Header, at
 		return budgetExhausted(params, attempts)
 	}
 	kind, id := holdKey(op, hop, status, header)
-	c.budget.hold(kind, id, at.Add(wait))
+	if err := c.budget.holdChecked(kind, id, at.Add(wait)); err != nil {
+		return budgetExhausted(map[string]string{"limit": "budget_store"}, attempts)
+	}
 	return nil
 }
 
@@ -607,6 +627,9 @@ func holdKey(op Op, hop *url.URL, status int, header http.Header) (string, strin
 		return keyCeiling, host
 	}
 	if op.Budget.Indexer != "" {
+		if configured := op.Budget.Policy; configured != nil {
+			return policyKey(configured.Kind), op.Budget.Indexer
+		}
 		return keyIndexer, op.Budget.Indexer
 	}
 	return keyHost, host
@@ -644,16 +667,27 @@ func (c *Client) spend(ctx context.Context, op Op, hop *url.URL, deadline time.T
 func (c *Client) charge(op Op, hop *url.URL, attempts int) (time.Duration, func(), *Error) {
 	at := c.now()
 	host := canonicalHost(hop.Hostname())
-	kind, id, perSecond, burst := keyHost, host, hostPerSecond, hostBurst
+	kind, id, limit, burst := keyHost, host, rate.Limit(hostPerSecond), hostBurst
+	var policy *Policy
 	if op.Budget.Indexer != "" {
-		kind, id, perSecond, burst = keyIndexer, op.Budget.Indexer, indexerPerSecond, indexerBurst
+		kind, id, limit, burst = keyIndexer, op.Budget.Indexer, rate.Limit(indexerPerSecond), indexerBurst
+		if configured := op.Budget.Policy; configured != nil {
+			if !configured.valid() {
+				refusal := policyRefusal("bounds", "invalid", attempts)
+				return 0, nil, refusal
+			}
+			p := *configured
+			policy = &p
+			kind = policyKey(p.Kind)
+			limit, burst = policyLimit(p)
+		}
 	}
-	delay, releaseOwn, refusal := c.budget.reserve(kind, id, at, perSecond, burst)
+	delay, releaseOwn, refusal := c.budget.reserve(kind, id, at, limit, burst, policy)
 	if refusal != nil {
 		refusal.Attempts = attempts
 		return 0, nil, refusal
 	}
-	ceiling, releaseCeiling, refusal := c.budget.reserve(keyCeiling, host, at, ceilingPerSecond, ceilingBurst)
+	ceiling, releaseCeiling, refusal := c.budget.reserve(keyCeiling, host, at, rate.Limit(ceilingPerSecond), ceilingBurst, nil)
 	if refusal != nil {
 		releaseOwn()
 		refusal.Attempts = attempts
@@ -700,6 +734,16 @@ func (c *Client) exchange(ctx context.Context, op Op, hop *url.URL, approved Ori
 		}
 	}
 	defer release()
+	if op.BeforeSend != nil {
+		if err := op.BeforeSend(ctx); err != nil {
+			var refusal *Error
+			if errors.As(err, &refusal) {
+				refusal.Attempts = sent
+				return wireResponse{}, refusal
+			}
+			return wireResponse{}, err
+		}
+	}
 	attempt, cancel := context.WithTimeout(ctx, attemptTimeout)
 	defer cancel()
 
@@ -872,6 +916,14 @@ func flightKey(op Op) [sha256.Size]byte {
 	field(op.Target.ID)
 	field(strconv.FormatInt(op.ConfigRevision, 10))
 	field(op.CredentialIdentity)
+	field(op.Budget.Indexer)
+	if configured := op.Budget.Policy; configured != nil {
+		field("policy")
+		field(string(configured.Kind))
+		field(strconv.FormatUint(uint64(configured.Limit), 10))
+		field(strconv.FormatUint(uint64(configured.WindowSeconds), 10))
+		field(strconv.FormatInt(configured.Revision, 10))
+	}
 	field(origin.Scheme)
 	field(origin.Host)
 	field(strconv.Itoa(origin.Port))
@@ -915,6 +967,10 @@ func snapshotOp(op Op) Op {
 	copied := op
 	copied.Target = &target
 	copied.URL = cloneURL(op.URL)
+	if op.Budget.Policy != nil {
+		policy := *op.Budget.Policy
+		copied.Budget.Policy = &policy
+	}
 	return copied
 }
 

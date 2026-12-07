@@ -25,6 +25,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/bounded"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
@@ -79,6 +80,8 @@ type Backend struct {
 	Library *library.Library
 	// Metadata is the installation's one provider client.
 	Metadata *metadata.Client
+	// Indexer is the installation's configured source owner.
+	Indexer *indexer.Source
 }
 
 // Server is one http.Server with the recorded runtime bounds and a lifecycle state.
@@ -619,4 +622,168 @@ func (b *Backend) mediaListRevision(ctx context.Context) (int64, error) {
 		return tx.QueryRowContext(ctx, `SELECT revision FROM collection_revision WHERE name = 'media-list'`).Scan(&revision)
 	})
 	return revision, err
+}
+
+// ListIndexers reads the configured sources.
+func (s *Server) ListIndexers(ctx context.Context) ([]api.Indexer, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return nil, api.NewProblem(503, "recovering")
+	}
+	list, err := b.Indexer.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.Indexer, 0, len(list))
+	for _, item := range list {
+		out = append(out, apiIndexer(item))
+	}
+	return out, nil
+}
+
+// SaveIndexer creates or CAS-edits one source.
+func (s *Server) SaveIndexer(ctx context.Context, in api.IndexerInput, id int64) (api.Indexer, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.Indexer{}, api.NewProblem(503, "recovering")
+	}
+	saved, err := b.Indexer.Save(ctx, indexer.SaveInput{
+		ID: indexer.SourceID(id), Key: in.Key, Name: in.Name, Kind: in.Kind, BaseURL: in.BaseURL,
+		APIPath: in.APIPath, APIKey: in.APIKey, Enabled: in.Enabled,
+		APILimit: in.APILimit, APIWindowSeconds: in.APIWindowSeconds,
+		GrabLimit: in.GrabLimit, GrabWindowSeconds: in.GrabWindowSeconds, ExpectedRevision: in.ExpectedRevision,
+	})
+	if err != nil {
+		return api.Indexer{}, err
+	}
+	change := "created"
+	if id != 0 {
+		change = "updated"
+	}
+	b.publishIndexers(int64(saved.ID), change)
+	return apiIndexer(saved), nil
+}
+
+// DeleteIndexer removes one configured source.
+func (s *Server) DeleteIndexer(ctx context.Context, id int64) error {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.NewProblem(503, "recovering")
+	}
+	if err := b.Indexer.Delete(ctx, indexer.SourceID(id)); err != nil {
+		return err
+	}
+	b.publishIndexers(id, "deleted")
+	return nil
+}
+
+// TestIndexer runs one caps exchange and returns the recorded knowledge.
+func (s *Server) TestIndexer(ctx context.Context, id int64) (api.IndexerCapability, api.IndexerStatus, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, api.NewProblem(503, "recovering")
+	}
+	caps, status, err := b.Indexer.Test(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	out := api.IndexerCapability{Protocol: caps.Protocol, Representation: caps.Representation, PageLimit: caps.PageLimit}
+	for _, mode := range caps.SearchModes {
+		if mode.State == "supported" {
+			out.SearchModes = append(out.SearchModes, mode.Mode)
+		}
+	}
+	return out, apiIndexerStatus(status), nil
+}
+
+// PullIndexers imports one Prowlarr answer.
+func (s *Server) PullIndexers(ctx context.Context, in api.IndexerPull) (api.IndexerPullResult, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerPullResult{}, api.NewProblem(503, "recovering")
+	}
+	pulled, err := b.Indexer.Pull(ctx, indexer.PullRequest{BaseURL: in.BaseURL, APIKey: in.APIKey})
+	if err != nil {
+		return api.IndexerPullResult{}, err
+	}
+	out := api.IndexerPullResult{Added: pulled.Added, Skipped: pulled.Skipped}
+	for _, item := range pulled.Sources {
+		out.Sources = append(out.Sources, apiIndexer(item))
+		b.publishIndexers(int64(item.ID), "created")
+	}
+	return out, nil
+}
+
+// IndexerSettings returns the generated fields and the clamped RSS value.
+func (s *Server) IndexerSettings(ctx context.Context) (api.IndexerSettings, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerSettings{}, api.NewProblem(503, "recovering")
+	}
+	setting, err := b.Indexer.Settings(ctx)
+	if err != nil {
+		return api.IndexerSettings{}, err
+	}
+	return apiIndexerSettings(setting), nil
+}
+
+// SaveIndexerSettings compare-and-swaps the RSS setting.
+func (s *Server) SaveIndexerSettings(ctx context.Context, limit, expected int64) (api.IndexerSettings, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerSettings{}, api.NewProblem(503, "recovering")
+	}
+	setting, err := b.Indexer.SaveSettings(ctx, int(limit), expected)
+	if err != nil {
+		return api.IndexerSettings{}, err
+	}
+	b.publishIndexers(0, "settings")
+	return apiIndexerSettings(setting), nil
+}
+
+// publishIndexers publishes one committed source or RSS-setting change to the
+// existing hub. A save that did not commit never reaches this call, and a pull
+// that added nothing publishes nothing.
+func (b *Backend) publishIndexers(id int64, change string) {
+	if b.Hub == nil {
+		return
+	}
+	b.Hub.Publish(events.Event{Name: events.NameIndexers, Payload: api.EventIndexers{IndexerID: id, Change: change}})
+}
+
+func apiIndexer(item indexer.Indexer) api.Indexer {
+	return api.Indexer{
+		ID: int64(item.ID), Key: item.Key, Name: item.Name, Kind: item.Kind, BaseURL: item.BaseURL,
+		APIPath: item.APIPath, Masked: item.Masked, Unreadable: item.Unreadable, Enabled: item.Enabled, Priority: item.Priority,
+		ConfigRevision: item.ConfigRevision, CapabilityRevision: item.CapabilityRevision,
+		APILimit: item.APILimit, APIWindowSeconds: item.APIWindowSeconds,
+		GrabLimit: item.GrabLimit, GrabWindowSeconds: item.GrabWindowSeconds,
+	}
+}
+
+func apiIndexerStatus(status indexer.Status) api.IndexerStatus {
+	return api.IndexerStatus{
+		State: status.State, Reason: status.Reason, ConfigRevision: status.ConfigRevision,
+		CapabilityRevision: status.CapabilityRevision, LastTestAt: status.LastTestAt, Revision: status.Revision,
+	}
+}
+
+func apiIndexerSettings(setting indexer.RSSSetting) api.IndexerSettings {
+	clamped, enabled := indexer.RSSMinutes(setting.Minutes)
+	return api.IndexerSettings{
+		Fields: []api.IndexerField{
+			{Name: "key", Label: "Key", Kind: "text", Required: true},
+			{Name: "name", Label: "Name", Kind: "text", Required: true},
+			{Name: "kind", Label: "Kind", Kind: "text", Required: true},
+			{Name: "baseUrl", Label: "Base URL", Kind: "text", Required: true},
+			{Name: "apiPath", Label: "API path", Kind: "text"},
+			{Name: "apiKey", Label: "API key", Kind: "secret"},
+			{Name: "enabled", Label: "Enabled", Kind: "boolean"},
+			{Name: "apiLimit", Label: "API limit", Kind: "number", Required: true},
+			{Name: "apiWindowSeconds", Label: "API window", Kind: "number", Required: true},
+			{Name: "grabLimit", Label: "Grab limit", Kind: "number", Required: true},
+			{Name: "grabWindowSeconds", Label: "Grab window", Kind: "number", Required: true},
+		},
+		RSS: api.IndexerRSS{Minutes: setting.Minutes, Clamped: clamped, Enabled: enabled, Revision: setting.Revision},
+	}
 }

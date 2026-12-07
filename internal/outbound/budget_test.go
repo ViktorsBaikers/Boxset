@@ -1,6 +1,9 @@
 package outbound
 
 import (
+	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -208,6 +211,102 @@ func retryHeader(seconds int) http.Header {
 	return header
 }
 
+// TestBudgetEvictionSkipsBusyOrHeld proves the cache bound refuses a new key when
+// every entry is busy or held instead of reclaiming one and refilling its debt.
+func TestBudgetEvictionSkipsBusyOrHeld(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	port := portOf(t, srv)
+	answers := make(map[string][]netip.Addr, aliasCount)
+	for i := range aliasCount {
+		answers[aliasName(i)] = addrs("127.0.0.1")
+	}
+	answers["fresh.test"] = addrs("127.0.0.1")
+	clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	client, _ := newClockClient(t, clock, newResolver(answers), nil)
+	read := func(host string) (Response, error) {
+		return client.Do(t.Context(), Op{
+			Target: &Target{ID: host, Origin: Origin{Scheme: "http", Host: host, Port: port}, Private: true},
+			Method: http.MethodGet,
+			URL:    mustURL(t, "http://"+host+":"+strconv.Itoa(port)+"/items"),
+			Safe:   true,
+		}, nil)
+	}
+	for i := range aliasCount {
+		if _, err := read(aliasName(i)); err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+	}
+	if keys := client.budget.size(); keys != budgetKeys {
+		t.Fatalf("budget keys = %d, want the recorded %d", keys, budgetKeys)
+	}
+	client.budget.mu.Lock()
+	var sample *limiter
+	index := 0
+	for _, entry := range client.budget.entries {
+		if sample == nil {
+			sample = entry
+		}
+		entry.mu.Lock()
+		if index%2 == 0 {
+			// A waiter and a live Retry-After hold are both unsafe to reclaim.
+			entry.waits = 1
+		} else {
+			entry.hold = clock.now().Add(time.Hour)
+		}
+		entry.mu.Unlock()
+		index++
+	}
+	client.budget.mu.Unlock()
+	sample.mu.Lock()
+	before := sample.held.TokensAt(sample.last)
+	sample.mu.Unlock()
+
+	clock.advance(budgetIdle)
+	_, err := read("fresh.test")
+	refused := wantError(t, err, ReasonBudgetExhausted)
+	if refused.Params["limit"] != "budget_keys" {
+		t.Fatalf("params = %v, want a cache-bound refusal", refused.Params)
+	}
+	sample.mu.Lock()
+	after := sample.held.TokensAt(sample.last)
+	sample.mu.Unlock()
+	if after != before {
+		t.Fatalf("a busy entry refilled from %v to %v", before, after)
+	}
+}
+
+// TestBudgetRestoreFractionalDebt proves a fractional balance is floored, so a
+// restart reconstructs the full owed debt instead of refilling part of it.
+func TestBudgetRestoreFractionalDebt(t *testing.T) {
+	at := time.Unix(1000, 0)
+	store := newMemoryBudget()
+	key := budgetKey(policyKey(BudgetAPI), "idx")
+	record := BudgetRecord{
+		Key: hex.EncodeToString(key[:]), PolicyKind: string(BudgetAPI), Configured: true,
+		Limit: 1, Burst: 1, Tokens: 0.5, LastUsed: at.UnixMilli(), Window: 2, Revision: 1,
+	}
+	store.records[record.Key] = record
+	clock := newClock(at)
+	client := New(Config{Slot: newSlot(4).take, Now: clock.now, After: clock.after, Budget: store})
+	if err := client.RestoreBudget(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	op := Op{
+		Target: &Target{Origin: Origin{Scheme: "http", Host: "indexer.test", Port: 80}},
+		Method: http.MethodGet, URL: mustURL(t, "http://indexer.test/items"), Safe: true,
+		Budget: Budget{Indexer: "idx", Policy: &Policy{Kind: BudgetAPI, Limit: 1, WindowSeconds: 2, Revision: 1}},
+	}
+	delay, release, refusal := client.charge(op, op.URL, 0)
+	if refusal != nil {
+		t.Fatalf("restored charge refusal: %v", refusal)
+	}
+	defer release()
+	if delay < 2*time.Second {
+		t.Fatalf("restored fractional debt waited %s, want the full 2s owed", delay)
+	}
+}
+
 // TestBudgetIndexersStayIndependent proves the shared host ceiling without merging
 // budgets: the Retry-After one indexer received holds only its own key, and a
 // host-wide throttle holds the shared key so both wait.
@@ -302,5 +401,144 @@ func TestBudgetCeilingBoundsTheSum(t *testing.T) {
 	defer release()
 	if delay <= 0 {
 		t.Fatal("the indexer over the host ceiling was admitted at once, want the ceiling to bound it")
+	}
+}
+
+// memoryBudget is a durable store shared by two clients, standing in for the
+// installation store across a restart.
+type memoryBudget struct {
+	mu      sync.Mutex
+	records map[string]BudgetRecord
+}
+
+func newMemoryBudget() *memoryBudget {
+	return &memoryBudget{records: make(map[string]BudgetRecord)}
+}
+
+func (m *memoryBudget) LoadBudget(context.Context) ([]BudgetRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]BudgetRecord, 0, len(m.records))
+	for _, record := range m.records {
+		out = append(out, record)
+	}
+	return out, nil
+}
+
+func (m *memoryBudget) SaveBudget(_ context.Context, record BudgetRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.records[record.Key] = record
+	return nil
+}
+
+func (m *memoryBudget) DeleteBudget(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.records, key)
+	return nil
+}
+
+// TestBudgetRestartKeepsDebtAndHold proves a restart rehydrates a weekly token
+// debt and a live Retry-After hold before the first send.
+func TestBudgetRestartKeepsDebtAndHold(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	hop := mustURL(t, srv.URL+"/items")
+	store := newMemoryBudget()
+	firstClock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	first := New(Config{Slot: newSlot(4).take, Now: firstClock.now, After: firstClock.after, Budget: store})
+	op := Op{
+		Target: &Target{Origin: Origin{Scheme: "http", Host: "indexer.test", Port: 80}},
+		Method: http.MethodGet, URL: hop, Safe: true,
+		Budget: Budget{Indexer: "weekly", Policy: &Policy{Kind: BudgetAPI, Limit: 1, WindowSeconds: 604800, Revision: 1}},
+	}
+	delay, release, refusal := first.charge(op, hop, 0)
+	if refusal != nil || delay != 0 {
+		t.Fatalf("first charge = %s %v", delay, refusal)
+	}
+	release()
+	if refusal := first.backoff(op, hop, http.StatusTooManyRequests, retryHeader(3600), 1, 1, firstClock.now().Add(time.Hour)); refusal != nil {
+		t.Fatalf("backoff: %v", refusal)
+	}
+
+	secondClock := newClock(firstClock.now().Add(time.Minute))
+	second := New(Config{Slot: newSlot(4).take, Now: secondClock.now, After: secondClock.after, Budget: store})
+	if err := second.RestoreBudget(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if keys := second.budget.size(); keys == 0 {
+		t.Fatal("the restarted client restored no budget entry")
+	}
+	delay, release, refusal = second.charge(op, hop, 0)
+	if refusal != nil {
+		t.Fatalf("restarted charge refusal: %v", refusal)
+	}
+	release()
+	if delay < 3600*time.Second {
+		t.Fatalf("restarted charge waited %s, want the retained weekly debt and hold", delay)
+	}
+}
+
+// TestBudgetRestartFractionalSecondNoRefill proves a restart at a fractional
+// second reconstructs the durable instant, so the token spent a tenth of a second
+// before it is not refilled as a whole second of grace.
+func TestBudgetRestartFractionalSecondNoRefill(t *testing.T) {
+	start := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newMemoryBudget()
+	firstClock := newClock(start)
+	first := New(Config{Slot: newSlot(4).take, Now: firstClock.now, After: firstClock.after, Budget: store})
+	op := Op{
+		Target: &Target{Origin: Origin{Scheme: "http", Host: "indexer.test", Port: 80}},
+		Method: http.MethodGet, URL: mustURL(t, "http://indexer.test/items"), Safe: true,
+		Budget: Budget{Indexer: "fraction", Policy: &Policy{Kind: BudgetAPI, Limit: 40, WindowSeconds: 1, Revision: 1}},
+	}
+	firstClock.advance(900 * time.Millisecond)
+	for range 40 {
+		delay, release, refusal := first.charge(op, op.URL, 0)
+		if refusal != nil || delay != 0 {
+			t.Fatalf("burst charge = %s %v, want the whole 40-token burst", delay, refusal)
+		}
+		release()
+	}
+
+	secondClock := newClock(firstClock.now())
+	second := New(Config{Slot: newSlot(4).take, Now: secondClock.now, After: secondClock.after, Budget: store})
+	if err := second.RestoreBudget(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	delay, release, refusal := second.charge(op, op.URL, 0)
+	if refusal != nil {
+		t.Fatalf("restarted charge refusal: %v", refusal)
+	}
+	defer release()
+	if delay <= 0 {
+		t.Fatalf("restarted charge delay = %s, want the fractional debt to delay the send", delay)
+	}
+}
+
+// failingBudget refuses every durable write, so a charge cannot pretend its debt
+// will survive a restart.
+type failingBudget struct{}
+
+func (failingBudget) LoadBudget(context.Context) ([]BudgetRecord, error) { return nil, nil }
+func (failingBudget) SaveBudget(context.Context, BudgetRecord) error {
+	return errors.New("budget store unavailable")
+}
+func (failingBudget) DeleteBudget(context.Context, string) error { return nil }
+
+// TestBudgetStoreFailureRefusesCharge proves an unpersisted debt fails closed
+// instead of being silently refilled by the next restart.
+func TestBudgetStoreFailureRefusesCharge(t *testing.T) {
+	clock := newClock(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	client := New(Config{Slot: newSlot(4).take, Now: clock.now, After: clock.after, Budget: failingBudget{}})
+	op := Op{
+		Target: &Target{Origin: Origin{Scheme: "http", Host: "indexer.test", Port: 80}},
+		Method: http.MethodGet, URL: mustURL(t, "http://indexer.test/items"), Safe: true,
+		Budget: Budget{Indexer: "weekly", Policy: &Policy{Kind: BudgetAPI, Limit: 1, WindowSeconds: 604800, Revision: 1}},
+	}
+	_, _, refusal := client.charge(op, op.URL, 0)
+	if refusal == nil || refusal.Reason != ReasonBudgetExhausted {
+		t.Fatalf("charge = %v, want a failed-closed budget refusal", refusal)
 	}
 }

@@ -89,6 +89,130 @@ type InstallationKey struct {
 	KeyID string
 }
 
+type IndexerCampaign struct {
+	ID        int64
+	SourceID  int64
+	Kind      string
+	Cursor    string
+	State     string
+	CreatedAt int64
+	UpdatedAt int64
+	Revision  int64
+}
+
+type IndexerCapability struct {
+	SourceID       int64
+	Revision       int64
+	ConfigRevision int64
+	Protocol       string
+	Representation string
+	PageLimit      sql.NullInt64
+	Payload        string
+	TestedAt       int64
+}
+
+type IndexerConfig struct {
+	ID                 int64
+	Key                string
+	Name               string
+	Kind               string
+	BaseUrl            string
+	ApiPath            string
+	SecretID           int64
+	Enabled            int64
+	Priority           int64
+	ConfigRevision     int64
+	CapabilityRevision int64
+	ApiLimit           int64
+	ApiWindowS         int64
+	GrabLimit          int64
+	GrabWindowS        int64
+	CreatedAt          int64
+	UpdatedAt          int64
+}
+
+type IndexerPhysicalAttempt struct {
+	ID             int64
+	QueryID        int64
+	RetryOrdinal   int64
+	State          string
+	ReservedAt     int64
+	SentAt         sql.NullInt64
+	FinishedAt     sql.NullInt64
+	Outcome        string
+	ResponseDigest sql.NullString
+}
+
+type IndexerQuery struct {
+	ID           int64
+	SearchID     int64
+	CampaignID   sql.NullInt64
+	Mode         string
+	Query        string
+	State        string
+	PhysicalUsed int64
+	ResultCount  int64
+	Reason       string
+	Revision     int64
+}
+
+type IndexerSearch struct {
+	ID               int64
+	SourceID         int64
+	Mode             string
+	State            string
+	AcceptedAt       int64
+	CompletedQueries int64
+	TotalQueries     int64
+	PhysicalReserved int64
+	PhysicalFinished int64
+	Revision         int64
+}
+
+type IndexerSetting struct {
+	ID       int64
+	RssLimit int64
+	Revision int64
+}
+
+type IndexerStatus struct {
+	SourceID           int64
+	State              string
+	Reason             string
+	ConfigRevision     int64
+	CapabilityRevision int64
+	LastTestAt         sql.NullInt64
+	Revision           int64
+}
+
+type ReleaseArtifact struct {
+	ID            int64
+	Kind          string
+	Sha256        sql.NullString
+	InfohashV1    sql.NullString
+	InfohashV2    sql.NullString
+	SizeBytes     sql.NullInt64
+	ExpiresAt     sql.NullInt64
+	Staging       string
+	Locator       string
+	DecodedLength sql.NullInt64
+	CreatedAt     int64
+}
+
+type ReleaseCache struct {
+	ID         int64
+	SourceID   int64
+	SearchID   sql.NullInt64
+	QueryID    sql.NullInt64
+	Key        string
+	Revision   int64
+	Protocol   string
+	Name       string
+	ArtifactID sql.NullInt64
+	Body       string
+	CreatedAt  int64
+}
+
 type Job struct {
 	ID               int64
 	Kind             string
@@ -319,4 +443,18 @@ type User struct {
 	Disabled    int64
 	Revision    int64
 	CreatedAt   int64
+}
+
+type OutboundBudget struct {
+	Key        string
+	PolicyKind string
+	Configured int64
+	Limit      float64
+	Burst      int64
+	Tokens     float64
+	LastUsed   int64
+	HoldUntil  int64
+	WindowS    int64
+	Revision   int64
+	UpdatedAt  int64
 }

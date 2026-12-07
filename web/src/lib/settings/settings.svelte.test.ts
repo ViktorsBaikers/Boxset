@@ -2,18 +2,47 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { cleanup, render } from 'vitest-browser-svelte';
 import Profiles from './profiles.svelte';
+import Indexers from './indexers.svelte';
 import { ApiError } from '../api';
 
-const api = vi.hoisted(() => ({ profiles: vi.fn(), updateProfile: vi.fn() }));
+const api = vi.hoisted(() => ({
+	profiles: vi.fn(),
+	updateProfile: vi.fn(),
+	indexers: vi.fn(),
+	createIndexer: vi.fn(),
+	updateIndexer: vi.fn(),
+	testIndexer: vi.fn(),
+	pullIndexers: vi.fn(),
+	indexerSettings: vi.fn(),
+	saveIndexerSettings: vi.fn()
+}));
 
 vi.mock('../api', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('../api')>();
-	return { ...actual, profiles: api.profiles, updateProfile: api.updateProfile };
+	return {
+		...actual,
+		profiles: api.profiles,
+		updateProfile: api.updateProfile,
+		indexers: api.indexers,
+		createIndexer: api.createIndexer,
+		updateIndexer: api.updateIndexer,
+		testIndexer: api.testIndexer,
+		pullIndexers: api.pullIndexers,
+		indexerSettings: api.indexerSettings,
+		saveIndexerSettings: api.saveIndexerSettings
+	};
 });
 
 afterEach(async () => {
 	api.profiles.mockReset();
 	api.updateProfile.mockReset();
+	api.indexers.mockReset();
+	api.createIndexer.mockReset();
+	api.updateIndexer.mockReset();
+	api.testIndexer.mockReset();
+	api.pullIndexers.mockReset();
+	api.indexerSettings.mockReset();
+	api.saveIndexerSettings.mockReset();
 	await cleanup();
 });
 
@@ -130,4 +159,193 @@ test('a reader sees the profiles without edit controls', async () => {
 	await expect.element(page.getByText('This account cannot edit quality profiles.')).toBeVisible();
 	expect(page.getByRole('button', { name: 'Save profile' }).query()).toBeNull();
 	expect(page.getByRole('combobox').element()).toBeDisabled();
+});
+
+const indexerSettings = {
+	fields: [
+		{ name: 'key', label: 'Key', kind: 'text', required: true },
+		{ name: 'name', label: 'Name', kind: 'text', required: true },
+		{ name: 'kind', label: 'Kind', kind: 'text', required: true },
+		{ name: 'baseUrl', label: 'Base URL', kind: 'text', required: true },
+		{ name: 'apiPath', label: 'API path', kind: 'text', required: false },
+		{ name: 'apiKey', label: 'API key', kind: 'secret', required: true },
+		{ name: 'enabled', label: 'Enabled', kind: 'boolean', required: false },
+		{ name: 'apiLimit', label: 'API limit', kind: 'number', required: true },
+		{ name: 'apiWindowSeconds', label: 'API window', kind: 'number', required: true },
+		{ name: 'grabLimit', label: 'Grab limit', kind: 'number', required: true },
+		{ name: 'grabWindowSeconds', label: 'Grab window', kind: 'number', required: true }
+	],
+	rss: { minutes: 30, clamped: 30, enabled: true, revision: 1 }
+};
+
+const configuredIndexer = {
+	id: 1,
+	key: 'news',
+	name: 'News',
+	kind: 'newznab',
+	baseUrl: 'http://indexer.test',
+	apiPath: '/api',
+	masked: '••••-key',
+	enabled: true,
+	configRevision: 2,
+	capabilityRevision: 1,
+	apiLimit: 1,
+	apiWindowSeconds: 60,
+	grabLimit: 1,
+	grabWindowSeconds: 60
+};
+
+test('an indexer test shows pending, success and the source failure reason', async () => {
+	api.indexers.mockResolvedValue([structuredClone(configuredIndexer)]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	let resolveTest!: (value: unknown) => void;
+	api.testIndexer.mockReturnValue(
+		new Promise((resolve) => {
+			resolveTest = resolve;
+		})
+	);
+	await render(Indexers, { props: { editable: true } });
+	await expect.element(page.getByRole('heading', { name: 'News' })).toBeVisible();
+	await userEvent.click(page.getByRole('button', { name: 'Test News' }));
+	await expect.element(page.getByText('Testing News…')).toBeVisible();
+	resolveTest({
+		capabilities: { protocol: 'usenet', representation: 'newznab', searchModes: ['movie'] },
+		status: { state: 'ok', reason: '', configRevision: 2, capabilityRevision: 1, revision: 2 }
+	});
+	await expect.element(page.getByText('News answered: usenet newznab.')).toBeVisible();
+
+	await cleanup();
+	api.testIndexer.mockRejectedValue(new ApiError(422, 'indexer_test_failed'));
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.click(page.getByRole('button', { name: 'Test News' }));
+	await expect.element(page.getByText('News failed: indexer_test_failed.')).toBeVisible();
+});
+
+test('enabling a failed indexer names the test failure', async () => {
+	api.indexers.mockResolvedValue([{ ...structuredClone(configuredIndexer), enabled: false }]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.updateIndexer.mockRejectedValue(new ApiError(422, 'indexer_test_failed'));
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.click(page.getByRole('button', { name: 'Enable News' }));
+	await expect.element(page.getByText('News failed: indexer_test_failed.')).toBeVisible();
+});
+
+test('a stale RSS save names the revision conflict', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue({
+		fields: [],
+		rss: { minutes: 30, clamped: 30, enabled: true, revision: 1 }
+	});
+	api.saveIndexerSettings.mockRejectedValue(new ApiError(409, 'revision_conflict'));
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.click(page.getByRole('button', { name: 'Save RSS setting' }));
+	await expect
+		.element(page.getByText('This indexer changed elsewhere. Reload before saving again.'))
+		.toBeVisible();
+});
+
+test('the RSS setting echoes the stored clamp and its disabled state', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue({
+		fields: [],
+		rss: { minutes: 5, clamped: 10, enabled: true, revision: 1 }
+	});
+	api.saveIndexerSettings.mockResolvedValue({
+		fields: [],
+		rss: { minutes: 5, clamped: 10, enabled: true, revision: 2 }
+	});
+	await render(Indexers, { props: { editable: true } });
+	await expect.element(page.getByText('No indexer is configured yet.')).toBeVisible();
+	await userEvent.fill(page.getByRole('spinbutton', { name: 'RSS sync interval (minutes)' }), '5');
+	await userEvent.click(page.getByRole('button', { name: 'Save RSS setting' }));
+	await expect.element(page.getByText('Saved RSS interval 10 min.')).toBeVisible();
+	expect(api.saveIndexerSettings).toHaveBeenCalledWith(5, 1);
+
+	await cleanup();
+	api.saveIndexerSettings.mockResolvedValue({
+		fields: [],
+		rss: { minutes: 0, clamped: 0, enabled: false, revision: 2 }
+	});
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.fill(page.getByRole('spinbutton', { name: 'RSS sync interval (minutes)' }), '0');
+	await userEvent.click(page.getByRole('button', { name: 'Save RSS setting' }));
+	await expect
+		.element(page.getByText('RSS is disabled while the interval is zero or below.').first())
+		.toBeVisible();
+});
+
+test('the generated indexer form submits the key and an expected revision', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.createIndexer.mockResolvedValue({
+		...structuredClone(configuredIndexer),
+		id: 2,
+		key: 'news'
+	});
+	await render(Indexers, { props: { editable: true } });
+	await expect.element(page.getByRole('button', { name: 'Add indexer' })).toBeVisible();
+	await userEvent.fill(page.getByRole('textbox', { name: 'Key' }), 'news');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'News');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Base URL' }), 'http://indexer.test');
+	await userEvent.fill(page.getByLabelText('API key'), 'secret-key');
+	await userEvent.click(page.getByRole('button', { name: 'Add indexer' }));
+	await expect.element(page.getByText('Saved News.')).toBeVisible();
+	expect(api.createIndexer).toHaveBeenCalledWith(
+		expect.objectContaining({ key: 'news', expectedRevision: 0, apiKey: 'secret-key' })
+	);
+});
+
+test('a duplicate create names the existing key, not a revision conflict', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.createIndexer.mockRejectedValue(new ApiError(409, 'indexer_exists'));
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.fill(page.getByRole('textbox', { name: 'Key' }), 'news');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'News');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Base URL' }), 'http://indexer.test');
+	await userEvent.fill(page.getByLabelText('API key'), 'secret-key');
+	await userEvent.click(page.getByRole('button', { name: 'Add indexer' }));
+	await expect.element(page.getByText('An indexer with that key already exists.')).toBeVisible();
+	expect(document.body.textContent).not.toContain('changed elsewhere');
+
+	await cleanup();
+	api.createIndexer.mockRejectedValue(new ApiError(400, 'body_invalid'));
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.fill(page.getByRole('textbox', { name: 'Key' }), 'news');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'News');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Base URL' }), 'http://indexer.test');
+	await userEvent.fill(page.getByLabelText('API key'), 'secret-key');
+	await userEvent.click(page.getByRole('button', { name: 'Add indexer' }));
+	await expect.element(page.getByText('Check the indexer fields and try again.')).toBeVisible();
+});
+
+test('a Prowlarr pull submits the credential and reloads the sources', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.pullIndexers.mockResolvedValue({
+		added: 2,
+		skipped: 1,
+		sources: [structuredClone(configuredIndexer)]
+	});
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.fill(
+		page.getByRole('textbox', { name: 'Prowlarr base URL' }),
+		'http://prowlarr.test'
+	);
+	await userEvent.fill(page.getByLabelText('Prowlarr API key'), 'pull-key');
+	await userEvent.click(page.getByRole('button', { name: 'Pull indexers' }));
+	await expect.element(page.getByText('Pulled 2 indexers, skipped 1.')).toBeVisible();
+	expect(api.pullIndexers).toHaveBeenCalledWith({
+		baseUrl: 'http://prowlarr.test',
+		apiKey: 'pull-key'
+	});
+	expect(api.indexers).toHaveBeenCalledTimes(2);
+});
+
+test('a denied indexer load names the permission and hides edit controls', async () => {
+	api.indexers.mockRejectedValue(new ApiError(403, 'forbidden'));
+	api.indexerSettings.mockRejectedValue(new ApiError(403, 'forbidden'));
+	await render(Indexers, { props: { editable: false } });
+	await expect.element(page.getByText('This account cannot manage indexers.')).toBeVisible();
+	expect(page.getByRole('button', { name: 'Add indexer' }).query()).toBeNull();
 });
