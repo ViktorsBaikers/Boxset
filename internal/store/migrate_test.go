@@ -318,7 +318,8 @@ func TestMigrate(t *testing.T) {
 		if configs != 0 {
 			t.Fatalf("auth_current_config = %d rows before reconciliation, want 0", configs)
 		}
-		for _, table := range []string{"auth_execution", "client_config", "client_config_credential", "client_config_schema", "client_config_capability", "client_config_saved_policy"} {
+		for _, table := range []string{"auth_execution", "client_config", "client_config_credential", "client_config_schema", "client_config_capability", "client_config_saved_policy",
+			"grab_selection", "selected_work", "selected_member", "grab_intent", "grab_submission", "grab_observation", "member_admission", "member_custody", "grab_removal", "grab_correction", "grab_correction_member"} {
 			var present int
 			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?`, table).Scan(&present); err != nil {
 				return err
@@ -2676,4 +2677,347 @@ func TestClientConfigRequestIndex(t *testing.T) {
 	}); err == nil {
 		t.Fatal("a credential binding to an absent secret key was accepted")
 	}
+}
+
+// TestGrabSelectionSchema proves the complete 00017 grab/selection half: the
+// table, key, foreign-key, unique, check and index inventory, valid lineage rows
+// surviving a reopen, and the wrong-key and absent-parent mutants each refused.
+func TestGrabSelectionSchema(t *testing.T) {
+	ctx := t.Context()
+	db, path := openThrough(t, 17)
+	var installation string
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("a", 64)
+	key := strings.Repeat("b", 64)
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		for _, query := range []string{
+			`INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+				origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
+				remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
+			 VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+				'http', '127.0.0.1', 8080, NULL, '', 1, '{}', NULL, NULL, 1, 1)`,
+			`INSERT INTO indexer_config (key, name, kind, base_url, api_path, secret_id, enabled, priority,
+				config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+			 VALUES ('news', 'News', 'newznab', 'https://indexer.test', '/api', 1, 1, 5, 1, 1, 10, 60, 5, 60, 1, 1)`,
+			`INSERT INTO indexer_search (id, source_id, mode, state, accepted_at, completed_queries, total_queries,
+				physical_reserved, physical_finished, revision)
+			 VALUES (1, 1, 'interactive', 'complete', 1, 1, 1, 1, 1, 1)`,
+			`INSERT INTO indexer_query (id, search_id, mode, query, state, physical_used, result_count, reason, revision)
+			 VALUES (1, 1, 'movie', 'Dune', 'complete', 1, 1, '', 1)`,
+			`INSERT INTO release_artifact (id, kind, sha256, infohash_v1, infohash_v2, size_bytes, expires_at, staging, locator, decoded_length, created_at)
+			 VALUES (1, 'nzb', NULL, NULL, NULL, NULL, NULL, 'unknown', 'https://indexer.test/get/1', NULL, 1)`,
+			`INSERT INTO release_cache (id, source_id, search_id, query_id, key, revision, protocol, name, artifact_id, body, created_at)
+			 VALUES (1, 1, 1, 1, 'rel-1', 1, 'usenet', 'Dune 2021 1080p', 1, '{}', 1)`,
+			`INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:1', 'movie', 'Dune')`,
+			`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			 VALUES (1, 1, 'primary', 'Dune', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', NULL)`,
+			`INSERT INTO auth_execution (id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id,
+				subject_kind, subject_key, subject_user_id, credential_kind, credential_revision, permission_revision,
+				identity_config_revision, restore_epoch, accepted_rights, payload_sha256, binding_sha256, expires_at, created_at)
+			 VALUES (1, '` + installation + `', 'user_execution', 'grab', 1, 'release', 1, 'user', '` + key + `', 7,
+				'key', 1, 1, 1, 1, '["library:read"]', '` + digest + `', '` + key + `', 999999, 1)`,
+			`INSERT INTO grab_selection (search_id, release_id, release_revision, config_revision, expires_at, revision, created_at)
+			 VALUES (1, 1, 1, 1, 999999, 1, 1)`,
+			`INSERT INTO selected_work (id, client_id, release_id, execution_id, installation_id, subject_kind, subject_key,
+				protocol, release_key, state, revision, created_at, updated_at)
+			 VALUES (1, 'cinema', 1, 1, '` + installation + `', 'user', '` + key + `', 'usenet', 'rel-1', 'accepted', 1, 1, 1)`,
+			`INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state) VALUES (1, 1, 1, 'pending')`,
+			`INSERT INTO grab_intent (id, selected_work_id, client_id, release_id, release_revision, search_id, query_id,
+				artifact_id, execution_id, protocol, kind, title, manifest_sha256, intent_sha256, state, revision, created_at, updated_at)
+			 VALUES (1, 1, 'cinema', 1, 1, 1, 1, 1, 1, 'usenet', 'nzb', 'Dune 2021 1080p', '` + digest + `', '` + digest + `',
+				'pending', 1, 1, 1)`,
+			`INSERT INTO grab_submission (id, intent_id, attempt, state, item_id, reason, revision, created_at, updated_at)
+			 VALUES (1, 1, 1, 'pending', '', '', 1, 1, 1)`,
+			`INSERT INTO grab_observation (id, submission_id, ordinal, item_id, name, size_bytes, state, observed_at)
+			 VALUES (1, 1, 0, 'nzo-1', 'Dune 2021 1080p', 1000, 'observed', 1)`,
+			`INSERT INTO member_admission (selected_work_id, slot_id, observation_id, decision, reason, evidence_sha256, admitted_at)
+			 VALUES (1, 1, 1, 'admitted', '', '` + digest + `', 1)`,
+			`INSERT INTO member_custody (selected_work_id, slot_id, root_key, relative_path, state, revision, updated_at)
+			 VALUES (1, 1, 'movies', 'Dune/file.mkv', 'held', 1, 1)`,
+			`INSERT INTO grab_removal (id, selected_work_id, slot_id, execution_id, effect, state, reason, revision, created_at, updated_at)
+			 VALUES (1, 1, 1, 1, 'record_only', 'requested', '', 1, 1, 1)`,
+			`INSERT INTO grab_correction (id, namespace, operation_id, execution_id, subject_key, member_denominator,
+				payload_sha256, binding_sha256, state, created_at)
+			 VALUES (1, 'grab', 1, 1, '` + key + `', 1, '` + digest + `', '` + digest + `', 'accepted', 1)`,
+			`INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
+			 VALUES (1, 1, 1, 'succeeded', '')`,
+		} {
+			if _, err := tx.ExecContext(ctx, query); err != nil {
+				return fmt.Errorf("%s: %w", query, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	invalid := func(name, query string) {
+		t.Helper()
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, query)
+			return err
+		}); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+	invalid("an intent with an absent selected work", `INSERT INTO grab_intent (id, selected_work_id, client_id, release_id,
+		release_revision, search_id, query_id, artifact_id, execution_id, protocol, kind, title, manifest_sha256, intent_sha256,
+		state, revision, created_at, updated_at)
+		VALUES (99, 99, 'cinema', 1, 1, 1, 1, 1, 1, 'usenet', 'nzb', 'Dune', '`+digest+`', '`+digest+`', 'pending', 1, 1, 1)`)
+	invalid("a member with an absent selected work", `INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state)
+		VALUES (99, 1, 2, 'pending')`)
+	invalid("a submission with an absent intent", `INSERT INTO grab_submission (id, intent_id, attempt, state, item_id, reason, revision, created_at, updated_at)
+		VALUES (99, 99, 1, 'pending', '', '', 1, 1, 1)`)
+	invalid("a second intent for one work", `INSERT INTO grab_intent (id, selected_work_id, client_id, release_id,
+		release_revision, search_id, query_id, artifact_id, execution_id, protocol, kind, title, manifest_sha256, intent_sha256,
+		state, revision, created_at, updated_at)
+		VALUES (100, 1, 'cinema', 1, 1, 1, 1, 1, 1, 'usenet', 'nzb', 'Dune', '`+digest+`', '`+digest+`', 'pending', 1, 1, 1)`)
+	invalid("an admission for a non-member slot", `INSERT INTO member_admission (selected_work_id, slot_id, observation_id, decision, reason, evidence_sha256, admitted_at)
+		VALUES (1, 2, 1, 'admitted', '', '`+digest+`', 1)`)
+	invalid("an invalid work protocol", `UPDATE selected_work SET protocol = 'ftp' WHERE id = 1`)
+	invalid("a duplicate correction key", `INSERT INTO grab_correction (id, namespace, operation_id, execution_id, subject_key,
+		member_denominator, payload_sha256, binding_sha256, state, created_at)
+		VALUES (99, 'grab', 1, 1, '`+key+`', 1, '`+digest+`', '`+digest+`', 'accepted', 1)`)
+
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		for _, table := range []string{
+			"grab_selection", "selected_work", "selected_member", "grab_intent", "grab_submission",
+			"grab_observation", "member_admission", "member_custody", "grab_removal", "grab_correction", "grab_correction_member",
+		} {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?`, table).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("grab table %s missing", table)
+			}
+		}
+		for _, index := range []string{
+			"grab_selection_expiry", "selected_work_state", "selected_member_slot",
+			"grab_intent_state", "grab_submission_state", "grab_removal_state", "grab_correction_state",
+		} {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = ?`, index).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("grab index %s missing", index)
+			}
+		}
+		for table, want := range map[string]int{
+			"grab_selection": 2, "selected_work": 3, "selected_member": 2, "grab_intent": 7,
+			"grab_submission": 1, "grab_observation": 1, "member_admission": 3, "member_custody": 2,
+			"grab_removal": 3, "grab_correction": 1, "grab_correction_member": 2,
+		} {
+			rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_list(`+table+`)`)
+			if err != nil {
+				return err
+			}
+			n := 0
+			for rows.Next() {
+				n++
+			}
+			_ = rows.Close()
+			if n != want {
+				t.Fatalf("%s foreign keys = %d, want %d", table, n, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openSet(t, path, Options{}, migrationsThrough(t, 17))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.Read(ctx, func(tx *sql.Tx) error {
+		var intents, members, corrections int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM grab_intent`).Scan(&intents); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM selected_member`).Scan(&members); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM grab_correction`).Scan(&corrections); err != nil {
+			return err
+		}
+		if intents != 1 || members != 1 || corrections != 1 {
+			t.Fatalf("reopened rows = %d/%d/%d, want 1/1/1", intents, members, corrections)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedGrabBase inserts the minimal valid lineage a correction or removal row
+// needs: one client, one source/search/query, one release, one title/slot and one
+// user execution.
+func seedGrabBase(t *testing.T) (*DB, string, string) {
+	t.Helper()
+	db, _ := openThrough(t, 17)
+	var installation string
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("a", 64)
+	key := strings.Repeat("b", 64)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		for _, query := range []string{
+			`INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+				origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
+				remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
+			 VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+				'http', '127.0.0.1', 8080, NULL, '', 1, '{}', NULL, NULL, 1, 1)`,
+			`INSERT INTO indexer_config (key, name, kind, base_url, api_path, secret_id, enabled, priority,
+				config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+			 VALUES ('news', 'News', 'newznab', 'https://indexer.test', '/api', 1, 1, 5, 1, 1, 10, 60, 5, 60, 1, 1)`,
+			`INSERT INTO indexer_search (id, source_id, mode, state, accepted_at, completed_queries, total_queries,
+				physical_reserved, physical_finished, revision)
+			 VALUES (1, 1, 'interactive', 'complete', 1, 1, 1, 1, 1, 1)`,
+			`INSERT INTO indexer_query (id, search_id, mode, query, state, physical_used, result_count, reason, revision)
+			 VALUES (1, 1, 'movie', 'Dune', 'complete', 1, 1, '', 1)`,
+			`INSERT INTO release_artifact (id, kind, sha256, infohash_v1, infohash_v2, size_bytes, expires_at, staging, locator, decoded_length, created_at)
+			 VALUES (1, 'nzb', NULL, NULL, NULL, NULL, NULL, 'unknown', '', NULL, 1)`,
+			`INSERT INTO release_cache (id, source_id, search_id, query_id, key, revision, protocol, name, artifact_id, body, created_at)
+			 VALUES (1, 1, 1, 1, 'rel-1', 1, 'usenet', 'Dune 2021 1080p', 1, '{}', 1)`,
+			`INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:1', 'movie', 'Dune')`,
+			`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			 VALUES (1, 1, 'primary', 'Dune', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', NULL)`,
+			`INSERT INTO auth_execution (id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id,
+				subject_kind, subject_key, subject_user_id, credential_kind, credential_revision, permission_revision,
+				identity_config_revision, restore_epoch, accepted_rights, payload_sha256, binding_sha256, expires_at, created_at)
+			 VALUES (1, '` + installation + `', 'user_execution', 'grab', 1, 'release', 1, 'user', '` + key + `', 7,
+				'key', 1, 1, 1, 1, '["library:read"]', '` + digest + `', '` + key + `', 999999, 1)`,
+		} {
+			if _, err := tx.ExecContext(t.Context(), query); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return db, digest, key
+}
+
+// TestCorrectionSchema proves the correction record and its members: the unique
+// namespace/operation key, the member denominator, the observed outcome
+// vocabulary, the execution parent and the immutable replay rows.
+func TestCorrectionSchema(t *testing.T) {
+	db, digest, key := seedGrabBase(t)
+	invalid := func(name, query string) {
+		t.Helper()
+		if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), query)
+			return err
+		}); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		for _, query := range []string{
+			`INSERT INTO grab_correction (id, namespace, operation_id, execution_id, subject_key, member_denominator,
+				payload_sha256, binding_sha256, state, created_at)
+			 VALUES (1, 'removal', 5, 1, '` + key + `', 2, '` + digest + `', '` + digest + `', 'accepted', 1)`,
+			`INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
+			 VALUES (1, 1, 1, 'succeeded', 'evidence')`,
+			`INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
+			 VALUES (1, 2, 1, 'remaining_fault', '')`,
+		} {
+			if _, err := tx.ExecContext(t.Context(), query); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	invalid("a duplicate namespace/operation", `INSERT INTO grab_correction (id, namespace, operation_id, execution_id,
+		subject_key, member_denominator, payload_sha256, binding_sha256, state, created_at)
+		VALUES (2, 'removal', 5, 1, '`+key+`', 1, '`+digest+`', '`+digest+`', 'accepted', 1)`)
+	invalid("an absent execution parent", `INSERT INTO grab_correction (id, namespace, operation_id, execution_id,
+		subject_key, member_denominator, payload_sha256, binding_sha256, state, created_at)
+		VALUES (3, 'grab', 6, 99, '`+key+`', 1, '`+digest+`', '`+digest+`', 'accepted', 1)`)
+	invalid("a zero member denominator", `INSERT INTO grab_correction (id, namespace, operation_id, execution_id,
+		subject_key, member_denominator, payload_sha256, binding_sha256, state, created_at)
+		VALUES (4, 'grab', 7, 1, '`+key+`', 0, '`+digest+`', '`+digest+`', 'accepted', 1)`)
+	invalid("an unknown correction namespace", `INSERT INTO grab_correction (id, namespace, operation_id, execution_id,
+		subject_key, member_denominator, payload_sha256, binding_sha256, state, created_at)
+		VALUES (5, 'import', 8, 1, '`+key+`', 1, '`+digest+`', '`+digest+`', 'accepted', 1)`)
+	invalid("an unknown member outcome", `INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
+		VALUES (1, 3, 1, 'skipped', '')`)
+	invalid("a member of an absent correction", `INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
+		VALUES (99, 1, 1, 'succeeded', '')`)
+	if n := rawRows(t, dbPathOf(t, db), `SELECT namespace || '|' || operation_id FROM grab_correction ORDER BY id`); len(n) != 1 || n[0] != "removal|5" {
+		t.Fatalf("corrections = %v", n)
+	}
+}
+
+// TestRemovalCorrectionSchema proves the removal record: one removal per selected
+// member and execution, the closed effect vocabulary, the member and execution
+// parents, and the replay row surviving a reopen.
+func TestRemovalCorrectionSchema(t *testing.T) {
+	db, digest, key := seedGrabBase(t)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		for _, query := range []string{
+			`INSERT INTO selected_work (id, client_id, release_id, execution_id, installation_id, subject_kind, subject_key,
+				protocol, release_key, state, revision, created_at, updated_at)
+			 VALUES (1, 'cinema', 1, 1, (SELECT install_id FROM installation WHERE id = 1), 'user', '` + key + `',
+				'usenet', 'rel-1', 'submitted', 1, 1, 1)`,
+			`INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state) VALUES (1, 1, 1, 'admitted')`,
+			`INSERT INTO grab_removal (id, selected_work_id, slot_id, execution_id, effect, state, reason, revision, created_at, updated_at)
+			 VALUES (1, 1, 1, 1, 'record_and_payload', 'requested', '', 1, 1, 1)`,
+		} {
+			if _, err := tx.ExecContext(t.Context(), query); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	invalid := func(name, query string) {
+		t.Helper()
+		if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), query)
+			return err
+		}); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+	invalid("a duplicate removal", `INSERT INTO grab_removal (id, selected_work_id, slot_id, execution_id, effect, state, reason, revision, created_at, updated_at)
+		VALUES (2, 1, 1, 1, 'record_only', 'requested', '', 1, 1, 1)`)
+	invalid("an absent member", `INSERT INTO grab_removal (id, selected_work_id, slot_id, execution_id, effect, state, reason, revision, created_at, updated_at)
+		VALUES (3, 1, 2, 1, 'record_only', 'requested', '', 1, 1, 1)`)
+	invalid("an absent execution", `INSERT INTO grab_removal (id, selected_work_id, slot_id, execution_id, effect, state, reason, revision, created_at, updated_at)
+		VALUES (4, 1, 1, 99, 'record_only', 'requested', '', 1, 1, 1)`)
+	invalid("an unknown effect", `INSERT INTO grab_removal (id, selected_work_id, slot_id, execution_id, effect, state, reason, revision, created_at, updated_at)
+		VALUES (5, 1, 1, 1, 'delete_media', 'requested', '', 1, 1, 1)`)
+	if n := rawRows(t, dbPathOf(t, db), `SELECT effect || '|' || state FROM grab_removal`); len(n) != 1 || n[0] != "record_and_payload|requested" {
+		t.Fatalf("removals = %v", n)
+	}
+	_ = digest
+}
+
+func dbPathOf(t *testing.T, db *DB) string {
+	t.Helper()
+	var path string
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `PRAGMA database_list`).Scan(new(int), new(string), &path)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

@@ -243,3 +243,60 @@ func (q *Queries) InsertRelease(ctx context.Context, arg InsertReleaseParams) (i
 	err := row.Scan(&id)
 	return id, err
 }
+
+const getReleaseArtifactForRelease = `-- name: GetReleaseArtifactForRelease :one
+SELECT a.id, a.kind, a.sha256, a.infohash_v1, a.infohash_v2, a.size_bytes, a.expires_at, a.staging, a.locator, a.decoded_length, a.created_at
+FROM release_cache r
+JOIN release_artifact a ON a.id = r.artifact_id
+WHERE r.id = ?
+`
+
+func (q *Queries) GetReleaseArtifactForRelease(ctx context.Context, releaseID int64) (ReleaseArtifact, error) {
+	row := q.db.QueryRowContext(ctx, getReleaseArtifactForRelease, releaseID)
+	var i ReleaseArtifact
+	err := row.Scan(
+		&i.ID,
+		&i.Kind,
+		&i.Sha256,
+		&i.InfohashV1,
+		&i.InfohashV2,
+		&i.SizeBytes,
+		&i.ExpiresAt,
+		&i.Staging,
+		&i.Locator,
+		&i.DecodedLength,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const sealReleaseArtifact = `-- name: SealReleaseArtifact :execrows
+UPDATE release_artifact SET
+    sha256 = ?, infohash_v1 = ?, infohash_v2 = ?, size_bytes = ?, decoded_length = ?,
+    staging = 'validated'
+WHERE id = ? AND staging IN ('unknown', 'staging') AND sha256 IS NULL
+`
+
+type SealReleaseArtifactParams struct {
+	Sha256        sql.NullString
+	InfohashV1    sql.NullString
+	InfohashV2    sql.NullString
+	SizeBytes     sql.NullInt64
+	DecodedLength sql.NullInt64
+	ID            int64
+}
+
+func (q *Queries) SealReleaseArtifact(ctx context.Context, arg SealReleaseArtifactParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, sealReleaseArtifact,
+		arg.Sha256,
+		arg.InfohashV1,
+		arg.InfohashV2,
+		arg.SizeBytes,
+		arg.DecodedLength,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}

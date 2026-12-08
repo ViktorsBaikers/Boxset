@@ -14,6 +14,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/redact"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 	"golang.org/x/text/encoding/charmap"
 )
@@ -40,6 +42,10 @@ const (
 	// pullPage is one Prowlarr answer's document cap, already inside the outbound
 	// body cap; the extra check keeps a hostile answer from reaching the decoder.
 	pullPage = 4 << 20
+	// grabSelectionTTLSeconds bounds how long a completed interactive search's
+	// releases stay selectable. A grab after it is release_expired, so the user
+	// runs a targeted re-search instead of grabbing stale data.
+	grabSelectionTTLSeconds = 3600
 )
 
 // RSSMinutes clamps one stored RSS sync interval. A value at or below zero
@@ -302,7 +308,7 @@ func (s *Source) RSS(ctx context.Context, id SourceID, storedMinutes int, park f
 	query.Set("extended", "1")
 	query.Set("limit", strconv.Itoa(rssFeedPage))
 	endpoint.RawQuery = query.Encode()
-	return s.runRead(ctx, row, origin, endpoint, "indexer.rss", park, func() (SearchID, QueryID, error) {
+	return s.runRead(ctx, row, origin, endpoint, "indexer.rss", park, false, func() (SearchID, QueryID, error) {
 		return s.openSearch(ctx, row, "rss", "rss")
 	})
 }
@@ -310,7 +316,7 @@ func (s *Source) RSS(ctx context.Context, id SourceID, storedMinutes int, park f
 // runRead performs one admitted source read: reserve, send, parse, persist and
 // close the search. RSS and Search differ only in the endpoint they build and the
 // search they open.
-func (s *Source) runRead(ctx context.Context, row storedb.IndexerConfig, origin outbound.Origin, endpoint *url.URL, opName string, park func(context.Context, func(context.Context) error) error, open func() (SearchID, QueryID, error)) (RSSResult, error) {
+func (s *Source) runRead(ctx context.Context, row storedb.IndexerConfig, origin outbound.Origin, endpoint *url.URL, opName string, park func(context.Context, func(context.Context) error) error, interactive bool, open func() (SearchID, QueryID, error)) (RSSResult, error) {
 	credential, err := s.credential(ctx, row)
 	if err != nil {
 		return RSSResult{}, err
@@ -342,7 +348,7 @@ func (s *Source) runRead(ctx context.Context, row storedb.IndexerConfig, origin 
 		_ = s.closeRSSSearch(ctx, searchID, queryID, "unavailable", "feed_malformed", 0)
 		return RSSResult{SearchID: searchID, State: "unavailable"}, fmt.Errorf("%w: feed malformed", ErrTestFailed)
 	}
-	releases, err := s.persistReleases(ctx, row, searchID, queryID, items)
+	releases, err := s.persistReleases(ctx, row, searchID, queryID, items, interactive)
 	if err != nil {
 		s.RecordFailure(ctx, SourceID(row.ID), "release_persist_failed")
 		_ = s.closeRSSSearch(ctx, searchID, queryID, "unavailable", "release_persist_failed", 0)
@@ -687,7 +693,7 @@ func admitItem(item oneItem, channel string) (feedItem, string) {
 
 // persistReleases writes every admitted item as one canonical Release. The
 // source/key relationship is unique, so a replayed pull adds no duplicate.
-func (s *Source) persistReleases(ctx context.Context, row storedb.IndexerConfig, searchID SearchID, queryID QueryID, items []feedItem) ([]Release, error) {
+func (s *Source) persistReleases(ctx context.Context, row storedb.IndexerConfig, searchID SearchID, queryID QueryID, items []feedItem, interactive bool) ([]Release, error) {
 	var out []Release
 	// Two feed items can share one retained key. The source/key row is unique, so
 	// the pass keeps one release per key and the refreshed body of the later item.
@@ -712,12 +718,15 @@ func (s *Source) persistReleases(ctx context.Context, row storedb.IndexerConfig,
 				artifact = existing.ArtifactID
 			}
 			artifactKind := "nzb"
-			if item.Protocol == "torrent" || row.Kind == "torznab" {
+			switch {
+			case strings.HasPrefix(strings.ToLower(strings.TrimSpace(item.Link)), "magnet:"):
+				artifactKind = "magnet"
+			case item.Protocol == "torrent" || row.Kind == "torznab":
 				artifactKind = "torrent"
 			}
 			if !artifact.Valid && item.Link != "" {
 				artifactID, err := q.InsertReleaseArtifact(ctx, storedb.InsertReleaseArtifactParams{
-					Kind: artifactKind, Staging: "unknown", CreatedAt: now,
+					Kind: artifactKind, Staging: "unknown", Locator: artifactLocator(item.Link), CreatedAt: now,
 				})
 				if err != nil {
 					return err
@@ -773,6 +782,18 @@ func (s *Source) persistReleases(ctx context.Context, row storedb.IndexerConfig,
 				SearchID: int64(searchID), ReleaseID: releaseID, Position: int64(position),
 			}); err != nil {
 				return err
+			}
+			// A completed interactive search leaves its retained releases
+			// selectable for a bounded time, so a later grab resolves the exact
+			// search and revision instead of release_expired.
+			if interactive {
+				if err := q.InsertGrabSelection(ctx, storedb.InsertGrabSelectionParams{
+					SearchID: int64(release.Ref.SearchID), ReleaseID: releaseID, ReleaseRevision: release.Ref.Revision,
+					ConfigRevision: row.ConfigRevision, ExpiresAt: now + grabSelectionTTLSeconds,
+					Revision: 1, CreatedAt: now,
+				}); err != nil {
+					return err
+				}
 			}
 			if at, seen := byKey[key]; seen {
 				out[at] = release
@@ -966,7 +987,7 @@ func (s *Source) Search(ctx context.Context, id SourceID, text string) (RSSResul
 	endpoint.RawQuery = query.Encode()
 	// A finite search runs its send directly: only a caller that owns an attempt
 	// can hand a slot back while the send waits.
-	return s.runRead(ctx, row, origin, endpoint, "indexer.search", nil, func() (SearchID, QueryID, error) {
+	return s.runRead(ctx, row, origin, endpoint, "indexer.search", nil, true, func() (SearchID, QueryID, error) {
 		return s.openSearch(ctx, row, "interactive", text)
 	})
 }
@@ -1093,16 +1114,21 @@ func pullKey(name, baseURL string) string {
 }
 
 // privateHost reports whether a configured host is a private or loopback literal
-// or a single-label LAN name, which the outbound client may admit for it.
+// (carrier-grade NAT included) or a single-label LAN name, which the outbound
+// client may admit for it.
 func privateHost(host string) bool {
 	if host == "localhost" {
 		return true
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+		return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || cgnatPrefix.Contains(addr)
 	}
 	return !strings.Contains(host, ".")
 }
+
+// cgnatPrefix is the carrier-grade NAT range, which is global unicast by Go's
+// classification but never a public fetch origin.
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 // ledger is one query's durable physical-attempt accounting.
 type ledger struct {
@@ -1293,4 +1319,202 @@ func (l *ledger) finish(ctx context.Context, response outbound.Response, callErr
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// Artifact errors. A fetch that cannot name an admitted artifact, whose locator
+// is not a fetchable URL, or whose answer redirects away from a magnet sends no
+// hand-off to any client.
+var (
+	ErrArtifactUnavailable  = errors.New("indexer: artifact_unavailable")
+	ErrArtifactInvalid      = errors.New("indexer: artifact_invalid")
+	ErrArtifactRedirect     = errors.New("indexer: artifact_redirect_denied")
+	ErrReleaseRevisionGone  = errors.New("indexer: release_revision_gone")
+	ErrArtifactSinkRequired = errors.New("indexer: artifact_sink_required")
+)
+
+// ArtifactFetch is the small result a streamed artifact read returns. Magnet is
+// the admitted redirect target; an empty value means the caller's sink consumed
+// the complete document.
+type ArtifactFetch struct {
+	Magnet string `json:"magnet,omitempty"`
+}
+
+// FetchArtifact streams one retained release's artifact through the shared
+// outbound client into sink. The source sends under its stored grab allowance.
+// A redirect is never followed: a magnet Location is returned for the client's
+// recorded capability, and any other redirect is refused before a second origin
+// is contacted. A validated sink saw the complete document before this returns.
+func (s *Source) FetchArtifact(ctx context.Context, id ReleaseID, revision int64, sink *outbound.BodySink) (ArtifactFetch, error) {
+	var release storedb.ReleaseCache
+	var artifact storedb.ReleaseArtifact
+	var row storedb.IndexerConfig
+	if err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		var err error
+		release, err = q.GetRelease(ctx, int64(id))
+		if err != nil {
+			return err
+		}
+		if release.Revision != revision {
+			return ErrReleaseRevisionGone
+		}
+		artifact, err = q.GetReleaseArtifactForRelease(ctx, int64(id))
+		if err != nil {
+			return err
+		}
+		row, err = q.GetIndexer(ctx, release.SourceID)
+		if err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ArtifactFetch{}, ErrArtifactUnavailable
+		}
+		return ArtifactFetch{}, err
+	}
+	locator := strings.TrimSpace(artifact.Locator)
+	if artifact.Kind == "magnet" || strings.HasPrefix(strings.ToLower(locator), "magnet:") {
+		if locator == "" {
+			return ArtifactFetch{}, ErrArtifactUnavailable
+		}
+		return ArtifactFetch{Magnet: locator}, nil
+	}
+	if sink == nil || sink.Consume == nil || sink.MaxDecodedBytes < 1 {
+		return ArtifactFetch{}, ErrArtifactSinkRequired
+	}
+	if locator == "" {
+		return ArtifactFetch{}, ErrArtifactUnavailable
+	}
+	target, err := url.Parse(locator)
+	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+		return ArtifactFetch{}, ErrArtifactInvalid
+	}
+	locOrigin, err := originOfURL(target)
+	if err != nil {
+		return ArtifactFetch{}, ErrArtifactInvalid
+	}
+	sourceOrigin, _, _, err := originOf(row)
+	if err != nil {
+		return ArtifactFetch{}, err
+	}
+	// A feed-provided locator never becomes an approved private origin. Only the
+	// configured source origin may be a LAN address; every other fetch origin
+	// must be public unicast before any request is built.
+	if locOrigin != sourceOrigin && privateHost(locOrigin.Host) {
+		return ArtifactFetch{}, ErrArtifactInvalid
+	}
+	var credential *outbound.Credential
+	if locOrigin == sourceOrigin {
+		// The stored key travels only to the configured source origin. A download
+		// link on any other host receives no credential.
+		credential, err = s.credential(ctx, row)
+		if err != nil {
+			return ArtifactFetch{}, err
+		}
+	}
+	secretID, secretVersion := s.secretVersion(ctx, row.Key)
+	op := outbound.Op{
+		Name: "indexer.grab", Target: &outbound.Target{ID: row.Key, Origin: locOrigin, Private: locOrigin == sourceOrigin && privateHost(locOrigin.Host), Credential: credential},
+		Method: http.MethodGet, URL: target, Safe: true, ConfigRevision: row.ConfigRevision,
+		Budget:       outbound.Budget{Indexer: row.Key, Policy: grabPolicyOf(row)},
+		ResponseBody: sink,
+		BeforeSend: func(ctx context.Context) error {
+			return s.recheckTest(ctx, row, secretID, secretVersion)
+		},
+	}
+	response, err := s.client.Do(ctx, op, nil)
+	if err != nil {
+		return ArtifactFetch{}, err
+	}
+	switch {
+	case response.Status >= 200 && response.Status < 300:
+		return ArtifactFetch{}, nil
+	case isRedirectStatus(response.Status):
+		location := strings.TrimSpace(response.Header.Get("Location"))
+		if strings.HasPrefix(strings.ToLower(location), "magnet:") {
+			return ArtifactFetch{Magnet: location}, nil
+		}
+		return ArtifactFetch{}, ErrArtifactRedirect
+	default:
+		return ArtifactFetch{}, ErrArtifactUnavailable
+	}
+}
+
+// grabPolicyOf is the configured grab allowance one artifact read charges.
+func grabPolicyOf(row storedb.IndexerConfig) *outbound.Policy {
+	return &outbound.Policy{
+		Kind: outbound.BudgetGrab, Limit: uint32(row.GrabLimit),
+		WindowSeconds: uint32(row.GrabWindowS), Revision: row.ConfigRevision,
+	}
+}
+
+func isRedirectStatus(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+// originOfURL parses one locator into its approved origin. Credentials are
+// scoped by comparing the origin, never by a host suffix.
+func originOfURL(target *url.URL) (outbound.Origin, error) {
+	if target == nil || target.Hostname() == "" {
+		return outbound.Origin{}, ErrArtifactInvalid
+	}
+	port := 443
+	if target.Scheme == "http" {
+		port = 80
+	}
+	if written := target.Port(); written != "" {
+		var n int
+		if _, err := fmt.Sscanf(written, "%d", &n); err != nil {
+			return outbound.Origin{}, ErrArtifactInvalid
+		}
+		port = n
+	}
+	return outbound.Origin{Scheme: target.Scheme, Host: target.Hostname(), Port: port}, nil
+}
+
+// artifactLocator is the fetchable artifact location retained beside a release.
+// A query credential is stripped here: the stored API key is attached only at
+// the source origin by the outbound call, and a raw link carrying its own key is
+// never persisted.
+func artifactLocator(link string) string {
+	link = strings.TrimSpace(link)
+	if link == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(link), "magnet:") {
+		if len(link) <= 1024 {
+			return link
+		}
+		return ""
+	}
+	parsed, err := url.Parse(link)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	// A locator's userinfo is a credential the feed embedded; it is never stored.
+	parsed.User = nil
+	query := parsed.Query()
+	for name := range query {
+		switch strings.ToLower(name) {
+		case "apikey", "api_key", "key", "token", "passkey", "auth", "password":
+			query.Del(name)
+		default:
+			// The shared redactor names every credential-bearing parameter, so a
+			// refresh/access token never becomes a retained locator.
+			if redact.SecretKey(name) {
+				query.Del(name)
+			}
+		}
+	}
+	parsed.RawQuery = query.Encode()
+	out := parsed.String()
+	if len(out) > 1024 {
+		return ""
+	}
+	return out
 }

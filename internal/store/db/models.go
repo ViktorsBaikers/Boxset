@@ -141,6 +141,138 @@ type ClientConfigSavedPolicy struct {
 	ProvenanceDigest     string
 }
 
+type GrabCorrection struct {
+	ID                int64
+	Namespace         string
+	OperationID       int64
+	ExecutionID       int64
+	SubjectKey        string
+	MemberDenominator int64
+	PayloadSha256     string
+	BindingSha256     string
+	State             string
+	CreatedAt         int64
+}
+
+type GrabCorrectionMember struct {
+	CorrectionID  int64
+	Ordinal       int64
+	SlotID        int64
+	Outcome       string
+	CheckEvidence string
+}
+
+type GrabIntent struct {
+	ID              int64
+	SelectedWorkID  int64
+	ClientID        string
+	ReleaseID       int64
+	ReleaseRevision int64
+	SearchID        int64
+	QueryID         int64
+	ArtifactID      int64
+	ExecutionID     int64
+	Protocol        string
+	Kind            string
+	Title           string
+	ManifestSha256  string
+	IntentSha256    string
+	State           string
+	Revision        int64
+	CreatedAt       int64
+	UpdatedAt       int64
+}
+
+type GrabObservation struct {
+	ID           int64
+	SubmissionID int64
+	Ordinal      int64
+	ItemID       string
+	Name         string
+	SizeBytes    int64
+	State        string
+	ObservedAt   int64
+}
+
+type GrabRemoval struct {
+	ID             int64
+	SelectedWorkID int64
+	SlotID         int64
+	ExecutionID    int64
+	Effect         string
+	State          string
+	Reason         string
+	Revision       int64
+	CreatedAt      int64
+	UpdatedAt      int64
+}
+
+type GrabSelection struct {
+	ID              int64
+	SearchID        int64
+	ReleaseID       int64
+	ReleaseRevision int64
+	ConfigRevision  int64
+	ExpiresAt       int64
+	Revision        int64
+	CreatedAt       int64
+}
+
+type GrabSubmission struct {
+	ID        int64
+	IntentID  int64
+	Attempt   int64
+	State     string
+	ItemID    string
+	Reason    string
+	Revision  int64
+	CreatedAt int64
+	UpdatedAt int64
+}
+
+type MemberAdmission struct {
+	SelectedWorkID int64
+	SlotID         int64
+	ObservationID  int64
+	Decision       string
+	Reason         string
+	EvidenceSha256 string
+	AdmittedAt     int64
+}
+
+type MemberCustody struct {
+	SelectedWorkID int64
+	SlotID         int64
+	RootKey        string
+	RelativePath   string
+	State          string
+	Revision       int64
+	UpdatedAt      int64
+}
+
+type SelectedMember struct {
+	SelectedWorkID int64
+	SlotID         int64
+	Ordinal        int64
+	State          string
+}
+
+type SelectedWork struct {
+	ID             int64
+	ClientID       string
+	ReleaseID      int64
+	ExecutionID    int64
+	InstallationID string
+	SubjectKind    string
+	SubjectKey     string
+	Protocol       string
+	ReleaseKey     string
+	State          string
+	Revision       int64
+	CreatedAt      int64
+	UpdatedAt      int64
+}
+
 type AuthCurrentConfig struct {
 	ID                     int64
 	PermissionRevision     int64

@@ -41,3 +41,17 @@ FROM release_search_result s
 JOIN release_cache r ON r.id = s.release_id
 WHERE s.search_id = ?
 ORDER BY s.position;
+
+-- name: GetReleaseArtifactForRelease :one
+SELECT a.id, a.kind, a.sha256, a.infohash_v1, a.infohash_v2, a.size_bytes, a.expires_at, a.staging, a.locator, a.decoded_length, a.created_at
+FROM release_cache r
+JOIN release_artifact a ON a.id = r.artifact_id
+WHERE r.id = ?;
+
+-- The artifact seal is written once, from the validated spool. A row already
+-- carrying a digest is never rewritten by a second fetch.
+-- name: SealReleaseArtifact :execrows
+UPDATE release_artifact SET
+    sha256 = ?, infohash_v1 = ?, infohash_v2 = ?, size_bytes = ?, decoded_length = ?,
+    staging = 'validated'
+WHERE id = ? AND staging IN ('unknown', 'staging') AND sha256 IS NULL;

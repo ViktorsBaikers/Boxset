@@ -42,6 +42,49 @@ type FileRecord struct {
 	SizeBytes    int64
 }
 
+// AcquisitionScope is one durable acquisition of a client/release pair and the
+// slots already attached to it. It is read-only evidence; a grab owner uses it
+// to resolve the accepted selected scope without creating a second acquisition.
+type AcquisitionScope struct {
+	ID         int64
+	ClientID   string
+	ReleaseKey string
+	Slots      []SlotID
+}
+
+// Acquisition returns the durable acquisition of (ClientID, ReleaseKey) and the
+// slots attached to it. Absence is ErrNotFound; it never creates a row.
+func (l *Library) Acquisition(ctx context.Context, clientID, releaseKey string) (AcquisitionScope, error) {
+	if err := checkToken("client_id", clientID, maxText, false, "._-"); err != nil {
+		return AcquisitionScope{}, err
+	}
+	if err := checkText("release_key", releaseKey, maxReleaseKey); err != nil {
+		return AcquisitionScope{}, err
+	}
+	var out AcquisitionScope
+	err := l.db.Read(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT id, client_id, release_key FROM acquisition
+			WHERE client_id = ? AND release_key = ?`, clientID, releaseKey).
+			Scan(&out.ID, &out.ClientID, &out.ReleaseKey); err != nil {
+			return notFound(err, fmt.Sprintf("acquisition %s/%s", clientID, releaseKey))
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT slot_id FROM download_slot WHERE acquisition_id = ? ORDER BY slot_id`, out.ID)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var slot SlotID
+			if err := rows.Scan(&slot); err != nil {
+				return err
+			}
+			out.Slots = append(out.Slots, slot)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 // RequestAcquisition converges on the one acquisition of (ClientID, ReleaseKey)
 // and attaches every eligible requested slot to it. The UNIQUE constraints
 // decide the race, so any number of equivalent requests, replays and second

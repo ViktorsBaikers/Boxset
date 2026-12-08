@@ -78,7 +78,7 @@ func (q *QBittorrent) login(ctx context.Context) error {
 		return err
 	}
 	if strings.TrimSpace(response.Body) == "Fails." {
-		return errors.New("client: qbittorrent login refused")
+		return fmt.Errorf("%w: qbittorrent login refused", ErrClientRejected)
 	}
 	for _, header := range response.Header.Values("Set-Cookie") {
 		for _, part := range strings.Split(header, ";") {
@@ -169,10 +169,40 @@ func (q *QBittorrent) Add(ctx context.Context, submission Submission, artifact A
 		return ItemRef{}, err
 	}
 	if strings.TrimSpace(response.Body) == "Fails." {
-		return ItemRef{}, errors.New("client: qbittorrent refused the torrent")
+		return ItemRef{}, fmt.Errorf("%w: qbittorrent refused the torrent", ErrClientRejected)
 	}
 	// qBittorrent's add endpoint does not return the new hash; the next Sync is
 	// the owner that reconciles the exact item under its observed identity.
+	return ItemRef{ClientID: q.cfg.ID}, nil
+}
+
+// AddMagnet submits one recorded magnet redirect to the configured origin. The
+// magnet travels as the add endpoint's urls field; no local file is opened.
+func (q *QBittorrent) AddMagnet(ctx context.Context, submission Submission, magnet string) (ItemRef, error) {
+	if submission.ClientID != q.cfg.ID || submission.Protocol != ProtocolTorrent || !strings.HasPrefix(magnet, "magnet:") {
+		return ItemRef{}, ErrConfigField
+	}
+	if err := q.login(ctx); err != nil {
+		return ItemRef{}, err
+	}
+	response, err := q.authenticated(ctx, outbound.Op{
+		Name:   "qbittorrent.add_magnet",
+		Method: http.MethodPost,
+		URL:    &url.URL{Scheme: q.cfg.OriginScheme, Host: net.JoinHostPort(q.cfg.OriginHost, strconv.Itoa(q.cfg.OriginPort)), Path: "/api/v2/torrents/add"},
+		Body:   url.Values{"urls": {magnet}}.Encode(),
+	})
+	if err != nil {
+		// Keep the caller's own end as the refusal cause instead of an opaque
+		// mutation outcome; a reconcile still treats both as unknown.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ItemRef{}, ctxErr
+		}
+		return ItemRef{}, err
+	}
+	if strings.TrimSpace(response.Body) == "Fails." {
+		return ItemRef{}, fmt.Errorf("%w: qbittorrent refused the magnet", ErrClientRejected)
+	}
+	// The add endpoint returns no hash; the next Sync owns the observed item.
 	return ItemRef{ClientID: q.cfg.ID}, nil
 }
 
@@ -246,6 +276,10 @@ type formField struct {
 // so the exact framing could be forged or truncated; the upload is refused
 // before any byte is written.
 var ErrArtifactBoundary = errors.New("client: artifact_contains_boundary")
+
+// ErrClientRejected: the configured client answered a well-formed submission
+// with its own refusal. The hand-off failed at the remote end, not locally.
+var ErrClientRejected = errors.New("client: rejected")
 
 const (
 	multipartBoundaryPrefix = "boxset-"

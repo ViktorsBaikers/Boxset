@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
+	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 )
 
 type indexerFake struct {
@@ -23,6 +25,8 @@ type indexerFake struct {
 	testErr    error
 	pull       IndexerPullResult
 	pullErr    error
+	search     indexer.RSSResult
+	searchErr  error
 	settings   IndexerSettings
 	saveErr    error
 	deleteErr  error
@@ -54,6 +58,9 @@ func (f *indexerFake) IndexerSettings(context.Context) (IndexerSettings, error) 
 }
 func (f *indexerFake) SaveIndexerSettings(context.Context, int64, int64) (IndexerSettings, error) {
 	return f.settings, f.saveErr
+}
+func (f *indexerFake) SearchIndexer(context.Context, int64, string) (indexer.RSSResult, error) {
+	return f.search, f.searchErr
 }
 
 func indexerServer(t *testing.T, svc *indexerFake, rights ...string) *httptest.Server {
@@ -201,4 +208,36 @@ func TestIndexerAPIUnknownSource(t *testing.T) {
 	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/9/test", nil, &problem); code != 404 || problem.Code != "indexer_not_found" {
 		t.Fatalf("unknown source = %d %+v", code, problem)
 	}
+}
+
+// TestGrabSearch proves the interactive search handler returns the source's
+// retained releases without narrowing the canonical value.
+func TestGrabSearch(t *testing.T) {
+	fake := &indexerFake{search: indexer.RSSResult{State: "complete", Releases: []indexer.Release{{Key: "rel-1", Title: "Dune"}}}}
+	h := &handlers{svc: fake}
+	out, err := h.searchReleases(t.Context(), &struct{ Body ReleaseSearchInput }{Body: ReleaseSearchInput{IndexerID: 1, Query: "Dune"}})
+	if err != nil || out.Body.State != "complete" || len(out.Body.Releases) != 1 || out.Body.Releases[0].Key != "rel-1" {
+		t.Fatalf("search = %+v, %v", out, err)
+	}
+	fake.searchErr = indexer.ErrSourceNotFound
+	if _, err := h.searchReleases(t.Context(), &struct{ Body ReleaseSearchInput }{Body: ReleaseSearchInput{IndexerID: 9, Query: "Dune"}}); err == nil {
+		t.Fatal("an unknown source search was accepted")
+	}
+
+	t.Run("a malformed feed keeps the source unavailable", func(t *testing.T) {
+		fake.search = indexer.RSSResult{SearchID: 2, State: "unavailable"}
+		fake.searchErr = fmt.Errorf("%w: feed malformed", indexer.ErrTestFailed)
+		out, err := h.searchReleases(t.Context(), &struct{ Body ReleaseSearchInput }{Body: ReleaseSearchInput{IndexerID: 1, Query: "Dune"}})
+		if err != nil || out.Body.State != "unavailable" || len(out.Body.Releases) != 0 {
+			t.Fatalf("malformed feed = %+v, %v", out, err)
+		}
+	})
+	t.Run("a throttled search keeps the source unavailable", func(t *testing.T) {
+		fake.search = indexer.RSSResult{}
+		fake.searchErr = &outbound.Error{Reason: outbound.ReasonBudgetExhausted}
+		out, err := h.searchReleases(t.Context(), &struct{ Body ReleaseSearchInput }{Body: ReleaseSearchInput{IndexerID: 1, Query: "Dune"}})
+		if err != nil || out.Body.State != "unavailable" {
+			t.Fatalf("throttled search = %+v, %v", out, err)
+		}
+	})
 }

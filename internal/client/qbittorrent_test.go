@@ -13,10 +13,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type qbitExchange struct {
 	method string
+	host   string
 	path   string
 	body   []byte
 	header http.Header
@@ -29,7 +31,7 @@ func newQbitTestServer(t *testing.T, addResponse string) (*httptest.Server, *[]q
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		exchanges = append(exchanges, qbitExchange{method: r.Method, path: r.URL.Path, body: body, header: r.Header.Clone()})
+		exchanges = append(exchanges, qbitExchange{method: r.Method, host: r.Host, path: r.URL.Path, body: body, header: r.Header.Clone()})
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/api/v2/auth/login":
@@ -155,6 +157,105 @@ func TestQBittorrentAddRefusals(t *testing.T) {
 	if _, err := driver.Add(ctx, Submission{ClientID: "cinema", Title: "Release", Protocol: ProtocolTorrent}, torrentArtifact(data)); err == nil || !strings.Contains(err.Error(), "refused the torrent") {
 		t.Fatalf("add refused response = %v, want a refusal", err)
 	}
+}
+
+func TestQBittorrentAddMagnet(t *testing.T) {
+	const magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune"
+	submission := Submission{ClientID: "cinema", Title: "Dune", Protocol: ProtocolTorrent}
+	creds := map[string][]byte{"username": []byte("admin"), "password": []byte("s3cret")}
+
+	t.Run("the exact urls body reaches the configured origin", func(t *testing.T) {
+		server, exchanges, mu := newQbitTestServer(t, "Ok.")
+		driver := newQbitDriver(t, server, creds)
+		ref, err := driver.AddMagnet(t.Context(), submission, magnet)
+		if err != nil {
+			t.Fatalf("add magnet: %v", err)
+		}
+		if ref.ClientID != "cinema" {
+			t.Fatalf("ref = %+v", ref)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		var add *qbitExchange
+		for i := range *exchanges {
+			if (*exchanges)[i].path == "/api/v2/torrents/add" {
+				add = &(*exchanges)[i]
+			}
+		}
+		if add == nil || add.method != http.MethodPost {
+			t.Fatalf("add exchange = %+v", add)
+		}
+		if want := (url.Values{"urls": []string{magnet}}).Encode(); string(add.body) != want {
+			t.Fatalf("add body = %q, want %q", add.body, want)
+		}
+		if want := server.Listener.Addr().String(); add.host != want {
+			t.Fatalf("add host = %q, want the configured origin %q", add.host, want)
+		}
+		if cookie := add.header.Get("Cookie"); cookie != "SID=session" {
+			t.Fatalf("add cookie = %q, want SID=session", cookie)
+		}
+	})
+
+	t.Run("config and protocol refusals send nothing", func(t *testing.T) {
+		server, exchanges, mu := newQbitTestServer(t, "Ok.")
+		driver := newQbitDriver(t, server, creds)
+		if _, err := driver.AddMagnet(t.Context(), Submission{ClientID: "other", Protocol: ProtocolTorrent}, magnet); !errors.Is(err, ErrConfigField) {
+			t.Fatalf("foreign client = %v, want ErrConfigField", err)
+		}
+		if _, err := driver.AddMagnet(t.Context(), Submission{ClientID: "cinema", Protocol: ProtocolUsenet}, magnet); !errors.Is(err, ErrConfigField) {
+			t.Fatalf("wrong protocol = %v, want ErrConfigField", err)
+		}
+		if _, err := driver.AddMagnet(t.Context(), submission, ""); !errors.Is(err, ErrConfigField) {
+			t.Fatalf("empty magnet = %v, want ErrConfigField", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(*exchanges) != 0 {
+			t.Fatalf("a refused magnet made %d requests", len(*exchanges))
+		}
+	})
+
+	t.Run("a refused answer is an error", func(t *testing.T) {
+		server, _, _ := newQbitTestServer(t, "Fails.")
+		driver := newQbitDriver(t, server, creds)
+		if _, err := driver.AddMagnet(t.Context(), submission, magnet); err == nil || !strings.Contains(err.Error(), "refused the magnet") {
+			t.Fatalf("refused answer = %v", err)
+		}
+	})
+
+	t.Run("a non-2xx answer is an error", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v2/auth/login" {
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "session"})
+				_, _ = io.WriteString(w, "Ok.")
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		t.Cleanup(server.Close)
+		driver := newQbitDriver(t, server, creds)
+		if _, err := driver.AddMagnet(t.Context(), submission, magnet); err == nil || !strings.Contains(err.Error(), "400") {
+			t.Fatalf("non-2xx answer = %v", err)
+		}
+	})
+
+	t.Run("a timed-out answer is an error", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v2/auth/login" {
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "session"})
+				_, _ = io.WriteString(w, "Ok.")
+				return
+			}
+			time.Sleep(2 * time.Second)
+		}))
+		t.Cleanup(server.Close)
+		driver := newQbitDriver(t, server, creds)
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if _, err := driver.AddMagnet(ctx, submission, magnet); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timed-out add = %v, want its context deadline", err)
+		}
+	})
 }
 
 func TestQBittorrentExpiredCookie(t *testing.T) {

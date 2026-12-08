@@ -460,3 +460,27 @@ func TestReplayConvergesRejectsPathAlias(t *testing.T) {
 		t.Fatalf("path alias changed rows: before %v after %v", before, after)
 	}
 }
+
+// TestSelectedWork proves the read-only acquisition scope resolves the durable
+// acquisition and the slots already attached to it, and reports absence without
+// creating a row.
+func TestSelectedWork(t *testing.T) {
+	w := newS2World(t)
+	m, err := w.lib.AddMembership(t.Context(), MembershipRequest{
+		LibraryID: w.libs["Movies"], MetadataID: "tmdb:915001", Kind: "movie", Name: "Scope Movie",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := mustRequest(t, w.lib, AcquisitionRequest{ClientID: "qbit", ReleaseKey: releaseA, Slots: m.SlotIDs})
+	scope, err := w.lib.Acquisition(t.Context(), "qbit", releaseA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scope.ID != out.AcquisitionID || scope.ClientID != "qbit" || scope.ReleaseKey != releaseA || !slices.Equal(scope.Slots, out.Attached) {
+		t.Fatalf("scope = %+v, want acquisition %d attached %v", scope, out.AcquisitionID, out.Attached)
+	}
+	if _, err := w.lib.Acquisition(t.Context(), "qbit", "missing-release"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing acquisition = %v, want ErrNotFound", err)
+	}
+}

@@ -1,10 +1,13 @@
 package indexer
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -13,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ViktorsBaikers/Boxset/internal/decode"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
@@ -21,17 +25,27 @@ import (
 
 func testSource(t *testing.T) (*Source, *store.DB) {
 	t.Helper()
+	return testSourceWith(t, nil)
+}
+
+func testSourceWith(t *testing.T, wrap func(http.RoundTripper) http.RoundTripper) (*Source, *store.DB) {
+	t.Helper()
 	db, err := store.Open(t.Context(), t.TempDir()+"/store.db", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	client := outbound.New(outbound.Config{
-		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
-		Version: "test",
+		Slot:      func(context.Context) (func(), error) { return func() {}, nil },
+		Version:   "test",
+		Transport: wrap,
 	})
 	return New(db, client, secret.New(db, t.TempDir()), Config{Now: func() time.Time { return time.Unix(1000, 0) }}), db
 }
+
+type grabRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f grabRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func saveSource(t *testing.T, source *Source, baseURL string, enabled bool) Indexer {
 	t.Helper()
@@ -505,4 +519,251 @@ func TestDuplicateGuidFeedKeepsOne(t *testing.T) {
 	if resultCount != 1 {
 		t.Fatalf("query result_count = %d, want the one retained release", resultCount)
 	}
+}
+
+const grabNZB = `<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+<file poster="x" date="1" subject="Dune"><groups><group>alt.binaries</group></groups>
+<segments><segment bytes="10" number="1">abc@example</segment></segments></file></nzb>`
+
+func seedGrabArtifact(t *testing.T, source *Source, sourceID int64, kind, locator string) ReleaseID {
+	t.Helper()
+	var releaseID int64
+	if err := source.db.Write(t.Context(), func(tx *sql.Tx) error {
+		artifactID, err := storedb.New(tx).InsertReleaseArtifact(t.Context(), storedb.InsertReleaseArtifactParams{
+			Kind: kind, Staging: "unknown", Locator: locator, CreatedAt: 1,
+		})
+		if err != nil {
+			return err
+		}
+		releaseID, err = storedb.New(tx).InsertRelease(t.Context(), storedb.InsertReleaseParams{
+			SourceID: sourceID, Key: "rel-1", Revision: 1, Protocol: "usenet", Name: "Dune 2021 1080p",
+			ArtifactID: sql.NullInt64{Int64: artifactID, Valid: true}, Body: `{}`, CreatedAt: 1,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return ReleaseID(releaseID)
+}
+
+func nzbSink(t *testing.T, want []byte) *outbound.BodySink {
+	t.Helper()
+	return &outbound.BodySink{MaxDecodedBytes: decode.MaxNZBBytes, Consume: func(_ context.Context, r io.Reader) error {
+		body, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(body, want) {
+			t.Fatalf("streamed %d bytes, want %d", len(body), len(want))
+		}
+		_, err = decode.NZB(bytes.NewReader(body), decode.MaxNZBBytes)
+		return err
+	}}
+}
+
+func TestGrabStream(t *testing.T) {
+	t.Run("a same-origin artifact streams with the stored key", func(t *testing.T) {
+		source, _ := testSource(t)
+		var calls int
+		var key string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			key = r.URL.Query().Get("apikey")
+			_, _ = fmt.Fprint(w, grabNZB)
+		}))
+		defer srv.Close()
+		saved := saveSource(t, source, srv.URL, true)
+		release := seedGrabArtifact(t, source, int64(saved.ID), "nzb", srv.URL+"/get/1")
+		result, err := source.FetchArtifact(t.Context(), release, 1, nzbSink(t, []byte(grabNZB)))
+		if err != nil || result.Magnet != "" {
+			t.Fatalf("fetch = %+v, %v", result, err)
+		}
+		if calls != 1 || key != "secret-key" {
+			t.Fatalf("calls/key = %d/%q", calls, key)
+		}
+	})
+	t.Run("a magnet redirect is returned without a second request", func(t *testing.T) {
+		source, _ := testSource(t)
+		magnet := "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", magnet)
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+		saved := saveSource(t, source, srv.URL, true)
+		release := seedGrabArtifact(t, source, int64(saved.ID), "nzb", srv.URL+"/get/1")
+		result, err := source.FetchArtifact(t.Context(), release, 1, nzbSink(t, nil))
+		if err != nil || result.Magnet != magnet {
+			t.Fatalf("fetch = %+v, %v", result, err)
+		}
+	})
+	t.Run("a non-magnet redirect never reaches the next origin", func(t *testing.T) {
+		source, _ := testSource(t)
+		var next int
+		nextSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next++
+		}))
+		defer nextSrv.Close()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", nextSrv.URL+"/elsewhere")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+		saved := saveSource(t, source, srv.URL, true)
+		release := seedGrabArtifact(t, source, int64(saved.ID), "nzb", srv.URL+"/get/1")
+		if _, err := source.FetchArtifact(t.Context(), release, 1, nzbSink(t, nil)); !errors.Is(err, ErrArtifactRedirect) {
+			t.Fatalf("redirect = %v, want ErrArtifactRedirect", err)
+		}
+		if next != 0 {
+			t.Fatalf("the redirect origin was contacted %d times", next)
+		}
+	})
+	t.Run("a foreign locator receives no credential", func(t *testing.T) {
+		var key string
+		source, _ := testSourceWith(t, func(http.RoundTripper) http.RoundTripper {
+			return grabRoundTrip(func(r *http.Request) (*http.Response, error) {
+				key = r.URL.Query().Get("apikey")
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+					Body: io.NopCloser(strings.NewReader(grabNZB)), Request: r}, nil
+			})
+		})
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer srv.Close()
+		saved := saveSource(t, source, srv.URL, true)
+		release := seedGrabArtifact(t, source, int64(saved.ID), "nzb", "http://peer.example:8080/get/1")
+		if _, err := source.FetchArtifact(t.Context(), release, 1, nzbSink(t, []byte(grabNZB))); err != nil {
+			t.Fatal(err)
+		}
+		if key != "" {
+			t.Fatalf("a foreign origin received apikey=%q", key)
+		}
+	})
+	t.Run("a refused decode is returned and no artifact is accepted", func(t *testing.T) {
+		source, _ := testSource(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = fmt.Fprint(w, "<nzb></nzb>")
+		}))
+		defer srv.Close()
+		saved := saveSource(t, source, srv.URL, true)
+		release := seedGrabArtifact(t, source, int64(saved.ID), "nzb", srv.URL+"/get/1")
+		if _, err := source.FetchArtifact(t.Context(), release, 1, nzbSink(t, []byte("<nzb></nzb>"))); err == nil {
+			t.Fatal("an invalid NZB was accepted")
+		}
+	})
+	t.Run("the retained locator never keeps a query credential", func(t *testing.T) {
+		got := artifactLocator("https://indexer.test/get/1?apikey=secret&id=7")
+		if strings.Contains(got, "secret") || !strings.Contains(got, "id=7") {
+			t.Fatalf("locator = %q", got)
+		}
+		if got := artifactLocator("magnet:?xt=urn:btih:abc"); got != "magnet:?xt=urn:btih:abc" {
+			t.Fatalf("magnet locator = %q", got)
+		}
+		if got := artifactLocator("https://user:pass@indexer.test/get/1?apikey=secret&id=7"); strings.Contains(got, "user") || strings.Contains(got, "pass") || !strings.Contains(got, "id=7") {
+			t.Fatalf("userinfo locator = %q", got)
+		}
+		got = artifactLocator("https://indexer.test/get/1?access_token=secret&refresh_token=other&id=7")
+		if strings.Contains(got, "secret") || strings.Contains(got, "other") || !strings.Contains(got, "id=7") {
+			t.Fatalf("access token locator = %q", got)
+		}
+	})
+}
+
+// TestGrabSearch proves a feed locator is retained without its credential or
+// userinfo, and a private feed origin never becomes a fetch destination.
+func TestGrabSearch(t *testing.T) {
+	t.Run("a feed enclosure persists a locator without its credential", func(t *testing.T) {
+		source, db := testSource(t)
+		feed := `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<item><title>Dune 2021 1080p</title><guid>g-credential</guid><link>http://user:pass@peer.test/get/1?apikey=secret&amp;id=7</link>
+<enclosure url="http://user:pass@peer.test/get/1?apikey=secret&amp;id=7" length="10" type="application/x-nzb"/>
+<newznab:attr name="size" value="10"/></item></channel></rss>`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, feed)
+		}))
+		defer srv.Close()
+		saved := saveSource(t, source, srv.URL, true)
+		if _, err := source.RSS(t.Context(), saved.ID, 30, nil); err != nil {
+			t.Fatal(err)
+		}
+		var locator string
+		if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+			return tx.QueryRowContext(t.Context(), `SELECT locator FROM release_artifact ORDER BY id LIMIT 1`).Scan(&locator)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(locator, "id=7") || strings.Contains(locator, "secret") ||
+			strings.Contains(locator, "pass@") || strings.Contains(locator, "user:") {
+			t.Fatalf("retained locator = %q", locator)
+		}
+	})
+	t.Run("a private feed locator is refused before any fetch", func(t *testing.T) {
+		source, _ := testSource(t)
+		var hits atomic.Int64
+		peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			_, _ = fmt.Fprint(w, grabNZB)
+		}))
+		defer peer.Close()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+		defer srv.Close()
+		saved := saveSource(t, source, srv.URL, true)
+		release := seedGrabArtifact(t, source, int64(saved.ID), "nzb", peer.URL+"/get/1")
+		if _, err := source.FetchArtifact(t.Context(), release, 1, nzbSink(t, nil)); !errors.Is(err, ErrArtifactInvalid) {
+			t.Fatalf("private locator = %v, want ErrArtifactInvalid", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("a private locator was fetched %d times", hits.Load())
+		}
+	})
+	t.Run("the configured source address class decides admission", func(t *testing.T) {
+		cases := map[string]bool{
+			"localhost": true, "lanhost": true,
+			"127.0.0.1": true, "::1": true,
+			"10.1.2.3": true, "172.16.0.1": true, "192.168.1.10": true,
+			"fd00::1": true, "fe80::1": true, "169.254.1.1": true,
+			"100.64.0.1": true, "100.127.255.254": true,
+			"8.8.8.8": false, "2606:4700::1111": false, "indexer.example": false,
+		}
+		for host, want := range cases {
+			if got := privateHost(host); got != want {
+				t.Fatalf("privateHost(%q) = %v, want %v", host, got, want)
+			}
+		}
+	})
+	t.Run("a configured RFC1918 source fetches its same-origin artifact", func(t *testing.T) {
+		var calls int
+		source, _ := testSourceWith(t, func(http.RoundTripper) http.RoundTripper {
+			return grabRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+					Body: io.NopCloser(strings.NewReader(grabNZB)), Request: r}, nil
+			})
+		})
+		saved := saveSource(t, source, "http://192.168.1.20:8080", true)
+		release := seedGrabArtifact(t, source, int64(saved.ID), "nzb", "http://192.168.1.20:8080/get/1")
+		if _, err := source.FetchArtifact(t.Context(), release, 1, nzbSink(t, []byte(grabNZB))); err != nil {
+			t.Fatalf("configured LAN fetch = %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("configured LAN source made %d requests, want 1", calls)
+		}
+	})
+	t.Run("a foreign CGNAT locator is refused before any fetch", func(t *testing.T) {
+		var calls int
+		source, _ := testSourceWith(t, func(http.RoundTripper) http.RoundTripper {
+			return grabRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+					Body: io.NopCloser(strings.NewReader(grabNZB)), Request: r}, nil
+			})
+		})
+		saved := saveSource(t, source, "https://indexer.test", true)
+		release := seedGrabArtifact(t, source, int64(saved.ID), "nzb", "http://100.64.1.1/get/1")
+		if _, err := source.FetchArtifact(t.Context(), release, 1, nzbSink(t, nil)); !errors.Is(err, ErrArtifactInvalid) {
+			t.Fatalf("foreign CGNAT locator = %v, want ErrArtifactInvalid", err)
+		}
+		if calls != 0 {
+			t.Fatalf("a foreign CGNAT locator was fetched %d times", calls)
+		}
+	})
 }
