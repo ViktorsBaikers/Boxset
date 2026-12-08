@@ -22,6 +22,8 @@ import (
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
 // firstMigration is the one embedded migration, read from the source tree rather
@@ -315,6 +317,15 @@ func TestMigrate(t *testing.T) {
 		}
 		if configs != 0 {
 			t.Fatalf("auth_current_config = %d rows before reconciliation, want 0", configs)
+		}
+		for _, table := range []string{"auth_execution", "client_config", "client_config_credential", "client_config_schema", "client_config_capability", "client_config_saved_policy"} {
+			var present int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?`, table).Scan(&present); err != nil {
+				return err
+			}
+			if present != 1 {
+				t.Fatalf("migration 00017 did not create %s", table)
+			}
 		}
 		return nil
 	}); err != nil {
@@ -989,8 +1000,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 16 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 16", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 17 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 17", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -1116,8 +1127,8 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 	ctx := t.Context()
 	src := mustSub(t)
 	names, err := fs.Glob(src, "*.sql")
-	if err != nil || len(names) != 16 {
-		t.Fatalf("migration chain = %v, %v; want sixteen files", names, err)
+	if err != nil || len(names) != 17 {
+		t.Fatalf("migration chain = %v, %v; want seventeen files", names, err)
 	}
 	set, prior := fstest.MapFS{}, fstest.MapFS{}
 	for _, name := range names[:10] {
@@ -1268,8 +1279,8 @@ END;
 
 	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
 	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
-		if p.From != 10 || p.To != 16 {
-			t.Fatalf("retry pending = %+v, want 10 to 16", p)
+		if p.From != 10 || p.To != 17 {
+			t.Fatalf("retry pending = %+v, want 10 to 17", p)
 		}
 		return p.SnapshotInto(c, snapshot)
 	}})
@@ -1311,7 +1322,7 @@ END;
 		}
 	}
 	rawExec(t, path, `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`)
-	if got := storedHashes(t, path); len(got) != 16 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
+	if got := storedHashes(t, path); len(got) != 17 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
 		t.Fatalf("retry migration hashes = %v", got)
 	}
 	if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {
@@ -2277,5 +2288,392 @@ func TestDecisionSchema(t *testing.T) {
 	}
 	if after := rawRows(t, path, `SELECT pass_id || '|' || ordinal FROM decision_trace ORDER BY pass_id, ordinal`); !slices.Equal(after, beforeTraces) {
 		t.Fatalf("failed pass changed trace ordinals: %v, want %v", after, beforeTraces)
+	}
+}
+
+func openThrough(t *testing.T, version int64) (*DB, string) {
+	t.Helper()
+	path := newPath(t)
+	db, err := openSet(t, path, Options{}, migrationsThrough(t, version))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, path
+}
+
+// TestExecutionSchema proves the complete 00017 auth_execution shape: the
+// user_execution variant and the exclusive client_policy variant, their
+// constraints and inventory, plus the rows surviving a reopen.
+func TestExecutionSchema(t *testing.T) {
+	ctx := t.Context()
+	db, path := openThrough(t, 17)
+	var installation string
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	key := strings.Repeat("a", 64)
+	digest := strings.Repeat("b", 64)
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_execution
+			(id, installation_id, origin, parent_execution_id, operation_kind, operation_id, resource_kind, resource_id,
+			 subject_kind, subject_key, subject_user_id, subject_bypass_digest, credential_kind, credential_revision,
+			 permission_revision, identity_config_revision, restore_epoch, accepted_rights, payload_sha256, binding_sha256,
+			 expires_at, created_at, client_policy_client_id, client_policy_config_revision, client_policy_revision, client_policy_branch)
+			VALUES (1, ?, 'user_execution', NULL, 'client_remove', 1, 'client_item', 1, 'user', ?, 7, NULL, 'key', 1, 2, 3, 1,
+			 '["providers:manage"]', ?, ?, 99, 1, NULL, NULL, NULL, NULL)`, installation, key, digest, key); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO auth_execution
+			(id, installation_id, origin, parent_execution_id, operation_kind, operation_id, resource_kind, resource_id,
+			 subject_kind, subject_key, subject_user_id, subject_bypass_digest, credential_kind, credential_revision,
+			 permission_revision, identity_config_revision, restore_epoch, accepted_rights, payload_sha256, binding_sha256,
+			 expires_at, created_at, client_policy_client_id, client_policy_config_revision, client_policy_revision, client_policy_branch)
+			VALUES (2, ?, 'client_policy', NULL, 'client_remove', 2, 'client_item', 2, 'client_policy', ?, NULL, NULL, NULL, NULL,
+			 NULL, NULL, 1, '[]', ?, ?, 99, 1, 'cinema', 4, 5, 'completed')`, installation, key, digest, key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	invalid := func(name, query string) {
+		t.Helper()
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, query)
+			return err
+		}); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+	invalid("a user origin carrying policy fields", `INSERT INTO auth_execution
+		(id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id, subject_kind, subject_key,
+		 subject_user_id, credential_kind, credential_revision, permission_revision, identity_config_revision, restore_epoch,
+		 accepted_rights, payload_sha256, binding_sha256, expires_at, created_at, client_policy_client_id, client_policy_config_revision,
+		 client_policy_revision, client_policy_branch)
+		VALUES (3, '`+installation+`', 'user_execution', 'client_remove', 1, 'client_item', 1, 'user', '`+key+`', 7, 'key', 1, 1, 1, 1,
+		 '["providers:manage"]', '`+digest+`', '`+key+`', 99, 1, 'cinema', 1, 1, 'completed')`)
+	invalid("a policy origin with a parent", `INSERT INTO auth_execution
+		(id, installation_id, origin, parent_execution_id, operation_kind, operation_id, resource_kind, resource_id, subject_kind, subject_key,
+		 restore_epoch, accepted_rights, payload_sha256, binding_sha256, expires_at, created_at, client_policy_client_id, client_policy_config_revision,
+		 client_policy_revision, client_policy_branch)
+		VALUES (4, '`+installation+`', 'client_policy', 1, 'client_remove', 1, 'client_item', 1, 'client_policy', '`+key+`', 1, '[]',
+		 '`+digest+`', '`+key+`', 99, 1, 'cinema', 1, 1, 'completed')`)
+	invalid("a user subject without an id", `INSERT INTO auth_execution
+		(id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id, subject_kind, subject_key,
+		 credential_kind, credential_revision, permission_revision, identity_config_revision, restore_epoch, accepted_rights,
+		 payload_sha256, binding_sha256, expires_at, created_at)
+		VALUES (5, '`+installation+`', 'user_execution', 'client_remove', 1, 'client_item', 1, 'user', '`+key+`', 'key', 1, 1, 1, 1,
+		 '["providers:manage"]', '`+digest+`', '`+key+`', 99, 1)`)
+	invalid("an absent execution parent", `INSERT INTO auth_execution
+		(id, installation_id, origin, parent_execution_id, operation_kind, operation_id, resource_kind, resource_id, subject_kind, subject_key,
+		 subject_user_id, credential_kind, credential_revision, permission_revision, identity_config_revision, restore_epoch, accepted_rights,
+		 payload_sha256, binding_sha256, expires_at, created_at)
+		VALUES (6, '`+installation+`', 'user_execution', 99, 'client_remove', 1, 'client_item', 1, 'user', '`+key+`', 7, 'key', 1, 1, 1, 1,
+		 '["providers:manage"]', '`+digest+`', '`+key+`', 99, 1)`)
+	invalid("a policy origin without a saved policy", `INSERT INTO auth_execution
+		(id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id, subject_kind, subject_key,
+		 restore_epoch, accepted_rights, payload_sha256, binding_sha256, expires_at, created_at)
+		VALUES (7, '`+installation+`', 'client_policy', 'client_remove', 1, 'client_item', 1, 'client_policy', '`+key+`', 1, '[]',
+		 '`+digest+`', '`+key+`', 99, 1)`)
+	invalid("a user subject with a malformed key", `INSERT INTO auth_execution
+		(id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id, subject_kind, subject_key,
+		 subject_user_id, credential_kind, credential_revision, permission_revision, identity_config_revision, restore_epoch,
+		 accepted_rights, payload_sha256, binding_sha256, expires_at, created_at)
+		VALUES (9, '`+installation+`', 'user_execution', 'client_remove', 1, 'client_item', 1, 'user', '`+strings.Repeat("a", 63)+`',
+		 7, 'key', 1, 1, 1, 1, '["providers:manage"]', '`+digest+`', '`+key+`', 99, 1)`)
+	invalid("a policy origin with a user right set", `INSERT INTO auth_execution
+		(id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id, subject_kind, subject_key,
+		 restore_epoch, accepted_rights, payload_sha256, binding_sha256, expires_at, created_at, client_policy_client_id,
+		 client_policy_config_revision, client_policy_revision, client_policy_branch)
+		VALUES (8, '`+installation+`', 'client_policy', 'client_remove', 1, 'client_item', 1, 'client_policy', '`+key+`', 1,
+		 '["providers:manage"]', '`+digest+`', '`+key+`', 99, 1, 'cinema', 1, 1, 'completed')`)
+
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		var tableSQL string
+		if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'auth_execution'`).Scan(&tableSQL); err != nil {
+			return err
+		}
+		for _, want := range []string{"origin IN ('user_execution', 'client_policy')", "client_policy_client_id", "parent_execution_id", "subject_kind", "accepted_rights"} {
+			if !strings.Contains(tableSQL, want) {
+				t.Fatalf("auth_execution schema lacks %q", want)
+			}
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'auth_execution' ORDER BY name`)
+		if err != nil {
+			return err
+		}
+		defer closeIt(t, rows)
+		var indexes []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			indexes = append(indexes, name)
+		}
+		if !slices.Contains(indexes, "auth_execution_parent") || !slices.Contains(indexes, "auth_execution_resource") || !slices.Contains(indexes, "auth_execution_policy") {
+			t.Fatalf("auth_execution indexes = %v", indexes)
+		}
+		if got := len(rawRows(t, path, `SELECT id FROM auth_execution ORDER BY id`)); got != 2 {
+			t.Fatalf("auth_execution rows = %d, want 2", got)
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openSet(t, path, Options{}, migrationsThrough(t, 17))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.Read(ctx, func(tx *sql.Tx) error {
+		var rows int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM auth_execution`).Scan(&rows); err != nil {
+			return err
+		}
+		if rows != 2 {
+			t.Fatalf("reopened auth_execution rows = %d, want 2", rows)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestClientConfigRequestIndex proves the all-state client.config request index
+// and receipt lookup: one acceptance per full scope in every job state, the
+// required class only, and the exact stored config.1 record readable by id.
+func TestClientConfigRequestIndex(t *testing.T) {
+	ctx := t.Context()
+	db, path := openThrough(t, 17)
+	var installation string
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scope := storedb.ClientConfigRequestScope{
+		InstallationID:           installation,
+		SubjectKey:               strings.Repeat("a", 64),
+		SubjectKind:              "local_bypass",
+		SubjectBypassScopeDigest: sql.NullString{String: strings.Repeat("b", 64), Valid: true},
+		Mode:                     "create",
+		ClientID:                 "cinema",
+		RequestID:                strings.Repeat("c", 32),
+	}
+	scopeDigest, dedupe, err := storedb.ClientConfigRequestDigests(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params, err := storedb.EncodeClientConfigReceiptParams(storedb.ClientConfigReceiptParams{
+		Scope: scope, ConfigRevision: 1, SchemaID: "qbittorrent.qbittorrent", SchemaRevision: 1,
+		SchemaDigest: strings.Repeat("d", 64), RequestScopeDigest: scopeDigest,
+		PayloadDigest: strings.Repeat("e", 64), DigestKeyID: strings.Repeat("f", 64),
+		ConfigDigest: strings.Repeat("1", 64), SecretBindingsDigest: strings.Repeat("2", 64), CommittedAt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		id, _, err = EnqueueJob(ctx, tx, JobIntent{
+			Kind: storedb.ClientConfigKind, Class: JobRequired, Lane: JobBackground,
+			DedupeKey: dedupe, ConcurrencyKey: "client.config:" + strings.Repeat("3", 64),
+			Params: params, MaxAttempts: 1, DueAt: 1,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{JobSucceeded, JobFailed, JobExpired} {
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE job SET state = ? WHERE id = ?`, state, id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, _, err := EnqueueJob(ctx, tx, JobIntent{
+				Kind: storedb.ClientConfigKind, Class: JobRequired, Lane: JobBackground,
+				DedupeKey: dedupe, ConcurrencyKey: "client.config:" + strings.Repeat("4", 64),
+				Params: params, MaxAttempts: 1, DueAt: 1,
+			})
+			return err
+		}); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+			t.Fatalf("a terminal %s acceptance was inserted twice: %v", state, err)
+		}
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, _, err := EnqueueJob(ctx, tx, JobIntent{
+			Kind: storedb.ClientConfigKind, Class: JobOptional, Lane: JobBackground,
+			DedupeKey: dedupe, ConcurrencyKey: "client.config:" + strings.Repeat("5", 64),
+			Params: params, MaxAttempts: 1, DueAt: 1,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("an optional job with the same key was refused: %v", err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, _, err := EnqueueJob(ctx, tx, JobIntent{
+			Kind: "other.kind", Class: JobRequired, Lane: JobBackground,
+			DedupeKey: dedupe, ConcurrencyKey: "other:" + strings.Repeat("6", 64),
+			Params: map[string]string{}, MaxAttempts: 1, DueAt: 1,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("another kind with the same dedupe key was refused: %v", err)
+	}
+
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		row, err := storedb.New(tx).FindClientConfigRequest(ctx, dedupe)
+		if err != nil {
+			return err
+		}
+		if row.ID != id || row.State != JobExpired {
+			t.Fatalf("find request = %+v, want id=%d terminal", row, id)
+		}
+		decoded, err := storedb.DecodeClientConfigReceiptParams(row.Params)
+		if err != nil || decoded.RequestScopeDigest != scopeDigest {
+			t.Fatalf("decoded receipt = %+v, %v", decoded, err)
+		}
+		byID, err := storedb.New(tx).GetClientConfigReceiptByID(ctx, id)
+		if err != nil || byID.ID != id {
+			t.Fatalf("receipt by id = %+v, %v", byID, err)
+		}
+		if _, err := storedb.New(tx).FindClientConfigRequest(ctx, strings.Repeat("9", 64)); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("unknown request = %v, want sql.ErrNoRows", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storedb.DecodeClientConfigReceiptParams(`{"version":"config.1"}`); !errors.Is(err, storedb.ErrClientConfigReceipt) {
+		t.Fatalf("short receipt = %v, want ErrClientConfigReceipt", err)
+	}
+	if _, err := storedb.DecodeClientConfigReceiptParams(strings.Repeat("x", 4097)); !errors.Is(err, storedb.ErrClientConfigReceipt) {
+		t.Fatalf("oversized receipt = %v, want ErrClientConfigReceipt", err)
+	}
+
+	// The canonical configuration, schema, capability and saved-policy groups
+	// hold their complete rows and reject an unproven saved-policy subject.
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config
+			(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			 origin_scheme, origin_host, origin_port, category, scope_revision, settings, created_at, updated_at)
+			VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0.0', '2',
+			 'https', '127.0.0.1', 8080, 'movies', 1, '{"startPaused":"true"}', 1, 1)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config_schema
+			(client_id, revision, digest, implementation, version, api_version, fields)
+			VALUES ('cinema', 1, ?, 'qbittorrent', '5.0.0', '2', '[]')`, strings.Repeat("a", 64)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config_capability
+			(client_id, revision, digest, payload, tested_at) VALUES ('cinema', 1, ?, '{"version":"5.0.0"}', 1)`, strings.Repeat("b", 64)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config_saved_policy
+			(client_id, branch, revision, config_revision, subject_kind, subject_id, installation_id, restore_epoch,
+			 scope_revision, scope_digest, source_contract_sha256, capability_digest, effect, provenance_digest)
+			VALUES ('cinema', 'completed', 1, 1, 'user', 7, ?, 1, 1, ?, ?, ?, 'record_and_payload', ?)`,
+			installation, strings.Repeat("c", 64), strings.Repeat("d", 64), strings.Repeat("e", 64), strings.Repeat("f", 64)); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	invalidConfig := func(name, query string) {
+		t.Helper()
+		err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, query)
+			return err
+		})
+		if err == nil {
+			t.Fatalf("client_config %s was accepted", name)
+		}
+		if !strings.Contains(err.Error(), "constraint failed") {
+			t.Fatalf("client_config %s failed for the wrong reason: %v", name, err)
+		}
+	}
+	invalidConfig("duplicate name", `INSERT INTO client_config
+		(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+		 origin_scheme, origin_host, origin_port, category, scope_revision, settings, created_at, updated_at)
+		VALUES ('cinema_dup', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0.0', '2',
+		 'https', '127.0.0.1', 8080, 'movies', 1, '{}', 1, 1)`)
+	invalidConfig("priority 0", `INSERT INTO client_config
+		(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+		 origin_scheme, origin_host, origin_port, category, scope_revision, settings, created_at, updated_at)
+		VALUES ('cinema_zero', 1, 'qbittorrent', 'Zero', 1, 'torrent', 0, 'qbittorrent', '5.0.0', '2',
+		 'https', '127.0.0.1', 8080, 'movies', 1, '{}', 1, 1)`)
+	invalidConfig("bad tls pin", `INSERT INTO client_config
+		(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+		 origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings, created_at, updated_at)
+		VALUES ('cinema_pin', 1, 'qbittorrent', 'Pin', 1, 'torrent', 5, 'qbittorrent', '5.0.0', '2',
+		 'https', '127.0.0.1', 8080, 'not-a-pin', 'movies', 1, '{}', 1, 1)`)
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name IN
+			('client_config', 'client_config_credential', 'client_config_schema', 'client_config_capability', 'client_config_saved_policy')
+			ORDER BY name`)
+		if err != nil {
+			return err
+		}
+		defer closeIt(t, rows)
+		var got []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			got = append(got, name)
+		}
+		want := []string{
+			"client_config_enabled",
+			"client_config_protocol_priority",
+			"sqlite_autoindex_client_config_1",
+			"sqlite_autoindex_client_config_2",
+			"sqlite_autoindex_client_config_capability_1",
+			"sqlite_autoindex_client_config_credential_1",
+			"sqlite_autoindex_client_config_saved_policy_1",
+			"sqlite_autoindex_client_config_schema_1",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("client_config indexes = %v, want %v", got, want)
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	invalidPolicy := func(subjectKind string, subjectID any) {
+		t.Helper()
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO client_config_saved_policy
+				(client_id, branch, revision, config_revision, subject_kind, subject_id, installation_id, restore_epoch,
+				 scope_revision, scope_digest, source_contract_sha256, capability_digest, effect, provenance_digest)
+				VALUES ('cinema', 'failed', 1, 1, ?, ?, ?, 1, 1, ?, ?, ?, 'record_only', ?)`,
+				subjectKind, subjectID, installation, strings.Repeat("c", 64), strings.Repeat("d", 64), strings.Repeat("e", 64), strings.Repeat("f", 64))
+			return err
+		}); err == nil {
+			t.Fatalf("saved policy subject %s/%v was accepted", subjectKind, subjectID)
+		}
+	}
+	invalidPolicy("user", nil)
+	invalidPolicy("local_bypass", 7)
+	if got := len(rawRows(t, path, `SELECT client_id FROM client_config_saved_policy`)); got != 1 {
+		t.Fatalf("saved policy rows = %d, want 1", got)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO client_config_credential (client_id, field, secret_id, secret_version, purpose)
+			VALUES ('cinema', 'password', 99, 1, 'purpose')`)
+		return err
+	}); err == nil {
+		t.Fatal("a credential binding to an absent secret key was accepted")
 	}
 }

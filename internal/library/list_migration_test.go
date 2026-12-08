@@ -112,6 +112,24 @@ func rawStrings(t *testing.T, path, query string) []string {
 	return out
 }
 
+// migrationChainLength counts the forward migration files. Deriving the chain
+// end keeps these expectations pinned to the embedded set rather than to a
+// literal that a new migration leaves stale.
+func migrationChainLength(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join("..", "store", "migrations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sql") {
+			count++
+		}
+	}
+	return count
+}
+
 // storedHashes lists "version|sha256" of every recorded migration.
 func storedHashes(t *testing.T, db *store.DB) []string {
 	t.Helper()
@@ -150,13 +168,14 @@ func TestMediaListMigrationState(t *testing.T) {
 	if got := queryInt(t, db, "PRAGMA user_version"); got != store.SchemaVersion {
 		t.Errorf("user_version = %d, want the managed %d", got, store.SchemaVersion)
 	}
-	if got, want := queryInt(t, db, "SELECT max(version_id) FROM goose_db_version"), len(mergedMigrationHashes)+7; got != want {
+	chain := migrationChainLength(t)
+	if got, want := queryInt(t, db, "SELECT max(version_id) FROM goose_db_version"), chain; got != want {
 		t.Errorf("the applied chain ends at %d, want %d", got, want)
 	}
 	// The sealed chain's bytes are unchanged; the new migration is recorded too.
 	hashes := storedHashes(t, db)
-	if len(hashes) != len(mergedMigrationHashes)+7 {
-		t.Fatalf("stored hashes = %v, want the merged chain and the seven tail migrations", hashes)
+	if len(hashes) != chain {
+		t.Fatalf("stored hashes = %v, want the merged chain and every tail migration", hashes)
 	}
 	for i, hash := range mergedMigrationHashes {
 		if want := hash; !strings.HasSuffix(hashes[i], "|"+want) {
@@ -309,6 +328,7 @@ func TestMediaListRevisionTriggers(t *testing.T) {
 // migrations commit; recovery never down-migrates a current store.
 func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 	ctx := t.Context()
+	chain := migrationChainLength(t)
 	path := filepath.Join(t.TempDir(), "store.db")
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -449,8 +469,8 @@ func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	if len(pending) != 1 || pending[0].From != int64(len(mergedMigrationHashes)) || pending[0].To != int64(len(mergedMigrationHashes)+7) {
-		t.Fatalf("BeforeMigrate calls = %+v, want one from 9 to 16", pending)
+	if len(pending) != 1 || pending[0].From != int64(len(mergedMigrationHashes)) || pending[0].To != int64(chain) {
+		t.Fatalf("BeforeMigrate calls = %+v, want one from %d to %d", pending, len(mergedMigrationHashes), chain)
 	}
 	if got := schemaNames(t, snapshot); slices.Contains(got, "index title_kind_page") {
 		t.Error("the pre-migration snapshot already holds the list index")
@@ -468,8 +488,8 @@ func TestMediaListMigrationRefusalAndRecovery(t *testing.T) {
 	if got := rawStrings(t, snapshot, `SELECT lt.library_id || '|' || t.metadata_id FROM library_title lt JOIN title t ON t.id = lt.title_id`); !slices.Equal(got, []string{wantMember}) {
 		t.Errorf("the pre-migration snapshot memberships = %v, want %q", got, wantMember)
 	}
-	if got := rawStrings(t, path, "SELECT max(version_id) FROM goose_db_version"); !slices.Equal(got, []string{"16"}) {
-		t.Errorf("the recovered file records %v, want version 16", got)
+	if got := rawStrings(t, path, "SELECT max(version_id) FROM goose_db_version"); !slices.Equal(got, []string{fmt.Sprint(chain)}) {
+		t.Errorf("the recovered file records %v, want version %d", got, chain)
 	}
 	// The retried apply records 00010 exactly once.
 	if got := rawStrings(t, path, "SELECT count(*) FROM boxset_schema_hash WHERE version = 10"); !slices.Equal(got, []string{"1"}) {

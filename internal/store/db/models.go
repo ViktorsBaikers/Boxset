@@ -5,7 +5,16 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
 )
 
 type Acquisition struct {
@@ -31,6 +40,105 @@ type ApiKey struct {
 	CreatedAt   int64
 	LastUsedAt  int64
 	Revision    int64
+}
+
+// AuthExecution is one durable authority binding. origin is the exclusive
+// discriminator: user_execution carries the credential subject, client_policy
+// carries the saved configured-policy reference and no user credential.
+type AuthExecution struct {
+	ID                     int64
+	InstallationID         string
+	Origin                 string
+	ParentExecutionID      sql.NullInt64
+	OperationKind          string
+	OperationID            int64
+	ResourceKind           string
+	ResourceID             int64
+	SubjectKind            string
+	SubjectKey             string
+	SubjectUserID          sql.NullInt64
+	SubjectBypassDigest    sql.NullString
+	CredentialKind         sql.NullString
+	CredentialRevision     sql.NullInt64
+	PermissionRevision     sql.NullInt64
+	IdentityConfigRevision sql.NullInt64
+	RestoreEpoch           int64
+	AcceptedRights         string
+	PayloadSha256          string
+	BindingSha256          string
+	ExpiresAt              int64
+	CreatedAt              int64
+	ClientPolicyClientID   sql.NullString
+	ClientPolicyConfigRev  sql.NullInt64
+	ClientPolicyRevision   sql.NullInt64
+	ClientPolicyBranch     sql.NullString
+}
+
+type ClientConfig struct {
+	ID                       string
+	Revision                 int64
+	Kind                     string
+	Name                     string
+	Enabled                  int64
+	Protocol                 string
+	Priority                 int64
+	Implementation           string
+	Version                  string
+	APIVersion               string
+	OriginScheme             string
+	OriginHost               string
+	OriginPort               int64
+	TLSPinSPKI               sql.NullString
+	Category                 string
+	ScopeRevision            int64
+	Settings                 string
+	RemoveCompletedDownloads sql.NullInt64
+	RemoveFailedDownloads    sql.NullInt64
+	CreatedAt                int64
+	UpdatedAt                int64
+}
+
+type ClientConfigCredential struct {
+	ClientID      string
+	Field         string
+	SecretID      int64
+	SecretVersion int64
+	Purpose       string
+}
+
+type ClientConfigSchema struct {
+	ClientID       string
+	Revision       int64
+	Digest         string
+	Implementation string
+	Version        string
+	APIVersion     string
+	Fields         string
+}
+
+type ClientConfigCapability struct {
+	ClientID string
+	Revision int64
+	Digest   string
+	Payload  string
+	TestedAt int64
+}
+
+type ClientConfigSavedPolicy struct {
+	ClientID             string
+	Branch               string
+	Revision             int64
+	ConfigRevision       int64
+	SubjectKind          string
+	SubjectID            sql.NullInt64
+	InstallationID       string
+	RestoreEpoch         int64
+	ScopeRevision        int64
+	ScopeDigest          string
+	SourceContractSha256 string
+	CapabilityDigest     string
+	Effect               string
+	ProvenanceDigest     string
 }
 
 type AuthCurrentConfig struct {
@@ -457,4 +565,341 @@ type OutboundBudget struct {
 	WindowS    int64
 	Revision   int64
 	UpdatedAt  int64
+}
+
+// ClientConfigRequestScope is the immutable identity of one client.config
+// request. It is derived server-side: the caller never supplies a subject,
+// installation or request digest.
+type ClientConfigRequestScope struct {
+	InstallationID           string
+	SubjectKey               string
+	SubjectKind              string
+	SubjectUserID            sql.NullInt64
+	SubjectBypassScopeDigest sql.NullString
+	Mode                     string
+	ClientID                 string
+	RequestID                string
+}
+
+// ClientConfigReceiptParams is the immutable config.1 receipt stored in the
+// required job's params. Values are scalar strings only; no secret bytes and no
+// current authorization revision travel here.
+type ClientConfigReceiptParams struct {
+	Scope                ClientConfigRequestScope
+	ConfigRevision       int64
+	SchemaID             string
+	SchemaRevision       int64
+	SchemaDigest         string
+	RequestScopeDigest   string
+	PayloadDigest        string
+	DigestKeyID          string
+	ConfigDigest         string
+	SecretBindingsDigest string
+	CommittedAt          int64
+}
+
+const (
+	// ClientConfigKind is the required job kind that carries one accepted
+	// client.config request in every state.
+	ClientConfigKind = "client.config"
+	// ClientConfigScopeContract is the retained scope grammar of config.1.
+	ClientConfigScopeContract = "client.config.scope.1"
+)
+
+var (
+	// ErrClientConfigReceipt: the stored or proposed config.1 receipt is not one
+	// canonical complete record.
+	ErrClientConfigReceipt = errors.New("store: client_config_receipt_invalid")
+)
+
+// ClientConfigRequestDigests derives the domain-separated request scope and job
+// dedupe digests of the complete immutable tuple.
+func ClientConfigRequestDigests(scope ClientConfigRequestScope) (requestScope, dedupeKey string, err error) {
+	if err := validateClientConfigScope(scope); err != nil {
+		return "", "", err
+	}
+	user, bypass := "", ""
+	if scope.SubjectKind == "user" {
+		user = strconv.FormatInt(scope.SubjectUserID.Int64, 10)
+	} else {
+		bypass = scope.SubjectBypassScopeDigest.String
+	}
+	operation := "client_config_" + scope.Mode
+	frame := func(h interface{ Write([]byte) (int, error) }, parts ...string) {
+		for _, part := range parts {
+			var size [4]byte
+			binary.BigEndian.PutUint32(size[:], uint32(len(part)))
+			_, _ = h.Write(size[:])
+			_, _ = h.Write([]byte(part))
+		}
+	}
+	sum := func(label string) string {
+		h := sha256.New()
+		frame(h, label, "1", scope.InstallationID, string(scope.SubjectKey), scope.SubjectKind, user, bypass,
+			operation, scope.ClientID, scope.RequestID)
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	return sum("boxset.client-config.scope"), sum("boxset.client-config.request"), nil
+}
+
+// EncodeClientConfigReceiptParams returns the exact config.1 scalar map. The
+// encoded form is bounded well below the job params cap; a record that does not
+// fit is refused rather than truncated.
+func EncodeClientConfigReceiptParams(p ClientConfigReceiptParams) (map[string]string, error) {
+	if err := validateClientConfigReceipt(p); err != nil {
+		return nil, err
+	}
+	m := map[string]string{
+		"version":                "config.1",
+		"scope_contract":         ClientConfigScopeContract,
+		"installation_id":        p.Scope.InstallationID,
+		"subject_key":            p.Scope.SubjectKey,
+		"subject_kind":           p.Scope.SubjectKind,
+		"mode":                   p.Scope.Mode,
+		"client_id":              p.Scope.ClientID,
+		"request_id":             p.Scope.RequestID,
+		"config_revision":        strconv.FormatInt(p.ConfigRevision, 10),
+		"schema_id":              p.SchemaID,
+		"schema_revision":        strconv.FormatInt(p.SchemaRevision, 10),
+		"schema_digest":          p.SchemaDigest,
+		"request_scope_digest":   p.RequestScopeDigest,
+		"payload_digest":         p.PayloadDigest,
+		"digest_key_id":          p.DigestKeyID,
+		"config_digest":          p.ConfigDigest,
+		"secret_bindings_digest": p.SecretBindingsDigest,
+		"committed_at":           strconv.FormatInt(p.CommittedAt, 10),
+	}
+	if p.Scope.SubjectKind == "user" {
+		m["subject_user_id"] = strconv.FormatInt(p.Scope.SubjectUserID.Int64, 10)
+	} else {
+		m["subject_bypass_scope_digest"] = p.Scope.SubjectBypassScopeDigest.String
+	}
+	body, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrClientConfigReceipt, err)
+	}
+	if len(body) > 4096 {
+		return nil, fmt.Errorf("%w: encoded receipt is %d bytes", ErrClientConfigReceipt, len(body))
+	}
+	return m, nil
+}
+
+// DecodeClientConfigReceiptParams reads one canonical config.1 record. It
+// rejects a duplicate key before map collapse, unknown or absent keys, JSON null
+// and every non-string value, then validates ranges and recomputes the request
+// scope digest.
+func DecodeClientConfigReceiptParams(body string) (ClientConfigReceiptParams, error) {
+	if body == "" || len(body) > 4096 {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	if !json.Valid([]byte(body)) {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	dec := json.NewDecoder(strings.NewReader(body))
+	open, err := dec.Token()
+	if err != nil || open != json.Delim('{') {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	values := map[string]string{}
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+		}
+		if _, duplicate := values[key]; duplicate {
+			return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+		}
+		valueToken, err := dec.Token()
+		if err != nil {
+			return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+		}
+		value, ok := valueToken.(string)
+		if !ok {
+			return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+		}
+		values[key] = value
+	}
+	if closeToken, err := dec.Token(); err != nil || closeToken != json.Delim('}') {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	if values["version"] != "config.1" || values["scope_contract"] != ClientConfigScopeContract ||
+		(!validReceiptToken(values["client_id"], 128)) ||
+		(!validReceiptToken(values["schema_id"], 128)) ||
+		!canonicalRequestID(values["request_id"]) {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	kind := values["subject_kind"]
+	var user sql.NullInt64
+	var bypass sql.NullString
+	switch kind {
+	case "user":
+		if _, forbidden := values["subject_bypass_scope_digest"]; forbidden {
+			return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+		}
+		n, ok := positiveReceipt(values["subject_user_id"])
+		if !ok {
+			return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+		}
+		user = sql.NullInt64{Int64: n, Valid: true}
+	case "local_bypass":
+		if _, forbidden := values["subject_user_id"]; forbidden {
+			return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+		}
+		if !validReceiptDigest(values["subject_bypass_scope_digest"]) {
+			return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+		}
+		bypass = sql.NullString{String: values["subject_bypass_scope_digest"], Valid: true}
+	default:
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	configRevision, ok := positiveReceipt(values["config_revision"])
+	if !ok || !validReceiptDigest(values["schema_digest"]) ||
+		!validReceiptDigest(values["request_scope_digest"]) ||
+		!validReceiptDigest(values["payload_digest"]) ||
+		!validReceiptDigest(values["digest_key_id"]) ||
+		!validReceiptDigest(values["config_digest"]) ||
+		!validReceiptDigest(values["secret_bindings_digest"]) {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	schemaRevision, ok := positiveReceipt(values["schema_revision"])
+	if !ok {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	committedAt, ok := positiveReceipt(values["committed_at"])
+	if !ok {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	p := ClientConfigReceiptParams{
+		Scope: ClientConfigRequestScope{
+			InstallationID:           values["installation_id"],
+			SubjectKey:               values["subject_key"],
+			SubjectKind:              kind,
+			SubjectUserID:            user,
+			SubjectBypassScopeDigest: bypass,
+			Mode:                     values["mode"],
+			ClientID:                 values["client_id"],
+			RequestID:                values["request_id"],
+		},
+		ConfigRevision:       configRevision,
+		SchemaID:             values["schema_id"],
+		SchemaRevision:       schemaRevision,
+		SchemaDigest:         values["schema_digest"],
+		RequestScopeDigest:   values["request_scope_digest"],
+		PayloadDigest:        values["payload_digest"],
+		DigestKeyID:          values["digest_key_id"],
+		ConfigDigest:         values["config_digest"],
+		SecretBindingsDigest: values["secret_bindings_digest"],
+		CommittedAt:          committedAt,
+	}
+	if err := validateClientConfigReceipt(p); err != nil {
+		return ClientConfigReceiptParams{}, err
+	}
+	if len(values) != clientConfigReceiptKeyCount {
+		return ClientConfigReceiptParams{}, ErrClientConfigReceipt
+	}
+	return p, nil
+}
+
+// clientConfigReceiptKeyCount is the exact scalar key count of config.1: the
+// shared base plus one subject-specific key.
+const clientConfigReceiptKeyCount = 19
+
+func validateClientConfigScope(scope ClientConfigRequestScope) error {
+	if !canonicalInstallationID(scope.InstallationID) ||
+		!validReceiptDigest(string(scope.SubjectKey)) ||
+		(scope.SubjectKind != "user" && scope.SubjectKind != "local_bypass") ||
+		(scope.Mode != "create" && scope.Mode != "patch") ||
+		!validReceiptToken(scope.ClientID, 128) ||
+		!canonicalRequestID(scope.RequestID) {
+		return ErrClientConfigReceipt
+	}
+	switch scope.SubjectKind {
+	case "user":
+		if !scope.SubjectUserID.Valid || scope.SubjectUserID.Int64 <= 0 || scope.SubjectBypassScopeDigest.Valid {
+			return ErrClientConfigReceipt
+		}
+	case "local_bypass":
+		if scope.SubjectUserID.Valid || !scope.SubjectBypassScopeDigest.Valid ||
+			!validReceiptDigest(scope.SubjectBypassScopeDigest.String) {
+			return ErrClientConfigReceipt
+		}
+	}
+	return nil
+}
+
+func validateClientConfigReceipt(p ClientConfigReceiptParams) error {
+	if err := validateClientConfigScope(p.Scope); err != nil {
+		return err
+	}
+	if p.ConfigRevision <= 0 || p.SchemaRevision <= 0 || p.CommittedAt <= 0 ||
+		!validReceiptToken(p.SchemaID, 128) ||
+		!validReceiptDigest(p.SchemaDigest) ||
+		!validReceiptDigest(p.RequestScopeDigest) ||
+		!validReceiptDigest(p.PayloadDigest) ||
+		!validReceiptDigest(p.DigestKeyID) ||
+		!validReceiptDigest(p.ConfigDigest) ||
+		!validReceiptDigest(p.SecretBindingsDigest) {
+		return ErrClientConfigReceipt
+	}
+	scope, _, err := ClientConfigRequestDigests(p.Scope)
+	if err != nil || scope != p.RequestScopeDigest {
+		return ErrClientConfigReceipt
+	}
+	return nil
+}
+
+func canonicalInstallationID(id string) bool {
+	if len(id) != 12 || strings.ToLower(id) != id {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+func canonicalRequestID(id string) bool {
+	if len(id) != 32 || strings.ToLower(id) != id {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+func validReceiptDigest(value string) bool {
+	if len(value) != 64 || strings.ToLower(value) != value {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func validReceiptToken(value string, max int) bool {
+	if value == "" || len(value) > max {
+		return false
+	}
+	for i := range len(value) {
+		switch c := value[i]; {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '_', c == ':', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func positiveReceipt(value string) (int64, bool) {
+	if value == "" || value[0] == '0' || value[0] == '+' {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }

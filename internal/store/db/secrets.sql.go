@@ -153,6 +153,43 @@ func (q *Queries) MaxSecretID(ctx context.Context) (int64, error) {
 	return max, err
 }
 
+const listClientConfigReceiptRecords = `-- name: ListClientConfigReceiptRecords :many
+SELECT id, params FROM job
+WHERE kind = 'client.config' AND class = 'required'
+ORDER BY id
+`
+
+type ListClientConfigReceiptRecordsRow struct {
+	ID     int64
+	Params string
+}
+
+// ListClientConfigReceiptRecords returns every retained client.config receipt in
+// every state. The caller decodes each row through the config.1 codec, so a
+// malformed expected receipt is a damaged inventory rather than a silent omit.
+func (q *Queries) ListClientConfigReceiptRecords(ctx context.Context) ([]ListClientConfigReceiptRecordsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listClientConfigReceiptRecords)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListClientConfigReceiptRecordsRow
+	for rows.Next() {
+		var i ListClientConfigReceiptRecordsRow
+		if err := rows.Scan(&i.ID, &i.Params); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const retireSecretVersion = `-- name: RetireSecretVersion :exec
 UPDATE secret SET is_current = 0
 WHERE id = ? AND version = ? AND is_current = 1

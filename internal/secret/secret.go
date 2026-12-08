@@ -165,14 +165,24 @@ func New(db *store.DB, dataDir string) *Store {
 // KeyPath is where this store keeps the key whose fingerprint is keyID.
 func (s *Store) KeyPath(keyID string) string { return KeyPath(s.dataDir, keyID) }
 
-// RecordedKeyIDs lists every key a record or the installation names, current
-// and archived: an import accepts exactly these.
+// RecordedKeyIDs lists every key a record, the installation or a retained
+// client.config receipt names, current and archived: an import accepts exactly
+// these. A malformed expected receipt is an error, not an omitted key.
 func (s *Store) RecordedKeyIDs(ctx context.Context) (ids []string, err error) {
 	err = s.db.Read(ctx, func(tx *sql.Tx) error {
 		ids, err = storedb.New(tx).ListRecordedKeyIDs(ctx)
 		return err
 	})
-	return ids, err
+	if err != nil {
+		return nil, err
+	}
+	receipts, err := install.ClientConfigReceiptKeyIDs(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	out := append(ids, receipts...)
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }
 
 // CurrentKeyID is the key new writes use, and whether the installation names one.
@@ -279,6 +289,10 @@ func (s *Store) Check(ctx context.Context) (reason string, err error) {
 	var hasCurrent bool
 	var needed []string
 	var records int
+	receiptKeys, err := install.ClientConfigReceiptKeyIDs(ctx, s.db)
+	if err != nil {
+		return "", err
+	}
 	err = s.db.Read(ctx, func(tx *sql.Tx) error {
 		q := storedb.New(tx)
 		rows, err := q.ListCurrentSecretKeys(ctx)
@@ -302,6 +316,7 @@ func (s *Store) Check(ctx context.Context) (reason string, err error) {
 	if err != nil {
 		return "", err
 	}
+	needed = append(needed, receiptKeys...)
 	if hasCurrent {
 		needed = append(needed, current)
 	}
@@ -327,6 +342,15 @@ func (s *Store) Check(ctx context.Context) (reason string, err error) {
 	// holds other bytes is never overwritten: both stay refused until an operator
 	// imports or re-enters.
 	if records > 0 {
+		return reason, nil
+	}
+	// A retained client.config receipt is a required key reference even when no
+	// secret row uses the key. It never causes a replacement key to be minted and
+	// never disappears because the current installation key rotated.
+	if len(receiptKeys) > 0 {
+		if reason == "" && !hasCurrent {
+			return ReasonMissing, nil
+		}
 		return reason, nil
 	}
 	if hasCurrent {

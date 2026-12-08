@@ -28,3 +28,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: MaxSecretID :one
 SELECT COALESCE(MAX(id), 0) FROM secret;
+
+-- name: ListClientConfigReceiptRecords :many
+SELECT id, params FROM job
+WHERE kind = 'client.config' AND class = 'required'
+ORDER BY id;

@@ -24,6 +24,38 @@ type CurrentAuthority interface {
 	CurrentBypass() (BypassConfig, bool)
 }
 
+// ExecutionOrigin is the exclusive durable authority origin of one auth_execution
+// row. A user execution carries an authenticated subject; a client policy
+// execution carries only the saved configured-policy reference.
+type ExecutionOrigin string
+
+const (
+	ExecutionOriginUser         ExecutionOrigin = "user_execution"
+	ExecutionOriginClientPolicy ExecutionOrigin = "client_policy"
+)
+
+// ExecutionBinding is the non-secret durable identity an accepted client
+// operation records. It names the operation, resource and accepted payload; no
+// credential or user identity travels here.
+type ExecutionBinding struct {
+	OperationKind string
+	OperationID   int64
+	ResourceKind  string
+	ResourceID    int64
+	PayloadSHA256 string
+	BindingSHA256 string
+}
+
+// ClientPolicyRef names the originally saved configured-removal policy a
+// client_policy execution was accepted under. Field evidence lives in the
+// client_config saved-policy rows; this reference is not authority by itself.
+type ClientPolicyRef struct {
+	ClientID       string
+	ConfigRevision int64
+	PolicyRevision int64
+	Branch         string
+}
+
 // BypassConfig is the reconciled current direct-peer configuration. Revision and
 // ValidatedConfigDigest are provider-produced facts, never request input.
 type BypassConfig struct {

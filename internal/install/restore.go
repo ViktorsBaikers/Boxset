@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/store"
+	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 	_ "modernc.org/sqlite" // the driver ReadAuthority and the recovery copy open the files with
 )
 
@@ -337,6 +338,28 @@ func ReadAuthority(ctx context.Context, path string) (a Authority, err error) {
 		return a, fmt.Errorf("%w: %s: %w", ErrFileNotAuthority, path, err)
 	}
 	return a, nil
+}
+
+// ClientConfigReceiptKeyIDs returns the digest key every retained client.config
+// receipt names, in every job state. Each row must decode as one complete
+// config.1 record; a malformed row is an error, never a silently omitted key.
+// It is read-only and opens no writer.
+func ClientConfigReceiptKeyIDs(ctx context.Context, db *store.DB) (ids []string, err error) {
+	err = db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := storedb.New(tx).ListClientConfigReceiptRecords(ctx)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			params, err := storedb.DecodeClientConfigReceiptParams(row.Params)
+			if err != nil {
+				return fmt.Errorf("%w: client.config receipt %d: %w", ErrFileNotAuthority, row.ID, err)
+			}
+			ids = append(ids, params.DigestKeyID)
+		}
+		return nil
+	})
+	return ids, err
 }
 
 // RestoreOptions carries what a restore needs from its caller.
@@ -829,6 +852,12 @@ func finish(ctx context.Context, l Layout, r Recovery, pinned Authority, opts Re
 		}
 	}()
 	if err := opts.Reconcile(ctx, db, pinned, r); err != nil {
+		return err
+	}
+	// A restored file is exposed only when every retained client.config receipt
+	// decodes as one complete config.1 record: a malformed receipt is damaged
+	// key inventory, never silently dropped or treated as absent.
+	if _, err := ClientConfigReceiptKeyIDs(ctx, db); err != nil {
 		return err
 	}
 	if opts.fs.afterReconcile != nil {

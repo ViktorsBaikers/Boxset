@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/install"
@@ -511,5 +512,111 @@ func TestNextSecretID(t *testing.T) {
 	}
 	if _, err := next(); !errors.Is(err, ErrIDExhausted) {
 		t.Fatalf("overflow NextID error = %v, want secret_id_exhausted", err)
+	}
+}
+
+// TestClientReceiptKeyRecovery proves a client.config receipt is a retained key
+// reference even with no ciphertext row: the inventory survives rotation,
+// reports the missing key, imports it without changing the current key, and
+// refuses a malformed receipt instead of silently dropping it.
+func TestClientReceiptKeyRecovery(t *testing.T) {
+	keys, db, _ := testStore(t)
+	if reason, err := keys.Check(t.Context()); err != nil || reason != "" {
+		t.Fatalf("initial key = %q, %v", reason, err)
+	}
+	first, ok := installationKey(t, db)
+	if !ok {
+		t.Fatal("no installation key")
+	}
+	firstKey, err := keys.ReadKey(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var installation storedb.GetInstallationRow
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		installation, err = storedb.New(tx).GetInstallation(t.Context())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scope := storedb.ClientConfigRequestScope{
+		InstallationID:           installation.InstallID,
+		SubjectKey:               strings.Repeat("a", 64),
+		SubjectKind:              "local_bypass",
+		SubjectBypassScopeDigest: sql.NullString{String: strings.Repeat("b", 64), Valid: true},
+		Mode:                     "create",
+		ClientID:                 "cinema",
+		RequestID:                strings.Repeat("c", 32),
+	}
+	scopeDigest, dedupe, err := storedb.ClientConfigRequestDigests(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := storedb.ClientConfigReceiptParams{
+		Scope:                scope,
+		ConfigRevision:       1,
+		SchemaID:             "qbittorrent.qbittorrent",
+		SchemaRevision:       1,
+		SchemaDigest:         strings.Repeat("d", 64),
+		RequestScopeDigest:   scopeDigest,
+		PayloadDigest:        strings.Repeat("e", 64),
+		DigestKeyID:          first,
+		ConfigDigest:         strings.Repeat("f", 64),
+		SecretBindingsDigest: strings.Repeat("1", 64),
+		CommittedAt:          1,
+	}
+	encoded, err := storedb.EncodeClientConfigReceiptParams(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, _, err := store.EnqueueJob(t.Context(), tx, store.JobIntent{
+			Kind: storedb.ClientConfigKind, Class: store.JobRequired, Lane: store.JobBackground,
+			DedupeKey: dedupe, ConcurrencyKey: "client.config:" + strings.Repeat("2", 64),
+			Params: encoded, MaxAttempts: 1, DueAt: 1,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recorded, err := keys.RecordedKeyIDs(t.Context())
+	if err != nil || !slices.Contains(recorded, first) {
+		t.Fatalf("recorded keys = %v, %v; want receipt key %s", recorded, err, first)
+	}
+
+	secondID, _, err := keys.MintKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		return storedb.New(tx).SetInstallationKey(t.Context(), secondID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(keys.KeyPath(first)); err != nil {
+		t.Fatal(err)
+	}
+	if reason, err := keys.Check(t.Context()); err != nil || reason != ReasonMissing {
+		t.Fatalf("receipt-only missing key = %q, %v; want %s", reason, err, ReasonMissing)
+	}
+	if _, err := keys.Import(t.Context(), firstKey); err != nil {
+		t.Fatal(err)
+	}
+	if current, _, err := keys.CurrentKeyID(t.Context()); err != nil || current != secondID {
+		t.Fatalf("current key = %q, %v; want the rotated %s", current, err, secondID)
+	}
+	if reason, err := keys.Check(t.Context()); err != nil || reason != "" {
+		t.Fatalf("after import = %q, %v", reason, err)
+	}
+
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE job SET params = '{}' WHERE kind = 'client.config'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keys.RecordedKeyIDs(t.Context()); !errors.Is(err, storedb.ErrClientConfigReceipt) {
+		t.Fatalf("malformed receipt inventory = %v, want ErrClientConfigReceipt", err)
 	}
 }

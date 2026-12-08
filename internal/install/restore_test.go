@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -1250,5 +1251,90 @@ func TestDispatchRestoreKind(t *testing.T) {
 	}
 	if kind, err := Dispatch(Recovery{Phase: PhaseReconcile, SnapshotSHA256: "x"}); err != nil || kind != JournalKindLegacy {
 		t.Fatalf("absent kind legacy = %q, %v", kind, err)
+	}
+}
+
+// TestRestoreClientConfigReceiptKeys proves a restored installation exposes its
+// retained client.config receipt key inventory, and refuses a restored file whose
+// expected receipt no longer decodes.
+func TestRestoreClientConfigReceiptKeys(t *testing.T) {
+	l := installFixture(t)
+	db, err := store.Open(t.Context(), l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var installation string
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scope := storedb.ClientConfigRequestScope{
+		InstallationID:           installation,
+		SubjectKey:               strings.Repeat("a", 64),
+		SubjectKind:              "local_bypass",
+		SubjectBypassScopeDigest: sql.NullString{String: strings.Repeat("b", 64), Valid: true},
+		Mode:                     "create",
+		ClientID:                 "cinema",
+		RequestID:                strings.Repeat("c", 32),
+	}
+	scopeDigest, dedupe, err := storedb.ClientConfigRequestDigests(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params, err := storedb.EncodeClientConfigReceiptParams(storedb.ClientConfigReceiptParams{
+		Scope: scope, ConfigRevision: 1, SchemaID: "qbittorrent.qbittorrent", SchemaRevision: 1,
+		SchemaDigest: strings.Repeat("d", 64), RequestScopeDigest: scopeDigest,
+		PayloadDigest: strings.Repeat("e", 64), DigestKeyID: strings.Repeat("f", 64),
+		ConfigDigest: strings.Repeat("1", 64), SecretBindingsDigest: strings.Repeat("2", 64), CommittedAt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, _, err := store.EnqueueJob(t.Context(), tx, store.JobIntent{
+			Kind: storedb.ClientConfigKind, Class: store.JobRequired, Lane: store.JobBackground,
+			DedupeKey: dedupe, ConcurrencyKey: "client.config:" + strings.Repeat("3", 64),
+			Params: params, MaxAttempts: 1, DueAt: 1,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := snapshotOf(t, l)
+	rec := &recorder{}
+	if _, err := Restore(t.Context(), l, snapshot, rec.options()); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	restored, err := store.Open(t.Context(), l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := ClientConfigReceiptKeyIDs(t.Context(), restored)
+	if err != nil || !slices.Equal(keys, []string{strings.Repeat("f", 64)}) {
+		t.Fatalf("restored receipt keys = %v, %v", keys, err)
+	}
+	if err := restored.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite", l.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(t.Context(), `UPDATE job SET params = '{}' WHERE kind = 'client.config'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := snapshotOf(t, l)
+	rec = &recorder{}
+	if _, err := Restore(t.Context(), l, corrupt, rec.options()); err == nil || !strings.Contains(err.Error(), "client.config receipt") {
+		t.Fatalf("restore of a malformed receipt = %v, want its damaged-inventory refusal", err)
 	}
 }
