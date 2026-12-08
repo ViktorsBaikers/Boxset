@@ -9,6 +9,8 @@
 package outbound
 
 import (
+	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -16,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -87,6 +90,15 @@ const (
 	// ReasonPolicyConflict is a configured allowance the call cannot charge: an
 	// invalid, stale or same-revision-changed policy, refused before any send.
 	ReasonPolicyConflict = "policy_conflict"
+
+	// The artifact boundary vocabulary of Common §5. A streamed download or
+	// upload reports through these tokens; ordinary buffered calls never do. The
+	// values mirror internal/decode's contract tokens, kept here so the transport
+	// edge does not import the artifact decoders.
+	ReasonArtifactTooLarge   = "artifact_too_large"
+	ReasonArtifactInvalid    = "artifact_invalid"
+	ReasonArtifactEncoding   = "artifact_encoding_unsupported"
+	ReasonArtifactBodyReopen = "artifact_body_reopen_failed"
 )
 
 // paramCredentialUnavailable is the fixed parameter of a credential the server
@@ -155,6 +167,73 @@ type Op struct {
 	// Throttle classifies a Retry-After: ScopeHost makes every op to the host
 	// wait, ScopeOwn only this op's own key. Nil is ScopeOwn.
 	Throttle func(status int, header http.Header) Scope
+
+	// RequestBody, when set, streams an exact-length request body. It is
+	// mutually exclusive with the buffered Body string. Each physical attempt
+	// opens a fresh reader at byte zero; the source owns its own spool handle.
+	RequestBody *BodySource
+	// ResponseBody, when set, streams the decoded response through a bounded
+	// sink instead of buffering the ordinary Body string. The call runs one
+	// wire request and never coalesces with another read.
+	ResponseBody *BodySink
+	// BodyDiagnostics, when set, records eligible lower ingest faults against the
+	// acquisition this call was admitted with. It changes neither the buffered
+	// body nor the ordinary error path.
+	BodyDiagnostics *BodyDiagnostics
+}
+
+// BodySource is one exact-length request body: the composition's already
+// validated artifact, opened afresh for each physical exchange. Length is the
+// complete HTTP entity length, nonnegative and bounded by the caller's own
+// artifact cap; no unknown-length source is admitted. Open must return a live
+// reader; a nil reader is refused before any request is built.
+type BodySource struct {
+	Length int64
+	Open   func(context.Context) (io.ReadCloser, error)
+}
+
+// BodySink consumes one decoded response under the caller's exact artifact cap.
+// Consume reads incrementally to EOF and returns nil only for a complete valid
+// document; any partial success leaves the caller with no usable artifact.
+type BodySink struct {
+	MaxDecodedBytes int64
+	Consume         func(context.Context, io.Reader) error
+}
+
+// BodyDiagnostics is the already-bound acquisition adapter for one physical
+// response body. The recorder is bound to the admitted acquisition, its
+// immutable relation and its stamp before this value is built; the adapter adds
+// only the progress this invocation already holds. A nil adapter, or a nil
+// Recorder, keeps the ordinary Body path with no diagnostic work.
+type BodyDiagnostics struct {
+	Recorder    ingest.IngestDiagnosticRecorder
+	Observation uint32
+	Operation   uint32
+	Completed   uint32
+}
+
+// RecordIngest forwards one lower ingest occurrence to the bound acquisition.
+// The adapter itself is the recorder ingest sees, so the relation and stamp stay
+// with the acquisition and never travel through the lower seam.
+func (d *BodyDiagnostics) RecordIngest(origin ingest.IngestDiagnosticOrigin) (error, error) {
+	if d == nil || d.Recorder == nil {
+		return nil, nil
+	}
+	return d.Recorder.RecordIngest(origin)
+}
+
+// bodyContext binds the adapter to this invocation's progress, or returns nil
+// before any diagnostic construction when the ordinary path applies.
+func (d *BodyDiagnostics) bodyContext() *ingest.BodyDiagnosticContext {
+	if d == nil || d.Recorder == nil {
+		return nil
+	}
+	return &ingest.BodyDiagnosticContext{
+		Recorder:    d,
+		Observation: d.Observation,
+		Operation:   d.Operation,
+		Completed:   d.Completed,
+	}
 }
 
 // Config is the client's injected environment. Slot is required: a send path
@@ -277,6 +356,8 @@ type Error struct {
 	Params   map[string]string
 	Attempts int
 	Unknown  bool
+
+	cause error
 }
 
 // Error renders the reason and its parameters through the shared redactor, so a
@@ -302,6 +383,10 @@ func (e *Error) Error() string {
 	return redact.String(message.String())
 }
 
+// Unwrap returns the lower refusal this envelope classified, if any. It keeps the
+// recorded diagnostic attachment reachable without rendering it into the message.
+func (e *Error) Unwrap() error { return e.cause }
+
 // wireResponse is one physical exchange whose body was already read under the
 // ingest cap and closed.
 type wireResponse struct {
@@ -317,15 +402,29 @@ type wireResponse struct {
 // (jobs.Attempt.Wait): the call waits on it, so a slot is never held while
 // nothing is sent. Nil runs the blocking call directly.
 func (c *Client) Do(ctx context.Context, op Op, park func(context.Context, func(context.Context) error) error) (Response, error) {
+	if op.RequestBody != nil {
+		if op.Body != "" || op.RequestBody.Length < 0 || op.RequestBody.Open == nil {
+			return Response{}, &Error{Reason: ReasonRejected, Params: map[string]string{"body": "request_body"}}
+		}
+	}
+	if op.ResponseBody != nil && (op.ResponseBody.Consume == nil || op.ResponseBody.MaxDecodedBytes < 1) {
+		return Response{}, &Error{Reason: ReasonRejected, Params: map[string]string{"body": "response_body"}}
+	}
 	if refusal := c.admission(); refusal != nil {
 		return Response{}, refusal
 	}
 	snapshot := snapshotOp(op)
-	if snapshot.Safe && len(snapshot.Body) > maxSafeBody {
+	if snapshot.RequestBody == nil && snapshot.Safe && len(snapshot.Body) > maxSafeBody {
 		return Response{}, &Error{
 			Reason: ReasonBodyTooLarge,
 			Params: map[string]string{"limit": "body", "max": strconv.Itoa(maxSafeBody)},
 		}
+	}
+	// A streamed body is never coalesced: one sink owns one wire response, and a
+	// streamed upload is one mutation. Safe reads that the caller buffered keep
+	// their existing merge behavior.
+	if snapshot.RequestBody != nil || snapshot.ResponseBody != nil {
+		return c.send(ctx, snapshot, park)
 	}
 	// Safe is the caller's own claim that the op changes nothing, and the method is
 	// the second authority over it: only a read merges with the calls that ask for
@@ -416,7 +515,40 @@ func (c *Client) send(ctx context.Context, op Op, park func(context.Context, fun
 			if errors.As(err, &refusal) {
 				return Response{}, refusal
 			}
-			return Response{}, mutationFailure(err, canonicalHost(hop.Hostname()), 1)
+			if isMutation(op.Method) {
+				// A mutation that got as far as the wire may already have been
+				// applied, whatever ended the exchange.
+				return Response{}, mutationFailure(err, canonicalHost(hop.Hostname()), 1)
+			}
+			// A read applies nothing: the sink's own refusal, or the caller's
+			// cancellation, reaches the caller unchanged instead of an unknown
+			// mutation outcome. Any other streamed-read error is a transport
+			// failure whose raw text may hold the credential-bearing URL, so it
+			// becomes the redacted read classification.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return Response{}, ctxErr
+			}
+			var sink *streamSinkFailure
+			if errors.As(err, &sink) {
+				return Response{}, err
+			}
+			var refused *ingest.Error
+			if errors.As(err, &refused) {
+				// A body this client refused keeps its own reason for any read,
+				// streamed or buffered.
+				return Response{}, err
+			}
+			return Response{}, exchangeFailure(canonicalHost(hop.Hostname()), 1)
+		}
+		if op.ResponseBody != nil {
+			// A streamed download is a read: a redirect is the caller's evidence
+			// to classify (an admitted magnet, for example), and every other
+			// status keeps the read's own words. The streamed body never arrives
+			// as the ordinary Body string.
+			if isRedirect(response.status) || (response.status >= 200 && response.status < 300) {
+				return Response{Status: response.status, Header: response.header, Body: response.body}, nil
+			}
+			return Response{}, statusError(response.status, false, 1)
 		}
 		if refusal := mutationStatus(response.status, 1, canonicalHost(hop.Hostname())); refusal != nil {
 			return Response{}, refusal
@@ -545,6 +677,11 @@ func (c *Client) call(ctx context.Context, op Op, seed int64, deadline time.Time
 				// A body this client refused is not a transient answer: another
 				// identical request reads the same bytes.
 				return Response{}, err
+			}
+			if ctx.Err() != nil {
+				// The caller's own end is not an exchange failure and must keep
+				// its context error.
+				return Response{}, ctx.Err()
 			}
 			// Only a failure before the peer could answer is worth another
 			// attempt: a dial that never reached it, or one that never answered in
@@ -773,7 +910,29 @@ func (c *Client) exchange(ctx context.Context, op Op, hop *url.URL, approved Ori
 	}
 
 	var body io.Reader
-	if op.Body != "" {
+	var requestCloser io.ReadCloser
+	if op.RequestBody != nil {
+		opened, err := op.RequestBody.Open(attempt)
+		if err != nil {
+			return wireResponse{}, &Error{
+				Reason:   ReasonArtifactBodyReopen,
+				Params:   map[string]string{"stage": "open"},
+				Attempts: sent,
+			}
+		}
+		if opened == nil {
+			return wireResponse{}, &Error{
+				Reason:   ReasonArtifactBodyReopen,
+				Params:   map[string]string{"stage": "nil"},
+				Attempts: sent,
+			}
+		}
+		// Register the close before the request exists, so a request that cannot
+		// be built still closes the source it opened.
+		defer func() { _ = opened.Close() }()
+		requestCloser = opened
+		body = io.LimitReader(opened, op.RequestBody.Length)
+	} else if op.Body != "" {
 		body = strings.NewReader(op.Body)
 	}
 	request, err := http.NewRequestWithContext(attempt, op.Method, target.String(), body)
@@ -786,9 +945,17 @@ func (c *Client) exchange(ctx context.Context, op Op, hop *url.URL, approved Ori
 			Attempts: sent,
 		}
 	}
+	if requestCloser != nil {
+		request.ContentLength = op.RequestBody.Length
+	}
 	request.Header.Set("User-Agent", c.userAgent())
 	if credentialHeader != "" {
 		request.Header.Set(credentialHeader, credentialValue)
+	}
+	if op.ResponseBody != nil {
+		// The transport must not transparently decode: the artifact owner counts
+		// encoded and decoded bytes separately.
+		request.Header.Set("Accept-Encoding", "identity")
 	}
 
 	var roundTripper http.RoundTripper = newTransport(origin, op.Target.Private && origin == approved, c.resolver)
@@ -809,9 +976,24 @@ func (c *Client) exchange(ctx context.Context, op Op, hop *url.URL, approved Ori
 		return wireResponse{}, err
 	}
 	defer func() { _ = response.Body.Close() }()
-	decoded, err := ingest.Body(response.Body, response.Header.Get("Content-Encoding"), maxBodyBytes)
+	if op.ResponseBody != nil {
+		// A streamed download only decodes a successful answer; a redirect or an
+		// error status is the caller's own classification and its body is not the
+		// artifact.
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			if err := consumeArtifact(attempt, response, op.ResponseBody); err != nil {
+				var refused *ingest.Error
+				if errors.As(err, &refused) {
+					return wireResponse{}, &Error{Reason: refused.Reason, Params: refused.Params, Attempts: sent + 1}
+				}
+				return wireResponse{}, err
+			}
+		}
+		return wireResponse{status: response.StatusCode, header: response.Header.Clone()}, nil
+	}
+	decoded, err := ingest.Body(response.Body, response.Header.Get("Content-Encoding"), maxBodyBytes, op.BodyDiagnostics.bodyContext())
 	if err != nil {
-		if !op.Safe && isMutation(op.Method) {
+		if isMutation(op.Method) {
 			// The peer answered this attempt before its body could be used: the
 			// status and the unknown-outcome marker travel with the refusal.
 			params := map[string]string{"status": strconv.Itoa(response.StatusCode)}
@@ -824,9 +1006,15 @@ func (c *Client) exchange(ctx context.Context, op Op, hop *url.URL, approved Ori
 				Params:   params,
 				Attempts: sent + 1,
 				Unknown:  true,
+				cause:    err,
 			}
 		}
 		if attempt.Err() != nil {
+			if ctx.Err() != nil {
+				// The caller ended the exchange. A read keeps that context error
+				// instead of being reclassified as an unknown outcome.
+				return wireResponse{}, ctx.Err()
+			}
 			// The attempt or the caller ended the exchange, not the peer's
 			// encoding: this is a failed exchange, not an ingest refusal, and the
 			// response headers already arrived, so a repeat would ask again for a
@@ -955,6 +1143,121 @@ func credentialFreeQuery(op Op) string {
 	return query.Encode()
 }
 
+// consumeArtifact streams one successful response through the caller's sink
+// under the exact decoded cap. Encoded and decoded bytes are each counted and
+// bounded by the same cap, so gzip expansion and a lying Content-Length cannot
+// widen the read. The rule is strict: a compressed member whose encoded form
+// exceeds the cap is refused even when its decoded bytes would fit. identity and
+// one complete gzip member are the only admitted encodings, and the sink must
+// consume the document through its own EOF.
+func consumeArtifact(ctx context.Context, response *http.Response, sink *BodySink) error {
+	encoded := &capReader{r: response.Body, max: sink.MaxDecodedBytes}
+	encoding := strings.ToLower(strings.TrimSpace(response.Header.Get("Content-Encoding")))
+	var decoded io.Reader
+	var compressed *gzip.Reader
+	var buffered *bufio.Reader
+	switch encoding {
+	case "", "identity":
+		decoded = encoded
+	case "gzip":
+		// Own the read-ahead buffer: gzip.NewReader would otherwise wrap encoded
+		// in its own reader and swallow the bytes after the member, so the
+		// trailing check below could never see them.
+		buffered = bufio.NewReader(encoded)
+		reader, err := gzip.NewReader(buffered)
+		if err != nil {
+			return artifactIngestError(ReasonArtifactInvalid, map[string]string{"encoding": encoding})
+		}
+		reader.Multistream(false)
+		compressed = reader
+		decoded = reader
+	default:
+		return artifactIngestError(ReasonArtifactEncoding, map[string]string{"encoding": encoding})
+	}
+	bounded := &capReader{r: decoded, max: sink.MaxDecodedBytes}
+	if err := sink.Consume(ctx, bounded); err != nil {
+		var refused *ingest.Error
+		if errors.As(err, &refused) {
+			// A refusal this client's own cap produced keeps its artifact token.
+			return err
+		}
+		return &streamSinkFailure{cause: err}
+	}
+	// The sink must have consumed the complete decoded document. Any byte left is
+	// a partial validation, never a usable artifact. The byte is checked before
+	// the overflow error so a document that ended exactly at the cap is trailing,
+	// not oversized.
+	var probe [1]byte
+	if n, err := bounded.Read(probe[:]); n != 0 {
+		return artifactIngestError(ReasonArtifactInvalid, map[string]string{"reason": "trailing_decoded"})
+	} else if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if compressed != nil {
+		// After the single member's end the encoded stream must also be at EOF, so
+		// a second member or trailing data is refused. The probe reads the same
+		// buffer gzip was handed, so its read-ahead cannot hide those bytes.
+		if n, err := buffered.Read(probe[:]); n != 0 {
+			return artifactIngestError(ReasonArtifactInvalid, map[string]string{"reason": "trailing_encoded"})
+		} else if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+	}
+	return nil
+}
+
+// streamSinkFailure tags an error the sink itself returned from a streamed read.
+// send passes this one through unchanged; every other streamed-read error is a
+// transport failure, and a raw *url.Error would render the credential-bearing
+// URL.
+type streamSinkFailure struct{ cause error }
+
+func (e *streamSinkFailure) Error() string { return e.cause.Error() }
+func (e *streamSinkFailure) Unwrap() error { return e.cause }
+
+// capReader refuses the byte after its cap with the artifact overflow token, so
+// a peer's declared or actual length never widens the read past the kind cap.
+type capReader struct {
+	r     io.Reader
+	max   int64
+	total int64
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	if c.total > c.max {
+		return 0, artifactIngestError(ReasonArtifactTooLarge, map[string]string{
+			"limit_bytes":    strconv.FormatInt(c.max, 10),
+			"observed_bytes": strconv.FormatInt(c.total, 10),
+		})
+	}
+	// Allow the one probe byte past the cap, but never arithmetic that wraps when
+	// the caller's own bound is the integer maximum.
+	limit := int64(len(p))
+	if c.max < math.MaxInt64 {
+		if allowed := c.max + 1 - c.total; allowed < limit {
+			limit = allowed
+		}
+	}
+	if limit < int64(len(p)) {
+		p = p[:limit]
+	}
+	n, err := c.r.Read(p)
+	c.total += int64(n)
+	if c.total > c.max {
+		return n, artifactIngestError(ReasonArtifactTooLarge, map[string]string{
+			"limit_bytes":    strconv.FormatInt(c.max, 10),
+			"observed_bytes": strconv.FormatInt(c.total, 10),
+		})
+	}
+	return n, err
+}
+
+// artifactIngestError is the ingest-class refusal an artifact boundary reports;
+// exchange maps it onto the outbound envelope without losing its reason.
+func artifactIngestError(reason string, params map[string]string) error {
+	return &ingest.Error{Reason: reason, Params: params}
+}
+
 // snapshotOp copies the caller's pointers — Target, Origin, Credential and URL,
 // URL.User included — so nothing the caller does to its Op after Do returns can
 // change a request already in flight. Body is a string and is shared unmodified.
@@ -970,6 +1273,10 @@ func snapshotOp(op Op) Op {
 	if op.Budget.Policy != nil {
 		policy := *op.Budget.Policy
 		copied.Budget.Policy = &policy
+	}
+	if op.BodyDiagnostics != nil {
+		diagnostics := *op.BodyDiagnostics
+		copied.BodyDiagnostics = &diagnostics
 	}
 	return copied
 }

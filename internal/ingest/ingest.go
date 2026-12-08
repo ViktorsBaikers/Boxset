@@ -123,6 +123,51 @@ func sourceFailure(err error, boundary string) error {
 	return &sourceError{cause: err, boundary: boundary}
 }
 
+// DiagnosticSourceFamily is the closed source-class vocabulary the diagnostic
+// owners share. A lower seam supplies one of these values, never a free string.
+type DiagnosticSourceFamily string
+
+// DiagnosticSourceOutcome is the closed outcome vocabulary of one source
+// occurrence.
+type DiagnosticSourceOutcome string
+
+// DiagnosticSafeStatus is one source-owned status token: safe ASCII, 1..64 bytes.
+type DiagnosticSafeStatus string
+
+// DiagnosticExit is one process exit: explicitly unavailable, or an observed code.
+// The zero value is unavailable, so no integer sentinel or default is inferred.
+type DiagnosticExit struct {
+	Available bool
+	Code      uint8
+}
+
+// DiagnosticSourceFacts is the scalar source fact set a lower seam supplies with
+// every eligible fault. The counts are structural source progress, not bytes or
+// elapsed time.
+type DiagnosticSourceFacts struct {
+	Family      DiagnosticSourceFamily
+	Outcome     DiagnosticSourceOutcome
+	Status      DiagnosticSafeStatus
+	Observation uint32
+	Operation   uint32
+	Completed   uint32
+
+	OriginalExit DiagnosticExit
+	ProducerExit DiagnosticExit
+	SinkExit     DiagnosticExit
+}
+
+const (
+	diagnosticFamilyObservation DiagnosticSourceFamily  = "observation"
+	diagnosticOutcomeFailed     DiagnosticSourceOutcome = "failed"
+
+	diagnosticStatusGZIPDecode    DiagnosticSafeStatus = "gzip_decode_failed"
+	diagnosticStatusDeflateDecode DiagnosticSafeStatus = "deflate_decode_failed"
+	diagnosticStatusReaderError   DiagnosticSafeStatus = "reader_error"
+	diagnosticStatusLimitReached  DiagnosticSafeStatus = "limit_reached"
+	diagnosticStatusNoProgress    DiagnosticSafeStatus = "no_progress"
+)
+
 // count renders a count as a parameter value.
 func count(n int64) string { return strconv.FormatInt(n, 10) }
 
@@ -130,8 +175,10 @@ func count(n int64) string { return strconv.FormatInt(n, 10) }
 // from one chunk to the whole limit, so a refused input costs a single max+1
 // buffer instead of a doubling series that would overshoot the cap. A read error
 // is returned as it came; a refusal is reason's *Error. A bound below one is a
-// caller error, never a stream of zero length.
-func readLimited(r io.Reader, max int64, reason string) ([]byte, error) {
+// caller error, never a stream of zero length. When diagnostics carries a
+// recorder, an eligible read, limit or no-progress fault records one occurrence
+// before the original error is returned; a nil context changes nothing.
+func readLimited(r io.Reader, max int64, reason string, diagnostics *BodyDiagnosticContext) ([]byte, error) {
 	if max < 1 {
 		return nil, fmt.Errorf("ingest: the byte bound %d is not positive", max)
 	}
@@ -154,13 +201,13 @@ func readLimited(r io.Reader, max int64, reason string) ([]byte, error) {
 			if reason == reasonImageTooLarge {
 				return nil, &sourceError{cause: refused, boundary: "BC-ART-SRC:execution:ingest:read:encoded_cap:bounds", readGuard: true}
 			}
-			return nil, refused
+			return nil, diagnostics.limitFailure(refused)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return buffer, nil
 			}
-			return nil, err
+			return nil, diagnostics.readFailure(err)
 		}
 		if n == 0 {
 			empty++
@@ -168,7 +215,7 @@ func readLimited(r io.Reader, max int64, reason string) ([]byte, error) {
 				if reason == reasonImageTooLarge {
 					return nil, &sourceError{cause: io.ErrNoProgress, boundary: "BC-ART-SRC:execution:ingest:read:no_progress:status", readGuard: true}
 				}
-				return nil, io.ErrNoProgress
+				return nil, diagnostics.noProgressFailure()
 			}
 			continue
 		}

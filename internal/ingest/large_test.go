@@ -22,13 +22,13 @@ import (
 func TestInputLimitsLarge(t *testing.T) {
 	t.Run("body accepts its byte cap", func(t *testing.T) {
 		plain := identical(int(maxBodyBytes))
-		data, err := Body(bytes.NewReader(plain), "", maxBodyBytes)
+		data, err := Body(bytes.NewReader(plain), "", maxBodyBytes, nil)
 		if err != nil || !bytes.Equal(data, plain) {
 			t.Fatalf("identity body at the cap: %d bytes, %v", len(data), err)
 		}
 	})
 	t.Run("body refuses one byte over its byte cap", func(t *testing.T) {
-		_, err := Body(bytes.NewReader(identical(int(maxBodyBytes)+1)), "", maxBodyBytes)
+		_, err := Body(bytes.NewReader(identical(int(maxBodyBytes)+1)), "", maxBodyBytes, nil)
 		rejected := wantReason(t, err, reasonBodyTooLarge)
 		if rejected["limit_bytes"] != "16777216" || rejected["observed_bytes"] != "16777217" {
 			t.Fatalf("params = %v, want limit_bytes=16777216 observed_bytes=16777217", rejected)
@@ -36,31 +36,31 @@ func TestInputLimitsLarge(t *testing.T) {
 	})
 	t.Run("body accepts gzip at its byte cap", func(t *testing.T) {
 		plain := identical(int(maxBodyBytes))
-		data, err := Body(bytes.NewReader(gzipBytes(t, plain, flate.BestSpeed)), "gzip", maxBodyBytes)
+		data, err := Body(bytes.NewReader(gzipBytes(t, plain, flate.BestSpeed)), "gzip", maxBodyBytes, nil)
 		if err != nil || !bytes.Equal(data, plain) {
 			t.Fatalf("gzip body at the cap: %d bytes, %v", len(data), err)
 		}
 	})
 	t.Run("body refuses gzip one byte over its byte cap", func(t *testing.T) {
 		compressed := gzipBytes(t, identical(int(maxBodyBytes)+1), flate.BestSpeed)
-		_, err := Body(bytes.NewReader(compressed), "gzip", maxBodyBytes)
+		_, err := Body(bytes.NewReader(compressed), "gzip", maxBodyBytes, nil)
 		wantReason(t, err, reasonBodyTooLarge)
 	})
 	t.Run("body accepts deflate at its byte cap", func(t *testing.T) {
 		plain := identical(int(maxBodyBytes))
-		data, err := Body(bytes.NewReader(zlibBytes(t, plain)), "deflate", maxBodyBytes)
+		data, err := Body(bytes.NewReader(zlibBytes(t, plain)), "deflate", maxBodyBytes, nil)
 		if err != nil || !bytes.Equal(data, plain) {
 			t.Fatalf("deflate body at the cap: %d bytes, %v", len(data), err)
 		}
 	})
 	t.Run("body refuses deflate one byte over its byte cap", func(t *testing.T) {
 		compressed := zlibBytes(t, identical(int(maxBodyBytes)+1))
-		_, err := Body(bytes.NewReader(compressed), "deflate", maxBodyBytes)
+		_, err := Body(bytes.NewReader(compressed), "deflate", maxBodyBytes, nil)
 		wantReason(t, err, reasonBodyTooLarge)
 	})
 	t.Run("body clamps a caller cap above the class cap", func(t *testing.T) {
 		// A caller passing 1 GiB must still be bounded by the body class cap.
-		_, err := Body(bytes.NewReader(identical(int(maxBodyBytes)+1)), "", 1<<30)
+		_, err := Body(bytes.NewReader(identical(int(maxBodyBytes)+1)), "", 1<<30, nil)
 		rejected := wantReason(t, err, reasonBodyTooLarge)
 		if rejected["limit_bytes"] != "16777216" {
 			t.Fatalf("params = %v, want limit_bytes=16777216", rejected)
@@ -145,17 +145,17 @@ func TestBodyGzipBomb(t *testing.T) {
 		t.Fatalf("the member is %d compressed bytes with no bomb shape", len(bomb))
 	}
 
-	_, err := Body(bytes.NewReader(bomb), "gzip", maxBodyBytes)
+	_, err := Body(bytes.NewReader(bomb), "gzip", maxBodyBytes, nil)
 	wantReason(t, err, reasonBodyTooLarge)
 
 	forged := bytes.Clone(bomb)
 	binary.LittleEndian.PutUint32(forged[len(forged)-4:], 1024)
-	_, err = Body(bytes.NewReader(forged), "gzip", maxBodyBytes)
+	_, err = Body(bytes.NewReader(forged), "gzip", maxBodyBytes, nil)
 	wantReason(t, err, reasonBodyTooLarge)
 
 	// The same member at the cap still decodes completely, so the refusal above
 	// is the cap and not a broken member.
-	data, err := Body(bytes.NewReader(gzipBytes(t, identical(int(maxBodyBytes)), flate.BestSpeed)), "gzip", maxBodyBytes)
+	data, err := Body(bytes.NewReader(gzipBytes(t, identical(int(maxBodyBytes)), flate.BestSpeed)), "gzip", maxBodyBytes, nil)
 	if err != nil || len(data) != int(maxBodyBytes) {
 		t.Fatalf("the member at the cap: %d bytes, %v", len(data), err)
 	}
@@ -172,7 +172,7 @@ func TestRejectHeapBounded(t *testing.T) {
 	t.Run("body", func(t *testing.T) {
 		before := settledHeap(t)
 		sampler := &peakHeap{every: 1, peak: before}
-		_, err := Body(samplingReader{r: &repeatReader{b: 'x', n: 4 * maxBodyBytes}, sampler: sampler}, "", maxBodyBytes)
+		_, err := Body(samplingReader{r: &repeatReader{b: 'x', n: 4 * maxBodyBytes}, sampler: sampler}, "", maxBodyBytes, nil)
 		wantReason(t, err, reasonBodyTooLarge)
 		assertHeapGrowth(t, before, sampler.peak, maxBodyBytes+mib)
 	})

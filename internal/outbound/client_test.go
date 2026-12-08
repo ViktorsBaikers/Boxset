@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -11,12 +12,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1108,6 +1111,943 @@ func TestM06PhysicalBudget(t *testing.T) {
 		}
 		if delay := policyCharge(t, client, api, hop); delay < 30*time.Second {
 			t.Fatalf("the api key waited %s, want its own 30s hold", delay)
+		}
+	})
+}
+
+// streamPeakHeap samples the live heap inside a streamed read, so a whole-body
+// copy shows up before the call returns.
+type streamPeakHeap struct {
+	every int
+	count int
+	peak  uint64
+}
+
+func (p *streamPeakHeap) sample() {
+	p.count++
+	if p.every > 1 && p.count%p.every != 0 {
+		return
+	}
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	if stats.HeapAlloc > p.peak {
+		p.peak = stats.HeapAlloc
+	}
+}
+
+// streamSamplingReader reports every read to a peak sampler.
+type streamSamplingReader struct {
+	r       io.Reader
+	sampler *streamPeakHeap
+}
+
+func (s streamSamplingReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	s.sampler.sample()
+	return n, err
+}
+
+// settledStreamHeap returns the live heap after a collection.
+func settledStreamHeap() uint64 {
+	runtime.GC()
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	return stats.HeapAlloc
+}
+
+// streamHeapAllowance is fixed before any measurement: a streamed body may not add
+// more than this, whatever its total size.
+const streamHeapAllowance = 8 << 20
+
+// assertStreamGrowth requires the sampler to have fired at least once and the
+// sampled peak and retained heap to stay inside the fixed allowance above a
+// settled baseline. A sampler that never fired proves nothing, so it fails
+// rather than reporting zero growth.
+func assertStreamGrowth(t *testing.T, before uint64, sampler *streamPeakHeap, what string) {
+	t.Helper()
+	if sampler.count == 0 {
+		t.Fatalf("the %s oracle sampled no reads", what)
+	}
+	if grew := int64(sampler.peak) - int64(before); grew >= streamHeapAllowance {
+		t.Fatalf("the %s peaked %d bytes above the baseline", what, grew)
+	}
+	if grew := int64(settledStreamHeap()) - int64(before); grew >= streamHeapAllowance {
+		t.Fatalf("the %s retained %d bytes above the baseline", what, grew)
+	}
+}
+
+// generatedStream yields n copies of one byte without holding them.
+type generatedStream struct {
+	b byte
+	n int64
+}
+
+func (g *generatedStream) Read(p []byte) (int, error) {
+	if g.n == 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > g.n {
+		p = p[:g.n]
+	}
+	for i := range p {
+		p[i] = g.b
+	}
+	g.n -= int64(len(p))
+	return len(p), nil
+}
+
+// countedSource is one BodySource whose opens and reader closes are counted, so a
+// proof shows one fresh reader per physical attempt and no leaked handle.
+type countedSource struct {
+	length  int64
+	sampler *streamPeakHeap
+	opens   atomic.Int64
+	closes  atomic.Int64
+}
+
+func (s *countedSource) open(context.Context) (io.ReadCloser, error) {
+	s.opens.Add(1)
+	var reader io.Reader = &generatedStream{b: 'u', n: s.length}
+	if s.sampler != nil {
+		reader = streamSamplingReader{r: reader, sampler: s.sampler}
+	}
+	return &countedReadCloser{reader: reader, closes: &s.closes}, nil
+}
+
+type countedReadCloser struct {
+	reader io.Reader
+	closes *atomic.Int64
+}
+
+func (c *countedReadCloser) Read(p []byte) (int, error) { return c.reader.Read(p) }
+func (c *countedReadCloser) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+// cannedTransport answers every request with one prepared response and counts it.
+type cannedTransport struct {
+	status   int
+	header   http.Header
+	body     func() io.ReadCloser
+	err      error
+	requests atomic.Int64
+}
+
+func (c *cannedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	c.requests.Add(1)
+	if c.err != nil {
+		return nil, c.err
+	}
+	header := c.header.Clone()
+	if header == nil {
+		header = http.Header{}
+	}
+	return &http.Response{StatusCode: c.status, Header: header, Body: c.body(), Request: request}, nil
+}
+
+// cancelingBody serves a fixed prefix, cancels the caller's context, then reports
+// that context error while remembering its own close.
+type cancelingBody struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	remaining int
+	closed    atomic.Bool
+}
+
+func (b *cancelingBody) Read(p []byte) (int, error) {
+	if b.remaining == 0 {
+		return 0, b.ctx.Err()
+	}
+	n := min(len(p), b.remaining)
+	for i := range n {
+		p[i] = 'x'
+	}
+	b.remaining -= n
+	if b.remaining == 0 {
+		b.cancel()
+	}
+	return n, nil
+}
+
+func (b *cancelingBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+// timeoutBody serves one byte, then reports the attempt's deadline as a body read
+// failure.
+type timeoutBody struct {
+	served bool
+}
+
+func (b *timeoutBody) Read(p []byte) (int, error) {
+	if !b.served {
+		b.served = true
+		if len(p) > 0 {
+			p[0] = 'x'
+			return 1, nil
+		}
+	}
+	return 0, context.DeadlineExceeded
+}
+
+func (b *timeoutBody) Close() error { return nil }
+
+// blockingTransport waits for its request context to end, so a cancelled upload
+// observes the source close and the mutation classification.
+type blockingTransport struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	b.once.Do(func() { close(b.started) })
+	<-request.Context().Done()
+	return nil, request.Context().Err()
+}
+
+// cannedTarget is one approved origin reached through a canned transport.
+func cannedTarget() *Target {
+	return &Target{ID: "approved", Origin: Origin{Scheme: "http", Host: "origin.test", Port: 80}, Private: true}
+}
+
+// streamSink consumes one response into discard while sampling its peak heap.
+func streamSink(cap int64, sampler *streamPeakHeap) BodySink {
+	return BodySink{MaxDecodedBytes: cap, Consume: func(_ context.Context, r io.Reader) error {
+		_, err := io.Copy(io.Discard, streamSamplingReader{r: r, sampler: sampler})
+		return err
+	}}
+}
+
+// gzipMember writes data as one complete gzip member.
+func gzipMember(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	writer := gzip.NewWriter(&out)
+	if _, err := writer.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+// TestGrabStreamTransport proves the additive streamed body path: a large
+// download is not buffered, an upload opens one fresh source per physical attempt,
+// both exact caps and one byte past them are honoured, gzip consumes exactly one
+// complete member, and a sink error or cancellation keeps the read's own
+// classification while a mutation keeps its unknown outcome.
+func TestGrabStreamTransport(t *testing.T) {
+	payload := bytes.Repeat([]byte("nzb-segment\n"), 1<<13)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/download":
+			_, _ = w.Write(payload)
+		case "/stream":
+			size, _ := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
+			_, _ = io.Copy(w, &generatedStream{b: 'x', n: size})
+		case "/gzip":
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipMember(t, payload))
+		case "/gzip-trailing":
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipMember(t, payload))
+			_, _ = w.Write([]byte("trailing"))
+		case "/gzip-member2":
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipMember(t, payload))
+			_, _ = w.Write(gzipMember(t, []byte("second")))
+		case "/gzip-broken":
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write([]byte("not gzip"))
+		case "/encoding":
+			w.Header().Set("Content-Encoding", "br")
+			_, _ = w.Write([]byte("x"))
+		case "/too-large":
+			_, _ = w.Write(make([]byte, 4096))
+		case "/redirect":
+			w.Header().Set("Location", "/download")
+			w.WriteHeader(http.StatusFound)
+		case "/upload":
+			if r.ContentLength != int64(len(payload)) {
+				t.Errorf("upload Content-Length %d, want %d", r.ContentLength, len(payload))
+			}
+			got, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read upload: %v", err)
+			}
+			if !bytes.Equal(got, bytes.Repeat([]byte("u"), len(payload))) {
+				t.Errorf("upload body differs (%d bytes)", len(got))
+			}
+			w.WriteHeader(http.StatusCreated)
+		case "/upload-fail":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/upload-large":
+			want, _ := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
+			got, err := io.Copy(io.Discard, r.Body)
+			if err != nil {
+				t.Errorf("read large upload: %v", err)
+			}
+			if got != want {
+				t.Errorf("large upload = %d bytes, want %d", got, want)
+			}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	client, _ := newTestClient(loopbackResolver(), nil)
+
+	t.Run("a large download is not buffered", func(t *testing.T) {
+		const big = 32 << 20
+		for _, size := range []int64{4 << 20, big} {
+			before := settledStreamHeap()
+			sampler := &streamPeakHeap{every: 1, peak: before}
+			response, err := client.Do(context.Background(), Op{
+				Target: approvedTarget(t, srv), Method: http.MethodGet,
+				URL: mustURL(t, srv.URL+"/stream?bytes="+strconv.FormatInt(size, 10)), Safe: true,
+				ResponseBody: &BodySink{MaxDecodedBytes: size, Consume: func(_ context.Context, r io.Reader) error {
+					_, err := io.Copy(io.Discard, streamSamplingReader{r: r, sampler: sampler})
+					return err
+				}},
+			}, nil)
+			if err != nil {
+				t.Fatalf("the %d-byte stream: %v", size, err)
+			}
+			if response.Body != "" || response.Status != http.StatusOK {
+				t.Fatalf("the %d-byte stream was buffered (%d bytes, status %d)", size, len(response.Body), response.Status)
+			}
+			assertStreamGrowth(t, before, sampler, "download")
+			t.Logf("peak heap growth over a %d-byte download: %d bytes", size, sampler.peak-before)
+		}
+	})
+	t.Run("an upload opens one fresh source per physical attempt", func(t *testing.T) {
+		source := &countedSource{length: int64(len(payload))}
+		_, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodPost,
+			URL: mustURL(t, srv.URL+"/upload"), RequestBody: &BodySource{Length: source.length, Open: source.open},
+		}, nil)
+		if err != nil {
+			t.Fatalf("upload: %v", err)
+		}
+		if opens, closes := source.opens.Load(), source.closes.Load(); opens != 1 || closes != 1 {
+			t.Fatalf("source opened/closed = %d/%d, want one physical attempt", opens, closes)
+		}
+	})
+	t.Run("a large upload is not buffered", func(t *testing.T) {
+		const size = 16 << 20
+		before := settledStreamHeap()
+		sampler := &streamPeakHeap{every: 1, peak: before}
+		source := &countedSource{length: size, sampler: sampler}
+		_, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodPost,
+			URL: mustURL(t, srv.URL+"/upload-large?bytes="+strconv.Itoa(size)), RequestBody: &BodySource{Length: size, Open: source.open},
+		}, nil)
+		if err != nil {
+			t.Fatalf("large upload: %v", err)
+		}
+		if opens, closes := source.opens.Load(), source.closes.Load(); opens != 1 || closes != 1 {
+			t.Fatalf("source opened/closed = %d/%d, want one physical attempt", opens, closes)
+		}
+		assertStreamGrowth(t, before, sampler, "upload")
+		t.Logf("peak heap growth over a %d-byte upload: %d bytes", size, sampler.peak-before)
+	})
+	t.Run("a failed mutation opens only its one attempt and closes it", func(t *testing.T) {
+		source := &countedSource{length: 1024}
+		_, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodPost,
+			URL: mustURL(t, srv.URL+"/upload-fail"), RequestBody: &BodySource{Length: source.length, Open: source.open},
+		}, nil)
+		_ = wantError(t, err, ReasonOutcomeUnknown)
+		if opens, closes := source.opens.Load(), source.closes.Load(); opens != 1 || closes != 1 {
+			t.Fatalf("source opened/closed = %d/%d, want one closed attempt", opens, closes)
+		}
+	})
+	t.Run("a sink refusal keeps the read's own error", func(t *testing.T) {
+		sentinel := errors.New("the sink refused the artifact")
+		sink := BodySink{MaxDecodedBytes: 1 << 20, Consume: func(context.Context, io.Reader) error { return sentinel }}
+		_, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/download"), Safe: true, ResponseBody: &sink,
+		}, nil)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("sink error = %v, want its own refusal", err)
+		}
+		var refused *Error
+		if errors.As(err, &refused) {
+			t.Fatalf("a read sink refusal became %+v", refused)
+		}
+	})
+	t.Run("a streamed transport error is redacted and stays a read", func(t *testing.T) {
+		transport := &cannedTransport{err: &url.Error{
+			Op:  "Get",
+			URL: "http://origin.test/x?apikey=secret",
+			Err: errors.New("the connection ended"),
+		}}
+		client, _ := newTestClient(loopbackResolver(), func(http.RoundTripper) http.RoundTripper { return transport })
+		sink := streamSink(1<<20, &streamPeakHeap{every: 1})
+		_, err := client.Do(context.Background(), Op{
+			Target: cannedTarget(), Method: http.MethodGet,
+			URL: mustURL(t, "http://origin.test/artifact"), Safe: true, ResponseBody: &sink,
+		}, nil)
+		if err == nil {
+			t.Fatal("a transport failure was accepted")
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Fatalf("the streamed read leaked the credential: %v", err)
+		}
+		var raw *url.Error
+		if errors.As(err, &raw) {
+			t.Fatalf("the raw transport error escaped: %v", raw)
+		}
+		refused := wantError(t, err, ReasonOutcomeUnknown)
+		if refused.Unknown {
+			t.Fatalf("a read became an unknown mutation outcome: %+v", refused)
+		}
+		if transport.requests.Load() != 1 {
+			t.Fatalf("the transport was called %d times, want 1", transport.requests.Load())
+		}
+	})
+	t.Run("a trailing byte past an exact cap is trailing, not overflow", func(t *testing.T) {
+		body := bytes.Repeat([]byte("x"), 9)
+		trailingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(body)
+		}))
+		defer trailingSrv.Close()
+		sink := BodySink{MaxDecodedBytes: int64(len(body)) - 1, Consume: func(_ context.Context, r io.Reader) error {
+			_, err := io.ReadFull(r, make([]byte, len(body)-1))
+			return err
+		}}
+		_, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, trailingSrv), Method: http.MethodGet,
+			URL: mustURL(t, trailingSrv.URL+"/download"), Safe: true, ResponseBody: &sink,
+		}, nil)
+		refused := wantError(t, err, ReasonArtifactInvalid)
+		if refused.Params["reason"] != "trailing_decoded" {
+			t.Fatalf("cap-exact trailing params = %v, want trailing_decoded", refused.Params)
+		}
+	})
+	t.Run("a streamed read timeout is not a mutation outcome", func(t *testing.T) {
+		transport := &cannedTransport{status: http.StatusOK, header: http.Header{}, body: func() io.ReadCloser {
+			return &timeoutBody{}
+		}}
+		broken, _ := newTestClient(loopbackResolver(), func(http.RoundTripper) http.RoundTripper { return transport })
+		sink := streamSink(1<<20, &streamPeakHeap{every: 1024})
+		_, err := broken.Do(context.Background(), Op{
+			Target: cannedTarget(), Method: http.MethodGet,
+			URL: mustURL(t, "http://origin.test/artifact"), Safe: true, ResponseBody: &sink,
+		}, nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("streamed read timeout = %v, want its deadline", err)
+		}
+		var refused *Error
+		if errors.As(err, &refused) && refused.Unknown {
+			t.Fatalf("a timed-out read became an unknown mutation outcome: %+v", refused)
+		}
+	})
+	t.Run("the integer maximum cap does not overflow", func(t *testing.T) {
+		sink := streamSink(math.MaxInt64, &streamPeakHeap{every: 1024})
+		if _, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/download"), Safe: true, ResponseBody: &sink,
+		}, nil); err != nil {
+			t.Fatalf("a bounded read under the integer maximum: %v", err)
+		}
+	})
+	t.Run("the decoded cap accepts its maximum and refuses one byte past", func(t *testing.T) {
+		sink := BodySink{MaxDecodedBytes: int64(len(payload)), Consume: func(_ context.Context, r io.Reader) error {
+			got, err := io.ReadAll(r)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(got, payload) {
+				return fmt.Errorf("consumed %d bytes", len(got))
+			}
+			return nil
+		}}
+		if _, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/download"), Safe: true, ResponseBody: &sink,
+		}, nil); err != nil {
+			t.Fatalf("the body at its cap: %v", err)
+		}
+		sink = streamSink(int64(len(payload))-1, &streamPeakHeap{every: 1024})
+		if _, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/download"), Safe: true, ResponseBody: &sink,
+		}, nil); err == nil {
+			t.Fatal("a body one byte past its cap was accepted")
+		} else {
+			refused := wantError(t, err, ReasonArtifactTooLarge)
+			if refused.Params["limit_bytes"] != strconv.Itoa(len(payload)-1) {
+				t.Fatalf("cap params = %v", refused.Params)
+			}
+		}
+	})
+	t.Run("gzip consumes exactly one complete member", func(t *testing.T) {
+		sink := streamSink(int64(len(payload)), &streamPeakHeap{every: 1024})
+		if _, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/gzip"), Safe: true, ResponseBody: &sink,
+		}, nil); err != nil {
+			t.Fatalf("one gzip member: %v", err)
+		}
+		for _, path := range []string{"/gzip-trailing", "/gzip-member2"} {
+			_, err := client.Do(context.Background(), Op{
+				Target: approvedTarget(t, srv), Method: http.MethodGet,
+				URL: mustURL(t, srv.URL+path), Safe: true, ResponseBody: &sink,
+			}, nil)
+			refused := wantError(t, err, ReasonArtifactInvalid)
+			if refused.Params["reason"] != "trailing_encoded" {
+				t.Fatalf("%s refused with %v, want trailing_encoded", path, refused.Params)
+			}
+		}
+	})
+	t.Run("gzip expansion is bounded by the same cap", func(t *testing.T) {
+		expansion := bytes.Repeat([]byte("x"), 2<<20)
+		gzSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipMember(t, expansion))
+		}))
+		defer gzSrv.Close()
+		sink := streamSink(1<<20, &streamPeakHeap{every: 1024})
+		_, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, gzSrv), Method: http.MethodGet,
+			URL: mustURL(t, gzSrv.URL+"/artifact"), Safe: true, ResponseBody: &sink,
+		}, nil)
+		_ = wantError(t, err, ReasonArtifactTooLarge)
+	})
+	t.Run("gzip construction and encoding refusals keep their tokens", func(t *testing.T) {
+		sink := streamSink(1<<20, &streamPeakHeap{every: 1024})
+		_, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/gzip-broken"), Safe: true, ResponseBody: &sink,
+		}, nil)
+		refused := wantError(t, err, ReasonArtifactInvalid)
+		if refused.Params["encoding"] != "gzip" {
+			t.Fatalf("broken gzip params = %v", refused.Params)
+		}
+		_, err = client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/encoding"), Safe: true, ResponseBody: &sink,
+		}, nil)
+		refused = wantError(t, err, ReasonArtifactEncoding)
+		if refused.Params["encoding"] != "br" {
+			t.Fatalf("unsupported encoding params = %v", refused.Params)
+		}
+	})
+	t.Run("a redirect response body reaches the caller without consuming", func(t *testing.T) {
+		consumed := atomic.Bool{}
+		sink := BodySink{MaxDecodedBytes: 1 << 20, Consume: func(context.Context, io.Reader) error {
+			consumed.Store(true)
+			return nil
+		}}
+		response, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/redirect"), Safe: true, ResponseBody: &sink,
+		}, nil)
+		if err != nil {
+			t.Fatalf("the redirect: %v", err)
+		}
+		if response.Status != http.StatusFound || consumed.Load() {
+			t.Fatalf("redirect = %d, consumed = %t, want the status and no sink call", response.Status, consumed.Load())
+		}
+	})
+	t.Run("the streamed path rejects an invalid body shape before any send", func(t *testing.T) {
+		open := func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("x")), nil
+		}
+		for _, tc := range []struct {
+			name string
+			op   Op
+		}{
+			{name: "a buffered body with a source", op: Op{Body: "x", RequestBody: &BodySource{Length: 1, Open: open}}},
+			{name: "a negative source length", op: Op{RequestBody: &BodySource{Length: -1, Open: open}}},
+			{name: "a source without an open", op: Op{RequestBody: &BodySource{Length: 1}}},
+			{name: "a sink without a consume", op: Op{ResponseBody: &BodySink{MaxDecodedBytes: 1}}},
+			{name: "a sink with a zero cap", op: Op{ResponseBody: &BodySink{Consume: func(context.Context, io.Reader) error { return nil }}}},
+		} {
+			_, err := client.Do(context.Background(), tc.op, nil)
+			refused := wantError(t, err, ReasonRejected)
+			if refused.Params["body"] == "" {
+				t.Fatalf("%s: params = %v", tc.name, refused.Params)
+			}
+		}
+	})
+}
+
+// TestGrabStreamSource proves the streamed source boundary: an invalid method
+// closes the opened reader, a nil reader is refused, and a cancelled download or
+// upload closes the body while keeping the read classification or the mutation's
+// unknown outcome.
+func TestGrabStreamSource(t *testing.T) {
+	t.Run("an invalid method closes the opened reader", func(t *testing.T) {
+		transport := &cannedTransport{status: http.StatusOK, body: func() io.ReadCloser {
+			return io.NopCloser(strings.NewReader(""))
+		}}
+		client, _ := newTestClient(loopbackResolver(), func(http.RoundTripper) http.RoundTripper { return transport })
+		source := &countedSource{length: 4}
+		_, err := client.Do(context.Background(), Op{
+			Target: cannedTarget(), Method: "BAD METHOD",
+			URL: mustURL(t, "http://origin.test/upload"), RequestBody: &BodySource{Length: source.length, Open: source.open},
+		}, nil)
+		_ = wantError(t, err, ReasonRejected)
+		if opens, closes := source.opens.Load(), source.closes.Load(); opens != 1 || closes != 1 {
+			t.Fatalf("source opened/closed = %d/%d, want the opened reader closed", opens, closes)
+		}
+		if transport.requests.Load() != 0 {
+			t.Fatalf("an unbuildable request reached the transport %d times", transport.requests.Load())
+		}
+	})
+	t.Run("a nil opened reader is refused", func(t *testing.T) {
+		transport := &cannedTransport{status: http.StatusOK, body: func() io.ReadCloser {
+			return io.NopCloser(strings.NewReader(""))
+		}}
+		client, _ := newTestClient(loopbackResolver(), func(http.RoundTripper) http.RoundTripper { return transport })
+		_, err := client.Do(context.Background(), Op{
+			Target: cannedTarget(), Method: http.MethodPost,
+			URL:         mustURL(t, "http://origin.test/upload"),
+			RequestBody: &BodySource{Length: 4, Open: func(context.Context) (io.ReadCloser, error) { return nil, nil }},
+		}, nil)
+		refused := wantError(t, err, ReasonArtifactBodyReopen)
+		if refused.Params["stage"] != "nil" {
+			t.Fatalf("nil reader params = %v", refused.Params)
+		}
+		if transport.requests.Load() != 0 {
+			t.Fatalf("the nil reader reached the transport")
+		}
+	})
+	t.Run("a cancelled download keeps context and closes the body", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		body := &cancelingBody{ctx: ctx, cancel: cancel, remaining: 32}
+		transport := &cannedTransport{status: http.StatusOK, header: http.Header{}, body: func() io.ReadCloser { return body }}
+		client, _ := newTestClient(loopbackResolver(), func(http.RoundTripper) http.RoundTripper { return transport })
+		sink := streamSink(1<<20, &streamPeakHeap{every: 1024})
+		_, err := client.Do(ctx, Op{
+			Target: cannedTarget(), Method: http.MethodGet,
+			URL: mustURL(t, "http://origin.test/artifact"), Safe: true, ResponseBody: &sink,
+		}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled download = %v, want its context error", err)
+		}
+		if !body.closed.Load() {
+			t.Fatal("the cancelled download left its response body open")
+		}
+	})
+	t.Run("a cancelled buffered read records the occurrence and closes the body", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		body := &cancelingBody{ctx: ctx, cancel: cancel, remaining: 32}
+		transport := &cannedTransport{status: http.StatusOK, header: http.Header{}, body: func() io.ReadCloser { return body }}
+		client, _ := newTestClient(loopbackResolver(), func(http.RoundTripper) http.RoundTripper { return transport })
+		recorder := &transportRecorder{relation: "release-9"}
+		_, err := client.Do(ctx, Op{
+			Target: cannedTarget(), Method: http.MethodGet,
+			URL: mustURL(t, "http://origin.test/artifact"), Safe: true,
+			BodyDiagnostics: &BodyDiagnostics{Recorder: recorder, Observation: 11, Operation: 12, Completed: 13},
+		}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled read = %v, want its context error", err)
+		}
+		wantTransportOrigin(t, recorder, "BC-ART-SRC:execution:ingest:read:reader_error:read", "read", "reader_error", "read", "body_partial", "reader_error")
+		if !body.closed.Load() {
+			t.Fatal("the cancelled read left its response body open")
+		}
+	})
+	t.Run("a cancelled upload closes its source and keeps the mutation unknown", func(t *testing.T) {
+		transport := &blockingTransport{started: make(chan struct{})}
+		client, _ := newTestClient(loopbackResolver(), func(http.RoundTripper) http.RoundTripper { return transport })
+		source := &countedSource{length: 1 << 20}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-transport.started
+			cancel()
+		}()
+		_, err := client.Do(ctx, Op{
+			Target: cannedTarget(), Method: http.MethodPost,
+			URL: mustURL(t, "http://origin.test/upload"), RequestBody: &BodySource{Length: source.length, Open: source.open},
+		}, nil)
+		refused := wantError(t, err, ReasonOutcomeUnknown)
+		if !refused.Unknown {
+			t.Fatal("a cancelled upload was not marked unknown")
+		}
+		if opens, closes := source.opens.Load(), source.closes.Load(); opens != 1 || closes != 1 {
+			t.Fatalf("source opened/closed = %d/%d, want one closed attempt", opens, closes)
+		}
+	})
+	t.Run("a streamed success records no diagnostics", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("artifact"))
+		}))
+		defer srv.Close()
+		client, _ := newTestClient(loopbackResolver(), nil)
+		recorder := &transportRecorder{relation: "release-9"}
+		sink := BodySink{MaxDecodedBytes: 1 << 20, Consume: func(_ context.Context, r io.Reader) error {
+			_, err := io.Copy(io.Discard, r)
+			return err
+		}}
+		if _, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/artifact"), Safe: true, ResponseBody: &sink,
+			BodyDiagnostics: &BodyDiagnostics{Recorder: recorder, Observation: 11, Operation: 12, Completed: 13},
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if recorder.count() != 0 {
+			t.Fatalf("a successful stream recorded %d occurrences", recorder.count())
+		}
+	})
+}
+
+// transportRecorder is the test's already-bound acquisition adapter for one
+// physical response: the relation is fixed before the call, and every recorded
+// origin is retained for the assertion.
+type transportRecorder struct {
+	mu         sync.Mutex
+	relation   string
+	attachment error
+	refusal    error
+	calls      int
+	origins    []ingest.IngestDiagnosticOrigin
+}
+
+func (r *transportRecorder) RecordIngest(origin ingest.IngestDiagnosticOrigin) (error, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	r.origins = append(r.origins, origin)
+	return r.attachment, r.refusal
+}
+
+func (r *transportRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+// wantTransportOrigin requires exactly one recorded occurrence with the expected
+// lower tuple and facts.
+func wantTransportOrigin(t *testing.T, recorder *transportRecorder, boundaryID, emitter, predicate, check, reason, status string) {
+	t.Helper()
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	if recorder.calls != 1 || len(recorder.origins) != 1 {
+		t.Fatalf("recorded %d occurrences, want 1", recorder.calls)
+	}
+	origin := recorder.origins[0]
+	if origin.BoundaryID != boundaryID || origin.Stage != "execution" || origin.Resource != "ingest" ||
+		origin.Emitter != emitter || origin.Predicate != predicate || origin.Check != check {
+		t.Fatalf("origin tuple = %+v, want %s", origin, boundaryID)
+	}
+	if string(origin.Reason) != reason {
+		t.Fatalf("reason = %s, want %s", origin.Reason, reason)
+	}
+	facts := origin.Facts
+	if string(facts.Family) != "observation" || string(facts.Outcome) != "failed" || string(facts.Status) != status {
+		t.Fatalf("facts = %+v, want observation/failed/%s", facts, status)
+	}
+	if facts.Observation != 11 || facts.Operation != 12 || facts.Completed != 13 {
+		t.Fatalf("progress = %d/%d/%d, want 11/12/13", facts.Observation, facts.Operation, facts.Completed)
+	}
+	if facts.OriginalExit != (ingest.DiagnosticExit{}) || facts.ProducerExit != (ingest.DiagnosticExit{}) || facts.SinkExit != (ingest.DiagnosticExit{}) {
+		t.Fatalf("exits = %v/%v/%v, want explicitly unavailable", facts.OriginalExit, facts.ProducerExit, facts.SinkExit)
+	}
+}
+
+// gzipBomb writes one small gzip member that decodes one byte past the body cap.
+func gzipBomb(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+	w.Header().Set("Content-Encoding", "gzip")
+	writer := gzip.NewWriter(w)
+	if _, err := writer.Write(bytes.Repeat([]byte("x"), maxBodyBytes+1)); err != nil {
+		t.Errorf("write bomb: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Errorf("close bomb: %v", err)
+	}
+}
+
+// TestM06RelationTransport drives the actual physical response through the
+// already-bound lower ingest recorder. It proves one occurrence per eligible
+// fault, classification without losing the attachment, an ordinary nil path, and
+// an invocation-local adapter that cannot be rebound after admission.
+func TestM06RelationTransport(t *testing.T) {
+	attachment := errors.New("recorded attachment")
+	refusal := errors.New("diagnostic refusal")
+
+	t.Run("a safe read records one lower limit fault", func(t *testing.T) {
+		var served int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			served++
+			gzipBomb(t, w)
+		}))
+		defer srv.Close()
+		client, slot := newTestClient(loopbackResolver(), nil)
+		recorder := &transportRecorder{relation: "release-9", attachment: attachment, refusal: refusal}
+		_, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodGet,
+			URL: mustURL(t, srv.URL+"/artifact"), Safe: true,
+			BodyDiagnostics: &BodyDiagnostics{Recorder: recorder, Observation: 11, Operation: 12, Completed: 13},
+		}, nil)
+		var refused *ingest.Error
+		if !errors.As(err, &refused) || refused.Reason != "body_too_large" {
+			t.Fatalf("error = %v, want a lower body_too_large refusal", err)
+		}
+		if !errors.Is(err, attachment) || !errors.Is(err, refusal) {
+			t.Fatalf("joined attachment/refusal lost: %v", err)
+		}
+		wantTransportOrigin(t, recorder, "BC-ART-SRC:execution:ingest:read:encoded_cap:bounds", "read", "encoded_cap", "bounds", "body_too_large", "limit_reached")
+		if served != 1 {
+			t.Fatalf("server served %d requests, want 1", served)
+		}
+		if taken, released := slot.counts(); taken != 1 || released != 1 {
+			t.Fatalf("slot taken/released = %d/%d, want one physical send", taken, released)
+		}
+	})
+
+	t.Run("a mutation keeps the attachment after classification", func(t *testing.T) {
+		var served int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			served++
+			gzipBomb(t, w)
+		}))
+		defer srv.Close()
+		client, slot := newTestClient(loopbackResolver(), nil)
+		recorder := &transportRecorder{relation: "release-9", attachment: attachment, refusal: refusal}
+		_, err := client.Do(context.Background(), Op{
+			Target: approvedTarget(t, srv), Method: http.MethodPost,
+			URL:             mustURL(t, srv.URL+"/grab"),
+			BodyDiagnostics: &BodyDiagnostics{Recorder: recorder, Observation: 11, Operation: 12, Completed: 13},
+		}, nil)
+		refused := wantError(t, err, ReasonOutcomeUnknown)
+		if !refused.Unknown || refused.Params["body"] != "body_too_large" {
+			t.Fatalf("classification = %+v", refused)
+		}
+		if !errors.Is(err, attachment) || !errors.Is(err, refusal) {
+			t.Fatalf("joined attachment/refusal lost: %v", err)
+		}
+		wantTransportOrigin(t, recorder, "BC-ART-SRC:execution:ingest:read:encoded_cap:bounds", "read", "encoded_cap", "bounds", "body_too_large", "limit_reached")
+		if served != 1 {
+			t.Fatalf("server served %d requests, want 1", served)
+		}
+		if taken, released := slot.counts(); taken != 1 || released != 1 {
+			t.Fatalf("slot taken/released = %d/%d, want one physical send", taken, released)
+		}
+	})
+
+	t.Run("an absent or empty adapter is the ordinary path", func(t *testing.T) {
+		var served int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			served++
+			_, _ = fmt.Fprint(w, "ok")
+		}))
+		defer srv.Close()
+		client, _ := newTestClient(loopbackResolver(), nil)
+		if (*BodyDiagnostics)(nil).bodyContext() != nil {
+			t.Fatal("a nil adapter built a diagnostic context")
+		}
+		if (&BodyDiagnostics{}).bodyContext() != nil {
+			t.Fatal("an empty adapter built a diagnostic context")
+		}
+		for _, diagnostics := range []*BodyDiagnostics{nil, {}} {
+			response, err := client.Do(context.Background(), Op{
+				Target: approvedTarget(t, srv), Method: http.MethodGet,
+				URL: mustURL(t, srv.URL+"/ordinary"), Safe: true, BodyDiagnostics: diagnostics,
+			}, nil)
+			if err != nil || response.Body != "ok" {
+				t.Fatalf("ordinary body = %q, %v", response.Body, err)
+			}
+		}
+		if served != 2 {
+			t.Fatalf("server served %d requests, want 2", served)
+		}
+	})
+
+	t.Run("the adapter is fixed at admission", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			once.Do(func() { close(entered) })
+			<-release
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write([]byte("not gzip"))
+		}))
+		defer srv.Close()
+		client, _ := newTestClient(loopbackResolver(), nil)
+		recorder := &transportRecorder{relation: "release-9"}
+		mutated := &transportRecorder{relation: "other"}
+		diagnostics := &BodyDiagnostics{Recorder: recorder, Observation: 11, Operation: 12, Completed: 13}
+		result := make(chan error, 1)
+		go func() {
+			_, err := client.Do(context.Background(), Op{
+				Target: approvedTarget(t, srv), Method: http.MethodGet,
+				URL: mustURL(t, srv.URL+"/fixed"), Safe: true, BodyDiagnostics: diagnostics,
+			}, nil)
+			result <- err
+		}()
+		<-entered
+		diagnostics.Recorder = mutated
+		diagnostics.Observation = 99
+		close(release)
+		if err := <-result; err == nil {
+			t.Fatal("the truncated gzip body was accepted")
+		}
+		wantTransportOrigin(t, recorder, "BC-ART-SRC:execution:ingest:read:reader_error:read", "read", "reader_error", "read", "body_partial", "reader_error")
+		if mutated.count() != 0 {
+			t.Fatalf("the mutated adapter recorded %d occurrences", mutated.count())
+		}
+	})
+
+	t.Run("overlapping invocations keep their own adapters", func(t *testing.T) {
+		var entered sync.WaitGroup
+		entered.Add(2)
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			entered.Done()
+			<-release
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write([]byte("not gzip"))
+		}))
+		defer srv.Close()
+		client, _ := newTestClient(loopbackResolver(), nil)
+		first := &transportRecorder{relation: "release-9"}
+		second := &transportRecorder{relation: "release-10"}
+		errs := make(chan error, 2)
+		for index, operations := range []struct {
+			path        string
+			recorder    *transportRecorder
+			observation uint32
+		}{{"/first", first, 11}, {"/second", second, 21}} {
+			go func() {
+				_, err := client.Do(context.Background(), Op{
+					Target: approvedTarget(t, srv), Method: http.MethodGet,
+					URL: mustURL(t, srv.URL+operations.path), Safe: true,
+					BodyDiagnostics: &BodyDiagnostics{Recorder: operations.recorder, Observation: operations.observation, Operation: uint32(index + 12), Completed: uint32(index + 13)},
+				}, nil)
+				errs <- err
+			}()
+		}
+		entered.Wait()
+		close(release)
+		for range 2 {
+			if err := <-errs; err == nil {
+				t.Fatal("an overlapping truncated body was accepted")
+			}
+		}
+		if first.count() != 1 || second.count() != 1 {
+			t.Fatalf("recorder calls = %d/%d, want 1/1", first.count(), second.count())
+		}
+		if first.origins[0].Facts.Observation != 11 || second.origins[0].Facts.Observation != 21 {
+			t.Fatalf("crossed progress = %d/%d", first.origins[0].Facts.Observation, second.origins[0].Facts.Observation)
+		}
+		if first.relation != "release-9" || second.relation != "release-10" {
+			t.Fatalf("crossed relation = %q/%q", first.relation, second.relation)
 		}
 	})
 }

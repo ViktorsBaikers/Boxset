@@ -56,7 +56,7 @@ func sourceFormat(data []byte) string {
 // standard library gif decoder refuses a frame larger than the logical screen.
 // Only a decoder wired into the test seam can break that invariant.
 func Image(r io.Reader) (image.Image, string, error) {
-	data, err := readLimited(r, MaxImageBytes, reasonImageTooLarge)
+	data, err := readLimited(r, MaxImageBytes, reasonImageTooLarge, nil)
 	if err != nil {
 		boundary := "BC-ART-SRC:execution:ingest:read:reader_error:read"
 		if source, ok := err.(*sourceError); ok && source.readGuard {

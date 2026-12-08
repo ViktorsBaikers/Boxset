@@ -19,7 +19,7 @@ import (
 // Body takes no declared length: its parameters are the reader, the encoding and
 // the cap, so no transport metadata can widen the read. This fails to build if
 // that changes.
-var _ func(io.Reader, string, int64) ([]byte, error) = Body
+var _ func(io.Reader, string, int64, *BodyDiagnosticContext) ([]byte, error) = Body
 
 // TestInputLimits requires every ADR 0004 §6 class to refuse a hostile shape with
 // that class's structured reason: nesting, invalid UTF-8, trailing data, CRLF and
@@ -108,7 +108,7 @@ func TestInputLimits(t *testing.T) {
 	})
 
 	t.Run("body refuses an unsupported encoding", func(t *testing.T) {
-		_, err := Body(strings.NewReader(`{"pad":"x"}`), "br", maxBodyBytes)
+		_, err := Body(strings.NewReader(`{"pad":"x"}`), "br", maxBodyBytes, nil)
 		rejected := wantReason(t, err, reasonBodyEncodingUnsupported)
 		if rejected["encoding"] != "br" {
 			t.Fatalf("encoding = %q, want br", rejected["encoding"])
@@ -116,22 +116,22 @@ func TestInputLimits(t *testing.T) {
 	})
 	t.Run("body refuses a truncated compression stream", func(t *testing.T) {
 		compressed := gzipBytes(t, identical(1<<20), flate.BestSpeed)
-		_, err := Body(bytes.NewReader(compressed[:len(compressed)/2]), "gzip", maxBodyBytes)
+		_, err := Body(bytes.NewReader(compressed[:len(compressed)/2]), "gzip", maxBodyBytes, nil)
 		rejected := wantReason(t, err, reasonBodyPartial)
 		if rejected["encoding"] != "gzip" {
 			t.Fatalf("encoding = %q, want gzip", rejected["encoding"])
 		}
 	})
 	t.Run("body refuses a truncated identity body", func(t *testing.T) {
-		_, err := Body(io.MultiReader(strings.NewReader("synthetic"), failingReader{}), "", maxBodyBytes)
+		_, err := Body(io.MultiReader(strings.NewReader("synthetic"), failingReader{}), "", maxBodyBytes, nil)
 		wantReason(t, err, reasonBodyPartial)
 	})
 	t.Run("body honours a caller cap below the class cap", func(t *testing.T) {
-		data, err := Body(bytes.NewReader(identical(1024)), "", 1024)
+		data, err := Body(bytes.NewReader(identical(1024)), "", 1024, nil)
 		if err != nil || len(data) != 1024 {
 			t.Fatalf("a body at a lower caller cap: %d bytes, %v", len(data), err)
 		}
-		_, err = Body(bytes.NewReader(identical(1025)), "", 1024)
+		_, err = Body(bytes.NewReader(identical(1025)), "", 1024, nil)
 		rejected := wantReason(t, err, reasonBodyTooLarge)
 		if rejected["limit_bytes"] != "1024" || rejected["observed_bytes"] != "1025" {
 			t.Fatalf("params = %v, want limit_bytes=1024 observed_bytes=1025", rejected)
@@ -139,7 +139,7 @@ func TestInputLimits(t *testing.T) {
 	})
 	t.Run("body refuses a non-positive caller cap", func(t *testing.T) {
 		for _, bound := range []int64{0, -1} {
-			_, err := Body(strings.NewReader("synthetic"), "", bound)
+			_, err := Body(strings.NewReader("synthetic"), "", bound, nil)
 			var rejected *Error
 			if err == nil || errors.As(err, &rejected) {
 				t.Fatalf("bound %d: error = %v, want a programmer error", bound, err)
@@ -485,3 +485,155 @@ func pngHeaderOnly(width, height uint32) []byte {
 	data = append(data, pngChunk("IHDR", ihdr)...)
 	return append(data, pngChunk("IEND", nil)...)
 }
+
+// ingestRecorder is the test's already-bound acquisition adapter: it returns the
+// attachment and refusal its owner bound before the lower call and records every
+// origin it is handed.
+type ingestRecorder struct {
+	attachment error
+	refusal    error
+	calls      int
+	origins    []IngestDiagnosticOrigin
+}
+
+func (r *ingestRecorder) RecordIngest(origin IngestDiagnosticOrigin) (error, error) {
+	r.calls++
+	r.origins = append(r.origins, origin)
+	return r.attachment, r.refusal
+}
+
+// newBodyDiagnostics binds one recorder to fixed per-invocation progress.
+func newBodyDiagnostics(recorder IngestDiagnosticRecorder) *BodyDiagnosticContext {
+	return &BodyDiagnosticContext{Recorder: recorder, Observation: 7, Operation: 8, Completed: 9}
+}
+
+// wantIngestOrigin requires exactly one eligible occurrence with the exact
+// boundary tuple and source facts from this lower seam.
+func wantIngestOrigin(t *testing.T, recorder *ingestRecorder, boundaryID, emitter, predicate, check string, reason, status DiagnosticSafeStatus) IngestDiagnosticOrigin {
+	t.Helper()
+	if recorder.calls != 1 || len(recorder.origins) != 1 {
+		t.Fatalf("recorded %d occurrences, want 1", recorder.calls)
+	}
+	origin := recorder.origins[0]
+	if origin.BoundaryID != boundaryID || origin.Stage != "execution" || origin.Resource != "ingest" ||
+		origin.Emitter != emitter || origin.Predicate != predicate || origin.Check != check {
+		t.Fatalf("origin tuple = %+v, want %s", origin, boundaryID)
+	}
+	if origin.Reason != reason {
+		t.Fatalf("reason = %s, want %s", origin.Reason, reason)
+	}
+	facts := origin.Facts
+	if facts.Family != diagnosticFamilyObservation || facts.Outcome != diagnosticOutcomeFailed || facts.Status != status {
+		t.Fatalf("facts = %+v, want observation/failed/%s", facts, status)
+	}
+	if facts.Observation != 7 || facts.Operation != 8 || facts.Completed != 9 {
+		t.Fatalf("progress = %d/%d/%d, want 7/8/9", facts.Observation, facts.Operation, facts.Completed)
+	}
+	if facts.OriginalExit != (DiagnosticExit{}) || facts.ProducerExit != (DiagnosticExit{}) || facts.SinkExit != (DiagnosticExit{}) {
+		t.Fatalf("exits = %v/%v/%v, want explicitly unavailable", facts.OriginalExit, facts.ProducerExit, facts.SinkExit)
+	}
+	return origin
+}
+
+// TestM06RelationTransport drives the actual Body/bodyReader/readLimited
+// predicates through the shared recorder contract. It proves one eligible
+// occurrence per fault, contrasting predicates, unchanged ordinary behavior, the
+// joined attachment/refusal cause chain, and the nil-recorder zero-work path.
+func TestM06RelationTransport(t *testing.T) {
+	attachment := errors.New("recorded attachment")
+	refusal := errors.New("diagnostic refusal")
+
+	t.Run("gzip construction failure records its own predicate", func(t *testing.T) {
+		recorder := &ingestRecorder{}
+		_, err := Body(bytes.NewReader([]byte("not gzip")), "gzip", maxBodyBytes, newBodyDiagnostics(recorder))
+		wantReason(t, err, reasonBodyPartial)
+		wantIngestOrigin(t, recorder, "BC-ART-SRC:execution:ingest:body:gzip_decode:shape", "body", "gzip_decode", "shape", reasonBodyPartial, diagnosticStatusGZIPDecode)
+	})
+	t.Run("deflate construction failure records its own predicate", func(t *testing.T) {
+		recorder := &ingestRecorder{}
+		_, err := Body(bytes.NewReader([]byte("not zlib")), "deflate", maxBodyBytes, newBodyDiagnostics(recorder))
+		wantReason(t, err, reasonBodyPartial)
+		wantIngestOrigin(t, recorder, "BC-ART-SRC:execution:ingest:body:deflate_decode:shape", "body", "deflate_decode", "shape", reasonBodyPartial, diagnosticStatusDeflateDecode)
+	})
+	t.Run("limit failure records the bound once", func(t *testing.T) {
+		recorder := &ingestRecorder{}
+		_, err := Body(&sourceStream{remaining: 1025, pattern: []byte("x")}, "", 1024, newBodyDiagnostics(recorder))
+		wantReason(t, err, reasonBodyTooLarge)
+		wantIngestOrigin(t, recorder, "BC-ART-SRC:execution:ingest:read:encoded_cap:bounds", "read", "encoded_cap", "bounds", reasonBodyTooLarge, diagnosticStatusLimitReached)
+	})
+	t.Run("read failure records the source error", func(t *testing.T) {
+		recorder := &ingestRecorder{}
+		sentinel := errors.New("read boundary")
+		_, err := Body(sourceFault{err: sentinel}, "", 1024, newBodyDiagnostics(recorder))
+		wantReason(t, err, reasonBodyPartial)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("the source error was lost: %v", err)
+		}
+		wantIngestOrigin(t, recorder, "BC-ART-SRC:execution:ingest:read:reader_error:read", "read", "reader_error", "read", reasonBodyPartial, diagnosticStatusReaderError)
+	})
+	t.Run("no progress records the stall", func(t *testing.T) {
+		recorder := &ingestRecorder{}
+		_, err := Body(stallReader{}, "", 1024, newBodyDiagnostics(recorder))
+		wantReason(t, err, reasonBodyPartial)
+		if !errors.Is(err, io.ErrNoProgress) {
+			t.Fatalf("the no-progress error was lost: %v", err)
+		}
+		wantIngestOrigin(t, recorder, "BC-ART-SRC:execution:ingest:read:no_progress:status", "read", "no_progress", "status", reasonBodyPartial, diagnosticStatusNoProgress)
+	})
+	t.Run("noneligible branches record nothing", func(t *testing.T) {
+		recorder := &ingestRecorder{}
+		if _, err := Body(bytes.NewReader([]byte("x")), "br", maxBodyBytes, newBodyDiagnostics(recorder)); err == nil {
+			t.Fatal("the unsupported encoding was accepted")
+		}
+		if _, err := Body(bytes.NewReader([]byte("x")), "", 0, newBodyDiagnostics(recorder)); err == nil {
+			t.Fatal("the non-positive bound was accepted")
+		}
+		if recorder.calls != 0 {
+			t.Fatalf("recorded %d noneligible occurrences", recorder.calls)
+		}
+	})
+	t.Run("nil recorder records nothing and adds no diagnostic work", func(t *testing.T) {
+		empty := &BodyDiagnosticContext{}
+		base := testing.AllocsPerRun(100, func() {
+			_, _ = Body(strings.NewReader("x"), "", 1024, nil)
+		})
+		withEmpty := testing.AllocsPerRun(100, func() {
+			_, _ = Body(strings.NewReader("x"), "", 1024, empty)
+		})
+		if base != withEmpty {
+			t.Fatalf("nil recorder allocations = %v, empty context = %v", base, withEmpty)
+		}
+		if _, err := Body(strings.NewReader("x"), "", 1024, empty); err != nil {
+			t.Fatalf("an empty context changed the ordinary Body result: %v", err)
+		}
+		// The zero-work claim also holds on an eligible fault path, not only on
+		// success: a gzip construction failure allocates the same with either
+		// context and records nothing without a recorder.
+		baseFault := testing.AllocsPerRun(100, func() {
+			_, _ = Body(strings.NewReader("not gzip"), "gzip", 1024, nil)
+		})
+		withEmptyFault := testing.AllocsPerRun(100, func() {
+			_, _ = Body(strings.NewReader("not gzip"), "gzip", 1024, empty)
+		})
+		if baseFault != withEmptyFault {
+			t.Fatalf("fault allocations nil recorder = %v, empty context = %v", baseFault, withEmptyFault)
+		}
+	})
+	t.Run("joined causes keep the original refusal and both attachments", func(t *testing.T) {
+		recorder := &ingestRecorder{attachment: attachment, refusal: refusal}
+		sentinel := errors.New("read boundary")
+		_, err := Body(sourceFault{err: sentinel}, "", 1024, newBodyDiagnostics(recorder))
+		wantReason(t, err, reasonBodyPartial)
+		if !errors.Is(err, sentinel) || !errors.Is(err, attachment) || !errors.Is(err, refusal) {
+			t.Fatalf("joined causes lost: %v", err)
+		}
+		if recorder.calls != 1 {
+			t.Fatalf("recorded %d occurrences, want 1", recorder.calls)
+		}
+	})
+}
+
+// stallReader returns no bytes and no error until the no-progress bound decides.
+type stallReader struct{}
+
+func (stallReader) Read([]byte) (int, error) { return 0, nil }
