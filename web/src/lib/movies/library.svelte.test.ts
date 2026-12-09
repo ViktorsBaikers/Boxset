@@ -13,7 +13,8 @@ const http = vi.hoisted(() => {
 		const input = args[0];
 		const path = new URL(input instanceof Request ? input.url : String(input), location.href)
 			.pathname;
-		if (fixture.handle && path.includes('/api/')) return fixture.handle(...args);
+		if (fixture.handle && (path.includes('/api/') || path.startsWith('/img/')))
+			return fixture.handle(...args);
 		return original(...args);
 	};
 	return { fixture, restore: () => (globalThis.fetch = original) };
@@ -40,11 +41,11 @@ function session(rights: string[]): Session {
 	};
 }
 
-function movie(id: number, name: string) {
+function movie(id: number, name: string, metadataState = 'known') {
 	return {
 		id,
 		name,
-		metadataState: 'known',
+		metadataState,
 		revision: 1,
 		slotId: id,
 		profile: 'HD-1080p',
@@ -52,7 +53,9 @@ function movie(id: number, name: string) {
 		mediaState: 'missing',
 		sizeBytes: 0,
 		onDisk: 0,
-		missing: 1
+		missing: 1,
+		overview: '',
+		posterPath: `/poster-${id}.jpg`
 	};
 }
 
@@ -74,7 +77,19 @@ type Routes = {
 	add?: (body: unknown) => Response;
 	indexers?: () => Response | Promise<Response>;
 	releases?: () => Response;
+	poster?: (url: URL) => Response;
+	refresh?: (body: unknown) => Response;
 };
+
+// A one-pixel GIF is enough for the mounted image element; the route contract,
+// not the pixel, is what these tests assert.
+const PIXEL = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='), (c) =>
+	c.charCodeAt(0)
+);
+
+function pixel(): Response {
+	return new Response(PIXEL, { headers: { 'content-type': 'image/gif' } });
+}
 
 function fixture(routes: Routes) {
 	http.fixture.requests = [];
@@ -100,6 +115,19 @@ function fixture(routes: Routes) {
 						{ status: 201 }
 					);
 		if (path === '/api/v1/movies') return routes.movies ? routes.movies(url) : movies();
+		if (path.startsWith('/img/')) return routes.poster ? routes.poster(url) : pixel();
+		if (/^\/api\/v1\/movies\/\d+\/refresh$/.test(path) && request.method === 'POST')
+			return routes.refresh
+				? routes.refresh(await request.json())
+				: Response.json({
+						titleId: 1,
+						state: 'known',
+						revision: 2,
+						eligibility: 'current',
+						refreshedAt: 1800000000,
+						expiresAt: 1815552000,
+						posterPath: '/poster-1.jpg'
+					});
 		if (path === '/api/v1/settings/metadata')
 			return routes.metadata
 				? routes.metadata()
@@ -409,4 +437,433 @@ test('a caller without provider management sees no search entry', async () => {
 	await renderPage();
 	await expect.element(page.getByRole('link', { name: 'The Matrix' })).toBeVisible();
 	expect(page.getByRole('textbox', { name: 'Release search' }).query()).toBeNull();
+});
+
+test('poster corrupt reason is named beside the row', async () => {
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () => movies('The Matrix'),
+		poster: () => Response.json({ status: 422, code: 'poster_corrupt' }, { status: 422 })
+	});
+	await renderPage();
+	await expect.element(page.getByText('The poster image is corrupt.')).toBeVisible();
+	const images = http.fixture.requests.filter((url) => url.pathname.startsWith('/img/'));
+	expect(images.length).toBeGreaterThan(0);
+	expect(images.every((url) => url.searchParams.get('size') === '342')).toBe(true);
+	expect(images.some((url) => url.href.includes('original'))).toBe(false);
+});
+
+test('poster oversize reason is named beside the row', async () => {
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () => movies('The Matrix'),
+		poster: () => Response.json({ status: 422, code: 'poster_oversize' }, { status: 422 })
+	});
+	await renderPage();
+	await expect.element(page.getByText('The poster image is too large to serve.')).toBeVisible();
+});
+
+test('an unavailable poster names its state without colour', async () => {
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () => movies('The Matrix'),
+		poster: () =>
+			Response.json(
+				{ status: 404, code: 'poster_unavailable', params: { reason: 'rights_unavailable' } },
+				{ status: 404 }
+			)
+	});
+	await renderPage();
+	await expect.element(page.getByText('The source may no longer show this poster.')).toBeVisible();
+});
+
+test('a stale title names its state and refreshes from the keyboard', async () => {
+	let refreshed = 0;
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => Response.json({ items: [movie(1, 'The Matrix', 'stale')], total: 1 }),
+		refresh: () => {
+			refreshed++;
+			return Response.json({
+				titleId: 1,
+				state: 'known',
+				revision: 2,
+				eligibility: 'current',
+				refreshedAt: 1800000000,
+				expiresAt: 1815552000,
+				posterPath: '/poster-1.jpg'
+			});
+		}
+	});
+	await renderPage();
+	await expect.element(page.getByText(/Details need a refresh/)).toBeVisible();
+	const button = page.getByRole('button', { name: 'Refresh details The Matrix' });
+	(button.element() as HTMLButtonElement).focus();
+	await userEvent.keyboard('{Enter}');
+	await expect.poll(() => refreshed).toBe(1);
+	expect(http.fixture.requests.some((url) => url.pathname === '/api/v1/movies/1/refresh')).toBe(
+		true
+	);
+});
+
+test('a stale refresh offers a retry that resends without the stale revision', async () => {
+	const bodies: unknown[] = [];
+	let calls = 0;
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => Response.json({ items: [movie(1, 'The Matrix', 'stale')], total: 1 }),
+		refresh: (body) => {
+			bodies.push(body);
+			calls++;
+			return calls === 1
+				? Response.json({ status: 409, code: 'refresh_stale' }, { status: 409 })
+				: Response.json({
+						titleId: 1,
+						state: 'known',
+						revision: 3,
+						eligibility: 'current',
+						refreshedAt: 1800000000,
+						expiresAt: 1815552000,
+						posterPath: '/poster-1.jpg'
+					});
+		}
+	});
+	await renderPage();
+	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+	await expect
+		.element(page.getByText('Newer details exist. Retry to refresh them.', { exact: true }))
+		.toBeVisible();
+	await page.getByRole('button', { name: 'Retry refreshing The Matrix' }).click();
+	await expect.poll(() => calls).toBe(2);
+	expect(bodies[0]).toMatchObject({ expectedRevision: 1 });
+	expect(bodies[1]).toMatchObject({ expectedRevision: 0 });
+	await expect
+		.poll(() =>
+			page.getByText('Newer details exist. Retry to refresh them.', { exact: true }).query()
+		)
+		.toBeNull();
+	await expect.poll(() => document.activeElement?.id).toBe('refresh-1');
+});
+
+test('refresh names session, denied, recovering and generic failures', async () => {
+	for (const [status, message] of [
+		[401, 'Sign in to check this Boxset.'],
+		[403, 'This account cannot refresh movie details.'],
+		[503, 'Boxset is recovering. Check the server before trying again.'],
+		[502, 'The provider is unavailable. Try again later.'],
+		[500, 'Movie details could not be refreshed. Try again.']
+	] as const) {
+		fixture({
+			session: session(['status:read', 'library:read', 'library:manage']),
+			movies: () => Response.json({ items: [movie(1, 'The Matrix', 'stale')], total: 1 }),
+			refresh: () => Response.json({ status, code: 'refused' }, { status })
+		});
+		await renderPage();
+		await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+		await expect.element(page.getByText(message, { exact: true })).toBeVisible();
+		await cleanup();
+	}
+});
+
+test('a refresh without a usable key names the missing key', async () => {
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => Response.json({ items: [movie(1, 'The Matrix', 'stale')], total: 1 }),
+		refresh: () => Response.json({ status: 409, code: 'metadata_key_missing' }, { status: 409 })
+	});
+	await renderPage();
+	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+	await expect
+		.element(page.getByText('Add a TMDB key before refreshing movie details.', { exact: true }))
+		.toBeVisible();
+});
+
+test('refreshing keeps its visible label in the accessible name', async () => {
+	const held = Promise.withResolvers<Response>();
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => Response.json({ items: [movie(1, 'The Matrix', 'stale')], total: 1 }),
+		refresh: () => held.promise as unknown as Response
+	});
+	await renderPage();
+	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+	await expect.element(page.getByRole('button', { name: 'Refreshing… The Matrix' })).toBeVisible();
+	held.resolve(
+		Response.json({
+			titleId: 1,
+			state: 'known',
+			revision: 2,
+			eligibility: 'current',
+			refreshedAt: 1800000000,
+			expiresAt: 1815552000,
+			posterPath: '/poster-1.jpg'
+		})
+	);
+	await expect
+		.poll(() => page.getByRole('button', { name: 'Refreshing… The Matrix' }).query())
+		.toBeNull();
+});
+
+test('refresh keeps the poster reason on failure and clears it on success', async () => {
+	let moviesFetches = 0;
+	let refreshCalls = 0;
+	let revision = 1;
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => {
+			moviesFetches++;
+			return Response.json({
+				items: [{ ...movie(1, 'The Matrix', 'known'), revision }],
+				total: 1
+			});
+		},
+		poster: () =>
+			refreshCalls >= 2
+				? pixel()
+				: Response.json({ status: 422, code: 'poster_corrupt' }, { status: 422 }),
+		refresh: () => {
+			refreshCalls++;
+			if (refreshCalls === 1)
+				return Response.json({ status: 500, code: 'internal_error' }, { status: 500 });
+			revision = 2;
+			return Response.json({
+				titleId: 1,
+				state: 'known',
+				revision: 2,
+				eligibility: 'current',
+				refreshedAt: 1800000000,
+				expiresAt: 1815552000,
+				posterPath: '/poster-1.jpg'
+			});
+		}
+	});
+	await renderPage();
+	await expect.element(page.getByText('The poster image is corrupt.')).toBeVisible();
+	const before = moviesFetches;
+	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+	await expect
+		.element(page.getByText('Movie details could not be refreshed. Try again.', { exact: true }))
+		.toBeVisible();
+	await expect.element(page.getByText('The poster image is corrupt.')).toBeVisible();
+	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+	await expect.poll(() => moviesFetches).toBeGreaterThan(before);
+	await expect.poll(() => page.getByText('The poster image is corrupt.').query()).toBeNull();
+	await expect
+		.poll(() =>
+			document.querySelector('img[src*="/img/1?"]')?.getAttribute('src')?.includes('rev=2')
+		)
+		.toBe(true);
+});
+
+test('a second refresh click while pending sends one request and keeps focus', async () => {
+	const held = Promise.withResolvers<Response>();
+	let calls = 0;
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => Response.json({ items: [movie(1, 'The Matrix', 'stale')], total: 1 }),
+		refresh: () => {
+			calls++;
+			return held.promise as unknown as Response;
+		}
+	});
+	await renderPage();
+	const button = page.getByRole('button', { name: 'Refresh details The Matrix' });
+	await expect.element(button).toBeVisible();
+	(button.element() as HTMLButtonElement).focus();
+	await button.click();
+	await expect.element(page.getByRole('button', { name: 'Refreshing… The Matrix' })).toBeVisible();
+	const busy = page.getByRole('button', { name: 'Refreshing… The Matrix' });
+	expect((busy.element() as HTMLButtonElement).getAttribute('aria-disabled')).toBe('true');
+	expect(document.activeElement).toBe(busy.element());
+	(busy.element() as HTMLButtonElement).click();
+	held.resolve(
+		Response.json({
+			titleId: 1,
+			state: 'known',
+			revision: 2,
+			eligibility: 'current',
+			refreshedAt: 1800000000,
+			expiresAt: 1815552000,
+			posterPath: '/poster-1.jpg'
+		})
+	);
+	await expect
+		.poll(() => page.getByRole('button', { name: 'Refreshing… The Matrix' }).query())
+		.toBeNull();
+	expect(calls).toBe(1);
+});
+
+test('refresh names a closed rights window and an unreadable stored key', async () => {
+	for (const [status, code, message] of [
+		[410, 'rights_unavailable', 'The source may no longer be shown. Details stay unavailable.'],
+		[409, 'metadata_key_unreadable', 'The stored key cannot be opened. Re-enter it.']
+	] as const) {
+		fixture({
+			session: session(['status:read', 'library:read', 'library:manage']),
+			movies: () => Response.json({ items: [movie(1, 'The Matrix', 'stale')], total: 1 }),
+			refresh: () => Response.json({ status, code }, { status })
+		});
+		await renderPage();
+		await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+		await expect.element(page.getByText(message, { exact: true })).toBeVisible();
+		await cleanup();
+	}
+});
+
+test('a broken poster image is removed instead of left broken', async () => {
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () => movies('The Matrix'),
+		poster: () => Response.json({ status: 422, code: 'poster_corrupt' }, { status: 422 })
+	});
+	await renderPage();
+	await expect.element(page.getByText('The poster image is corrupt.')).toBeVisible();
+	expect(document.querySelector('img[src*="/img/1?"]')).toBeNull();
+});
+
+test('a filtered empty page offers a clear action that restores the list', async () => {
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: (url) =>
+			url.searchParams.get('monitored') === 'true'
+				? Response.json({ items: [], total: 0 })
+				: movies('The Matrix')
+	});
+	await renderPage();
+	await page.getByRole('checkbox', { name: 'Monitored only' }).click();
+	await expect.element(page.getByText('No movies match these filters.')).toBeVisible();
+	await page.getByRole('button', { name: 'Clear filters' }).click();
+	await expect.element(page.getByRole('link', { name: 'The Matrix' })).toBeVisible();
+	expect(document.activeElement?.id).toBe('library-title');
+	expect(http.fixture.requests.some((url) => url.searchParams.get('monitored') === 'true')).toBe(
+		true
+	);
+});
+
+test('a failed list keeps a retry action except for a denied session', async () => {
+	let attempts = 0;
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () => {
+			attempts++;
+			return attempts === 1
+				? Response.json({ status: 500, code: 'internal_error' }, { status: 500 })
+				: movies('The Matrix');
+		}
+	});
+	await renderPage();
+	await expect.element(page.getByText('The library could not be loaded.')).toBeVisible();
+	await page.getByRole('button', { name: 'Retry' }).click();
+	await expect.element(page.getByRole('link', { name: 'The Matrix' })).toBeVisible();
+
+	await cleanup();
+	fixture({ session: session(['status:read']) });
+	await renderPage();
+	await expect.element(page.getByText('This account cannot read the library.')).toBeVisible();
+	expect(page.getByRole('button', { name: 'Retry' }).query()).toBeNull();
+});
+
+test('a stale provider state keeps the independent on-disk media state', async () => {
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () =>
+			Response.json({
+				items: [
+					{ ...movie(1, 'The Matrix', 'stale'), mediaState: 'on_disk', onDisk: 1, missing: 0 }
+				],
+				total: 1
+			})
+	});
+	await renderPage();
+	await expect.element(page.getByText('Details need a refresh · On disk')).toBeVisible();
+});
+
+test('a transient poster failure retries after the list data changes', async () => {
+	let posterCalls = 0;
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () => Response.json({ items: [movie(1, 'The Matrix')], total: 1 }),
+		poster: () => {
+			posterCalls++;
+			return posterCalls === 1
+				? Response.json({ status: 503, code: 'recovering' }, { status: 503 })
+				: pixel();
+		}
+	});
+	await renderPage();
+	await expect
+		.element(page.getByText('The poster could not be loaded. Reload the page to try again.'))
+		.toBeVisible();
+	expect(document.querySelector('img[src*="/img/1?"]')).toBeNull();
+	await page.getByRole('checkbox', { name: 'Monitored only' }).click();
+	await expect
+		.poll(() =>
+			page.getByText('The poster could not be loaded. Reload the page to try again.').query()
+		)
+		.toBeNull();
+	await expect.poll(() => document.querySelector('img[src*="/img/1?"]')).not.toBeNull();
+});
+
+test('the refresh live region names the movie whose outcome was written last', async () => {
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => Response.json({ items: [movie(1, 'The Matrix'), movie(2, 'Arrival')], total: 2 }),
+		refresh: () => Response.json({ status: 500, code: 'internal_error' }, { status: 500 })
+	});
+	await renderPage();
+	await page.getByRole('button', { name: 'Refresh details Arrival' }).click();
+	await expect
+		.element(
+			page.getByText('Arrival: Movie details could not be refreshed. Try again.', { exact: true })
+		)
+		.toBeVisible();
+	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+	await expect
+		.element(
+			page.getByText('The Matrix: Movie details could not be refreshed. Try again.', {
+				exact: true
+			})
+		)
+		.toBeVisible();
+});
+
+test('a 429 poster read cap stays transient and clears with the list data', async () => {
+	let posterCalls = 0;
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () => Response.json({ items: [movie(1, 'The Matrix')], total: 1 }),
+		poster: () => {
+			posterCalls++;
+			return posterCalls === 1
+				? Response.json({ status: 429, code: 'read_cap' }, { status: 429 })
+				: pixel();
+		}
+	});
+	await renderPage();
+	await expect
+		.element(page.getByText('The poster could not be loaded. Reload the page to try again.'))
+		.toBeVisible();
+	await page.getByRole('checkbox', { name: 'Monitored only' }).click();
+	await expect
+		.poll(() =>
+			page.getByText('The poster could not be loaded. Reload the page to try again.').query()
+		)
+		.toBeNull();
+});
+
+test('refresh names a refused key and a movie that left the library', async () => {
+	for (const [status, code, message] of [
+		[422, 'metadata_key_invalid', 'TMDB refused the stored key. Re-enter it.'],
+		[404, 'movie_not_found', 'This movie is no longer in the library.']
+	] as const) {
+		fixture({
+			session: session(['status:read', 'library:read', 'library:manage']),
+			movies: () => Response.json({ items: [movie(1, 'The Matrix')], total: 1 }),
+			refresh: () => Response.json({ status, code }, { status })
+		});
+		await renderPage();
+		await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+		await expect.element(page.getByText(message, { exact: true })).toBeVisible();
+		await cleanup();
+	}
 });

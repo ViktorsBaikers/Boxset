@@ -1231,9 +1231,12 @@ func TestRouteClassTable(t *testing.T) {
 	}
 	public := append([]string{"GET /ping"}, sh.register(mux)...)
 	mux.HandleFunc("GET /ping", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("GET /img/{id}", func(http.ResponseWriter, *http.Request) {})
 	_, routes := api.New(mux, nil)
+	routes = append(routes, api.Route{Pattern: "GET /img/{id}", Class: api.ClassPrincipal, Right: auth.RightLibraryRead})
 
 	want := documentRoutes(t)
+	want["GET /img/{id}"] = api.ClassPrincipal
 	for _, p := range huma4 {
 		want["GET "+p] = api.ClassPrincipal
 	}
@@ -1299,7 +1302,7 @@ func TestUnauthenticatedMatrixAllStates(t *testing.T) {
 	for _, p := range huma4 {
 		principal = append(principal, "GET "+p, "HEAD "+p)
 	}
-	for _, p := range []string{"/api/v1/nope", "/api/v1/events", "/api/v3/series", "/api/v1/system/status", "/api", "/api/", "/api/v1/setup"} {
+	for _, p := range []string{"/api/v1/nope", "/api/v1/events", "/api/v3/series", "/api/v1/system/status", "/api", "/api/", "/api/v1/setup", "/img/1"} {
 		principal = append(principal, "GET "+p)
 	}
 	principal = append(principal, "DELETE /api/v1/system/status", "PUT /api/v1/users/1", "POST /api/v3/command")

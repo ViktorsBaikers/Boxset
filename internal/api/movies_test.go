@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,23 +14,30 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
+	"github.com/ViktorsBaikers/Boxset/internal/ingest"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 )
 
 type movieFake struct {
 	fakeService
-	detail    library.MovieDetail
-	libraries []library.LibraryInfo
-	list      []library.MovieSummary
-	keyErr    error
-	facts     metadata.MovieFacts
-	added     library.AddMovieRequest
-	tagged    string
-	search    []metadata.SearchResult
-	more      bool
-	query     library.MovieQuery
-	decision  decision.MovieDecision
+	detail      library.MovieDetail
+	libraries   []library.LibraryInfo
+	list        []library.MovieSummary
+	keyErr      error
+	facts       metadata.MovieFacts
+	added       library.AddMovieRequest
+	tagged      string
+	search      []metadata.SearchResult
+	more        bool
+	query       library.MovieQuery
+	decision    decision.MovieDecision
+	refreshErr  error
+	refreshReq  metadata.MovieRefreshRequest
+	eligibility map[int64]string
+	eligErr     error
+	eligNil     bool
+	addErr      error
 }
 
 func (f *movieFake) ListLibraries(context.Context) ([]library.LibraryInfo, error) {
@@ -43,6 +51,9 @@ func (f *movieFake) ListMovies(_ context.Context, q library.MovieQuery) ([]libra
 
 func (f *movieFake) AddMovie(_ context.Context, req library.AddMovieRequest) (library.MovieDetail, error) {
 	f.added = req
+	if f.addErr != nil {
+		return library.MovieDetail{}, f.addErr
+	}
 	return f.detail, nil
 }
 
@@ -79,6 +90,37 @@ func (f *movieFake) MovieFacts(context.Context, int64) (metadata.MovieFacts, err
 		return metadata.MovieFacts{}, f.keyErr
 	}
 	return f.facts, nil
+}
+
+func (f *movieFake) RefreshMovie(_ context.Context, req metadata.MovieRefreshRequest) (metadata.MovieRefreshResult, error) {
+	f.refreshReq = req
+	if f.refreshErr != nil {
+		return metadata.MovieRefreshResult{}, f.refreshErr
+	}
+	return metadata.MovieRefreshResult{TitleID: req.TitleID, State: "known", Revision: 2, Eligibility: "current"}, nil
+}
+
+func (f *movieFake) MovieEligibility(_ context.Context, ids []int64) (map[int64]string, error) {
+	if f.eligErr != nil {
+		return nil, f.eligErr
+	}
+	if f.eligNil {
+		return nil, nil
+	}
+	if f.eligibility == nil {
+		eligible := make(map[int64]string, len(ids))
+		for _, id := range ids {
+			eligible[id] = ""
+		}
+		return eligible, nil
+	}
+	eligible := make(map[int64]string, len(ids))
+	for _, id := range ids {
+		if reason, ok := f.eligibility[id]; ok {
+			eligible[id] = reason
+		}
+	}
+	return eligible, nil
 }
 
 func movieServer(t *testing.T, svc *movieFake, rights ...string) *httptest.Server {
@@ -367,5 +409,249 @@ func TestMetadataKeyRefusals(t *testing.T) {
 		if problem["code"] != tc.code {
 			t.Fatalf("%v body code = %v, want %s", tc.err, problem, tc.code)
 		}
+	}
+}
+
+func TestMovieRefreshHandlerStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		body   string
+		status int
+		code   string
+	}{
+		{"accepted", nil, `{"expectedRevision":3}`, http.StatusOK, ""},
+		{"stale_revision", metadata.ErrStaleRefresh, `{"expectedRevision":3}`, http.StatusConflict, "refresh_stale"},
+		{"rights_unavailable", metadata.ErrRightsUnavailable, `{"expectedRevision":3}`, http.StatusGone, "rights_unavailable"},
+		{"missing_movie", metadata.ErrNotFound, `{"expectedRevision":3}`, http.StatusNotFound, "movie_not_found"},
+		{"provider_outage", metadata.ErrProvider, `{"expectedRevision":3}`, http.StatusBadGateway, "upstream_unavailable"},
+		{"missing_key", metadata.ErrKeyMissing, `{"expectedRevision":3}`, http.StatusConflict, "metadata_key_missing"},
+		{"invalid_key", metadata.ErrKeyInvalid, `{"expectedRevision":3}`, http.StatusUnprocessableEntity, "metadata_key_invalid"},
+		{"unreadable_key", metadata.ErrKeyUnreadable, `{"expectedRevision":3}`, http.StatusConflict, "metadata_key_unreadable"},
+		{"truncated_body", nil, `{`, http.StatusBadRequest, "body_invalid"},
+		{"wrong_type", nil, `{"expectedRevision":"x"}`, http.StatusUnprocessableEntity, "validation_failed"},
+		{"negative_revision", nil, `{"expectedRevision":-1}`, http.StatusUnprocessableEntity, "validation_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &movieFake{refreshErr: tc.err}
+			ts := movieServer(t, f, auth.RightLibraryManage)
+			req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/movies/7/refresh", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("%s status = %d, want %d", tc.name, resp.StatusCode, tc.status)
+			}
+			if tc.code != "" {
+				var problem map[string]any
+				if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
+					t.Fatal(err)
+				}
+				if problem["code"] != tc.code {
+					t.Fatalf("%s code = %v, want %s", tc.name, problem["code"], tc.code)
+				}
+			}
+			if tc.err == nil && tc.status == http.StatusOK {
+				var result MovieRefreshResult
+				if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+					t.Fatal(err)
+				}
+				if result.TitleID != 7 || result.Revision != 2 {
+					t.Fatalf("accepted refresh = %+v", result)
+				}
+			}
+			if tc.status == http.StatusBadRequest || tc.status == http.StatusUnprocessableEntity && tc.err == nil {
+				return
+			}
+			if f.refreshReq.TitleID != 7 || f.refreshReq.ExpectedRevision != 3 {
+				t.Fatalf("refresh request = %+v", f.refreshReq)
+			}
+		})
+	}
+}
+
+func TestMovieRefreshRejectsOversizeBody(t *testing.T) {
+	f := &movieFake{}
+	ts := movieServer(t, f, auth.RightLibraryManage)
+	body := `{"pad":"` + strings.Repeat("x", ingest.MaxJSONBytes+2) + `"}`
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/movies/7/refresh", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize refresh = %d, want 413", resp.StatusCode)
+	}
+	var problem map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
+		t.Fatal(err)
+	}
+	if problem["code"] != "body_too_large" {
+		t.Fatalf("oversize code = %v", problem["code"])
+	}
+	if f.refreshReq.TitleID != 0 {
+		t.Fatalf("oversize body reached the service: %+v", f.refreshReq)
+	}
+}
+
+// TestAddMovieWithholdsUnavailableResponse proves the add echo uses the same
+// eligibility projection as a later read and maps a closed source window to 410.
+func TestAddMovieWithholdsUnavailableResponse(t *testing.T) {
+	added := summary("The Matrix")
+	f := &movieFake{
+		detail:      library.MovieDetail{MovieSummary: added},
+		facts:       metadata.MovieFacts{TMDBID: 603, Title: "The Matrix"},
+		eligibility: map[int64]string{7: "rights_unavailable"},
+	}
+	ts := movieServer(t, f, auth.RightLibraryRead, auth.RightLibraryManage)
+	body := `{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","monitored":true}`
+	resp, err := http.Post(ts.URL+"/api/v1/movies", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("add status = %d", resp.StatusCode)
+	}
+	var detail MovieDetail
+	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Name != "" || detail.NameUnavailableReason != "rights_unavailable" || detail.PosterPath != "" ||
+		!slices.Contains(detail.Reasons, MovieReasonRightsUnavailable) {
+		t.Fatalf("add echo = %+v reasons %+v", detail.Movie, detail.Reasons)
+	}
+
+	f.addErr = metadata.ErrRightsUnavailable
+	resp, err = http.Post(ts.URL+"/api/v1/movies", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusGone {
+		t.Fatalf("closed-window add = %d, want 410", resp.StatusCode)
+	}
+	var problem map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
+		t.Fatal(err)
+	}
+	if problem["code"] != "rights_unavailable" {
+		t.Fatalf("closed-window add code = %v", problem["code"])
+	}
+}
+
+func TestMovieReadFailsClosedWithoutEligibility(t *testing.T) {
+	// A non-nil page that omits the row's key cannot prove eligibility, so it
+	// withholds instead of serving unchecked provider content.
+	listed := summary("The Matrix")
+	f := &movieFake{
+		list:        []library.MovieSummary{listed},
+		detail:      library.MovieDetail{MovieSummary: listed},
+		eligibility: map[int64]string{8: ""},
+	}
+	ts := movieServer(t, f, auth.RightLibraryRead)
+	var page MoviePage
+	if code := getJSON(t, ts.URL+"/api/v1/movies", &page); code != http.StatusOK {
+		t.Fatalf("list status = %d", code)
+	}
+	if got := page.Items[0]; got.Name != "" || got.NameUnavailableReason != "source_unavailable" ||
+		got.PosterPath != "" || got.MetadataState != "unavailable" {
+		t.Fatalf("missing eligibility row = %+v", got)
+	}
+
+	// A nil map carries no key at all, so the row is withheld as absent.
+	f.eligNil = true
+	if code := getJSON(t, ts.URL+"/api/v1/movies", &page); code != http.StatusOK {
+		t.Fatalf("nil eligibility status = %d", code)
+	}
+	if got := page.Items[0]; got.Name != "" || got.NameUnavailableReason != "source_unavailable" {
+		t.Fatalf("nil eligibility row = %+v", got)
+	}
+
+	// An eligibility read failure is a service failure, never a silent serve.
+	f.eligNil = false
+	f.eligErr = errors.New("read failed")
+	if code := getJSON(t, ts.URL+"/api/v1/movies", &page); code != http.StatusServiceUnavailable {
+		t.Fatalf("eligibility failure status = %d, want 503", code)
+	}
+}
+
+func TestExpiredProviderFieldsAreWithheldAtRead(t *testing.T) {
+	expired := summary("The Matrix")
+	year := 1999
+	expired.Year = &year
+	expired.Overview = "A hacker."
+	expired.PosterPath = "/matrix.jpg"
+	healthy := summary("Arrival")
+	healthy.ID = 8
+	f := &movieFake{
+		list: []library.MovieSummary{expired, healthy},
+		detail: library.MovieDetail{
+			MovieSummary: expired,
+			Files:        []library.MovieFile{{ID: 3, RootKey: "movies", RelativePath: "The Matrix (1999)/The Matrix.mkv", SizeBytes: 1000, Quality: "Bluray-1080p"}},
+			History:      []library.MovieHistoryEntry{{ID: 4, Kind: "added", Detail: "publisher=603", CreatedAt: 1}},
+		},
+		eligibility: map[int64]string{7: "rights_unavailable", 8: ""},
+	}
+	ts := movieServer(t, f, auth.RightLibraryRead)
+
+	var page MoviePage
+	if code := getJSON(t, ts.URL+"/api/v1/movies", &page); code != http.StatusOK {
+		t.Fatalf("list status = %d", code)
+	}
+	if len(page.Items) != 2 {
+		t.Fatalf("list = %+v", page.Items)
+	}
+	got := page.Items[0]
+	if got.Name != "" || got.NameUnavailableReason != "rights_unavailable" || got.Year != nil ||
+		got.Overview != "" || got.PosterPath != "" || got.MetadataState != "unavailable" {
+		t.Fatalf("expired list row = %+v", got)
+	}
+	if page.Items[1].Name != "Arrival" || page.Items[1].MetadataState != "known" {
+		t.Fatalf("eligible list row = %+v", page.Items[1])
+	}
+
+	var detail MovieDetail
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7", &detail); code != http.StatusOK {
+		t.Fatalf("detail status = %d", code)
+	}
+	if detail.Name != "" || detail.PosterPath != "" || detail.MetadataState != "unavailable" ||
+		!slices.Contains(detail.Reasons, MovieReasonRightsUnavailable) {
+		t.Fatalf("expired detail = %+v", detail.Movie)
+	}
+	if len(detail.Files) != 1 || detail.Files[0].RelativePath == "" || len(detail.History) != 1 || detail.History[0].Detail != "publisher=603" {
+		t.Fatalf("independent detail state did not survive expiry: files=%+v history=%+v", detail.Files, detail.History)
+	}
+	if len(detail.Reasons) > 0 && slices.Contains(detail.Reasons, MovieReasonSourceUnavailable) {
+		t.Fatalf("expired detail kept the source reason: %+v", detail.Reasons)
+	}
+
+	f.eligibility[7] = "source_unavailable"
+	detail = MovieDetail{}
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7", &detail); code != http.StatusOK {
+		t.Fatalf("source-unavailable detail status = %d", code)
+	}
+	if detail.NameUnavailableReason != "source_unavailable" || !slices.Contains(detail.Reasons, MovieReasonSourceUnavailable) {
+		t.Fatalf("source-unavailable detail = %+v reasons %+v", detail.Movie, detail.Reasons)
+	}
+
+	f.eligibility[7] = ""
+	detail = MovieDetail{}
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7", &detail); code != http.StatusOK {
+		t.Fatalf("restored detail status = %d", code)
+	}
+	if detail.Name != "The Matrix" || detail.PosterPath != "/matrix.jpg" || detail.Year == nil || *detail.Year != 1999 {
+		t.Fatalf("restored detail = %+v", detail.Movie)
 	}
 }

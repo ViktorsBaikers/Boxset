@@ -22,6 +22,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/media"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
@@ -45,6 +46,7 @@ type Effects struct {
 	Keys     *auth.Keys
 	Hub      *events.Hub
 	Indexer  *indexer.Source
+	Posters  *media.PosterCache
 	Grab     *grab.Service
 	Spool    *grab.Spool
 	Clients  *client.ConfigService
@@ -107,6 +109,8 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	}
 	engine = decision.NewEngine(parser, cfg.Now)
 	var source *indexer.Source
+	var provider *metadata.Client
+	var posters *media.PosterCache
 	machine := queue.NewMachine(db)
 	machine.Now = now
 	var configuredDrivers *clientDrivers
@@ -135,7 +139,12 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 			}
 			_, err := startImport(ctx, clientID)
 			return err
-		}), queue.ResearchHandler(machine)})
+		}), queue.ResearchHandler(machine), metadataRefreshHandler(func() movieRefreshClient {
+			if provider == nil {
+				return nil
+			}
+			return provider
+		}, func() *media.PosterCache { return posters }, db, now)})
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +195,9 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		return nil, err
 	}
 	if err := seedPollSchedule(db, now); err != nil {
+		return nil, err
+	}
+	if err := seedMetadataRefreshSchedule(db, now); err != nil {
 		return nil, err
 	}
 	if err := recoverPolls(context.Background(), machine); err != nil {
@@ -266,20 +278,26 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	startImport = func(ctx context.Context, clientID string) (identify.ImportReport, error) {
 		return importer.StartClient(ctx, clientID)
 	}
+	provider = metadata.NewClient(db, httpClient, secrets, metadata.Config{
+		EnvKey:    cfg.MetadataEnvKey,
+		Authorize: recheck(auth.RightProvidersManage),
+	})
+	posters = media.NewPosterCache(
+		posterSource{metadata: provider}, posterRights{metadata: provider},
+		64<<20, media.MaxPosterBytes,
+	)
 	return &Effects{
 		DB:       db,
 		Jobs:     runtime,
 		Outbound: httpClient,
 		Library:  lib,
-		Metadata: metadata.NewClient(db, httpClient, secrets, metadata.Config{
-			EnvKey:    cfg.MetadataEnvKey,
-			Authorize: recheck(auth.RightProvidersManage),
-		}),
+		Metadata: provider,
 		Setup:    setup,
 		Sessions: setup.Sessions(),
 		Keys:     setup.Sessions().Keys(),
 		Hub:      hub,
 		Indexer:  source,
+		Posters:  posters,
 		Grab:     grabs,
 		Spool:    spool,
 		Clients:  configs,
@@ -715,6 +733,143 @@ func rssHandler(source func() *indexer.Source, db *store.DB, engine *decision.En
 			return jobs.Outcome{Result: jobs.Succeeded, Reason: "rss_complete", Params: params}
 		},
 	}
+}
+
+// KindMetadataRefresh is the scheduled provider refresh sweep. It refreshes
+// only titles whose selected source window has closed or whose projection is
+// already stale; a provider outage leaves the independent library untouched.
+const KindMetadataRefresh = "metadata.refresh"
+
+const (
+	metadataRefreshInterval    = 24 * time.Hour
+	metadataRefreshLead        = 7 * 24 * time.Hour
+	metadataRefreshDeadline    = 2 * time.Minute
+	metadataRefreshMaxAttempts = 2
+	metadataRefreshBatch       = 25
+	metadataRefreshMaxPerRun   = 500
+)
+
+// seedMetadataRefreshSchedule writes the refresh schedule once. The due sweep
+// itself decides which titles are older than the six-month window.
+func seedMetadataRefreshSchedule(db *store.DB, now func() time.Time) error {
+	return db.Write(context.Background(), func(tx *sql.Tx) error {
+		_, err := storedb.New(tx).InsertScheduleIfAbsent(context.Background(), storedb.InsertScheduleIfAbsentParams{
+			Name: KindMetadataRefresh, Kind: KindMetadataRefresh, Rule: "interval",
+			IntervalS: sql.NullInt64{Int64: int64(metadataRefreshInterval / time.Second), Valid: true},
+			NextDueAt: now().Unix(),
+		})
+		return err
+	})
+}
+
+// movieRefreshClient is the scheduled sweep's provider seam, so the due set
+// and cache invalidation are provable without a live provider.
+type movieRefreshClient interface {
+	Status(context.Context) (metadata.KeyStatus, error)
+	RefreshMovie(context.Context, metadata.MovieRefreshRequest) (metadata.MovieRefreshResult, error)
+}
+
+func metadataRefreshHandler(provider func() movieRefreshClient, posters func() *media.PosterCache, db *store.DB, now func() time.Time) jobs.Handler {
+	return jobs.Handler{
+		Kind:        KindMetadataRefresh,
+		Class:       jobs.ClassOptional,
+		Lane:        jobs.LaneBackground,
+		RunNow:      true,
+		MaxAttempts: metadataRefreshMaxAttempts,
+		Deadline:    metadataRefreshDeadline,
+		Run: func(ctx context.Context, _ *jobs.Attempt) jobs.Outcome {
+			client := provider()
+			if client == nil {
+				return jobs.Outcome{Result: jobs.Failed, Reason: "metadata_unavailable"}
+			}
+			status, err := client.Status(ctx)
+			if err != nil {
+				return jobs.Outcome{Result: jobs.Retry, Reason: "metadata_status_unavailable"}
+			}
+			if !status.Configured {
+				return jobs.Outcome{Result: jobs.Succeeded, Reason: "metadata_key_missing"}
+			}
+			if status.Unreadable {
+				return jobs.Outcome{Result: jobs.Succeeded, Reason: "metadata_key_unreadable"}
+			}
+			cache := posters()
+			var refreshed, stale, rights, failed, processed int
+			var after int64
+			for processed < metadataRefreshMaxPerRun {
+				due, err := dueMetadataTitles(ctx, db, now().Unix(), metadataRefreshBatch, after, true)
+				if err != nil {
+					return jobs.Outcome{Result: jobs.Retry, Reason: "metadata_refresh_read_failed"}
+				}
+				for _, id := range due {
+					after = id
+					if _, err := client.RefreshMovie(ctx, metadata.MovieRefreshRequest{TitleID: id}); err != nil {
+						switch {
+						case errors.Is(err, metadata.ErrRightsUnavailable):
+							rights++
+						case errors.Is(err, metadata.ErrProvider), errors.Is(err, metadata.ErrNotFound):
+							stale++
+						default:
+							failed++
+						}
+						continue
+					}
+					if cache != nil {
+						cache.Invalidate(id)
+					}
+					refreshed++
+				}
+				processed += len(due)
+				if len(due) < metadataRefreshBatch {
+					break
+				}
+			}
+			params := map[string]string{
+				"refreshed": fmt.Sprint(refreshed), "stale": fmt.Sprint(stale),
+				"rights_unavailable": fmt.Sprint(rights), "failed": fmt.Sprint(failed),
+				"processed": fmt.Sprint(processed),
+			}
+			if failed > 0 {
+				return jobs.Outcome{Result: jobs.Retry, Reason: "metadata_refresh_incomplete", Params: params}
+			}
+			return jobs.Outcome{Result: jobs.Succeeded, Reason: "metadata_refresh_complete", Params: params}
+		},
+	}
+}
+
+// dueMetadataTitles lists movies whose selected current window closes inside
+// the shared lead, plus stale projections, bounded to one batch. Terminated and
+// unavailable observations are never selected; an expired observation is
+// selected only when the sweep was admitted fresh valid access. The lead renews
+// a title before the boundary instead of letting it expire first.
+func dueMetadataTitles(ctx context.Context, db *store.DB, at int64, limit int, after int64, includeExpired bool) ([]int64, error) {
+	var out []int64
+	err := db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT t.id FROM title t
+			LEFT JOIN metadata_title_observation o ON o.id = (
+				SELECT MAX(id) FROM metadata_title_observation
+				WHERE title_id = t.id AND field = 'metadata_id')
+			WHERE t.kind = 'movie' AND t.metadata_id IS NOT NULL AND t.id > ?
+			  AND (
+			    (o.id IS NULL AND t.metadata_state != 'unavailable')
+			    OR (o.eligibility = 'current' AND t.metadata_state != 'unavailable'
+			      AND (t.metadata_state = 'stale' OR o.expires_at IS NULL OR o.expires_at <= ?))
+			    OR (o.eligibility = 'expired' AND o.origin != 'independent' AND ?)
+			  )
+			ORDER BY t.id LIMIT ?`, after, at+int64(metadataRefreshLead/time.Second), includeExpired, limit)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			out = append(out, id)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 // decideRSS resolves each retained release's namespaced identity to one

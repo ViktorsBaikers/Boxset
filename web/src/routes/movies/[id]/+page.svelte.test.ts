@@ -22,12 +22,15 @@ vi.mock('$app/state', () => ({
 
 const http = vi.hoisted(() => {
 	const original = globalThis.fetch.bind(globalThis);
-	const fixture: { handle?: typeof fetch } = {};
+	const fixture: { handle?: typeof fetch; requests: URL[] } = { requests: [] };
 	globalThis.fetch = (...args) => {
 		const input = args[0];
-		const path = new URL(input instanceof Request ? input.url : String(input), location.href)
-			.pathname;
-		if (fixture.handle && path.includes('/api/')) return fixture.handle(...args);
+		const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+		const path = url.pathname;
+		if (fixture.handle && (path.includes('/api/') || path.startsWith('/img/'))) {
+			fixture.requests.push(url);
+			return fixture.handle(...args);
+		}
 		return original(...args);
 	};
 	return { fixture, restore: () => (globalThis.fetch = original) };
@@ -63,7 +66,16 @@ type Routes = {
 	importReview?: () => Response;
 	importCorrection?: () => Response;
 	mediaState?: string;
+	poster?: (url: URL) => Response;
 };
+
+const PIXEL = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='), (c) =>
+	c.charCodeAt(0)
+);
+
+function pixel(): Response {
+	return new Response(PIXEL, { headers: { 'content-type': 'image/gif' } });
+}
 
 const importReview = {
 	operationId: 5,
@@ -82,6 +94,7 @@ const importReview = {
 };
 
 function fixture(routes: Routes) {
+	http.fixture.requests = [];
 	http.fixture.handle = async (input, init) => {
 		const request =
 			input instanceof Request ? input : new Request(new URL(String(input), location.href), init);
@@ -147,6 +160,9 @@ function fixture(routes: Routes) {
 			}
 			return routes.importReview?.() ?? Response.json(importReview);
 		}
+		if (path.startsWith('/img/')) {
+			return routes.poster ? routes.poster(new URL(request.url)) : pixel();
+		}
 		if (path.startsWith('/api/v1/movies/')) {
 			return routes.detail
 				? routes.detail()
@@ -162,6 +178,9 @@ function fixture(routes: Routes) {
 						sizeBytes: 1000,
 						onDisk: 1,
 						missing: 0,
+						posterPath: '/poster-7.jpg',
+						overview: 'A hacker.',
+						year: 1999,
 						files: [
 							{
 								id: 3,
@@ -289,4 +308,74 @@ test('the mounted detail reads one accepted correction by its unique id', async 
 	await renderPage();
 	await expect.element(page.getByText('Correction 9 was accepted.')).toBeVisible();
 	await expect.element(page.getByText(/done/)).toBeVisible();
+});
+
+test('the detail cover is one same-origin w500 request after authentication', async () => {
+	fixture({});
+	await renderPage();
+	await expect.element(page.getByRole('heading', { level: 1, name: /The Matrix/ })).toBeVisible();
+	await expect
+		.poll(() => http.fixture.requests.filter((url) => url.pathname === '/img/7').length)
+		.toBe(1);
+	const images = http.fixture.requests.filter((url) => url.pathname === '/img/7');
+	expect(images).toHaveLength(1);
+	expect(images.every((url) => url.searchParams.get('size') === '500')).toBe(true);
+	expect(http.fixture.requests.every((url) => !url.href.includes('original'))).toBe(true);
+	const sessionIndex = http.fixture.requests.findIndex((url) => url.pathname === '/api/v1/session');
+	const imageIndex = http.fixture.requests.indexOf(images[0]);
+	expect(sessionIndex).toBeGreaterThanOrEqual(0);
+	expect(imageIndex).toBeGreaterThan(sessionIndex);
+});
+
+test('a corrupt or oversize detail cover names its reason and removes the image', async () => {
+	for (const [code, message] of [
+		['poster_corrupt', 'The poster image is corrupt.'],
+		['poster_oversize', 'The poster image is too large to serve.']
+	] as const) {
+		fixture({
+			poster: () => Response.json({ status: 422, code }, { status: 422 })
+		});
+		await renderPage();
+		const back = page.getByRole('link', { name: 'Back to the library' });
+		(back.element() as HTMLAnchorElement).focus();
+		await expect.element(page.getByText(message)).toBeVisible();
+		expect(
+			Array.from(document.querySelectorAll('p[role="status"]')).some((node) =>
+				node.textContent?.includes(message)
+			)
+		).toBe(true);
+		expect(document.querySelector('img[src*="/img/7?"]')).toBeNull();
+		expect(document.activeElement).toBe(back.element());
+		await cleanup();
+	}
+});
+
+test('a closed rights window and a provider outage keep their own detail cover copy', async () => {
+	fixture({
+		poster: () =>
+			Response.json(
+				{ status: 404, code: 'poster_unavailable', params: { reason: 'rights_unavailable' } },
+				{ status: 404 }
+			)
+	});
+	await renderPage();
+	await expect.element(page.getByText('The source may no longer show this poster.')).toBeVisible();
+	await cleanup();
+	fixture({ poster: () => Response.json({ status: 503, code: 'recovering' }, { status: 503 }) });
+	await renderPage();
+	await expect
+		.element(page.getByText('The poster could not be loaded. Reload the page to try again.'))
+		.toBeVisible();
+});
+
+test('the detail reserves the cover box before the poster resolves', async () => {
+	const held = Promise.withResolvers<Response>();
+	fixture({ poster: () => held.promise as unknown as Response });
+	await renderPage();
+	await expect.element(page.getByRole('heading', { level: 1, name: /The Matrix/ })).toBeVisible();
+	const box = document.querySelector('header div[class*="aspect-2/3"]');
+	expect(box).not.toBeNull();
+	expect(box?.querySelector('img')).toBeNull();
+	held.resolve(pixel());
+	await expect.poll(() => box?.querySelector('img')).not.toBeNull();
 });

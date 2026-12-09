@@ -12,6 +12,7 @@ export type Session = components['schemas']['Session'];
 export type Profile = components['schemas']['Profile'];
 export type ProfilePatch = components['schemas']['ProfilePatch'];
 export type Movie = components['schemas']['Movie'];
+export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
 export type MoviePage = components['schemas']['MoviePage'];
 export type Library = components['schemas']['Library'];
@@ -226,6 +227,52 @@ export async function movie(id: number, signal?: AbortSignal): Promise<MovieDeta
 	}
 	if (result.data) return result.data;
 	throw failure(result.response, result.error);
+}
+
+// Refreshes one movie's provider facts. The server owns the source window and
+// returns the accepted projection; no caller supplies rights or freshness.
+export async function refreshMovie(
+	id: number,
+	expectedRevision?: number
+): Promise<MovieRefreshResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/movies/{id}/refresh', {
+			params: { path: { id } },
+			body: { expectedRevision: expectedRevision ?? 0 }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Reads one pre-sized poster blob. The route is outside /api/v1 but stays the
+// one client in this module; a refusal carries the poster reason as a Problem.
+export async function poster(
+	id: number,
+	size: 342 | 500 = 342,
+	signal?: AbortSignal
+): Promise<Blob> {
+	let response: Response;
+	try {
+		response = await globalThis.fetch(`${base}/img/${id}?size=${size}`, {
+			cache: 'no-store',
+			credentials: 'same-origin',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (response.ok) return response.blob();
+	let problem: Problem | undefined;
+	try {
+		problem = (await response.json()) as Problem;
+	} catch {
+		problem = undefined;
+	}
+	throw failure(response, problem);
 }
 
 export async function movieManagement(id: number, signal?: AbortSignal): Promise<MovieManagement> {

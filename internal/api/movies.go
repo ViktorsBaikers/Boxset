@@ -33,6 +33,8 @@ type MetadataService interface {
 	SaveMetadataKey(context.Context, string) (metadata.KeyStatus, error)
 	SearchMovies(context.Context, string) ([]metadata.SearchResult, error)
 	MovieFacts(context.Context, int64) (metadata.MovieFacts, error)
+	RefreshMovie(context.Context, metadata.MovieRefreshRequest) (metadata.MovieRefreshResult, error)
+	MovieEligibility(context.Context, []int64) (map[int64]string, error)
 }
 
 // DecisionService is the current-authorized decision projection beside a movie.
@@ -178,6 +180,15 @@ type MovieInput struct {
 	ID int64 `path:"id" minimum:"1"`
 }
 
+type MovieRefreshBody struct {
+	ExpectedRevision int64 `json:"expectedRevision,omitempty" minimum:"0"`
+}
+
+type MovieRefreshInput struct {
+	ID   int64             `path:"id" minimum:"1"`
+	Body *MovieRefreshBody `json:"body,omitempty"`
+}
+
 type MovieListInput struct {
 	Limit       int    `query:"limit" minimum:"1" maximum:"500" default:"50"`
 	LibraryID   int64  `query:"libraryId" minimum:"0"`
@@ -195,6 +206,23 @@ type MovieListOutput struct {
 
 type MovieOutput struct {
 	Body MovieDetail
+}
+
+// MovieRefreshResult is one accepted source refresh: the projection state, the
+// admitted window and the current poster pointer. It carries no provider body
+// or credential.
+type MovieRefreshResult struct {
+	TitleID     int64  `json:"titleId" minimum:"1"`
+	State       string `json:"state" enum:"known,stale,unavailable"`
+	Revision    int64  `json:"revision" minimum:"1"`
+	Eligibility string `json:"eligibility" enum:"current,expired,terminated,unavailable"`
+	RefreshedAt int64  `json:"refreshedAt,omitempty"`
+	ExpiresAt   int64  `json:"expiresAt,omitempty"`
+	PosterPath  string `json:"posterPath"`
+}
+
+type MovieRefreshOutput struct {
+	Body MovieRefreshResult
 }
 
 type AddMovieInput struct {
@@ -290,6 +318,9 @@ func (h *handlers) listMovies(ctx context.Context, in *MovieListInput) (*MovieLi
 	for _, m := range items {
 		out.Body.Items = append(out.Body.Items, apiMovie(m))
 	}
+	if err := h.withholdExpired(ctx, out.Body.Items); err != nil {
+		return nil, err
+	}
 	if more && len(items) > 0 {
 		last := items[len(items)-1].ID
 		out.Body.Next = &last
@@ -323,7 +354,45 @@ func (h *handlers) addMovie(ctx context.Context, in *AddMovieInput) (*MovieOutpu
 	if err != nil {
 		return nil, movieProblem(err)
 	}
-	return &MovieOutput{Body: apiMovieDetail(detail)}, nil
+	body := apiMovieDetail(detail)
+	items := []Movie{body.Movie}
+	if err := h.withholdExpired(ctx, items); err != nil {
+		return nil, err
+	}
+	body.Movie = items[0]
+	body.Reasons = apiMovieReasons(body.Movie)
+	return &MovieOutput{Body: body}, nil
+}
+
+func (h *handlers) refreshMovie(ctx context.Context, in *MovieRefreshInput) (*MovieRefreshOutput, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MetadataService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	req := metadata.MovieRefreshRequest{TitleID: in.ID}
+	if in.Body != nil {
+		req.ExpectedRevision = in.Body.ExpectedRevision
+	}
+	result, err := svc.RefreshMovie(ctx, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, metadata.ErrStaleRefresh):
+			return nil, NewProblem(http.StatusConflict, "refresh_stale")
+		case errors.Is(err, metadata.ErrRightsUnavailable):
+			return nil, NewProblem(http.StatusGone, "rights_unavailable")
+		case errors.Is(err, metadata.ErrProvider):
+			return nil, NewProblem(http.StatusBadGateway, "upstream_unavailable")
+		}
+		return nil, movieProblem(err)
+	}
+	return &MovieRefreshOutput{Body: MovieRefreshResult{
+		TitleID: result.TitleID, State: result.State, Revision: result.Revision,
+		Eligibility: result.Eligibility, RefreshedAt: result.RefreshedAt,
+		ExpiresAt: result.ExpiresAt, PosterPath: result.PosterPath,
+	}}, nil
 }
 
 func (h *handlers) movieDetail(ctx context.Context, in *MovieInput) (*MovieOutput, error) {
@@ -339,6 +408,12 @@ func (h *handlers) movieDetail(ctx context.Context, in *MovieInput) (*MovieOutpu
 		return nil, movieProblem(err)
 	}
 	body := apiMovieDetail(d)
+	items := []Movie{body.Movie}
+	if err := h.withholdExpired(ctx, items); err != nil {
+		return nil, err
+	}
+	body.Movie = items[0]
+	body.Reasons = apiMovieReasons(body.Movie)
 	if ds, ok := h.svc.(DecisionService); ok {
 		decisionView, err := ds.MovieDecision(ctx, in.ID)
 		switch {
@@ -481,6 +556,42 @@ func providersManager(ctx context.Context) error {
 	return nil
 }
 
+// withholdExpired drops every provider-derived field whose selected
+// observation is no longer servable. Local identity, memberships, files,
+// history, monitoring and accepted work stay exactly as stored. A composition
+// that cannot answer eligibility fails closed instead of serving unchecked
+// provider content.
+func (h *handlers) withholdExpired(ctx context.Context, movies []Movie) error {
+	svc, ok := h.svc.(MetadataService)
+	if !ok {
+		return NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	ids := make([]int64, 0, len(movies))
+	for _, movie := range movies {
+		ids = append(ids, movie.ID)
+	}
+	eligible, err := svc.MovieEligibility(ctx, ids)
+	if err != nil {
+		return NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	for i := range movies {
+		reason, present := eligible[movies[i].ID]
+		if present && reason == "" {
+			continue
+		}
+		if !present {
+			reason = string(MovieReasonSourceUnavailable)
+		}
+		movies[i].Name = ""
+		movies[i].NameUnavailableReason = reason
+		movies[i].Year = nil
+		movies[i].Overview = ""
+		movies[i].PosterPath = ""
+		movies[i].MetadataState = "unavailable"
+	}
+	return nil
+}
+
 func movieProblem(err error) error {
 	var problem *Problem
 	if errors.As(err, &problem) {
@@ -501,6 +612,8 @@ func movieProblem(err error) error {
 		return NewProblem(http.StatusUnprocessableEntity, "metadata_key_invalid")
 	case errors.Is(err, metadata.ErrKeyUnreadable):
 		return NewProblem(http.StatusConflict, "metadata_key_unreadable")
+	case errors.Is(err, metadata.ErrRightsUnavailable):
+		return NewProblem(http.StatusGone, "rights_unavailable")
 	case errors.Is(err, library.ErrInvalidInput):
 		return NewProblem(http.StatusUnprocessableEntity, "movie_invalid")
 	case errors.Is(err, library.ErrIdentityConflict):
@@ -579,6 +692,13 @@ func apiDecision(d decision.MovieDecision) *MovieDecision {
 // missing-name cause, the provider projection state and absent media. A present
 // name never carries a name cause, even when a stale value survives on the row.
 func movieReasons(m library.MovieSummary) []MovieReason {
+	return apiMovieReasons(Movie{
+		Name: m.Name, NameUnavailableReason: m.NameUnavailableReason,
+		MetadataState: m.MetadataState, MediaState: m.MediaState,
+	})
+}
+
+func apiMovieReasons(m Movie) []MovieReason {
 	out := make([]MovieReason, 0, 3)
 	if m.Name == "" {
 		switch m.NameUnavailableReason {
@@ -620,12 +740,17 @@ func movieOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "addMovie", Method: http.MethodPost, Path: Prefix + "/movies", Summary: "Add a movie", Tags: []string{"movies"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.addMovie) }, class: ClassPrincipal, right: auth.RightLibraryManage,
-			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"metadata_key_missing", "metadata_key_unreadable"}, 413: {"body_too_large"}, 422: {"validation_failed", "metadata_key_invalid", "movie_invalid"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"metadata_key_missing", "metadata_key_unreadable"}, 410: {"rights_unavailable"}, 413: {"body_too_large"}, 422: {"validation_failed", "metadata_key_invalid", "movie_invalid"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "refreshMovie", Method: http.MethodPost, Path: Prefix + "/movies/{id}/refresh", Summary: "Refresh a movie's provider facts", Tags: []string{"movies"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.refreshMovie) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"movie_not_found"}, 409: {"refresh_stale", "metadata_key_missing", "metadata_key_unreadable"}, 410: {"rights_unavailable"}, 413: {"body_too_large"}, 422: {"validation_failed", "metadata_key_invalid"}, 502: {"upstream_unavailable"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "getMovie", Method: http.MethodGet, Path: Prefix + "/movies/{id}", Summary: "Read a movie", Tags: []string{"movies"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.movieDetail) }, class: ClassPrincipal, right: auth.RightLibraryRead,
-			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"movie_not_found"}, 422: {"validation_failed"}},
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"movie_not_found"}, 422: {"validation_failed"}, 503: {"recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "tagMovie", Method: http.MethodPost, Path: Prefix + "/movies/{id}/tags", Summary: "Tag a movie", Tags: []string{"movies"}, MaxBodyBytes: nativeJSONBodyBytes},

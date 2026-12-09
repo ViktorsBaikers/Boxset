@@ -18,6 +18,10 @@
 }
 
 @theme {
+	--breakpoint-sm: 40rem;
+	--breakpoint-md: 48rem;
+	--breakpoint-lg: 64rem;
+	--breakpoint-xl: 80rem;
 	--color-ground: light-dark(#f6f5f2, #111015);
 	--color-board: light-dark(#ffffff, #1a1920);
 	--color-board-raised: light-dark(#ffffff, #221f29);
@@ -104,6 +108,7 @@
 	--spacing-8.5: 2.125rem;
 	--spacing-10: 2.5rem;
 	--spacing-19: 4.75rem;
+	--spacing-40: 10rem;
 
 	/* 65ch is the conventional reading width; max-w-prose consumers: setup, sign-in and home mains. */
 	--container-prose: 65ch;

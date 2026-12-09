@@ -38,6 +38,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/media"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/naming"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
@@ -95,6 +96,9 @@ type Backend struct {
 	Library *library.Library
 	// Metadata is the installation's one provider client.
 	Metadata *metadata.Client
+	// Posters is the one bounded same-origin poster cache the image route
+	// serves. Nil builds it from Metadata and DB on Attach.
+	Posters *media.PosterCache
 	// Indexer is the installation's configured source owner.
 	Indexer *indexer.Source
 	// Grab is the selected-work owner; GrabDrivers builds one configured
@@ -183,6 +187,8 @@ func newServer(dist fs.FS, base string) (*Server, error) {
 		routes[p] = api.Route{Pattern: p, Class: api.ClassPublicDoc}
 	}
 	_, apiRoutes := api.New(mux, s)
+	mux.HandleFunc("GET /img/{id}", s.poster)
+	apiRoutes = append(apiRoutes, api.Route{Pattern: "GET /img/{id}", Class: api.ClassPrincipal, Right: auth.RightLibraryRead})
 	for _, r := range apiRoutes {
 		routes[r.Pattern] = r
 	}
@@ -218,6 +224,9 @@ func (s *Server) Attach(b Backend) {
 	}
 	if b.Sessions != nil {
 		b.Keys = b.Sessions.Keys()
+	}
+	if b.Posters == nil && b.Metadata != nil && b.DB != nil {
+		b.Posters = media.NewPosterCache(posterSource{metadata: b.Metadata}, posterRights{metadata: b.Metadata}, 64<<20, media.MaxPosterBytes)
 	}
 	input := auth.BypassConfig{
 		Enabled:        len(b.LocalBypass) > 0,
@@ -962,6 +971,137 @@ func (s *Server) MovieFacts(ctx context.Context, tmdbID int64) (metadata.MovieFa
 		return metadata.MovieFacts{}, api.NewProblem(503, "recovering")
 	}
 	return b.Metadata.GetMovie(ctx, tmdbID)
+}
+
+// RefreshMovie runs one manual refresh, including its captured revision, and
+// drops its cached poster bytes after the accepted write. The next poster
+// request re-reads the current eligibility.
+func (s *Server) RefreshMovie(ctx context.Context, req metadata.MovieRefreshRequest) (metadata.MovieRefreshResult, error) {
+	b := s.backend.Load()
+	if b == nil || b.Metadata == nil {
+		return metadata.MovieRefreshResult{}, api.NewProblem(503, "recovering")
+	}
+	result, err := b.Metadata.RefreshMovie(ctx, req)
+	if err != nil {
+		return metadata.MovieRefreshResult{}, err
+	}
+	if b.Posters != nil {
+		b.Posters.Invalidate(req.TitleID)
+	}
+	return result, nil
+}
+
+// MovieEligibility reports which listed titles may still expose provider
+// fields at this read. The API withholds the rest without touching local rows.
+func (s *Server) MovieEligibility(ctx context.Context, titleIDs []int64) (map[int64]string, error) {
+	b := s.backend.Load()
+	if b == nil || b.Metadata == nil {
+		return nil, api.NewProblem(503, "recovering")
+	}
+	return b.Metadata.MovieEligibility(ctx, titleIDs)
+}
+
+// posterSource asks the provider for one admitted pre-sized tier of the exact
+// stored representation the rights read selected.
+type posterSource struct{ metadata *metadata.Client }
+
+func (p posterSource) Poster(ctx context.Context, posterPath string, size media.PosterSize) ([]byte, error) {
+	if posterPath == "" {
+		return nil, &media.PosterError{Reason: media.ReasonPosterUnavailable}
+	}
+	return p.metadata.Artwork(ctx, posterPath, int(size))
+}
+
+type posterRights struct{ metadata *metadata.Client }
+
+func (p posterRights) ObservePoster(ctx context.Context, titleID int64) (media.PosterObservation, error) {
+	observation, err := p.metadata.ObserveMovie(ctx, titleID)
+	if err != nil {
+		return media.PosterObservation{}, err
+	}
+	return media.PosterObservation{
+		Eligible: observation.Eligible, Reason: observation.Reason, PosterPath: observation.PosterPath,
+	}, nil
+}
+
+// poster serves GET /img/{id}?size=342|500. The guard has already resolved the
+// current principal and its library:read right; the cache is consulted only
+// after this second read of the same request, and eligibility is rechecked
+// before cached bytes or a 304 answer.
+func (s *Server) poster(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		api.WriteProblem(w, api.NewProblem(http.StatusUnauthorized, "unauthenticated"), nil)
+		return
+	}
+	if !principal.Has(auth.RightLibraryRead) {
+		api.WriteProblem(w, api.NewProblem(http.StatusForbidden, "forbidden"), nil)
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		api.WriteProblem(w, api.NewProblem(http.StatusBadRequest, "validation_failed"), nil)
+		return
+	}
+	size := media.PosterGrid
+	if written := r.URL.Query().Get("size"); written != "" {
+		value, err := strconv.Atoi(written)
+		if err != nil || (media.PosterSize(value) != media.PosterGrid && media.PosterSize(value) != media.PosterDetail) {
+			api.WriteProblem(w, api.NewProblem(http.StatusBadRequest, "validation_failed"), nil)
+			return
+		}
+		size = media.PosterSize(value)
+	}
+	b := s.backend.Load()
+	if b == nil || b.Metadata == nil || b.Posters == nil {
+		api.WriteProblem(w, api.NewProblem(http.StatusServiceUnavailable, "recovering"), nil)
+		return
+	}
+	poster, err := b.Posters.Get(r.Context(), id, size)
+	if err != nil {
+		writePosterProblem(w, err)
+		return
+	}
+	w.Header().Set("ETag", poster.ETag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if r.Header.Get("If-None-Match") == poster.ETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Content-Length", strconv.Itoa(len(poster.Bytes)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(poster.Bytes)
+}
+
+func writePosterProblem(w http.ResponseWriter, err error) {
+	var refusal *media.PosterError
+	if errors.As(err, &refusal) {
+		switch refusal.Reason {
+		case media.ReasonPosterCorrupt, media.ReasonPosterOversize:
+			api.WriteProblem(w, api.NewProblem(http.StatusUnprocessableEntity, refusal.Reason), nil)
+			return
+		case media.ReasonPosterRights, media.ReasonPosterUnavailable:
+			problem := api.NewProblem(http.StatusNotFound, "poster_unavailable")
+			problem.Params = api.ProblemParams{}
+			for key, value := range refusal.Params {
+				problem.Params[key] = value
+			}
+			api.WriteProblem(w, problem, nil)
+			return
+		}
+	}
+	if errors.Is(err, metadata.ErrNotFound) {
+		problem := api.NewProblem(http.StatusNotFound, "poster_unavailable")
+		problem.Params = api.ProblemParams{"reason": "source_unavailable"}
+		api.WriteProblem(w, problem, nil)
+		return
+	}
+	if errors.Is(err, metadata.ErrProvider) {
+		api.WriteProblem(w, api.NewProblem(http.StatusBadGateway, "metadata_provider_error"), nil)
+		return
+	}
+	api.WriteProblem(w, api.NewProblem(http.StatusInternalServerError, "internal_error"), nil)
 }
 
 // mediaListRevision reads the committed Library collection revision.

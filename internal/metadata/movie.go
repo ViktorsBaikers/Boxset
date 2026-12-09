@@ -40,10 +40,48 @@ func ParseTMDBID(metadataID string) (int64, bool) {
 	return n, true
 }
 
+// The refresh window and the two admitted source bindings. A provider fact is
+// usable only while the current observation is inside this window and the
+// stored binding matches the request that asks for it.
+const (
+	RefreshInterval              = 180 * 24 * time.Hour
+	DefaultConfigurationRevision = 1
+	MovieRepresentation          = "tmdb.movie.v1"
+)
+
+// refreshWindowSeconds is the one admitted window every writer stores, derived
+// from RefreshInterval so the read, the writer and the scheduled sweep cannot
+// disagree about when source content closes.
+const refreshWindowSeconds = int64(RefreshInterval / time.Second)
+
+type sourceBinding struct {
+	ConfigurationRevision int64
+	Representation        string
+}
+
+func defaultBinding() sourceBinding {
+	return sourceBinding{ConfigurationRevision: DefaultConfigurationRevision, Representation: MovieRepresentation}
+}
+
 // ApplyMovieFacts writes the provider projection in the caller's transaction.
 // The canonical name follows the provider title; identity, membership,
 // monitoring and media are untouched.
 func ApplyMovieFacts(ctx context.Context, tx *sql.Tx, titleID int64, facts MovieFacts) error {
+	return applyMovieFactsAt(ctx, tx, titleID, facts, defaultBinding(), time.Now())
+}
+
+func applyMovieFactsAt(ctx context.Context, tx *sql.Tx, titleID int64, facts MovieFacts, binding sourceBinding, now time.Time) error {
+	current, err := readRefreshHeader(ctx, tx, titleID)
+	if err != nil {
+		return err
+	}
+	// A terminated source window never reopens, and an independently owned
+	// observation never becomes source authority. A first apply and an expired
+	// reacquisition both pass; termination and independence are refused before
+	// the title row is touched.
+	if current.observationID != 0 && (current.eligibility == "terminated" || current.origin == "independent") {
+		return ErrRightsUnavailable
+	}
 	var year sql.NullInt64
 	if facts.Year != nil {
 		year = sql.NullInt64{Int64: int64(*facts.Year), Valid: true}
@@ -59,7 +97,83 @@ func ApplyMovieFacts(ctx context.Context, tx *sql.Tx, titleID int64, facts Movie
 	} else if n == 0 {
 		return fmt.Errorf("%w: title %d", ErrNotFound, titleID)
 	}
-	return nil
+	return refreshTitleEligibility(ctx, tx, titleID, MetadataID(facts.TMDBID), binding, now)
+}
+
+// refreshTitleEligibility advances the one selected provider-identity
+// observation and its window. A refresh, a first apply and a successful
+// reacquisition all pass through this writer; an expiry is written separately
+// and never renewed here.
+func refreshTitleEligibility(ctx context.Context, tx *sql.Tx, titleID int64, metadataID string, binding sourceBinding, now time.Time) error {
+	if binding.ConfigurationRevision < 1 || binding.Representation == "" {
+		return fmt.Errorf("%w: source binding", ErrProvider)
+	}
+	fact, err := json.Marshal(Fact[string]{State: FactKnown, Value: metadataID, Source: "tmdb"})
+	if err != nil {
+		return err
+	}
+	sourceContext, err := json.Marshal(map[string]any{
+		"provider": "tmdb", "endpoint": "movie", "representation": binding.Representation,
+		"configurationRevision": binding.ConfigurationRevision,
+	})
+	if err != nil {
+		return err
+	}
+	nowUnix := now.Unix()
+	if err := advanceSourceClock(ctx, tx, nowUnix); err != nil {
+		return err
+	}
+	expiresAt := nowUnix + refreshWindowSeconds
+	var id, revision int64
+	err = tx.QueryRowContext(ctx, `SELECT id, revision FROM metadata_title_observation
+		WHERE title_id = ? AND field = 'metadata_id' ORDER BY id DESC LIMIT 1`, titleID).Scan(&id, &revision)
+	switch {
+	case err == nil:
+		res, err := tx.ExecContext(ctx, `UPDATE metadata_title_observation
+			SET revision = revision + 1, fact = ?, source_context = ?, eligibility = 'current',
+				eligibility_revision = eligibility_revision + 1,
+				acquired_at = ?, expires_at = ?,
+				origin = 'source', admission_ref = 'tmdb.movie', configuration_revision = ?
+			WHERE id = ? AND origin != 'independent' AND eligibility != 'terminated'`,
+			string(fact), string(sourceContext), nowUnix, expiresAt, binding.ConfigurationRevision, id)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return ErrRightsUnavailable
+		}
+	case errors.Is(err, sql.ErrNoRows):
+		res, err := tx.ExecContext(ctx, `INSERT INTO metadata_title_observation
+			(revision, title_id, field, fact, source_context, eligibility, eligibility_revision,
+			 acquired_at, expires_at, origin, admission_ref, configuration_revision)
+			VALUES (1, ?, 'metadata_id', ?, ?, 'current', 1, ?, ?, 'source', 'tmdb.movie', ?)`,
+			titleID, string(fact), string(sourceContext), nowUnix, expiresAt, binding.ConfigurationRevision)
+		if err != nil {
+			return err
+		}
+		if id, err = res.LastInsertId(); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE title SET metadata_observation_id = ?, metadata_field = 'metadata_id'
+		WHERE id = ? AND kind = 'movie'`, id, titleID)
+	return err
+}
+
+// advanceSourceClock retains the latest wall-clock instant a source-bearing
+// write observed. A clock that later falls behind this floor is uncertain and
+// never reopens an expired or terminated observation.
+func advanceSourceClock(ctx context.Context, tx *sql.Tx, at int64) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO metadata_source_clock (id, revision, high_water_utc)
+		VALUES (1, 1, ?)
+		ON CONFLICT (id) DO UPDATE SET
+			revision = revision + 1,
+			high_water_utc = MAX(high_water_utc, excluded.high_water_utc)`, at)
+	return err
 }
 
 // ReadMovieFacts reads the stored provider projection.

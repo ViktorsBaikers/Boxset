@@ -32,6 +32,10 @@ const PurposeTMDB = "metadata.tmdb"
 // fixture or a loopback service; production always uses this origin.
 const DefaultBaseURL = "https://api.themoviedb.org/3"
 
+// DefaultImageBaseURL is the TMDB image root. Only the two admitted pre-sized
+// tiers are ever appended to it; the original size is not a valid request.
+const DefaultImageBaseURL = "https://image.tmdb.org/t/p/"
+
 // Transport is the one shared outbound path a provider call takes: the Boxset
 // user agent, host rate budget, redirect validation and Retry-After handling.
 // *outbound.Client is the production implementation.
@@ -61,25 +65,28 @@ var keyFormat = regexp.MustCompile(`^[0-9A-Za-z]{8,64}$`)
 // tests. Authorize runs the composition's use-time authority check inside the
 // credential write transaction.
 type Config struct {
-	EnvKey    string
-	BaseURL   string
-	Transport Transport
-	Now       func() time.Time
-	Authorize func(ctx context.Context, tx *sql.Tx) error
+	EnvKey       string
+	BaseURL      string
+	ImageBaseURL string
+	Transport    Transport
+	Now          func() time.Time
+	Authorize    func(ctx context.Context, tx *sql.Tx) error
 }
 
 // Client reads provider movie facts and stores the provider credential. It is
 // constructed once per installation; it starts no goroutine and performs no I/O
 // until a method that needs the provider runs.
 type Client struct {
-	db        *store.DB
-	transport Transport
-	secrets   *secret.Store
-	target    *outbound.Target
-	baseURL   string
-	envKey    string
-	now       func() time.Time
-	authorize func(ctx context.Context, tx *sql.Tx) error
+	db          *store.DB
+	transport   Transport
+	secrets     *secret.Store
+	target      *outbound.Target
+	baseURL     string
+	imageBase   string
+	imageTarget *outbound.Target
+	envKey      string
+	now         func() time.Time
+	authorize   func(ctx context.Context, tx *sql.Tx) error
 }
 
 // NewClient returns the installation's one metadata client. A nil transport
@@ -89,13 +96,18 @@ func NewClient(db *store.DB, transport Transport, secrets *secret.Store, cfg Con
 	if base == "" {
 		base = DefaultBaseURL
 	}
+	imageBase := strings.TrimSuffix(cfg.ImageBaseURL, "/") + "/"
+	if cfg.ImageBaseURL == "" {
+		imageBase = DefaultImageBaseURL
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
 	}
 	return &Client{
 		db: db, transport: transport, secrets: secrets, target: providerTarget(base),
-		baseURL: base, envKey: cfg.EnvKey, now: now, authorize: cfg.Authorize,
+		baseURL: base, imageBase: imageBase, imageTarget: providerTarget(imageBase),
+		envKey: cfg.EnvKey, now: now, authorize: cfg.Authorize,
 	}
 }
 
@@ -445,4 +457,60 @@ func releaseYear(date string) *int {
 		return nil
 	}
 	return &y
+}
+
+// ErrArtworkSize: the requested tier is not one of the two admitted pre-sized
+// widths. The original size is never a request this owner can make.
+var ErrArtworkSize = errors.New("metadata: artwork_size_invalid")
+
+// Artwork reads one provider pre-sized JPEG. The provider path must be a
+// relative image path; the tier segment is built here, so a caller cannot
+// substitute "original" or another width.
+func (c *Client) Artwork(ctx context.Context, posterPath string, size int) ([]byte, error) {
+	if size != 342 && size != 500 {
+		return nil, ErrArtworkSize
+	}
+	if !validPosterPath(posterPath) {
+		return nil, fmt.Errorf("%w: poster path", ErrProvider)
+	}
+	if c.transport == nil {
+		return nil, fmt.Errorf("%w: no outbound transport", ErrProvider)
+	}
+	u, err := url.Parse(c.imageBase + "w" + strconv.Itoa(size) + posterPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrProvider, err)
+	}
+	target := *c.imageTarget
+	resp, err := c.transport.Do(ctx, outbound.Op{
+		Name: "metadata.image", Target: &target, Method: http.MethodGet, URL: u, Safe: true,
+	}, nil)
+	if err != nil {
+		return nil, providerError(err)
+	}
+	switch {
+	case resp.Status == http.StatusNotFound:
+		return nil, ErrNotFound
+	case resp.Status < 200 || resp.Status > 299:
+		return nil, fmt.Errorf("%w: image status %d", ErrProvider, resp.Status)
+	}
+	return []byte(resp.Body), nil
+}
+
+// validPosterPath admits only one clean provider filename segment. A scheme,
+// authority, query, fragment, traversal, percent-encoded escape or an
+// already-sized path is refused; the tier is built by Artwork, never supplied
+// by the stored path.
+func validPosterPath(posterPath string) bool {
+	if posterPath == "" || posterPath[0] != '/' || strings.ContainsAny(posterPath, "?#\\%") {
+		return false
+	}
+	segment := posterPath[1:]
+	if segment == "" || strings.ContainsAny(segment, "/\x00") || strings.Contains(segment, "..") {
+		return false
+	}
+	lower := strings.ToLower(segment)
+	if lower == "original" {
+		return false
+	}
+	return strings.HasSuffix(lower, ".jpg") || strings.HasSuffix(lower, ".jpeg")
 }

@@ -235,7 +235,7 @@ func TestDescriptionCache(t *testing.T) {
 	}
 	broken := NewClient(db, testTransport(t, func(http.RoundTripper) http.RoundTripper {
 		return roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") })
-	}), secret.New(db, t.TempDir()), Config{EnvKey: testKey, BaseURL: "http://127.0.0.1:1"})
+	}), secret.New(db, t.TempDir()), Config{EnvKey: testKey, BaseURL: "http://127.0.0.1:1", Now: func() time.Time { return time.Unix(10, 0) }})
 	if err := broken.Refresh(t.Context(), titleID); !errors.Is(err, ErrProvider) {
 		t.Fatalf("outage refresh = %v, want provider_error", err)
 	}

@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -92,6 +93,118 @@ func TestMovieReleaseUnknown(t *testing.T) {
 func TestMovieReleaseRejectsMalformedPayload(t *testing.T) {
 	if _, err := DecodeReleaseDates([]byte(`{"results":`)); err == nil {
 		t.Fatal("a truncated release payload decoded")
+	}
+}
+
+// TestApplyMovieFactsRefusesTerminatedAndIndependent proves a repeat add obeys
+// the same source-authority rule as a refresh: a terminated window never
+// reopens, an independent observation never becomes source-owned, and an
+// expired window is reacquired only through fresh provider facts.
+func TestApplyMovieFactsRefusesTerminatedAndIndependent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "boxset.db")
+	db, err := store.Open(t.Context(), path, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var titleID int64
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(t.Context(), `INSERT INTO title (metadata_id, kind, name, poster_path, overview)
+			VALUES ('tmdb:603', 'movie', 'The Matrix', '/old.jpg', 'Old.')`)
+		if err != nil {
+			return err
+		}
+		titleID, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(t.Context(), `INSERT INTO metadata_title_observation
+			(revision, title_id, field, fact, source_context, eligibility, eligibility_revision,
+			 acquired_at, expires_at, origin, admission_ref, configuration_revision)
+			VALUES (1, ?, 'metadata_id', '{"state":"known","value":"tmdb:603","source":"tmdb"}',
+			 '{"provider":"tmdb","endpoint":"movie","representation":"tmdb.movie.v1","configurationRevision":1}',
+			 'terminated', 1, 1, 2, 'source', 'tmdb.movie', 1)`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	facts := MovieFacts{TMDBID: 603, Title: "The Matrix Reloaded", PosterPath: "/new.jpg", Overview: "New."}
+	assertRefused := func(label string) {
+		t.Helper()
+		if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+			return ApplyMovieFacts(t.Context(), tx, titleID, facts)
+		}); !errors.Is(err, ErrRightsUnavailable) {
+			t.Fatalf("%s repeat add = %v, want rights_unavailable", label, err)
+		}
+		var name, poster, overview string
+		if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+			return tx.QueryRowContext(t.Context(), `SELECT name, poster_path, overview FROM title WHERE id = ?`, titleID).
+				Scan(&name, &poster, &overview)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if name != "The Matrix" || poster != "/old.jpg" || overview != "Old." {
+			t.Fatalf("%s repeat add overwrote the row: name=%q poster=%q overview=%q", label, name, poster, overview)
+		}
+	}
+	assertRefused("terminated")
+	var terminated string
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT eligibility FROM metadata_title_observation WHERE title_id = ?`, titleID).Scan(&terminated)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if terminated != "terminated" {
+		t.Fatalf("repeat add changed eligibility to %q", terminated)
+	}
+	restarted, err := store.Open(t.Context(), path, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	var reopenedName, reopenedEligibility string
+	if err := restarted.Read(t.Context(), func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(t.Context(), `SELECT name FROM title WHERE id = ?`, titleID).Scan(&reopenedName); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(t.Context(), `SELECT eligibility FROM metadata_title_observation WHERE title_id = ?`, titleID).Scan(&reopenedEligibility)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reopenedName != "The Matrix" || reopenedEligibility != "terminated" {
+		t.Fatalf("reopen state name=%q eligibility=%q", reopenedName, reopenedEligibility)
+	}
+
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE metadata_title_observation
+			SET eligibility = 'current', origin = 'independent' WHERE title_id = ?`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertRefused("independent")
+
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE metadata_title_observation
+			SET eligibility = 'expired', origin = 'source' WHERE title_id = ?`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		return ApplyMovieFacts(t.Context(), tx, titleID, facts)
+	}); err != nil {
+		t.Fatalf("expired reacquisition = %v", err)
+	}
+	var eligibility string
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT eligibility FROM metadata_title_observation WHERE title_id = ?`, titleID).Scan(&eligibility)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if eligibility != "current" {
+		t.Fatalf("reacquisition eligibility = %q", eligibility)
 	}
 }
 

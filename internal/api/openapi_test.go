@@ -196,12 +196,18 @@ var expected = map[string]struct {
 	}},
 	"POST /api/v1/movies": {ClassPrincipal, auth.RightLibraryManage, "201", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
-		"409": {"metadata_key_missing", "metadata_key_unreadable"}, "413": {"body_too_large"},
+		"409": {"metadata_key_missing", "metadata_key_unreadable"}, "410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "movie_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"GET /api/v1/movies/{id}": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
-		"404": {"movie_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"},
+		"404": {"movie_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"recovering"},
+	}},
+	"POST /api/v1/movies/{id}/refresh": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"movie_not_found"}, "409": {"refresh_stale", "metadata_key_missing", "metadata_key_unreadable"},
+		"410": {"rights_unavailable"}, "413": {"body_too_large"}, "422": {"validation_failed", "metadata_key_invalid"}, "500": {"internal_error"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering"},
 	}},
 	"POST /api/v1/movies/{id}/tags": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},

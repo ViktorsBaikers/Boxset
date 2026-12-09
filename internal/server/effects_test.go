@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -10,6 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -40,6 +44,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/media"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
@@ -328,6 +333,7 @@ func TestMovieDecisionWireFromStore(t *testing.T) {
 	in, cookie := signedIn(t, "")
 	b := *in.s.backend.Load()
 	b.Library = library.New(in.db)
+	b.Metadata = metadata.NewClient(in.db, nil, secret.New(in.db, t.TempDir()), metadata.Config{})
 	in.s.Attach(b)
 	var withDecision, withoutDecision, slotID int64
 	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
@@ -3239,4 +3245,871 @@ func seedImportSelection(t *testing.T, db *store.DB, slotID int64) error {
 		}
 		return nil
 	})
+}
+
+type posterSourceFixture struct {
+	calls atomic.Int64
+	data  []byte
+}
+
+func (f *posterSourceFixture) Poster(context.Context, string, media.PosterSize) ([]byte, error) {
+	f.calls.Add(1)
+	return f.data, nil
+}
+
+type posterRightsFixture struct {
+	eligible atomic.Bool
+}
+
+func (f *posterRightsFixture) ObservePoster(context.Context, int64) (media.PosterObservation, error) {
+	if f.eligible.Load() {
+		return media.PosterObservation{Eligible: true, PosterPath: "/poster.jpg"}, nil
+	}
+	return media.PosterObservation{Reason: "rights_unavailable", PosterPath: "/poster.jpg"}, nil
+}
+
+func testServerJPEG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{G: 180, A: 255})
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+// TestMovieAuthority proves the image route authorizes before cache bytes or a
+// conditional answer: no credential never reaches the cache, a repeat view is
+// served once, and an expiry cannot be revived by a 304 or a cache restart.
+func TestMovieAuthority(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	data := testServerJPEG(t)
+	source := &posterSourceFixture{data: data}
+	rights := &posterRightsFixture{}
+	rights.eligible.Store(true)
+	cache := media.NewPosterCache(source, rights, 1<<20, media.MaxPosterBytes)
+	backend := *in.s.backend.Load()
+	backend.Metadata = metadata.NewClient(in.db, nil, secret.New(in.db, t.TempDir()), metadata.Config{})
+	backend.Posters = cache
+	in.s.Attach(backend)
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO title (metadata_id, kind, name, metadata_state, poster_path)
+			VALUES ('tmdb:603', 'movie', 'The Matrix', 'known', '/poster.jpg')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	serve := func(header ...string) *httptest.ResponseRecorder {
+		return request(in.h, "GET", "/img/1?size=342", "", header...)
+	}
+	signed := func(header ...string) *httptest.ResponseRecorder {
+		return serve(append([]string{"Cookie", cookie.Name + "=" + cookie.Value}, header...)...)
+	}
+
+	t.Run("no_credential_reads_no_cache", func(t *testing.T) {
+		if w := serve(); w.Code != http.StatusUnauthorized {
+			t.Fatalf("anonymous image = %d, want 401", w.Code)
+		}
+		if source.calls.Load() != 0 {
+			t.Fatalf("anonymous request reached the source %d times", source.calls.Load())
+		}
+	})
+
+	t.Run("principal_without_library_read_is_forbidden", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/img/1?size=342", nil)
+		r.SetPathValue("id", "1")
+		r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: []string{auth.RightStatusRead}}))
+		w := httptest.NewRecorder()
+		in.s.poster(w, r)
+		if w.Code != http.StatusForbidden || code(t, w) != "forbidden" {
+			t.Fatalf("denied image = %d %s", w.Code, w.Body.String())
+		}
+		if source.calls.Load() != 0 {
+			t.Fatalf("forbidden request reached the source %d times", source.calls.Load())
+		}
+	})
+
+	t.Run("repeat_and_conditional_are_authorized_first", func(t *testing.T) {
+		w := signed()
+		if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) {
+			t.Fatalf("first image = %d %d bytes", w.Code, w.Body.Len())
+		}
+		etag := w.Header().Get("ETag")
+		if etag == "" || w.Header().Get("Content-Type") != "image/jpeg" {
+			t.Fatalf("image headers ETag=%q type=%q", etag, w.Header().Get("Content-Type"))
+		}
+		if got := w.Header().Get("Cache-Control"); got != "private, no-cache" {
+			t.Fatalf("Cache-Control = %q, want private, no-cache", got)
+		}
+		if w := signed(); w.Code != http.StatusOK || source.calls.Load() != 1 {
+			t.Fatalf("repeat image = %d calls=%d", w.Code, source.calls.Load())
+		}
+		if w := signed("If-None-Match", etag); w.Code != http.StatusNotModified {
+			t.Fatalf("conditional image = %d, want 304", w.Code)
+		}
+		if source.calls.Load() != 1 {
+			t.Fatalf("304 refetched the poster: calls=%d", source.calls.Load())
+		}
+		if w := serveWithoutCookie(in, "If-None-Match", etag); w.Code != http.StatusUnauthorized {
+			t.Fatalf("anonymous conditional = %d, want 401", w.Code)
+		}
+	})
+
+	t.Run("expired_rights_deny_bytes_and_304", func(t *testing.T) {
+		etag := signed().Header().Get("ETag")
+		rights.eligible.Store(false)
+		calls := source.calls.Load()
+		for _, header := range [][]string{nil, {"If-None-Match", etag}} {
+			w := signed(header...)
+			if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "rights_unavailable") {
+				t.Fatalf("expired image = %d %s", w.Code, w.Body.String())
+			}
+		}
+		if source.calls.Load() != calls {
+			t.Fatalf("expired request fetched %d times", source.calls.Load()-calls)
+		}
+		restarted := media.NewPosterCache(source, rights, 1<<20, media.MaxPosterBytes)
+		next := *in.s.backend.Load()
+		next.Posters = restarted
+		in.s.Attach(next)
+		if w := signed("If-None-Match", etag); w.Code != http.StatusNotFound {
+			t.Fatalf("restart revived expired image = %d", w.Code)
+		}
+		t.Logf("AUTHORITY-PASS denied_before_bytes=true calls=%d", source.calls.Load())
+	})
+
+	t.Run("invalid_size_and_path_refuse_before_source", func(t *testing.T) {
+		calls := source.calls.Load()
+		for _, target := range []string{"/img/1?size=780", "/img/1?size=abc", "/img/not-a-number?size=342"} {
+			w := request(in.h, "GET", target, "", "Cookie", cookie.Name+"="+cookie.Value)
+			if w.Code != http.StatusBadRequest || code(t, w) != "validation_failed" {
+				t.Fatalf("%s = %d %s", target, w.Code, w.Body.String())
+			}
+		}
+		if source.calls.Load() != calls {
+			t.Fatalf("invalid image parameters reached the source: %d -> %d", calls, source.calls.Load())
+		}
+	})
+
+	t.Run("corrupt_and_oversize_map_to_422_without_bytes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			data   []byte
+			reason string
+		}{
+			{"corrupt", []byte("not a jpeg"), "poster_corrupt"},
+			{"oversize", make([]byte, media.MaxPosterBytes+1), "poster_oversize"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				source := &posterSourceFixture{data: tc.data}
+				rights := &posterRightsFixture{}
+				rights.eligible.Store(true)
+				cache := media.NewPosterCache(source, rights, 1<<30, media.MaxPosterBytes)
+				next := *in.s.backend.Load()
+				next.Posters = cache
+				in.s.Attach(next)
+				w := signed()
+				if w.Code != http.StatusUnprocessableEntity {
+					t.Fatalf("%s status = %d, want 422", tc.name, w.Code)
+				}
+				var problem map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil {
+					t.Fatal(err)
+				}
+				if problem["code"] != tc.reason {
+					t.Fatalf("%s code = %v, want %s", tc.name, problem["code"], tc.reason)
+				}
+				if w.Header().Get("ETag") != "" || w.Header().Get("Content-Type") == "image/jpeg" {
+					t.Fatalf("%s carried image headers", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func serveWithoutCookie(in *installation, header ...string) *httptest.ResponseRecorder {
+	return request(in.h, "GET", "/img/1?size=342", "", header...)
+}
+
+// TestMetadataRefreshDueSet proves the due sweep renews a current window before
+// its boundary, selects stale rows, and never retries expired, terminated,
+// unavailable or far-future observations.
+func TestMetadataRefreshDueSet(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Unix(1_800_000_000, 0)
+	insert := func(id int64, state string) {
+		if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name, metadata_state)
+				VALUES (?, ?, 'movie', ?, ?)`, id, fmt.Sprintf("tmdb:%d", id), fmt.Sprintf("Movie %d", id), state)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe := func(id int64, eligibility string, expires int64, origin string) {
+		if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), `INSERT INTO metadata_title_observation
+				(revision, title_id, field, fact, source_context, eligibility, eligibility_revision,
+				 acquired_at, expires_at, origin, admission_ref)
+				VALUES (1, ?, 'metadata_id', '{"state":"known","value":"tmdb:1","source":"tmdb"}',
+				 '{"provider":"tmdb","endpoint":"movie","representation":"tmdb.movie.v1","configurationRevision":1}',
+				 ?, 1, ?, ?, ?, 'tmdb.movie')`, id, eligibility, now.Unix(), expires, origin)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(1, "known")
+	observe(1, "current", now.Unix()+int64(24*time.Hour)/int64(time.Second), "source")
+	insert(2, "known")
+	observe(2, "current", now.Unix()+int64(60*24*time.Hour)/int64(time.Second), "source")
+	insert(3, "known")
+	observe(3, "expired", now.Unix()+int64(24*time.Hour)/int64(time.Second), "source")
+	insert(4, "known")
+	observe(4, "terminated", now.Unix()+int64(24*time.Hour)/int64(time.Second), "source")
+	insert(5, "stale")
+	observe(5, "current", now.Unix()+int64(60*24*time.Hour)/int64(time.Second), "source")
+	insert(6, "known")
+	insert(7, "unavailable")
+	observe(7, "current", now.Unix()+int64(24*time.Hour)/int64(time.Second), "source")
+	insert(8, "known")
+	observe(8, "expired", now.Unix()+int64(24*time.Hour)/int64(time.Second), "independent")
+
+	due, err := dueMetadataTitles(t.Context(), db, now.Unix(), 20, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int64{1, 5, 6}
+	if !slices.Equal(due, want) {
+		t.Fatalf("due titles = %v, want %v", due, want)
+	}
+	due, err = dueMetadataTitles(t.Context(), db, now.Unix(), 20, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []int64{1, 3, 5, 6}
+	if !slices.Equal(due, want) {
+		t.Fatalf("due titles with valid access = %v, want %v", due, want)
+	}
+	t.Logf("REFRESH-DUE normal=%v with_valid_access=%v", []int64{1, 5, 6}, want)
+}
+
+// TestMetadataRefreshDrainsPastBatch proves one sweep run reaches a due cohort
+// larger than its read batch instead of leaving the remainder for tomorrow.
+func TestMetadataRefreshDrainsPastBatch(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Unix(1_800_000_000, 0)
+	const cohort = metadataRefreshBatch + 3
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		for id := int64(1); id <= cohort; id++ {
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name, metadata_state)
+				VALUES (?, ?, 'movie', ?, 'stale')`, id, fmt.Sprintf("tmdb:%d", id), fmt.Sprintf("Movie %d", id)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client := &refreshClientFixture{}
+	handler := metadataRefreshHandler(func() movieRefreshClient { return client }, func() *media.PosterCache { return nil }, db, func() time.Time { return now })
+	outcome := handler.Run(t.Context(), &jobs.Attempt{})
+	if outcome.Result != jobs.Succeeded {
+		t.Fatalf("sweep outcome = %+v", outcome)
+	}
+	if len(client.calls) != cohort {
+		t.Fatalf("sweep refreshed %d titles, want the whole %d cohort", len(client.calls), cohort)
+	}
+	if client.calls[len(client.calls)-1].TitleID != cohort {
+		t.Fatalf("sweep stopped at title %d", client.calls[len(client.calls)-1].TitleID)
+	}
+	t.Logf("REFRESH-SWEEP-PASS cohort=%d batch=%d", cohort, metadataRefreshBatch)
+}
+
+type refreshClientFixture struct {
+	calls []metadata.MovieRefreshRequest
+}
+
+func (f *refreshClientFixture) Status(context.Context) (metadata.KeyStatus, error) {
+	return metadata.KeyStatus{Configured: true}, nil
+}
+
+func (f *refreshClientFixture) RefreshMovie(_ context.Context, req metadata.MovieRefreshRequest) (metadata.MovieRefreshResult, error) {
+	f.calls = append(f.calls, req)
+	return metadata.MovieRefreshResult{TitleID: req.TitleID, State: "known", Revision: 2}, nil
+}
+
+// TestPosterCacheSurvivesStaleRevision proves an outage that only flags a
+// title stale keeps its eligible cached bytes: the cache is keyed by the stored
+// representation, not by the revision that stale marking increments.
+func TestPosterCacheSurvivesStaleRevision(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Unix(1_800_000_000, 0)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(t.Context(), `INSERT INTO title (metadata_id, kind, name, metadata_state, poster_path)
+			VALUES ('tmdb:1', 'movie', 'Movie 1', 'known', '/poster.jpg')`)
+		if err != nil {
+			return err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(t.Context(), `INSERT INTO metadata_title_observation
+			(revision, title_id, field, fact, source_context, eligibility, eligibility_revision,
+			 acquired_at, expires_at, origin, admission_ref)
+			VALUES (1, ?, 'metadata_id', '{"state":"known","value":"tmdb:1","source":"tmdb"}',
+			 '{"provider":"tmdb","endpoint":"movie","representation":"tmdb.movie.v1","configurationRevision":1}',
+			 'current', 1, ?, ?, 'source', 'tmdb.movie')`, id, now.Unix(), now.Unix()+3600)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(t.Context(), `UPDATE title SET metadata_observation_id = last_insert_rowid() WHERE id = ?`, id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client := metadata.NewClient(db, nil, nil, metadata.Config{Now: func() time.Time { return now }})
+	source := &posterSourceFixture{data: testServerJPEG(t)}
+	cache := media.NewPosterCache(source, posterRights{metadata: client}, 1<<20, media.MaxPosterBytes)
+	if _, err := cache.Get(t.Context(), 1, media.PosterGrid); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		return metadata.SetMetadataState(t.Context(), tx, 1, "stale")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.Get(t.Context(), 1, media.PosterGrid); err != nil {
+		t.Fatalf("eligible poster after stale marking = %v", err)
+	}
+	if source.calls.Load() != 1 {
+		t.Fatalf("stale marking refetched eligible bytes: calls=%d", source.calls.Load())
+	}
+}
+
+// TestMetadataRefreshInvalidatesPosters proves the scheduled path drops cached
+// bytes through the same cache the image route serves.
+func TestMetadataRefreshInvalidatesPosters(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Unix(1_800_000_000, 0)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name, metadata_state)
+			VALUES (1, 'tmdb:1', 'movie', 'Movie 1', 'known')`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO metadata_title_observation
+			(revision, title_id, field, fact, source_context, eligibility, eligibility_revision,
+			 acquired_at, expires_at, origin, admission_ref)
+			VALUES (1, 1, 'metadata_id', '{"state":"known","value":"tmdb:1","source":"tmdb"}',
+			 '{"provider":"tmdb","endpoint":"movie","representation":"tmdb.movie.v1","configurationRevision":1}',
+			 'current', 1, ?, ?, 'source', 'tmdb.movie')`, now.Unix(), now.Unix()+3600)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	source := &posterSourceFixture{data: testServerJPEG(t)}
+	rights := &posterRightsFixture{}
+	rights.eligible.Store(true)
+	cache := media.NewPosterCache(source, rights, 1<<20, media.MaxPosterBytes)
+	if _, err := cache.Get(t.Context(), 1, media.PosterGrid); err != nil {
+		t.Fatal(err)
+	}
+	if source.calls.Load() != 1 {
+		t.Fatalf("prime calls = %d", source.calls.Load())
+	}
+	client := &refreshClientFixture{}
+	handler := metadataRefreshHandler(func() movieRefreshClient { return client }, func() *media.PosterCache { return cache }, db, func() time.Time { return now })
+	outcome := handler.Run(t.Context(), &jobs.Attempt{})
+	if outcome.Result != jobs.Succeeded || len(client.calls) != 1 || client.calls[0].TitleID != 1 {
+		t.Fatalf("sweep outcome=%+v calls=%+v", outcome, client.calls)
+	}
+	if _, err := cache.Get(t.Context(), 1, media.PosterGrid); err != nil {
+		t.Fatal(err)
+	}
+	if source.calls.Load() != 2 {
+		t.Fatalf("scheduled refresh left cached bytes: calls=%d", source.calls.Load())
+	}
+}
+
+// metadataFixtureResponse is one recorded provider answer for the composed
+// client, so a scheduled refresh runs without a live call.
+func metadataFixtureResponse(request *http.Request) *http.Response {
+	body := `{"id":603,"title":"The Matrix","overview":"A hacker.","poster_path":"/p.jpg","release_date":"1999-03-30"}`
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    request,
+	}
+}
+
+// TestMetadataRefreshScheduleComposition proves the composition seeds the
+// refresh schedule, attaches the real metadata client and poster cache, and the
+// scheduled handler can drive one due title end to end over the same store.
+func TestMetadataRefreshScheduleComposition(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	now := time.Unix(1_800_000_000, 0)
+	cfg := ServeConfig{
+		DataDir: dir, Version: "test", MetadataEnvKey: "0123456789abcdef0123456789abcdef",
+		Now: func() time.Time { return now },
+		Outbound: outbound.Config{Transport: func(http.RoundTripper) http.RoundTripper {
+			return roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				return metadataFixtureResponse(request), nil
+			})
+		}},
+	}
+	effects, err := NewEffects(db, setup, cfg, slog.New(slog.DiscardHandler), testCurrent{})
+	if err != nil {
+		t.Fatalf("composition: %v", err)
+	}
+	if effects.Metadata == nil || effects.Posters == nil {
+		t.Fatalf("composition metadata=%v posters=%v", effects.Metadata, effects.Posters)
+	}
+	var schedule storedb.Schedule
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		schedule, err = storedb.New(tx).GetScheduleByName(ctx, KindMetadataRefresh)
+		return err
+	}); err != nil {
+		t.Fatalf("metadata.refresh schedule: %v", err)
+	}
+	if schedule.Kind != KindMetadataRefresh || schedule.Rule != "interval" || !schedule.IntervalS.Valid {
+		t.Fatalf("schedule = %+v", schedule)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name, metadata_state)
+			VALUES (1, 'tmdb:603', 'movie', 'Old name', 'stale')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler := metadataRefreshHandler(
+		func() movieRefreshClient { return effects.Metadata },
+		func() *media.PosterCache { return effects.Posters },
+		db, cfg.Now)
+	outcome := handler.Run(ctx, &jobs.Attempt{})
+	if outcome.Result != jobs.Succeeded || outcome.Reason != "metadata_refresh_complete" {
+		t.Fatalf("scheduled outcome = %+v", outcome)
+	}
+	var name, eligibility string
+	var acquired, expires int64
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT name FROM title WHERE id = 1`).Scan(&name); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT eligibility, acquired_at, expires_at FROM metadata_title_observation
+			WHERE title_id = 1 AND field = 'metadata_id' ORDER BY id DESC LIMIT 1`).
+			Scan(&eligibility, &acquired, &expires)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if name != "The Matrix" || eligibility != "current" {
+		t.Fatalf("scheduled refresh name=%q eligibility=%q", name, eligibility)
+	}
+	const wantWindow = int64(180 * 24 * 60 * 60)
+	if expires-acquired != wantWindow {
+		t.Fatalf("scheduled window = %d, want %d", expires-acquired, wantWindow)
+	}
+}
+
+// refreshOutcomeFixture is one scheduled client with a scripted status and one
+// per-refresh failure.
+type refreshOutcomeFixture struct {
+	status     metadata.KeyStatus
+	statusErr  error
+	refreshErr error
+	calls      []metadata.MovieRefreshRequest
+}
+
+func (f *refreshOutcomeFixture) Status(context.Context) (metadata.KeyStatus, error) {
+	return f.status, f.statusErr
+}
+
+func (f *refreshOutcomeFixture) RefreshMovie(_ context.Context, req metadata.MovieRefreshRequest) (metadata.MovieRefreshResult, error) {
+	f.calls = append(f.calls, req)
+	if f.refreshErr != nil {
+		return metadata.MovieRefreshResult{}, f.refreshErr
+	}
+	return metadata.MovieRefreshResult{TitleID: req.TitleID, State: "known", Revision: 2}, nil
+}
+
+func seedStaleTitles(t *testing.T, db *store.DB, count int) {
+	t.Helper()
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		for id := 1; id <= count; id++ {
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name, metadata_state)
+				VALUES (?, ?, 'movie', ?, 'stale')`, id, fmt.Sprintf("tmdb:%d", id), fmt.Sprintf("Movie %d", id)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMetadataRefreshOutcomes proves each scheduled refusal keeps its own
+// outcome and that one run never exceeds its per-run cap.
+func TestMetadataRefreshOutcomes(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { return now }
+	t.Run("client_unavailable", func(t *testing.T) {
+		db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		handler := metadataRefreshHandler(func() movieRefreshClient { return nil }, func() *media.PosterCache { return nil }, db, clock)
+		if outcome := handler.Run(t.Context(), &jobs.Attempt{}); outcome.Result != jobs.Failed || outcome.Reason != "metadata_unavailable" {
+			t.Fatalf("outcome = %+v", outcome)
+		}
+	})
+	t.Run("status_error", func(t *testing.T) {
+		db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		client := &refreshOutcomeFixture{statusErr: errors.New("status failed")}
+		handler := metadataRefreshHandler(func() movieRefreshClient { return client }, func() *media.PosterCache { return nil }, db, clock)
+		if outcome := handler.Run(t.Context(), &jobs.Attempt{}); outcome.Result != jobs.Retry || outcome.Reason != "metadata_status_unavailable" {
+			t.Fatalf("outcome = %+v", outcome)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		status metadata.KeyStatus
+		reason string
+	}{
+		{"key_missing", metadata.KeyStatus{}, "metadata_key_missing"},
+		{"key_unreadable", metadata.KeyStatus{Configured: true, Unreadable: true}, "metadata_key_unreadable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			client := &refreshOutcomeFixture{status: tc.status}
+			handler := metadataRefreshHandler(func() movieRefreshClient { return client }, func() *media.PosterCache { return nil }, db, clock)
+			if outcome := handler.Run(t.Context(), &jobs.Attempt{}); outcome.Result != jobs.Succeeded || outcome.Reason != tc.reason {
+				t.Fatalf("outcome = %+v", outcome)
+			}
+		})
+	}
+	t.Run("refresh_failure_retries", func(t *testing.T) {
+		db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		seedStaleTitles(t, db, 1)
+		client := &refreshOutcomeFixture{status: metadata.KeyStatus{Configured: true}, refreshErr: errors.New("provider down")}
+		handler := metadataRefreshHandler(func() movieRefreshClient { return client }, func() *media.PosterCache { return nil }, db, clock)
+		outcome := handler.Run(t.Context(), &jobs.Attempt{})
+		if outcome.Result != jobs.Retry || outcome.Reason != "metadata_refresh_incomplete" {
+			t.Fatalf("outcome = %+v", outcome)
+		}
+	})
+	t.Run("per_run_cap", func(t *testing.T) {
+		db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		seedStaleTitles(t, db, metadataRefreshMaxPerRun+2)
+		client := &refreshOutcomeFixture{status: metadata.KeyStatus{Configured: true}}
+		handler := metadataRefreshHandler(func() movieRefreshClient { return client }, func() *media.PosterCache { return nil }, db, clock)
+		outcome := handler.Run(t.Context(), &jobs.Attempt{})
+		if outcome.Result != jobs.Succeeded {
+			t.Fatalf("outcome = %+v", outcome)
+		}
+		if len(client.calls) != metadataRefreshMaxPerRun {
+			t.Fatalf("per-run calls = %d, want %d", len(client.calls), metadataRefreshMaxPerRun)
+		}
+	})
+}
+
+func countingMetadataTransport(calls *atomic.Int64, image []byte) outbound.Config {
+	return outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+		Transport: func(http.RoundTripper) http.RoundTripper {
+			return roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				if strings.Contains(request.URL.Path, "/t/p/") {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"image/jpeg"}},
+						Body:       io.NopCloser(bytes.NewReader(image)),
+						Request:    request,
+					}, nil
+				}
+				return metadataFixtureResponse(request), nil
+			})
+		},
+	}
+}
+
+func seedTerminatedMovie(t *testing.T, db *store.DB) int64 {
+	t.Helper()
+	var id int64
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(t.Context(), `INSERT INTO title (metadata_id, kind, name, metadata_state, poster_path, overview)
+			VALUES ('tmdb:603', 'movie', 'The Matrix', 'known', '/poster.jpg', 'A hacker.')`)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(t.Context(), `INSERT INTO metadata_title_observation
+			(revision, title_id, field, fact, source_context, eligibility, eligibility_revision,
+			 acquired_at, expires_at, origin, admission_ref, configuration_revision)
+			VALUES (1, ?, 'metadata_id', '{"state":"known","value":"tmdb:603","source":"tmdb"}',
+			 '{"provider":"tmdb","endpoint":"movie","representation":"tmdb.movie.v1","configurationRevision":1}',
+			 'terminated', 1, 1, 1815552000, 'source', 'tmdb.movie', 1)`, id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestTerminatedProviderFieldsAreWithheld proves a terminated source window is
+// unavailable through the API, the client and the image route, makes no
+// provider call, and stays closed after the store is reopened.
+func TestTerminatedProviderFieldsAreWithheld(t *testing.T) {
+	ctx := t.Context()
+	in, cookie := signedIn(t, "")
+	id := seedTerminatedMovie(t, in.db)
+	var calls atomic.Int64
+	httpClient := outbound.New(countingMetadataTransport(&calls, testServerJPEG(t)))
+	client := metadata.NewClient(in.db, httpClient, secret.New(in.db, filepath.Dir(in.path)), metadata.Config{EnvKey: "0123456789abcdef0123456789abcdef"})
+	cache := media.NewPosterCache(posterSource{metadata: client}, posterRights{metadata: client}, 1<<20, media.MaxPosterBytes)
+	backend := *in.s.backend.Load()
+	backend.Metadata = client
+	backend.Posters = cache
+	in.s.Attach(backend)
+	cookieHeader := cookie.Name + "=" + cookie.Value
+	signed := func(extra ...string) *httptest.ResponseRecorder {
+		return request(in.h, "GET", "/img/"+strconv.FormatInt(id, 10)+"?size=342", "", append([]string{"Cookie", cookieHeader}, extra...)...)
+	}
+
+	eligible, reason, err := client.PosterEligible(ctx, id)
+	if err != nil || eligible || reason != "rights_unavailable" {
+		t.Fatalf("terminated eligibility = %v %q %v", eligible, reason, err)
+	}
+	page, err := client.MovieEligibility(ctx, []int64{id})
+	if err != nil || page[id] != "rights_unavailable" {
+		t.Fatalf("terminated page = %v %v", page, err)
+	}
+	if _, err := client.RefreshMovie(ctx, metadata.MovieRefreshRequest{TitleID: id}); !errors.Is(err, metadata.ErrRightsUnavailable) {
+		t.Fatalf("terminated refresh = %v, want rights_unavailable", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("terminated refresh reached the provider %d times", calls.Load())
+	}
+	var eligibility string
+	if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT eligibility FROM metadata_title_observation WHERE title_id = ?`, id).Scan(&eligibility)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if eligibility != "terminated" {
+		t.Fatalf("terminated refresh changed eligibility to %q", eligibility)
+	}
+	for _, extra := range [][]string{nil, {"If-None-Match", `"deadbeef"`}} {
+		w := signed(extra...)
+		if w.Code != http.StatusNotFound || code(t, w) != "poster_unavailable" || !strings.Contains(w.Body.String(), "rights_unavailable") {
+			t.Fatalf("terminated image headers=%v = %d %s", extra, w.Code, w.Body.String())
+		}
+	}
+
+	restarted, err := store.Open(ctx, in.path, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	reopened := metadata.NewClient(restarted, httpClient, secret.New(restarted, filepath.Dir(in.path)), metadata.Config{EnvKey: "0123456789abcdef0123456789abcdef"})
+	if eligible, reason, err := reopened.PosterEligible(ctx, id); err != nil || eligible || reason != "rights_unavailable" {
+		t.Fatalf("reopened terminated eligibility = %v %q %v", eligible, reason, err)
+	}
+	if err := restarted.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT eligibility FROM metadata_title_observation WHERE title_id = ?`, id).Scan(&eligibility)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if eligibility != "terminated" {
+		t.Fatalf("reopened observation eligibility = %q", eligibility)
+	}
+	next := *in.s.backend.Load()
+	next.Metadata = reopened
+	next.Posters = media.NewPosterCache(posterSource{metadata: reopened}, posterRights{metadata: reopened}, 1<<20, media.MaxPosterBytes)
+	in.s.Attach(next)
+	if w := signed("If-None-Match", `"deadbeef"`); w.Code != http.StatusNotFound {
+		t.Fatalf("reopened terminated image = %d, want 404", w.Code)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("terminated reads reached the provider %d times", calls.Load())
+	}
+}
+
+// TestExpiredProviderFieldsAreWithheldByServedServer proves the wired Server
+// with a real metadata client withholds an expired observation through the
+// list and detail operations, not only through the client API.
+func TestExpiredProviderFieldsAreWithheldByServedServer(t *testing.T) {
+	ctx := t.Context()
+	in, cookie := signedIn(t, "")
+	var id int64
+	if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name, year, overview, poster_path, metadata_state)
+			VALUES ('tmdb:603', 'movie', 'The Matrix', 1999, 'A hacker.', '/poster.jpg', 'known')`)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', 'any', 1, 'local', 1, 'en', 'en', 'on_disk', 1000)`, id); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO metadata_title_observation
+			(revision, title_id, field, fact, source_context, eligibility, eligibility_revision,
+			 acquired_at, expires_at, origin, admission_ref, configuration_revision)
+			VALUES (1, ?, 'metadata_id', '{"state":"known","value":"tmdb:603","source":"tmdb"}',
+			 '{"provider":"tmdb","endpoint":"movie","representation":"tmdb.movie.v1","configurationRevision":1}',
+			 'current', 1, 1799999000, 1799999999, 'source', 'tmdb.movie', 1)`, id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	client := metadata.NewClient(in.db, nil, secret.New(in.db, filepath.Dir(in.path)), metadata.Config{Now: func() time.Time { return now }})
+	backend := *in.s.backend.Load()
+	backend.Library = library.New(in.db)
+	backend.Metadata = client
+	in.s.Attach(backend)
+	header := cookie.Name + "=" + cookie.Value
+
+	var page api.MoviePage
+	w := request(in.h, "GET", "/api/v1/movies", "", "Cookie", header)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list = %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("list items = %+v", page.Items)
+	}
+	got := page.Items[0]
+	if got.Name != "" || got.NameUnavailableReason != "rights_unavailable" || got.Year != nil ||
+		got.Overview != "" || got.PosterPath != "" || got.MetadataState != "unavailable" {
+		t.Fatalf("expired list row = %+v", got)
+	}
+	var detail api.MovieDetail
+	w = request(in.h, "GET", "/api/v1/movies/"+strconv.FormatInt(id, 10), "", "Cookie", header)
+	if w.Code != http.StatusOK {
+		t.Fatalf("detail = %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Name != "" || detail.PosterPath != "" || detail.MetadataState != "unavailable" ||
+		!slices.Contains(detail.Reasons, api.MovieReasonRightsUnavailable) {
+		t.Fatalf("expired detail = %+v reasons %+v", detail.Movie, detail.Reasons)
+	}
+}
+
+// TestMovieReadFailsClosedWithoutMetadata proves a composition with no provider
+// owner answers recovering instead of serving unchecked provider fields.
+func TestMovieReadFailsClosedWithoutMetadata(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	backend := *in.s.backend.Load()
+	backend.Library = library.New(in.db)
+	in.s.Attach(backend)
+	w := request(in.h, "GET", "/api/v1/movies", "", "Cookie", cookie.Name+"="+cookie.Value)
+	if w.Code != http.StatusServiceUnavailable || code(t, w) != "recovering" {
+		t.Fatalf("list without metadata = %d %s", w.Code, w.Body.String())
+	}
+	// The image route needs the provider owner even when a cache is attached.
+	rights := &posterRightsFixture{}
+	rights.eligible.Store(true)
+	backend = *in.s.backend.Load()
+	backend.Posters = media.NewPosterCache(&posterSourceFixture{data: testServerJPEG(t)}, rights, 1<<20, media.MaxPosterBytes)
+	in.s.Attach(backend)
+	w = request(in.h, "GET", "/img/1?size=342", "", "Cookie", cookie.Name+"="+cookie.Value)
+	if w.Code != http.StatusServiceUnavailable || code(t, w) != "recovering" {
+		t.Fatalf("image without metadata = %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestManualRefreshInvalidatesServedPoster proves a manual refresh through the
+// wired Server drops the cached tier, so the next image request refetches the
+// accepted representation.
+func TestManualRefreshInvalidatesServedPoster(t *testing.T) {
+	ctx := t.Context()
+	in, cookie := signedIn(t, "")
+	var calls atomic.Int64
+	httpClient := outbound.New(countingMetadataTransport(&calls, testServerJPEG(t)))
+	client := metadata.NewClient(in.db, httpClient, secret.New(in.db, filepath.Dir(in.path)),
+		metadata.Config{EnvKey: "0123456789abcdef0123456789abcdef"})
+	cache := media.NewPosterCache(posterSource{metadata: client}, posterRights{metadata: client}, 1<<20, media.MaxPosterBytes)
+	backend := *in.s.backend.Load()
+	backend.Metadata = client
+	backend.Posters = cache
+	in.s.Attach(backend)
+	if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name, metadata_state, poster_path)
+			VALUES (1, 'tmdb:603', 'movie', 'The Matrix', 'known', '/poster.jpg')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	header := cookie.Name + "=" + cookie.Value
+	if w := request(in.h, "GET", "/img/1?size=342", "", "Cookie", header); w.Code != http.StatusOK {
+		t.Fatalf("prime image = %d %s", w.Code, w.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("prime calls = %d", calls.Load())
+	}
+	if w := request(in.h, "POST", "/api/v1/movies/1/refresh", `{}`, "Cookie", header); w.Code != http.StatusOK {
+		t.Fatalf("manual refresh = %d %s", w.Code, w.Body.String())
+	}
+	afterRefresh := calls.Load()
+	if w := request(in.h, "GET", "/img/1?size=342", "", "Cookie", header); w.Code != http.StatusOK {
+		t.Fatalf("refreshed image = %d %s", w.Code, w.Body.String())
+	}
+	if calls.Load() != afterRefresh+1 {
+		t.Fatalf("invalidation left cached bytes: calls %d -> %d", afterRefresh, calls.Load())
+	}
 }

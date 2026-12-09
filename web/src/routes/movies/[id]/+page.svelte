@@ -8,6 +8,7 @@
 		importReview,
 		movie,
 		movieManagement,
+		poster,
 		renamePreview,
 		session
 	} from '../../../lib/api';
@@ -131,6 +132,47 @@
 		return m.movie_detail_error();
 	});
 
+	let detailPosterFailure = $state('');
+	let detailPosterURL = $state('');
+
+	function detailPosterReason(error: unknown): string {
+		const code = error instanceof ApiError ? error.code : '';
+		const status = error instanceof ApiError ? error.status : 0;
+		const reason = error instanceof ApiError ? error.params?.reason : undefined;
+		if (code === 'poster_corrupt') return m.poster_corrupt_reason();
+		if (code === 'poster_oversize') return m.poster_oversize_reason();
+		if (code === 'rights_unavailable' || reason === 'rights_unavailable')
+			return m.poster_rights_reason();
+		if (status === 0 || status === 429 || status === 502 || status === 503)
+			return m.poster_outage_reason();
+		return m.poster_unavailable_reason();
+	}
+
+	// The cover is fetched through the same authenticated client as every other
+	// API read, so a failure has a reason and a changed revision retries the one
+	// admitted size. Writes here stay out of the effect's dependencies.
+	$effect(() => {
+		const data = detail.data;
+		detailPosterURL = '';
+		detailPosterFailure = '';
+		if (!data?.posterPath) return;
+		let cancelled = false;
+		let objectURL = '';
+		void poster(id, 500)
+			.then((blob) => {
+				if (cancelled) return;
+				objectURL = URL.createObjectURL(blob);
+				detailPosterURL = objectURL;
+			})
+			.catch((error) => {
+				if (!cancelled) detailPosterFailure = detailPosterReason(error);
+			});
+		return () => {
+			cancelled = true;
+			if (objectURL) URL.revokeObjectURL(objectURL);
+		};
+	});
+
 	// languageOf names the script's own language so a browser picks per-script
 	// fallbacks instead of synthesizing Latin glyphs for another script.
 	function languageOf(text: string): string | undefined {
@@ -185,12 +227,24 @@
 		<Status tone="fault">{failure}</Status>
 	{:else if detail.data}
 		{@const movie = detail.data}
-		<header class="flex flex-col gap-1">
-			<h1 class="text-headline" lang={languageOf(movie.name)}>
-				{movie.name || m.movie_name_unavailable()}{#if movie.year}
-					({movie.year}){/if}
-			</h1>
-			<p class="text-body text-ink-muted">{movie.overview}</p>
+		<header class="flex flex-col gap-4 sm:flex-row sm:items-start">
+			{#if movie.posterPath && !detailPosterFailure}
+				<div class="aspect-2/3 w-full rounded-cover border border-rule bg-board sm:w-40">
+					{#if detailPosterURL}
+						<img class="h-full w-full rounded-cover object-cover" src={detailPosterURL} alt="" />
+					{/if}
+				</div>
+			{/if}
+			<div class="flex min-w-0 flex-col gap-1">
+				<h1 class="text-headline" lang={languageOf(movie.name)}>
+					{movie.name || m.movie_name_unavailable()}{#if movie.year}
+						({movie.year}){/if}
+				</h1>
+				<p class="text-body text-ink-muted">{movie.overview}</p>
+				{#if detailPosterFailure}
+					<p role="status" class="text-data text-ink-muted">{detailPosterFailure}</p>
+				{/if}
+			</div>
 		</header>
 		{#if movie.reasons.length > 0}
 			<ul class="flex flex-col gap-1" aria-label={m.movie_detail_why()}>
