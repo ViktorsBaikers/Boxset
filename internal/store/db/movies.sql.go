@@ -100,7 +100,7 @@ func (q *Queries) ListWantedMovieStates(ctx context.Context, arg ListWantedMovie
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var items []ListWantedMovieStatesRow
 	for rows.Next() {
 		var i ListWantedMovieStatesRow
