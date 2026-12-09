@@ -6,7 +6,11 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -27,12 +32,15 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/client"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
+	"github.com/ViktorsBaikers/Boxset/internal/naming"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/parse"
 	"github.com/ViktorsBaikers/Boxset/internal/profile"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
@@ -95,6 +103,10 @@ type Backend struct {
 	// Secrets reads the installation key a fresh acceptance seals under.
 	Clients *client.ConfigService
 	Secrets *secret.Store
+	// Roots is the configured media-root table and Placer the physical
+	// placement protocol over it.
+	Roots  *fileplace.Registry
+	Placer *fileplace.Placer
 }
 
 // Server is one http.Server with the recorded runtime bounds and a lifecycle state.
@@ -1022,6 +1034,696 @@ func (b *Backend) publishIndexers(id int64, change string) {
 func apiIndexer(item indexer.Indexer) api.Indexer { return api.IndexerView(item) }
 
 func apiIndexerStatus(status indexer.Status) api.IndexerStatus { return api.IndexerStatusView(status) }
+
+// GetMovieManagement composes the canonical management read. The guard has
+// already required library:manage; this reads no private field before the
+// membership resolves.
+func (s *Server) GetMovieManagement(ctx context.Context, _ auth.Actor, id library.TitleID, query api.MovieReadQuery) (api.MovieManagement, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return api.MovieManagement{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	record, err := b.Library.ReadMovieManagement(ctx, int64(id), library.LibraryID(query.LibraryID))
+	if err != nil {
+		if errors.Is(err, library.ErrNotFound) {
+			return api.MovieManagement{}, api.NewProblem(http.StatusNotFound, "movie_not_found")
+		}
+		return api.MovieManagement{}, err
+	}
+	out := api.MovieManagement{
+		LibraryID: int64(record.LibraryID), TitleID: record.TitleID, SlotID: int64(record.SlotID),
+		Revision: record.Revision, AddedAt: record.AddedAt,
+		Policy: api.MoviePolicy{
+			Profile: record.Policy.Profile, Monitored: record.Policy.Monitored,
+			MinimumAvailability: record.Policy.MinimumAvailability,
+			RootID:              record.Policy.RootID, RootRevision: record.Policy.RootRevision,
+			NamingRevision: record.Policy.NamingRevision,
+		},
+	}
+	if record.Destination != nil {
+		out.Destination = &api.Destination{
+			RootID: string(record.Destination.RootID), RelativePath: record.Destination.RelativePath,
+			RootRevision: record.Destination.RootRevision, NamingRevision: record.Destination.NamingRevision,
+		}
+	}
+	return out, nil
+}
+
+// PreviewRename renders the current naming configuration over one bounded
+// snapshot of the movie's registered files. RenameMovies off and a missing
+// root are reported as their own signal instead of an empty "no changes".
+func (s *Server) PreviewRename(ctx context.Context, actor auth.Actor, id library.TitleID, _ api.RenameQuery) (api.RenamePreview, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil || b.Roots == nil || b.DB == nil {
+		return api.RenamePreview{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	var cfg naming.NamingConfig
+	var slotLanguage, titleName, rootID string
+	var year sql.NullInt64
+	var rootRevision int64
+	var files []library.MovieFile
+	if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		if _, err := actor.Recheck(ctx, storedb.New(tx), auth.RightLibraryManage, time.Now().UTC(), s); err != nil {
+			return err
+		}
+		var err error
+		cfg, err = naming.ReadConfig(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var slotID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id, naming_language FROM slot WHERE title_id = ? AND is_primary = 1`, int64(id)).
+			Scan(&slotID, &slotLanguage); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return library.ErrNotFound
+			}
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT name, year FROM title WHERE id = ? AND kind = 'movie'`, int64(id)).
+			Scan(&titleName, &year); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return library.ErrNotFound
+			}
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(root_id, ''), COALESCE(root_revision, 0)
+			FROM movie_policy WHERE title_id = ?`, int64(id)).Scan(&rootID, &rootRevision); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return library.ErrNotFound
+			}
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id, root_key, relative_path, size_bytes, quality
+			FROM file WHERE slot_id = ? ORDER BY id LIMIT 500`, slotID)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var file library.MovieFile
+			var quality sql.NullString
+			if err := rows.Scan(&file.ID, &file.RootKey, &file.RelativePath, &file.SizeBytes, &quality); err != nil {
+				return err
+			}
+			file.Quality = quality.String
+			files = append(files, file)
+		}
+		return rows.Err()
+	}); err != nil {
+		if errors.Is(err, library.ErrNotFound) {
+			return api.RenamePreview{}, api.NewProblem(http.StatusNotFound, "movie_not_found")
+		}
+		return api.RenamePreview{}, err
+	}
+	preview := api.RenamePreview{ID: cfg.Revision, Revision: cfg.Revision, RenameEnabled: cfg.Movie.Rename, Items: []api.RenameItem{}}
+	if !cfg.Movie.Rename {
+		reason := "rename_disabled"
+		preview.UnavailableReason = &reason
+		return preview, nil
+	}
+	if rootID == "" {
+		reason := "root_required"
+		preview.UnavailableReason = &reason
+		return preview, nil
+	}
+	tpl, err := naming.CompileMovie(naming.MovieFile, cfg.Movie.File)
+	if err != nil {
+		return api.RenamePreview{}, err
+	}
+	observation, err := b.Roots.ObserveRoot(ctx, fileplace.RootID(rootID))
+	if err != nil || observation.State != "available" {
+		reason := "root_unavailable"
+		preview.UnavailableReason = &reason
+		return preview, nil
+	}
+	if observation.Revision != rootRevision {
+		reason := "root_changed"
+		preview.UnavailableReason = &reason
+		return preview, nil
+	}
+	titleFact := metadata.Fact[string]{State: metadata.FactKnown, Value: titleName}
+	yearFact := metadata.Fact[int32]{State: metadata.FactUnknown}
+	if year.Valid {
+		yearFact = metadata.Fact[int32]{State: metadata.FactKnown, Value: int32(year.Int64)}
+	}
+	for _, file := range files {
+		if file.RootKey != rootID {
+			continue
+		}
+		ext := filepath.Ext(file.RelativePath)
+		if !validExtension(ext) {
+			preview.Items = append(preview.Items, api.RenameItem{FileID: file.ID,
+				From: api.PathRef{RootID: rootID, RelativePath: file.RelativePath}, To: api.PathRef{RootID: rootID, RelativePath: file.RelativePath},
+				Reason: new("path_unsupported")})
+			continue
+		}
+		qualityCode := parse.Quality{Code: file.Quality, Revision: parse.Revision{Version: 1}}
+		rendered, err := tpl.Render(naming.MovieInput{NamingLanguage: slotLanguage, Title: titleFact, Year: yearFact,
+			Quality: metadata.Fact[parse.Quality]{State: metadata.FactKnown, Value: qualityCode}})
+		if err != nil {
+			preview.Items = append(preview.Items, api.RenameItem{FileID: file.ID,
+				From: api.PathRef{RootID: rootID, RelativePath: file.RelativePath}, To: api.PathRef{RootID: rootID, RelativePath: file.RelativePath},
+				Reason: new("path_invalid")})
+			continue
+		}
+		folder := filepath.ToSlash(filepath.Dir(file.RelativePath))
+		attempted := filepath.ToSlash(filepath.Join(folder, rendered.Component+ext))
+		destination, err := b.Roots.ResolveMovieDestination(ctx, fileplace.RootID(rootID), rootRevision,
+			folder, rendered.Component+ext, cfg.Revision)
+		if err != nil {
+			preview.Items = append(preview.Items, api.RenameItem{FileID: file.ID,
+				From: api.PathRef{RootID: rootID, RelativePath: file.RelativePath}, To: api.PathRef{RootID: rootID, RelativePath: attempted},
+				Reason: new(placementReason(err))})
+			continue
+		}
+		if sourceKey, ok := b.Roots.PathKey(fileplace.RootID(rootID), file.RelativePath); ok &&
+			string(sourceKey) == string(destination.PathKey) {
+			continue
+		}
+		item := api.RenameItem{
+			FileID: file.ID,
+			From:   api.PathRef{RootID: rootID, RelativePath: file.RelativePath},
+			To:     api.PathRef{RootID: rootID, RelativePath: destination.RelativePath},
+		}
+		if exists, err := b.Roots.DestinationExists(fileplace.RootID(rootID), rootRevision, destination.RelativePath); err == nil && exists {
+			if same, sameErr := b.Roots.SameFile(fileplace.RootID(rootID), rootRevision, file.RelativePath, destination.RelativePath); sameErr == nil && same {
+				continue
+			}
+			item.Reason = new("destination_collision")
+		} else if err != nil {
+			item.Reason = new(placementReason(err))
+		}
+		preview.Items = append(preview.Items, item)
+	}
+	preview.ChangedCount = len(preview.Items)
+	// Bind the preview identity to the root revision and file count so an
+	// apply against a moved root or a changed snapshot is refused.
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d|%d", rootID, rootRevision, cfg.Revision, len(preview.Items))))
+	preview.ID = int64(binary.BigEndian.Uint64(sum[:8]) >> 11)
+	if preview.ID == 0 {
+		preview.ID = 1
+	}
+	return preview, nil
+}
+
+func placementReason(err error) string {
+	if reason, ok := fileplace.ReasonOf(err); ok {
+		return reason.Code
+	}
+	return "path_unavailable"
+}
+
+// ApplyRename rechecks the actor, records the replay key and performs the
+// accepted physical rename in this request. A stale preview or a revision that
+// moved refuses before any file changes.
+func (s *Server) ApplyRename(ctx context.Context, actor auth.Actor, id library.TitleID, apply api.RenameApply) (api.Operation, error) {
+	if apply.PreviewID <= 0 || apply.SlotID <= 0 || apply.ExpectedRevision <= 0 || apply.RequestID == "" {
+		return api.Operation{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	b := s.backend.Load()
+	if b == nil || b.Library == nil || b.DB == nil || b.Placer == nil || b.Roots == nil {
+		return api.Operation{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	preview, err := s.PreviewRename(ctx, actor, id, api.RenameQuery{Action: "preview"})
+	if err != nil {
+		return api.Operation{}, err
+	}
+	if apply.PreviewID != preview.ID || apply.ExpectedRevision != preview.Revision {
+		return api.Operation{}, api.NewProblem(http.StatusConflict, "preview_stale")
+	}
+	if !preview.RenameEnabled {
+		return api.Operation{}, api.NewProblem(http.StatusConflict, "preview_stale")
+	}
+	// A preview row that is not a real change or collision is never passed to
+	// Place: its attempted destination is not a valid placement target.
+	for _, item := range preview.Items {
+		if item.Reason == nil || *item.Reason == "destination_collision" {
+			continue
+		}
+		switch *item.Reason {
+		case "root_unavailable", "root_changed":
+			return api.Operation{}, api.NewProblem(http.StatusServiceUnavailable, "dependency_unavailable")
+		default:
+			return api.Operation{}, api.NewProblem(http.StatusUnprocessableEntity, *item.Reason)
+		}
+	}
+	var primarySlot int64
+	if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT id FROM slot WHERE title_id = ? AND is_primary = 1`, int64(id)).Scan(&primarySlot)
+	}); err != nil || primarySlot != apply.SlotID {
+		return api.Operation{}, api.NewProblem(http.StatusConflict, "preview_stale")
+	}
+	sourceRoot, sourcePath, destRoot, destPath := "media", "pending", "media", "pending"
+	if len(preview.Items) > 0 {
+		sourceRoot, sourcePath = preview.Items[0].From.RootID, preview.Items[0].From.RelativePath
+		destRoot, destPath = preview.Items[0].To.RootID, preview.Items[0].To.RelativePath
+	}
+	payload := fmt.Sprintf("rename|%d|%d|%d|%d", id, apply.PreviewID, apply.ExpectedRevision, apply.SlotID)
+	var operationID int64
+	var installation, requestKey string
+	var replay *api.Operation
+	if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+		inst, key, existing, err := s.beginMovieAction(ctx, tx, actor, "movie_rename", apply.RequestID, int64(id), apply.SlotID, payload)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			replay = existing
+			return nil
+		}
+		installation, requestKey = inst, key
+		res, err := tx.ExecContext(ctx, `INSERT INTO fileplace_file_operation
+			(revision, work_kind, state, authority_id, source_root, source_path, destination_root, destination_path, created_at, updated_at)
+			VALUES (1, 'rename', 'accepted', 0, ?, ?, ?, ?, strftime('%s','now'), strftime('%s','now'))`,
+			sourceRoot, sourcePath, destRoot, destPath)
+		if err != nil {
+			return err
+		}
+		operationID, err = res.LastInsertId()
+		return err
+	}); err != nil {
+		return api.Operation{}, err
+	}
+	if replay != nil {
+		return *replay, nil
+	}
+	applied := 0
+	var failure error
+	for _, item := range preview.Items {
+		var size int64
+		if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT size_bytes FROM file WHERE id = ?`, item.FileID).Scan(&size)
+		}); err != nil {
+			failure = err
+			break
+		}
+		_, revision, ok := b.Roots.Lookup(fileplace.RootID(item.To.RootID))
+		if !ok {
+			failure = api.NewProblem(http.StatusServiceUnavailable, "dependency_unavailable")
+			break
+		}
+		placed, err := b.Placer.Place(ctx, fileplace.Request{
+			OperationID: operationID,
+			WorkKind:    fileplace.WorkRename,
+			FileID:      &item.FileID,
+			Source: fileplace.PathRef{RootID: fileplace.RootID(item.From.RootID), RootRevision: revision,
+				RelativePath: item.From.RelativePath},
+			Destination: fileplace.PathRef{RootID: fileplace.RootID(item.To.RootID), RootRevision: revision,
+				RelativePath: item.To.RelativePath},
+			SourceIdentity: fileplace.FileIdentity{SizeBytes: size},
+			Mode:           fileplace.ModeAuto,
+			CanMoveFiles:   true,
+		})
+		if err != nil {
+			failure = err
+			break
+		}
+		if placed.Publication == nil || placed.Publication.ID == 0 {
+			failure = api.NewProblem(http.StatusServiceUnavailable, "dependency_unavailable")
+			break
+		}
+		if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+			return library.CommitPublication(ctx, tx, library.PublicationLink{
+				ReceiptID: placed.Publication.ID, OperationID: operationID, FileID: item.FileID,
+				SlotID: library.SlotID(apply.SlotID), RootKey: item.To.RootID,
+				RelativePath: item.To.RelativePath, SizeBytes: size,
+			})
+		}); err != nil {
+			failure = err
+			break
+		}
+		applied++
+	}
+	state := "succeeded"
+	if failure != nil {
+		state = "failed"
+	}
+	op := api.Operation{ID: operationID, Revision: 1, State: state, Applied: applied, Total: len(preview.Items)}
+	if failure != nil {
+		op.Reason = new(placementReason(failure))
+	}
+	body, _ := json.Marshal(op)
+	if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE library_movie_action
+			SET state = ?, result_kind = 'operation', result_body = ?, result_revision = 1, updated_at = strftime('%s','now')
+			WHERE installation_id = ? AND operation_kind = 'movie_rename' AND request_id = ?`,
+			actionState(state), string(body), installation, requestKey); err != nil {
+			return err
+		}
+		opState := "committed"
+		if failure != nil {
+			opState = "blocked"
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE fileplace_file_operation
+			SET revision = revision + 1, state = ?, updated_at = strftime('%s','now') WHERE id = ?`, opState, operationID)
+		return err
+	}); err != nil {
+		return api.Operation{}, err
+	}
+	return op, nil
+}
+
+// beginMovieAction rechecks the actor and records the request replay key in the
+// caller's transaction. A replay of a completed request returns its retained
+// operation instead of running again.
+func (s *Server) beginMovieAction(ctx context.Context, tx *sql.Tx, actor auth.Actor, kind, requestID string, titleID, slotID int64, payload string) (string, string, *api.Operation, error) {
+	if _, err := actor.Recheck(ctx, storedb.New(tx), auth.RightLibraryManage, time.Now().UTC(), s); err != nil {
+		return "", "", nil, err
+	}
+	var installation string
+	if err := tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation); err != nil {
+		return "", "", nil, err
+	}
+	principal, _ := auth.PrincipalFrom(ctx)
+	requestKey := actionRequestKey(actor.Credential(), principal.Key(), requestID)
+	digest := sha256Hex(payload)
+	subjectKind := "credential"
+	if actor.Credential() == auth.CredentialLocalBypass {
+		subjectKind = "local_bypass"
+	}
+	var title, slot any
+	if titleID > 0 {
+		title = titleID
+	}
+	if slotID > 0 {
+		slot = slotID
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO library_movie_action
+		(installation_id, subject_kind, subject_id, operation_kind, request_id, payload_digest,
+		 title_id, slot_id, revision, state, created_at, updated_at)
+		VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 1, 'pending', strftime('%s','now'), strftime('%s','now'))
+		ON CONFLICT (installation_id, operation_kind, request_id) DO NOTHING`,
+		installation, subjectKind, kind, requestKey, digest, title, slot)
+	if err != nil {
+		return "", "", nil, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return "", "", nil, err
+	}
+	if rows == 1 {
+		return installation, requestKey, nil, nil
+	}
+	var state, body string
+	if err := tx.QueryRowContext(ctx, `SELECT state, COALESCE(result_body, '')
+		FROM library_movie_action WHERE installation_id = ? AND operation_kind = ? AND request_id = ?`,
+		installation, kind, requestKey).Scan(&state, &body); err != nil {
+		return "", "", nil, err
+	}
+	if state != "complete" || body == "" {
+		return "", "", nil, library.ErrEffectConflict
+	}
+	var op api.Operation
+	if err := json.Unmarshal([]byte(body), &op); err != nil {
+		return "", "", nil, err
+	}
+	return installation, requestKey, &op, nil
+}
+
+func actionRequestKey(credential, subject, requestID string) string {
+	sum := sha256.Sum256([]byte(credential + "|" + subject + "|" + requestID))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
+func sha256Hex(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+func actionState(state string) string {
+	if state == "succeeded" {
+		return "complete"
+	}
+	return "failed"
+}
+
+// PreviewImport reads the retained selected members of one selection. Decision
+// eligibility is a later owner; the page never invents an accepted decision.
+func (s *Server) PreviewImport(ctx context.Context, _ auth.Actor, query api.ImportQuery) (api.ImportReviewPage, error) {
+	if query.OperationID <= 0 {
+		return api.ImportReviewPage{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	b := s.backend.Load()
+	if b == nil || b.DB == nil {
+		return api.ImportReviewPage{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	page := api.ImportReviewPage{OperationID: query.OperationID, Revision: 1, Items: []api.ImportReviewItem{}}
+	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT slot_id, ordinal, state FROM selected_member
+			WHERE selected_work_id = ? ORDER BY ordinal LIMIT 500`, query.OperationID)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var item api.ImportReviewItem
+			if err := rows.Scan(&item.SlotID, &item.Ordinal, &item.State); err != nil {
+				return err
+			}
+			page.Items = append(page.Items, item)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		page.Total = len(page.Items)
+		if page.Total > 0 {
+			page.Selection = &api.SelectionRef{ID: query.OperationID, Revision: 1, Count: page.Total}
+		}
+		return nil
+	})
+	if err != nil {
+		return api.ImportReviewPage{}, err
+	}
+	return page, nil
+}
+
+// ApplyImport rechecks the actor, records the replay key and persists one
+// accepted step per selected member. Physical delivery of the downloaded
+// artifact remains the queue owner's effect; no pending operation is the only
+// recorded outcome.
+func (s *Server) ApplyImport(ctx context.Context, actor auth.Actor, apply api.ImportApply) (api.Operation, error) {
+	if apply.SelectionID <= 0 || apply.SelectionRevision <= 0 || apply.ExpectedRevision <= 0 || apply.RequestID == "" {
+		return api.Operation{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	b := s.backend.Load()
+	if b == nil || b.DB == nil {
+		return api.Operation{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	page, err := s.PreviewImport(ctx, actor, api.ImportQuery{Action: "preview", OperationID: apply.OperationID})
+	if err != nil {
+		return api.Operation{}, err
+	}
+	if page.Selection == nil || page.Selection.ID != apply.SelectionID || page.Selection.Revision != apply.SelectionRevision ||
+		apply.ExpectedRevision != page.Revision {
+		return api.Operation{}, api.NewProblem(http.StatusConflict, "preview_stale")
+	}
+	payload := fmt.Sprintf("import|%d|%d|%d|%d", apply.OperationID, apply.SelectionID, apply.SelectionRevision, apply.ExpectedRevision)
+	var operationID int64
+	var installation, requestKey string
+	var accepted api.Operation
+	var replay *api.Operation
+	if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+		inst, key, existing, err := s.beginMovieAction(ctx, tx, actor, "movie_import", apply.RequestID, 0, 0, payload)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			replay = existing
+			return nil
+		}
+		installation, requestKey = inst, key
+		res, err := tx.ExecContext(ctx, `INSERT INTO fileplace_file_operation
+			(revision, work_kind, state, authority_id, source_root, source_path, destination_root, destination_path, created_at, updated_at)
+			VALUES (1, 'import', 'accepted', 0, 'selected', ?, '', 'pending', strftime('%s','now'), strftime('%s','now'))`,
+			strconv.FormatInt(apply.SelectionID, 10))
+		if err != nil {
+			return err
+		}
+		operationID, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		for i, item := range page.Items {
+			input := sha256Hex(fmt.Sprintf("selected|%d|%d|%d", apply.SelectionID, item.SlotID, item.Ordinal))
+			if _, err := tx.ExecContext(ctx, `INSERT INTO fileplace_effect_step
+				(operation_id, ordinal, revision, kind, state, authority_id, source_path, input_sha256)
+				VALUES (?, ?, 1, 'stage', 'accepted', 0, ?, ?)`,
+				operationID, i+1, fmt.Sprintf("selected/%d/%d", apply.SelectionID, item.SlotID), input); err != nil {
+				return err
+			}
+		}
+		accepted = api.Operation{ID: operationID, Revision: 1, State: "running", Total: page.Total}
+		body, _ := json.Marshal(accepted)
+		_, err = tx.ExecContext(ctx, `UPDATE library_movie_action
+			SET state = 'complete', result_kind = 'operation', result_body = ?, result_revision = 1, updated_at = strftime('%s','now')
+			WHERE installation_id = ? AND operation_kind = 'movie_import' AND request_id = ?`,
+			string(body), installation, requestKey)
+		return err
+	}); err != nil {
+		return api.Operation{}, err
+	}
+	if replay != nil {
+		return *replay, nil
+	}
+	return accepted, nil
+}
+
+// NamingSettings composes the read-only naming view. Synthetic examples copy no
+// source path or extension; a current folder example requires the real
+// association and never invents a child filename.
+func (s *Server) NamingSettings(ctx context.Context, _ auth.Actor, query api.NamingQuery) (api.NamingView, error) {
+	b := s.backend.Load()
+	if b == nil || b.DB == nil {
+		return api.NamingView{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	var cfg naming.NamingConfig
+	if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		cfg, err = naming.ReadConfig(ctx, tx)
+		return err
+	}); err != nil {
+		return api.NamingView{}, api.NewProblem(http.StatusServiceUnavailable, "dependency_unavailable")
+	}
+	out := api.NamingView{Config: cfg, ReadOnly: true, Examples: []api.NamingExample{}}
+	if b.Roots == nil {
+		return api.NamingView{}, api.NewProblem(http.StatusServiceUnavailable, "dependency_unavailable")
+	}
+	if query.RootID == "" {
+		root, ok := b.Roots.Default()
+		if !ok {
+			reason := "root_required"
+			out.UnavailableReason = &reason
+			return out, nil
+		}
+		query.RootID = string(root)
+	}
+	_, revision, ok := b.Roots.Lookup(fileplace.RootID(query.RootID))
+	if !ok {
+		return api.NamingView{}, api.NewProblem(http.StatusNotFound, "resource_not_found")
+	}
+	observation, err := b.Roots.ObserveRoot(ctx, fileplace.RootID(query.RootID))
+	if err != nil || observation.State != "available" || observation.Revision != revision {
+		reason := "root_unavailable"
+		out.UnavailableReason = &reason
+		return out, nil
+	}
+	rootID := query.RootID
+	out.RootID, out.RootRevision = &rootID, &revision
+	if query.TitleID < 0 || query.SlotID < 0 || (query.TitleID == 0) != (query.SlotID == 0) {
+		return api.NamingView{}, api.NewProblem(http.StatusBadRequest, "query_invalid")
+	}
+	var slotLanguage string
+	var titleName sql.NullString
+	var year sql.NullInt64
+	var quality string
+	var folder string
+	if query.TitleID != 0 {
+		if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT naming_language FROM slot WHERE id = ? AND title_id = ?`,
+				query.SlotID, query.TitleID).Scan(&slotLanguage); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT name, year FROM title WHERE id = ? AND kind = 'movie'`, query.TitleID).
+				Scan(&titleName, &year); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT COALESCE(quality, '') FROM file WHERE slot_id = ? ORDER BY id LIMIT 1`,
+				query.SlotID).Scan(&quality)
+		}); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return api.NamingView{}, api.NewProblem(http.StatusNotFound, "resource_not_found")
+			}
+			return api.NamingView{}, err
+		}
+		titleID, slotID := query.TitleID, query.SlotID
+		out.TitleID, out.SlotID, out.NamingLanguage = &titleID, &slotID, &slotLanguage
+		factsRevision := int64(1)
+		out.FactsRevision = &factsRevision
+		input := naming.MovieInput{NamingLanguage: slotLanguage}
+		if titleName.Valid {
+			input.Title = metadata.Fact[string]{State: metadata.FactKnown, Value: titleName.String}
+		}
+		if year.Valid {
+			input.Year = metadata.Fact[int32]{State: metadata.FactKnown, Value: int32(year.Int64)}
+		}
+		if quality != "" {
+			input.Quality = metadata.Fact[parse.Quality]{State: metadata.FactKnown,
+				Value: parse.Quality{Code: quality, Revision: parse.Revision{Version: 1}}}
+		}
+		if folder = observedFolder(ctx, b, query.SlotID, query.RootID); folder != "" {
+			// The contextual path is the real current association, validated
+			// folder-only; it is never joined to the rendered component.
+			if relative, err := b.Roots.ResolveMovieFolderPreview(ctx, fileplace.RootID(query.RootID), revision, folder, cfg.Revision); err == nil {
+				folder = relative
+			} else {
+				folder = ""
+			}
+		}
+		if tpl, err := naming.CompileMovie(naming.MovieFolder, cfg.Movie.Folder); err == nil {
+			if rendered, err := tpl.Render(input); err == nil {
+				example := api.NamingExample{Field: naming.MovieFolder, Basis: "current",
+					ConfigRevision: cfg.Revision, RootRevision: observation.Revision, Component: rendered.Component}
+				if folder != "" {
+					example.RelativePath = &folder
+				}
+				out.Examples = append(out.Examples, example)
+			}
+		}
+		if tpl, err := naming.CompileMovie(naming.MovieFile, cfg.Movie.File); err == nil {
+			if rendered, err := tpl.Render(input); err == nil {
+				out.Examples = append(out.Examples, api.NamingExample{Field: naming.MovieFile, Basis: "current",
+					ConfigRevision: cfg.Revision, RootRevision: observation.Revision, Component: rendered.Component})
+			}
+		}
+		return out, nil
+	}
+	synthetic := naming.MovieInput{
+		NamingLanguage: "en",
+		Title:          metadata.Fact[string]{State: metadata.FactKnown, Value: "Example Movie"},
+		Year:           metadata.Fact[int32]{State: metadata.FactKnown, Value: 2026},
+		Quality:        metadata.Fact[parse.Quality]{State: metadata.FactKnown, Value: parse.Quality{Code: "webdl-1080p", Revision: parse.Revision{Version: 1}}},
+	}
+	for _, entry := range []struct {
+		field naming.MovieField
+		text  string
+	}{{naming.MovieFile, cfg.Movie.File}, {naming.MovieFolder, cfg.Movie.Folder}} {
+		tpl, err := naming.CompileMovie(entry.field, entry.text)
+		if err != nil {
+			continue
+		}
+		rendered, err := tpl.Render(synthetic)
+		if err != nil {
+			continue
+		}
+		out.Examples = append(out.Examples, api.NamingExample{Field: entry.field, Basis: "synthetic",
+			ConfigRevision: cfg.Revision, RootRevision: observation.Revision, Component: rendered.Component})
+	}
+	return out, nil
+}
+
+func observedFolder(ctx context.Context, b *Backend, slotID int64, rootID string) string {
+	var relative string
+	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT relative_path FROM file WHERE slot_id = ? AND root_key = ? ORDER BY id LIMIT 1`,
+			slotID, rootID).Scan(&relative)
+	})
+	if err != nil {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Dir(relative))
+}
+
+func validExtension(ext string) bool {
+	if len(ext) < 2 || len(ext) > 17 {
+		return false
+	}
+	for _, r := range ext[1:] {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
+}
 
 func apiIndexerSettings(setting indexer.RSSSetting) api.IndexerSettings {
 	return api.IndexerSettingsOf(setting)

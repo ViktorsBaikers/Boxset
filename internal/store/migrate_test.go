@@ -1001,7 +1001,7 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 17 {
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 18 {
 		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 17", upgrade)
 	}
 	for query, want := range map[string]string{
@@ -1128,8 +1128,8 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 	ctx := t.Context()
 	src := mustSub(t)
 	names, err := fs.Glob(src, "*.sql")
-	if err != nil || len(names) != 17 {
-		t.Fatalf("migration chain = %v, %v; want seventeen files", names, err)
+	if err != nil || len(names) != 18 {
+		t.Fatalf("migration chain = %v, %v; want eighteen files", names, err)
 	}
 	set, prior := fstest.MapFS{}, fstest.MapFS{}
 	for _, name := range names[:10] {
@@ -1280,7 +1280,7 @@ END;
 
 	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
 	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
-		if p.From != 10 || p.To != 17 {
+		if p.From != 10 || p.To != 18 {
 			t.Fatalf("retry pending = %+v, want 10 to 17", p)
 		}
 		return p.SnapshotInto(c, snapshot)
@@ -1323,7 +1323,7 @@ END;
 		}
 	}
 	rawExec(t, path, `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`)
-	if got := storedHashes(t, path); len(got) != 17 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
+	if got := storedHashes(t, path); len(got) != 18 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
 		t.Fatalf("retry migration hashes = %v", got)
 	}
 	if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {
@@ -3020,4 +3020,186 @@ func dbPathOf(t *testing.T, db *DB) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// TestMoviePolicySchema proves the complete 00018 management objects, the
+// singleton naming seed and the constraints that keep them truthful.
+func TestMoviePolicySchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "boxset.db")
+	db, err := Open(t.Context(), path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	exec := func(statement string) error {
+		return db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), statement)
+			return err
+		})
+	}
+	if got := rawRows(t, path, `SELECT movie_rename || '|' || movie_file || '|' || movie_folder || '|' || revision FROM file_naming_config`); len(got) != 1 ||
+		got[0] != `0|{Movie Title} ({Release Year}) {Quality Full}|{Movie Title} ({Release Year})|1` {
+		t.Fatalf("naming seed = %v", got)
+	}
+	if err := exec(`INSERT INTO file_naming_config (id, revision, movie_rename, movie_file, movie_folder) VALUES (1, 2, 0, 'a', 'b')`); err == nil {
+		t.Fatal("duplicate naming singleton accepted")
+	}
+	if err := exec(`UPDATE file_naming_config SET movie_file = ''`); err == nil {
+		t.Fatal("empty naming template accepted")
+	}
+	if err := exec(`UPDATE file_naming_config SET movie_rename = 2`); err == nil {
+		t.Fatal("invalid rename boolean accepted")
+	}
+	if err := exec(`INSERT INTO title (id, kind, name) VALUES (1, 'movie', 'One'), (2, 'movie', 'Two')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO movie_policy (title_id, profile, monitored, minimum_availability, revision, created_at)
+		VALUES (1, 'HD-1080p', 1, 'released', 1, 100)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO movie_policy (title_id, profile, monitored, minimum_availability, revision, created_at)
+		VALUES (2, 'HD-1080p', 2, 'released', 1, 100)`); err == nil {
+		t.Fatal("invalid monitored boolean accepted")
+	}
+	if err := exec(`INSERT INTO movie_policy (title_id, profile, monitored, minimum_availability, revision, created_at)
+		VALUES (2, 'HD-1080p', 1, 'someday', 1, 100)`); err == nil {
+		t.Fatal("invalid availability accepted")
+	}
+	if err := exec(`INSERT INTO library (id, name, default_monitored, default_naming_language, default_search_language, default_profile)
+		VALUES (1, 'Movies', 1, 'en', 'en', 'HD-1080p')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO movie_membership (library_id, title_id, added_at) VALUES (1, 1, 200)`); err != nil {
+		t.Fatal(err)
+	}
+	if got := rawRows(t, path, `SELECT added_at FROM movie_membership WHERE library_id = 1 AND title_id = 1`); len(got) != 1 || got[0] != "200" {
+		t.Fatalf("AddedAt = %v", got)
+	}
+	if err := exec(`INSERT INTO movie_membership (library_id, title_id, added_at) VALUES (1, 1, 300)`); err == nil {
+		t.Fatal("duplicate membership accepted")
+	}
+	if err := exec(`INSERT INTO library_target_set (id, revision, count, encoded_bytes, sha256, state)
+		VALUES (1, 1, 0, 0, '` + strings.Repeat("b", 64) + `', 'inactive')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO library_target_set (id, revision, count, encoded_bytes, sha256, state)
+		VALUES (1, 1, 0, 0, '` + strings.Repeat("b", 64) + `', 'inactive')`); err == nil {
+		t.Fatal("duplicate target set revision accepted")
+	}
+	if err := exec(`INSERT INTO library_fence_set (id, revision, count, encoded_bytes, sha256, state)
+		VALUES (1, 1, 1, 1, '` + strings.Repeat("c", 64) + `', 'inactive')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO library_fence_entry (id, fence_set_id, fence_set_revision, ordinal, resource_kind, local_id, expected_revision)
+		VALUES (1, 1, 1, 0, 'root', NULL, 1)`); err == nil {
+		t.Fatal("root entry without token accepted")
+	}
+	if err := exec(`INSERT INTO fileplace_root (id, path, revision, state, created_at, updated_at)
+		VALUES ('media', '/tmp/media', 1, 'available', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO library_movie_action
+		(installation_id, subject_kind, subject_id, operation_kind, request_id, payload_digest, title_id, revision, state, created_at, updated_at)
+		VALUES ('a1b2c3d4e5f6', 'user', 1, 'movie_rename', '` + strings.Repeat("d", 32) + `', '` + strings.Repeat("e", 64) + `', 1, 1, 'pending', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO library_movie_action
+		(installation_id, subject_kind, subject_id, operation_kind, request_id, payload_digest, title_id, revision, state, created_at, updated_at)
+		VALUES ('a1b2c3d4e5f6', 'user', 1, 'movie_rename', '` + strings.Repeat("d", 32) + `', '` + strings.Repeat("e", 64) + `', 1, 1, 'pending', 1, 1)`); err == nil {
+		t.Fatal("duplicate action replay key accepted")
+	}
+	if err := exec(`INSERT INTO library_movie_action
+		(installation_id, subject_kind, subject_id, operation_kind, request_id, payload_digest, title_id, revision, state, created_at, updated_at)
+		VALUES ('a1b2c3d4e5f6', 'credential', NULL, 'movie_import', '` + strings.Repeat("f", 32) + `', '` + strings.Repeat("e", 64) + `', NULL, 1, 'pending', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO fileplace_file_operation
+		(id, revision, work_kind, state, authority_id, source_root, source_path, destination_root, destination_path, created_at, updated_at)
+		VALUES (1, 1, 'import', 'accepted', 0, 'media', 'incoming/a.mkv', 'media', 'A (2026)/a.mkv', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO fileplace_effect_step
+		(operation_id, ordinal, revision, kind, state, authority_id, source_path, destination_path, input_sha256)
+		VALUES (1, 1, 1, 'stage', 'accepted', 0, 'incoming/a.mkv', 'A (2026)/a.mkv', '` + strings.Repeat("1", 64) + `')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO fileplace_effect_step
+		(operation_id, ordinal, revision, kind, state, authority_id, source_path, input_sha256)
+		VALUES (99, 1, 1, 'stage', 'accepted', 0, 'incoming/a.mkv', '` + strings.Repeat("1", 64) + `')`); err == nil {
+		t.Fatal("step with an absent parent operation accepted")
+	}
+	if err := exec(`INSERT INTO fileplace_bin_entry
+		(revision, root_id, relative_path, original_path, size_bytes, sha256, origin, preserved_at, state)
+		VALUES (1, 'media', '.boxset-recycle/old.mkv', 'A (2026)/a.mkv', 3, '` + strings.Repeat("2", 64) + `', 'preserved', 1, 'present')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO fileplace_bin_receipt (bin_entry_id, operation_id, sha256, created_at)
+		VALUES (1, 1, '` + strings.Repeat("2", 64) + `', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO fileplace_publication_receipt
+		(operation_id, work_kind, source_root, source_path, destination_root, destination_path, transfer_mode,
+		 bytes_read, bytes_written, state, verified_at, committed_at)
+		VALUES (1, 'import', 'media', 'incoming/a.mkv', 'media', 'A (2026)/a.mkv', 'copy', 3, 3, 'verified', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO fileplace_publication_preservation (receipt_id, bin_receipt_id) VALUES (1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO fileplace_publication_preservation (receipt_id, bin_receipt_id) VALUES (1, 99)`); err == nil {
+		t.Fatal("preservation with an absent bin receipt accepted")
+	}
+	if err := exec(`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language)
+		VALUES (1, 1, 'movie', 'movie', 'HD-1080p', 1, 'local', 1, 'en', 'en')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO file (id, slot_id, root_key, relative_path, size_bytes) VALUES (1, 1, 'media', 'A (2026)/a.mkv', 3)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO library_publication_link (receipt_id, operation_id, file_id, evidence_sha256, committed_at)
+		VALUES (1, 1, 1, '` + strings.Repeat("3", 64) + `', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO library_fence_set (id, revision, count, encoded_bytes, sha256, state)
+		VALUES (2, 1, 1, 1, '` + strings.Repeat("4", 64) + `', 'sealed')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO library_fence_entry (id, fence_set_id, fence_set_revision, ordinal, resource_kind, local_id, expected_revision)
+		VALUES (2, 2, 1, 0, 'selection', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO library_effect_fence (fence_entry_id, operation_namespace, operation_id, step_id, state)
+		VALUES (2, 'library', 1, 1, 'accepted')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec(`INSERT INTO library_effect_fence (fence_entry_id, operation_namespace, operation_id, step_id, state)
+		VALUES (99, 'library', 1, 1, 'accepted')`); err == nil {
+		t.Fatal("effect fence with an absent entry accepted")
+	}
+	// An interrupted apply rolls its whole transaction back: the receipt is not
+	// left behind when its preservation join cannot commit.
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO fileplace_publication_receipt
+			(operation_id, work_kind, source_root, source_path, destination_root, destination_path, transfer_mode,
+			 bytes_read, bytes_written, state, verified_at, committed_at)
+			VALUES (1, 'import', 'media', 'incoming/a.mkv', 'media', 'B (2026)/b.mkv', 'copy', 3, 3, 'verified', 1, 1)`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO fileplace_publication_preservation (receipt_id, bin_receipt_id) VALUES (2, 99)`)
+		return err
+	}); err == nil {
+		t.Fatal("interrupted apply committed")
+	}
+	if got := rawRows(t, path, `SELECT COUNT(*) FROM fileplace_publication_receipt WHERE destination_path = 'B (2026)/b.mkv'`); len(got) != 1 || got[0] != "0" {
+		t.Fatalf("interrupted receipt rows = %v", got)
+	}
+	closeIt(t, db)
+	reopened, err := Open(t.Context(), path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if got := rawRows(t, path, `SELECT revision FROM file_naming_config WHERE id = 1`); len(got) != 1 || got[0] != "1" {
+		t.Fatalf("naming revision after reopen = %v", got)
+	}
 }

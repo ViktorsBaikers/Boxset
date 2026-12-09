@@ -54,7 +54,7 @@ func TestListLibraries(t *testing.T) {
 }
 
 func TestAddMovie(t *testing.T) {
-	l, _ := testLibrary(t)
+	l, db := testLibrary(t)
 	lib := seedLibrary(t, l)
 	detail, err := l.AddMovie(t.Context(), AddMovieRequest{LibraryID: lib, Profile: "HD-1080p", Monitored: true, Facts: facts()})
 	if err != nil {
@@ -77,6 +77,36 @@ func TestAddMovie(t *testing.T) {
 	again, err := l.AddMovie(t.Context(), AddMovieRequest{LibraryID: lib, Profile: "HD-1080p", Monitored: true, Facts: facts()})
 	if err != nil || again.ID != detail.ID {
 		t.Fatalf("idempotent add = %+v, %v", again.MovieSummary, err)
+	}
+	var policyRevision int64
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT revision FROM movie_policy WHERE title_id = ?`, detail.ID).Scan(&policyRevision)
+	}); err != nil || policyRevision != 1 {
+		t.Fatalf("policy revision after a repeat add = %d, %v; want 1", policyRevision, err)
+	}
+}
+
+// TestImportedMovieMembershipIsManageable proves enrollment writes the same
+// management rows the add flow reads, so an imported movie answers management.
+func TestImportedMovieMembershipIsManageable(t *testing.T) {
+	l, db := testLibrary(t)
+	lib := seedLibrary(t, l)
+	var titleID int64
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		res, _, err := enroll(t.Context(), tx, lib, LibraryDefaults{
+			Monitored: true, NamingLanguage: "en", SearchLanguage: "en", Profile: "HD-1080p",
+		}, "tmdb:777", kindMovie, "Imported Movie", []string{"movie"}, OwnerLocal)
+		titleID = int64(res.TitleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	record, err := l.ReadMovieManagement(t.Context(), titleID, lib)
+	if err != nil {
+		t.Fatalf("imported movie management: %v", err)
+	}
+	if record.LibraryID != lib || record.AddedAt == 0 || record.Policy.Profile != "HD-1080p" {
+		t.Fatalf("imported management = %+v", record)
 	}
 }
 

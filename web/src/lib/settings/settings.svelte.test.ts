@@ -5,6 +5,7 @@ import Profiles from './profiles.svelte';
 import Indexers from './indexers.svelte';
 import Clients from './clients.svelte';
 import AcquisitionSettings from '../acquisition/Settings.svelte';
+import Naming from './naming.svelte';
 import { ApiError } from '../api';
 
 const nav = vi.hoisted(() => ({
@@ -795,4 +796,71 @@ test('the acquisition composition mounts the same indexer schema and save path',
 	expect(api.indexers).toHaveBeenCalledTimes(1);
 	expect(api.indexerSettings).toHaveBeenCalledTimes(1);
 	await cleanup();
+const namingView = {
+	config: {
+		id: 1,
+		revision: 1,
+		movie: {
+			rename: false,
+			file: '{Movie Title} ({Release Year}) {Quality Full}',
+			folder: '{Movie Title} ({Release Year})'
+		}
+	},
+	readOnly: true,
+	examples: [
+		{
+			field: 'movie.file' as const,
+			component: 'Example Movie (2026) webdl-1080p',
+			configRevision: 1,
+			rootRevision: 1,
+			basis: 'synthetic' as const
+		},
+		{
+			field: 'movie.folder' as const,
+			component: 'Example Movie (2026)',
+			configRevision: 1,
+			rootRevision: 1,
+			basis: 'synthetic' as const
+		}
+	]
+};
+
+test('naming stays read-only with the default templates and rendered examples', async () => {
+	await render(Naming, { props: { view: namingView } });
+	await expect.element(page.getByText('RenameMovies is off. No file is renamed.')).toBeVisible();
+	await expect
+		.element(page.getByText('{Movie Title} ({Release Year}) {Quality Full}'))
+		.toBeVisible();
+	await expect.element(page.getByText('Example Movie (2026) webdl-1080p')).toBeVisible();
+	expect(page.getByRole('textbox').query()).toBeNull();
+	expect(page.getByRole('button').query()).toBeNull();
+});
+
+test('naming reports a required root without inventing examples', async () => {
+	await render(Naming, {
+		props: { view: { ...namingView, examples: [], unavailableReason: 'root_required' } }
+	});
+	await expect
+		.element(
+			page.getByText(
+				'No media root is configured. Add one in the deployment settings to preview examples.'
+			)
+		)
+		.toBeVisible();
+	expect(page.getByText('Example Movie (2026) webdl-1080p').query()).toBeNull();
+});
+
+test('naming names the configured root beside its examples', async () => {
+	await render(Naming, { props: { view: { ...namingView, rootId: 'media' } } });
+	await expect.element(page.getByText('media', { exact: true })).toBeVisible();
+});
+
+test('naming renders denied and unavailable states as text, never colour alone', async () => {
+	await render(Naming, { props: { denied: true } });
+	await expect.element(page.getByText('You do not have permission to view naming.')).toBeVisible();
+	await cleanup();
+	await render(Naming, {
+		props: { view: { ...namingView, examples: [], unavailableReason: 'root_unavailable' } }
+	});
+	await expect.element(page.getByText('The selected media root is unavailable.')).toBeVisible();
 });

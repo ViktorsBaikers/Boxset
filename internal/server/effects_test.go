@@ -34,10 +34,12 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/client"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
@@ -2226,4 +2228,420 @@ func TestGrabStreamComposition(t *testing.T) {
 	if got := hex.EncodeToString(received.Sum(nil)); got != manifest.SHA256 {
 		t.Fatalf("receiver digest = %s, want %s", got, manifest.SHA256)
 	}
+}
+
+// TestMovieManagementComposition proves the production start attaches the
+// rooted registry and placer to the backend: the management and naming reads
+// answer from served state on the initial and the restarted composition
+// instead of refusing recovering.
+func TestMovieManagementComposition(t *testing.T) {
+	media := t.TempDir()
+	t.Setenv("BOXSET_MEDIA_ROOT", media)
+	dir := t.TempDir()
+	start := func() *Serving {
+		t.Helper()
+		serving, err := Start(t.Context(), ServeConfig{
+			DataDir:      dir,
+			Port:         "0",
+			Version:      "test",
+			SetupHint:    "boxset setup-token",
+			Log:          testLog,
+			CrashMonitor: func(string) (func(), error) { return func() {}, nil },
+			Boot:         "this-boot",
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		return serving
+	}
+	check := func(serving *Serving) {
+		t.Helper()
+		backend := serving.srv.backend.Load()
+		if backend == nil || backend.Roots == nil || backend.Placer == nil {
+			t.Fatalf("backend attachment = %+v", backend)
+		}
+		view, err := serving.srv.NamingSettings(t.Context(), auth.Actor{}, api.NamingQuery{RootID: "media"})
+		if err != nil {
+			t.Fatalf("NamingSettings: %v", err)
+		}
+		if !view.ReadOnly || view.UnavailableReason != nil || len(view.Examples) != 2 {
+			t.Fatalf("naming view = %+v", view)
+		}
+		if view.Examples[0].Basis != "synthetic" || view.Examples[0].RelativePath != nil {
+			t.Fatalf("synthetic example = %+v", view.Examples[0])
+		}
+		_, err = serving.srv.GetMovieManagement(t.Context(), auth.Actor{}, 99, api.MovieReadQuery{})
+		var problem *api.Problem
+		if !errors.As(err, &problem) || problem.Code != "movie_not_found" {
+			t.Fatalf("management read = %v, want the attached owner's not-found", err)
+		}
+	}
+	for round := range 2 {
+		serving := start()
+		if serving.State != Ready {
+			t.Fatalf("round %d state = %q", round, serving.State)
+		}
+		check(serving)
+		ctx, cancel := context.WithTimeout(context.Background(), DrainTimeout)
+		if err := serving.Stop(ctx); err != nil {
+			cancel()
+			t.Fatalf("round %d Stop: %v", round, err)
+		}
+		cancel()
+	}
+}
+
+// managementWorld is one real store, one configured media root and one movie
+// whose file is registered under a non-current name, so the management surface
+// runs its real preview, placement and read paths.
+type managementWorld struct {
+	in     *installation
+	cookie *http.Cookie
+	title  int64
+	slot   int64
+	fileID int64
+	media  string
+	reg    *fileplace.Registry
+	lib    *library.Library
+}
+
+func newManagementWorld(t *testing.T) *managementWorld {
+	t.Helper()
+	ctx := t.Context()
+	in, cookie := signedIn(t, "")
+	media := t.TempDir()
+	oldPath := "Incoming (2026)/Old Name.mkv"
+	if err := os.MkdirAll(filepath.Join(media, filepath.Dir(oldPath)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(media, oldPath), []byte("media bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lib := library.New(in.db)
+	libraryID, err := lib.AddLibrary(ctx, library.LibrarySpec{
+		Name: "Movies",
+		Defaults: library.LibraryDefaults{
+			Monitored: true, NamingLanguage: "en", SearchLanguage: "en", Profile: "HD-1080p",
+		},
+		Template: []library.TemplateSlot{{Key: "movie", Primary: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	year := 1999
+	detail, err := lib.AddMovie(ctx, library.AddMovieRequest{
+		LibraryID: libraryID, Profile: "HD-1080p", Monitored: true,
+		Facts: metadata.MovieFacts{TMDBID: 603, Title: "The Matrix", Year: &year},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := fileplace.NewRegistry()
+	if err := reg.Register("media", media); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.ObserveRoot(ctx, "media"); err != nil {
+		t.Fatal(err)
+	}
+	var fileID int64
+	if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE movie_policy
+			SET root_id = 'media', root_revision = 1, naming_revision = 1 WHERE title_id = ?`, int64(detail.ID)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE file_naming_config SET movie_rename = 1`); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes, quality)
+			VALUES (?, 'media', ?, 11, 'webdl-1080p')`, int64(detail.SlotID), oldPath)
+		if err != nil {
+			return err
+		}
+		fileID, err = res.LastInsertId()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b := *in.s.backend.Load()
+	b.Library = lib
+	b.Roots = reg
+	b.Placer = fileplace.NewPlacer(reg, in.db)
+	in.s.Attach(b)
+	return &managementWorld{in: in, cookie: cookie, title: int64(detail.ID), slot: int64(detail.SlotID),
+		fileID: fileID, media: media, reg: reg, lib: lib}
+}
+
+func (w *managementWorld) post(t *testing.T, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return request(w.in.h, "POST", path, body, "Cookie", w.cookie.Name+"="+w.cookie.Value)
+}
+
+// TestManagementRenameRealStore proves the HTTP rename flow over the real
+// store: the destination bytes move, the registered path and the management
+// read follow, and the publication link carries the file with no selection.
+func TestManagementRenameRealStore(t *testing.T) {
+	ctx := t.Context()
+	w := newManagementWorld(t)
+	base := "/api/v1/movies/" + strconv.FormatInt(w.title, 10) + "/rename"
+
+	previewed := w.post(t, base, `{"action":"preview"}`)
+	if previewed.Code != http.StatusOK {
+		t.Fatalf("preview status = %d, body = %s", previewed.Code, previewed.Body.String())
+	}
+	var preview api.RenameResult
+	if err := json.Unmarshal(previewed.Body.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Preview == nil || preview.Preview.ChangedCount != 1 || len(preview.Preview.Items) != 1 {
+		t.Fatalf("preview = %+v", preview.Preview)
+	}
+	item := preview.Preview.Items[0]
+	applied := w.post(t, base, fmt.Sprintf(`{"action":"apply","previewId":%d,"slotId":%d,"expectedRevision":%d,"requestId":"rename-1"}`,
+		preview.Preview.ID, w.slot, preview.Preview.Revision))
+	if applied.Code != http.StatusOK {
+		t.Fatalf("apply status = %d, body = %s", applied.Code, applied.Body.String())
+	}
+	var operation api.RenameResult
+	if err := json.Unmarshal(applied.Body.Bytes(), &operation); err != nil {
+		t.Fatal(err)
+	}
+	if operation.Operation == nil || operation.Operation.State != "succeeded" || operation.Operation.Applied != 1 {
+		t.Fatalf("operation = %+v", operation.Operation)
+	}
+	if body, err := os.ReadFile(filepath.Join(w.media, item.To.RelativePath)); err != nil || string(body) != "media bytes" {
+		t.Fatalf("destination = %q, %v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(w.media, item.From.RelativePath)); !os.IsNotExist(err) {
+		t.Fatalf("source still present: %v", err)
+	}
+	var stored string
+	if err := w.in.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT relative_path FROM file WHERE id = ?`, w.fileID).Scan(&stored)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stored != item.To.RelativePath {
+		t.Fatalf("stored path = %q, want %q", stored, item.To.RelativePath)
+	}
+	var linked, selection sql.NullInt64
+	if err := w.in.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT file_id, selection_id FROM library_publication_link WHERE file_id = ?`, w.fileID).
+			Scan(&linked, &selection)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !linked.Valid || linked.Int64 != w.fileID || selection.Valid {
+		t.Fatalf("publication link = file %+v selection %+v", linked, selection)
+	}
+	read := request(w.in.h, "GET", "/api/v1/movies/"+strconv.FormatInt(w.title, 10)+"/management", "",
+		"Cookie", w.cookie.Name+"="+w.cookie.Value)
+	if read.Code != http.StatusOK {
+		t.Fatalf("management status = %d, body = %s", read.Code, read.Body.String())
+	}
+	var management api.MovieManagement
+	if err := json.Unmarshal(read.Body.Bytes(), &management); err != nil {
+		t.Fatal(err)
+	}
+	if management.Destination == nil || management.Destination.RelativePath != item.To.RelativePath {
+		t.Fatalf("management destination = %+v", management.Destination)
+	}
+	next := w.post(t, base, `{"action":"preview"}`)
+	var after api.RenameResult
+	if err := json.Unmarshal(next.Body.Bytes(), &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Preview == nil || after.Preview.ChangedCount != 0 {
+		t.Fatalf("next preview = %+v", after.Preview)
+	}
+}
+
+// TestManagementNamingAndRootStates proves the naming read defaults to the one
+// configured root, re-probes it on every read and reports a vanished root
+// instead of serving the cached semantics.
+func TestManagementNamingAndRootStates(t *testing.T) {
+	t.Run("no root query uses the configured root", func(t *testing.T) {
+		w := newManagementWorld(t)
+		wrote := request(w.in.h, "GET", "/api/v1/settings/naming", "",
+			"Cookie", w.cookie.Name+"="+w.cookie.Value)
+		if wrote.Code != http.StatusOK {
+			t.Fatalf("naming status = %d, body = %s", wrote.Code, wrote.Body.String())
+		}
+		var view api.NamingView
+		if err := json.Unmarshal(wrote.Body.Bytes(), &view); err != nil {
+			t.Fatal(err)
+		}
+		if view.UnavailableReason != nil || len(view.Examples) == 0 || view.RootID == nil || *view.RootID != "media" {
+			t.Fatalf("naming view = %+v", view)
+		}
+	})
+	t.Run("a vanished root is reported fresh", func(t *testing.T) {
+		w := newManagementWorld(t)
+		if err := os.RemoveAll(w.media); err != nil {
+			t.Fatal(err)
+		}
+		wrote := w.post(t, "/api/v1/movies/"+strconv.FormatInt(w.title, 10)+"/rename", `{"action":"preview"}`)
+		var preview api.RenameResult
+		if err := json.Unmarshal(wrote.Body.Bytes(), &preview); err != nil {
+			t.Fatal(err)
+		}
+		if preview.Preview == nil || preview.Preview.UnavailableReason == nil || *preview.Preview.UnavailableReason != "root_unavailable" {
+			t.Fatalf("preview after root removal = %+v", preview.Preview)
+		}
+	})
+	t.Run("a hardlinked destination is not a change", func(t *testing.T) {
+		w := newManagementWorld(t)
+		source := "Incoming (2026)/Old Name.mkv"
+		target := "Incoming (2026)/The Matrix (1999) webdl-1080p.mkv"
+		if err := os.Link(filepath.Join(w.media, source), filepath.Join(w.media, target)); err != nil {
+			t.Fatal(err)
+		}
+		wrote := w.post(t, "/api/v1/movies/"+strconv.FormatInt(w.title, 10)+"/rename", `{"action":"preview"}`)
+		var preview api.RenameResult
+		if err := json.Unmarshal(wrote.Body.Bytes(), &preview); err != nil {
+			t.Fatal(err)
+		}
+		if preview.Preview == nil || preview.Preview.ChangedCount != 0 {
+			t.Fatalf("hardlinked preview = %+v", preview.Preview)
+		}
+	})
+}
+
+// TestManagementRenameRefusesInvalidItem proves a preview row that is not a
+// real change or collision never reaches Place and no file changes.
+func TestManagementRenameRefusesInvalidItem(t *testing.T) {
+	ctx := t.Context()
+	w := newManagementWorld(t)
+	if err := w.in.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE file SET quality = '' WHERE id = ?`, w.fileID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/movies/" + strconv.FormatInt(w.title, 10) + "/rename"
+	previewed := w.post(t, base, `{"action":"preview"}`)
+	var preview api.RenameResult
+	if err := json.Unmarshal(previewed.Body.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Preview == nil || len(preview.Preview.Items) != 1 || preview.Preview.Items[0].Reason == nil ||
+		*preview.Preview.Items[0].Reason != "path_invalid" {
+		t.Fatalf("preview = %+v", preview.Preview)
+	}
+	applied := w.post(t, base, fmt.Sprintf(`{"action":"apply","previewId":%d,"slotId":%d,"expectedRevision":%d,"requestId":"rename-invalid"}`,
+		preview.Preview.ID, w.slot, preview.Preview.Revision))
+	if applied.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("apply status = %d, body = %s", applied.Code, applied.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(w.media, "Incoming (2026)/Old Name.mkv")); err != nil {
+		t.Fatalf("source moved on refusal: %v", err)
+	}
+	var operations int
+	if err := w.in.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM fileplace_file_operation`).Scan(&operations)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if operations != 0 {
+		t.Fatalf("refused apply wrote %d operations", operations)
+	}
+}
+
+// TestManagementImportRealStore proves the real ApplyImport path records one
+// selected stage per member, and a later placement under the same operation
+// keeps distinct ordinals while linking the selected-file provenance.
+func TestManagementImportRealStore(t *testing.T) {
+	ctx := t.Context()
+	w := newManagementWorld(t)
+	if err := seedImportSelection(t, w.in.db, w.slot); err != nil {
+		t.Fatal(err)
+	}
+	source := "Incoming (2026)/Downloaded.mkv"
+	if err := os.WriteFile(filepath.Join(w.media, filepath.Dir(source), "Downloaded.mkv"), []byte("bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wrote := request(w.in.h, "POST", "/api/v1/import", `{"action":"apply","operationId":1,"selectionId":1,"selectionRevision":1,"expectedRevision":1,"requestId":"import-1"}`,
+		"Cookie", w.cookie.Name+"="+w.cookie.Value)
+	if wrote.Code != http.StatusOK {
+		t.Fatalf("apply status = %d, body = %s", wrote.Code, wrote.Body.String())
+	}
+	var result api.ImportResult
+	if err := json.Unmarshal(wrote.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Operation == nil || result.Operation.State != "running" || result.Operation.Total != 1 {
+		t.Fatalf("operation = %+v", result.Operation)
+	}
+	operationID := result.Operation.ID
+	fileID := w.fileID
+	if _, err := fileplace.NewPlacer(w.reg, w.in.db).Place(ctx, fileplace.Request{
+		OperationID: operationID, WorkKind: fileplace.WorkImport, FileID: &fileID,
+		Selection:   &fileplace.SelectionBinding{SelectionID: 1, SelectionRevision: 1, SelectedFileID: fileID},
+		Source:      fileplace.PathRef{RootID: "media", RootRevision: 1, RelativePath: source},
+		Destination: fileplace.PathRef{RootID: "media", RootRevision: 1, RelativePath: "Imported (2026)/Downloaded.mkv"},
+		Mode:        fileplace.ModeCopy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stages, steps int
+	if err := w.in.db.Read(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM fileplace_effect_step WHERE operation_id = ? AND kind = 'stage'`, operationID).Scan(&stages); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM fileplace_effect_step WHERE operation_id = ?`, operationID).Scan(&steps)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stages != 1 || steps != 2 {
+		t.Fatalf("stage rows = %d of %d, want 1 of 2", stages, steps)
+	}
+	var selectionID, selectionRevision, selectedFileID int64
+	if err := w.in.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT selection_id, selection_revision, selected_file_id
+			FROM library_publication_link WHERE file_id = ?`, fileID).
+			Scan(&selectionID, &selectionRevision, &selectedFileID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if selectionID != 1 || selectionRevision != 1 || selectedFileID != fileID {
+		t.Fatalf("selection provenance = %d/%d/%d", selectionID, selectionRevision, selectedFileID)
+	}
+}
+
+func seedImportSelection(t *testing.T, db *store.DB, slotID int64) error {
+	t.Helper()
+	return db.Write(t.Context(), func(tx *sql.Tx) error {
+		installation := strings.Repeat("a", 12)
+		digest := strings.Repeat("b", 64)
+		statements := []string{
+			`INSERT INTO indexer_config (id, key, name, kind, base_url, secret_id, enabled, config_revision,
+			 api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+			 VALUES (1, 'indexer', 'Indexer', 'newznab', 'http://127.0.0.1', 1, 1, 1, 10, 60, 10, 60, 1, 1)`,
+			`INSERT INTO release_cache (id, source_id, key, revision, protocol, name, body, created_at)
+			 VALUES (1, 1, 'release', 1, 'torrent', 'Release', '{}', 1)`,
+			`INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation,
+			 version, api_version, origin_scheme, origin_host, origin_port, scope_revision, settings,
+			 created_at, updated_at)
+			 VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 1, 'qbittorrent', '5.0', '2.8',
+			 'http', '127.0.0.1', 8081, 1, '{}', 1, 1)`,
+			`INSERT INTO auth_execution (id, installation_id, origin, operation_kind, operation_id, resource_kind,
+			 resource_id, subject_kind, subject_key, subject_bypass_digest, credential_kind, credential_revision,
+			 permission_revision, identity_config_revision, restore_epoch, accepted_rights, payload_sha256,
+			 binding_sha256, expires_at, created_at)
+			 VALUES (1, '` + installation + `', 'user_execution', 'grab', 1, 'release', 1, 'local_bypass',
+			 '` + digest + `', '` + digest + `', 'local_bypass', 1, 1, 1, 1, '["library.manage"]',
+			 '` + digest + `', '` + digest + `', 4102444800, 1)`,
+			`INSERT INTO selected_work (id, client_id, release_id, execution_id, installation_id, subject_kind,
+			 subject_key, protocol, release_key, state, revision, created_at, updated_at)
+			 VALUES (1, 'cinema', 1, 1, '` + installation + `', 'local_bypass', '` + digest + `',
+			 'torrent', 'release', 'accepted', 1, 1, 1)`,
+			fmt.Sprintf(`INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state)
+			 VALUES (1, %d, 1, 'pending')`, slotID),
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(t.Context(), statement); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

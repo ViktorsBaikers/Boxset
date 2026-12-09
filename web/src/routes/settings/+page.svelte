@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
-	import { ApiError, session } from '../../lib/api';
+	import { page } from '$app/state';
+	import { ApiError, namingSettings, session } from '../../lib/api';
 	import Indexers from '../../lib/settings/indexers.svelte';
 	import Clients from '../../lib/settings/clients.svelte';
 	import Metadata from '../../lib/settings/metadata.svelte';
+	import Naming from '../../lib/settings/naming.svelte';
 	import Profiles from '../../lib/settings/profiles.svelte';
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
@@ -35,6 +37,26 @@
 		if (status === 403) return m.settings_profiles_denied();
 		return m.settings_profiles_error();
 	});
+	// The preview needs a root; the URL's root names the one the operator chose.
+	const namingRoot = $derived(page.url.searchParams.get('root') ?? '');
+	const naming = createQuery(() => ({
+		queryKey: ['settings-naming', namingRoot],
+		queryFn: ({ signal }) => namingSettings(namingRoot || undefined, signal),
+		enabled: canManage,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const namingDenied = $derived(
+		!canManage || (naming.error instanceof ApiError && naming.error.status === 403)
+	);
+	const namingError = $derived.by(() => {
+		if (!naming.isError || namingDenied) return '';
+		const status = naming.error instanceof ApiError ? naming.error.status : 0;
+		if (status === 401) return m.session_required();
+		return m.naming_error();
+	});
 </script>
 
 <svelte:head><title>{m.settings_profiles_title()} · {m.app_name()}</title></svelte:head>
@@ -52,5 +74,11 @@
 		<Metadata editable={canProviders} />
 		<Indexers editable={canProviders} refresh={indexerRefresh.data} />
 		<Clients />
+		<Naming
+			view={naming.data}
+			pending={canManage && naming.isPending}
+			denied={namingDenied}
+			error={namingError}
+		/>
 	{/if}
 </main>

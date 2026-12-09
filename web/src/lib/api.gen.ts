@@ -89,6 +89,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview or apply an import */
+        post: operations["importMovie"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers": {
         parameters: {
             query?: never;
@@ -222,6 +239,40 @@ export interface paths {
         get: operations["getMovie"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/movies/{id}/management": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read movie management */
+        get: operations["getMovieManagement"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/movies/{id}/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview or apply a movie rename */
+        post: operations["renameMovie"];
         delete?: never;
         options?: never;
         head?: never;
@@ -437,6 +488,23 @@ export interface paths {
         patch: operations["saveMetadataKey"];
         trace?: never;
     };
+    "/api/v1/settings/naming": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the movie naming configuration */
+        get: operations["getNamingSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/profiles": {
         parameters: {
             query?: never;
@@ -639,6 +707,10 @@ export interface components {
             secrets: components["schemas"]["ClientSecret"][] | null;
             values: components["schemas"]["ClientValues"];
         };
+        ClientRef: {
+            clientId: string;
+            itemId: string;
+        };
         ClientSchema: {
             apiVersion: string;
             digest: string;
@@ -746,6 +818,14 @@ export interface components {
             specType: "allowed" | "cutoff" | "size" | "already_have" | "blocklist" | "minimum_availability" | "file";
             subject?: string;
         };
+        Destination: {
+            /** Format: int64 */
+            namingRevision: number;
+            relativePath: string;
+            rootId: string;
+            /** Format: int64 */
+            rootRevision: number;
+        };
         EventHello: {
             /** @enum {string} */
             credential: "cookie" | "key" | "local_bypass";
@@ -843,6 +923,43 @@ export interface components {
             reSearch?: string;
             receipt: components["schemas"]["Receipt"];
             reconciling?: boolean;
+        };
+        ImportQuery: {
+            /** @enum {string} */
+            action: "preview" | "apply";
+            /** Format: int64 */
+            expectedRevision?: number;
+            /** Format: int64 */
+            operationId: number;
+            requestId?: string;
+            /** Format: int64 */
+            selectionId?: number;
+            /** Format: int64 */
+            selectionRevision?: number;
+        };
+        ImportResult: {
+            operation?: components["schemas"]["Operation"];
+            review?: components["schemas"]["ImportReviewPage"];
+        };
+        ImportReviewItem: {
+            /** Format: int64 */
+            ordinal: number;
+            reason?: string;
+            /** Format: int64 */
+            slotId: number;
+            /** @enum {string} */
+            state: "pending" | "admitted" | "blocked" | "removed";
+        };
+        ImportReviewPage: {
+            items: components["schemas"]["ImportReviewItem"][];
+            nextCursor?: string;
+            /** Format: int64 */
+            operationId: number;
+            /** Format: int64 */
+            revision: number;
+            selection?: components["schemas"]["SelectionRef"];
+            /** Format: int64 */
+            total: number;
         };
         Indexer: {
             /** Format: int32 */
@@ -1045,6 +1162,11 @@ export interface components {
             /** Format: int64 */
             year?: number;
         };
+        MovieConfig: {
+            file: string;
+            folder: string;
+            rename: boolean;
+        };
         MovieDecision: {
             candidates: components["schemas"]["DecisionCandidate"][];
             /** Format: int64 */
@@ -1110,12 +1232,94 @@ export interface components {
             id: number;
             kind: string;
         };
+        MovieManagement: {
+            /** Format: int64 */
+            addedAt: number;
+            client?: components["schemas"]["ClientRef"];
+            currentOperation?: components["schemas"]["Operation"];
+            destination?: components["schemas"]["Destination"];
+            /** Format: int64 */
+            libraryId: number;
+            policy: components["schemas"]["MoviePolicy"];
+            /** Format: int64 */
+            revision: number;
+            /** Format: int64 */
+            slotId: number;
+            /** Format: int64 */
+            titleId: number;
+        };
         MoviePage: {
             items: components["schemas"]["Movie"][];
             /** Format: int64 */
             next?: number;
             /** Format: int64 */
             total: number;
+        };
+        MoviePolicy: {
+            /** @enum {string} */
+            minimumAvailability: "announced" | "in_cinemas" | "released";
+            monitored: boolean;
+            /** Format: int64 */
+            namingRevision: number;
+            profile: string;
+            rootId?: string;
+            /** Format: int64 */
+            rootRevision?: number;
+        };
+        NamingConfig: {
+            /** Format: int64 */
+            id: number;
+            movie: components["schemas"]["MovieConfig"];
+            /** Format: int64 */
+            revision: number;
+        };
+        NamingExample: {
+            /** @enum {string} */
+            basis: "synthetic" | "current";
+            component: string;
+            /** Format: int64 */
+            configRevision: number;
+            /** @enum {string} */
+            field: "movie.file" | "movie.folder";
+            relativePath?: string;
+            /** Format: int64 */
+            rootRevision: number;
+        };
+        NamingView: {
+            config: components["schemas"]["NamingConfig"];
+            examples: components["schemas"]["NamingExample"][];
+            /** Format: int64 */
+            factsRevision?: number;
+            namingLanguage?: string;
+            readOnly: boolean;
+            rootId?: string;
+            /** Format: int64 */
+            rootRevision?: number;
+            /** Format: int64 */
+            slotId?: number;
+            /** Format: int64 */
+            titleId?: number;
+            unavailableReason?: string;
+        };
+        Operation: {
+            /** Format: int64 */
+            applied: number;
+            checkpoint?: string;
+            /** Format: int64 */
+            id: number;
+            reason?: string;
+            /** Format: int64 */
+            retryAt?: number;
+            /** Format: int64 */
+            revision: number;
+            /** @enum {string} */
+            state: "pending" | "running" | "reconciling" | "succeeded" | "failed" | "review";
+            /** Format: int64 */
+            total: number;
+        };
+        PathRef: {
+            relativePath: string;
+            rootId: string;
         };
         Problem: {
             code: string;
@@ -1248,6 +1452,40 @@ export interface components {
             /** Format: int64 */
             slotId: number;
         };
+        RenameItem: {
+            /** Format: int64 */
+            fileId: number;
+            from: components["schemas"]["PathRef"];
+            reason?: string;
+            to: components["schemas"]["PathRef"];
+        };
+        RenamePreview: {
+            /** Format: int64 */
+            changedCount: number;
+            /** Format: int64 */
+            id: number;
+            items: components["schemas"]["RenameItem"][];
+            nextCursor?: string;
+            renameEnabled: boolean;
+            /** Format: int64 */
+            revision: number;
+            unavailableReason?: string;
+        };
+        RenameQuery: {
+            /** @enum {string} */
+            action: "preview" | "apply";
+            /** Format: int64 */
+            expectedRevision?: number;
+            /** Format: int64 */
+            previewId?: number;
+            requestId?: string;
+            /** Format: int64 */
+            slotId?: number;
+        };
+        RenameResult: {
+            operation?: components["schemas"]["Operation"];
+            preview?: components["schemas"]["RenamePreview"];
+        };
         SaveMetadataBody: {
             key: string;
         };
@@ -1259,6 +1497,14 @@ export interface components {
             tmdbId: number;
             /** Format: int64 */
             year?: number;
+        };
+        SelectionRef: {
+            /** Format: int64 */
+            count: number;
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            revision: number;
         };
         Session: {
             canLogout: boolean;
@@ -1910,6 +2156,111 @@ export interface operations {
             };
             /** @description Bad Gateway */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    importMovie: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportQuery"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2865,6 +3216,216 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getMovieManagement: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MovieManagement"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    renameMovie: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameQuery"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RenameResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4426,6 +4987,111 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getNamingSettings: {
+        parameters: {
+            query?: {
+                rootId?: string;
+                titleId?: number;
+                slotId?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NamingView"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

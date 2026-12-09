@@ -34,3 +34,19 @@ func TestInside(t *testing.T) {
 func TestRootValues(t *testing.T) {
 	TestInside(t)
 }
+
+// TestRootInodeProbe proves inode identity is claimed only when the probe link
+// reports the same device and inode.
+func TestRootInodeProbe(t *testing.T) {
+	reg, _ := testRegistry(t)
+	obs, err := reg.ObserveRoot(t.Context(), "media")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obs.Hardlink != "supported" {
+		t.Skip("root does not support hardlinks")
+	}
+	if !obs.InodeStable {
+		t.Fatal("a same-inode hardlink probe reported an unstable root")
+	}
+}

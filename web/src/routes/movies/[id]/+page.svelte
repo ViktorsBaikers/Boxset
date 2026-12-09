@@ -2,7 +2,8 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { ApiError, movie, session } from '../../../lib/api';
+	import { ApiError, movie, movieManagement, renamePreview, session } from '../../../lib/api';
+	import Review from '../../../lib/movies/review.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -27,6 +28,43 @@
 		gcTime: 0,
 		staleTime: 0
 	}));
+	const canManage = $derived(rights.includes('library:manage'));
+	const management = createQuery(() => ({
+		queryKey: ['movie-management', id],
+		queryFn: ({ signal }) => movieManagement(id, signal),
+		enabled: canManage && validId,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const preview = createQuery(() => ({
+		queryKey: ['movie-rename-preview', id],
+		queryFn: ({ signal }) => renamePreview(id, signal),
+		enabled: canManage && validId,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const managementDenied = $derived(
+		!canManage || (management.error instanceof ApiError && management.error.status === 403)
+	);
+	const managementError = $derived.by(() => {
+		if (!management.isError || managementDenied) return '';
+		const status = management.error instanceof ApiError ? management.error.status : 0;
+		if (status === 401) return m.session_required();
+		if (status === 404) return m.movie_detail_not_found();
+		return m.review_error();
+	});
+	const previewError = $derived.by(() => {
+		if (!preview.isError) return '';
+		const status = preview.error instanceof ApiError ? preview.error.status : 0;
+		if (status === 401) return m.session_required();
+		if (status === 404) return m.movie_detail_not_found();
+		if (status === 409) return m.review_preview_stale();
+		return m.review_error();
+	});
 	const failure = $derived.by(() => {
 		const status = detail.error instanceof ApiError ? detail.error.status : 0;
 		if (status === 404) return m.movie_detail_not_found();
@@ -117,6 +155,15 @@
 				<dd class="text-ink">{movie.sizeBytes}</dd>
 			</div>
 		</dl>
+		<Review
+			management={management.data}
+			preview={preview.data}
+			pending={canManage && management.isPending}
+			previewPending={canManage && preview.isPending}
+			{previewError}
+			denied={managementDenied}
+			error={managementError}
+		/>
 		<section class="flex flex-col gap-2">
 			<h2 class="text-title">{m.movie_detail_files()}</h2>
 			{#if movie.files.length === 0}

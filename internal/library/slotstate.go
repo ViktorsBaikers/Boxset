@@ -298,6 +298,22 @@ func checkState(state string, size int64) error {
 	return nil
 }
 
+// Token is one bounded configuration identity used by a resource key.
+type Token string
+
+// ResourceKind is one closed keyed-fence resource kind.
+type ResourceKind string
+
+// ResourceKey names one fenced resource and the revision the writer expects.
+// Exactly one identity arm is present: a rooted token for root/path_mapping,
+// otherwise the owning local ID.
+type ResourceKey struct {
+	Kind             ResourceKind
+	LocalID          *int64
+	TokenID          *Token
+	ExpectedRevision int64
+}
+
 func (e EpisodeSpec) validate() error {
 	if e.Season < 0 || e.Season > maxSeason || e.Number < 0 || e.Number > maxNumber {
 		return invalid("episode", "season or number out of range")

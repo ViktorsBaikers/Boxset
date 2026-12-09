@@ -6,6 +6,17 @@ import Layout from '../+layout.svelte';
 import Page from './+page.svelte';
 import type { Session } from '../../lib/api';
 
+const route = vi.hoisted(() => ({ root: '' }));
+
+vi.mock('$app/state', () => ({
+	page: {
+		get url() {
+			const query = route.root ? `?root=${route.root}` : '';
+			return new URL(`http://localhost/settings${query}`);
+		}
+	}
+}));
+
 const http = vi.hoisted(() => {
 	const original = globalThis.fetch.bind(globalThis);
 	const fixture: { handle?: typeof fetch } = {};
@@ -78,6 +89,8 @@ type Phase = {
 	testClient?: () => Response;
 	denyClients?: boolean;
 	clientView?: unknown;
+	naming?: unknown;
+	denyNaming?: boolean;
 };
 const calls: string[] = [];
 
@@ -96,6 +109,35 @@ const defaultIndexerSettings = {
 		{ name: 'grabWindowSeconds', label: 'Grab window', kind: 'number', required: true }
 	],
 	rss: { minutes: 30, clamped: 30, enabled: true, revision: 1 }
+};
+
+const defaultNaming = {
+	config: {
+		id: 1,
+		revision: 1,
+		movie: {
+			rename: false,
+			file: '{Movie Title} ({Release Year}) {Quality Full}',
+			folder: '{Movie Title} ({Release Year})'
+		}
+	},
+	readOnly: true,
+	examples: [
+		{
+			field: 'movie.file',
+			component: 'Example Movie (2026) webdl-1080p',
+			configRevision: 1,
+			rootRevision: 1,
+			basis: 'synthetic'
+		},
+		{
+			field: 'movie.folder',
+			component: 'Example Movie (2026)',
+			configRevision: 1,
+			rootRevision: 1,
+			basis: 'synthetic'
+		}
+	]
 };
 
 const configuredIndexer = {
@@ -132,6 +174,11 @@ function fixture(phase: Phase) {
 			return status === 200
 				? Response.json(phase.profiles ?? seeds)
 				: Response.json({ status, code: 'forbidden' }, { status });
+		}
+		if (path === '/api/v1/settings/naming') {
+			if (phase.denyNaming)
+				return Response.json({ status: 403, code: 'forbidden' }, { status: 403 });
+			return Response.json(phase.naming ?? defaultNaming);
 		}
 		if (path === '/api/v1/settings/metadata') {
 			if (request.method === 'PATCH') {
@@ -221,6 +268,7 @@ afterEach(async () => {
 	await cleanup();
 	http.fixture.handle = undefined;
 	calls.length = 0;
+	route.root = '';
 	vi.restoreAllMocks();
 });
 
@@ -597,4 +645,27 @@ test('an account without provider management sees the client denial', async () =
 		.element(page.getByText('This account cannot manage download clients.'))
 		.toBeVisible();
 	expect(page.getByRole('button', { name: 'Add client' }).query()).toBeNull();
+});
+
+test('a manager sees the read-only naming surface and its rendered examples', async () => {
+	route.root = 'media';
+	fixture({
+		session: confirmedSession(['status:read', 'library:read', 'library:manage'])
+	});
+	await renderPage();
+	await expect.element(page.getByRole('heading', { name: 'Naming' })).toBeVisible();
+	await expect.element(page.getByText('RenameMovies is off. No file is renamed.')).toBeVisible();
+	await expect
+		.element(page.getByText('{Movie Title} ({Release Year}) {Quality Full}'))
+		.toBeVisible();
+	await expect.element(page.getByText('Example Movie (2026) webdl-1080p')).toBeVisible();
+	expect(calls).toContain('/api/v1/settings/naming');
+	expect(page.getByRole('textbox').query()).toBeNull();
+});
+
+test('a reader is told naming is denied and no naming request is made', async () => {
+	fixture({ session: confirmedSession(['status:read', 'library:read']) });
+	await renderPage();
+	await expect.element(page.getByText('You do not have permission to view naming.')).toBeVisible();
+	expect(calls).not.toContain('/api/v1/settings/naming');
 });

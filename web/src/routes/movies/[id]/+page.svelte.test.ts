@@ -48,6 +48,8 @@ type Routes = {
 	sessionStatus?: number;
 	rights?: string[];
 	detail?: () => Response;
+	management?: () => Response;
+	rename?: () => Response;
 	mediaState?: string;
 };
 
@@ -61,6 +63,38 @@ function fixture(routes: Routes) {
 			return status === 200
 				? Response.json(session(routes.rights ?? ['status:read', 'library:read']))
 				: Response.json({ status, code: 'forbidden' }, { status });
+		}
+		if (path.endsWith('/management')) {
+			return routes.management
+				? routes.management()
+				: Response.json({
+						libraryId: 1,
+						titleId: 7,
+						slotId: 9,
+						revision: 2,
+						addedAt: 100,
+						policy: {
+							profile: 'HD-1080p',
+							monitored: true,
+							minimumAvailability: 'released',
+							namingRevision: 1,
+							rootId: 'media',
+							rootRevision: 1
+						},
+						destination: {
+							rootId: 'media',
+							relativePath: 'Library/The Matrix (1999)/The Matrix.mkv',
+							rootRevision: 1,
+							namingRevision: 1
+						}
+					});
+		}
+		if (path.endsWith('/rename')) {
+			return routes.rename
+				? routes.rename()
+				: Response.json({
+						preview: { id: 7, revision: 1, renameEnabled: true, changedCount: 0, items: [] }
+					});
 		}
 		if (path.startsWith('/api/v1/movies/')) {
 			return routes.detail
@@ -152,4 +186,35 @@ test('an upgradable slot names the localized upgrade state, not the raw enum', a
 	fixture({ mediaState: 'upgrade' });
 	await renderPage();
 	await expect.element(page.getByText('Upgrade available', { exact: true })).toBeVisible();
+});
+
+test('a manager sees the management surface and the unchanged rename preview', async () => {
+	fixture({ rights: ['status:read', 'library:read', 'library:manage'] });
+	await renderPage();
+	await expect.element(page.getByRole('heading', { name: 'Manage movie files' })).toBeVisible();
+	await expect.element(page.getByText('Library/The Matrix (1999)/The Matrix.mkv')).toBeVisible();
+	await expect
+		.element(page.getByText('No file path changes under the current naming template.'))
+		.toBeVisible();
+});
+
+test('a reader is told management is denied instead of seeing its fields', async () => {
+	fixture({});
+	await renderPage();
+	await expect
+		.element(page.getByText('You do not have permission to manage this movie.'))
+		.toBeVisible();
+	expect(page.getByText('Library/The Matrix (1999)/The Matrix.mkv').query()).toBeNull();
+});
+
+test('a refused management read keeps its own message', async () => {
+	fixture({
+		rights: ['status:read', 'library:read', 'library:manage'],
+		management: () => Response.json({ status: 500, code: 'internal_error' }, { status: 500 })
+	});
+	await renderPage();
+	await expect
+		.element(page.getByText('The movie management view could not be loaded.'))
+		.toBeVisible();
+	expect(document.body.textContent).not.toContain('internal_error');
 });

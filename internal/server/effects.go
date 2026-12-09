@@ -16,6 +16,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/client"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
@@ -47,6 +48,8 @@ type Effects struct {
 	Clients  *client.ConfigService
 	Secrets  *secret.Store
 	Drivers  *clientDrivers
+	Roots    *fileplace.Registry
+	Placer   *fileplace.Placer
 	Log      *slog.Logger
 }
 
@@ -185,6 +188,37 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 			}
 		},
 	})
+	roots := fileplace.NewRegistry()
+	if path := os.Getenv("BOXSET_MEDIA_ROOT"); path != "" {
+		id := os.Getenv("BOXSET_MEDIA_ROOT_ID")
+		if id == "" {
+			id = "media"
+		}
+		if err := roots.Register(fileplace.RootID(id), path); err != nil {
+			return nil, err
+		}
+		_, _ = roots.ObserveRoot(context.Background(), fileplace.RootID(id))
+	}
+	if err := db.Read(context.Background(), func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(context.Background(), `SELECT id, path FROM fileplace_root ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id, path string
+			if err := rows.Scan(&id, &path); err != nil {
+				return err
+			}
+			if err := roots.Register(fileplace.RootID(id), path); err != nil {
+				return err
+			}
+			_, _ = roots.ObserveRoot(context.Background(), fileplace.RootID(id))
+		}
+		return rows.Err()
+	}); err != nil {
+		return nil, err
+	}
 	return &Effects{
 		DB:       db,
 		Jobs:     runtime,
@@ -204,6 +238,8 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Clients:  configs,
 		Secrets:  secrets,
 		Drivers:  drivers,
+		Roots:    roots,
+		Placer:   fileplace.NewPlacer(roots, db),
 		Log:      log,
 	}, nil
 }

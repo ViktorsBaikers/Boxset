@@ -655,7 +655,31 @@ func addMembership(ctx context.Context, tx *sql.Tx, lib LibraryID, titleID int64
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n > 0, err
+	if err != nil {
+		return false, err
+	}
+	// Every writer of a movie membership also records the management rows the
+	// same membership needs; the default policy copies the current primary slot
+	// and never bumps a row that already exists.
+	var kind string
+	if err := tx.QueryRowContext(ctx, `SELECT kind FROM title WHERE id = ?`, titleID).Scan(&kind); err != nil {
+		return false, err
+	}
+	if kind != kindMovie {
+		return n > 0, nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO movie_membership (library_id, title_id, added_at)
+		VALUES (?, ?, strftime('%s','now')) ON CONFLICT DO NOTHING`, int64(lib), titleID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO movie_policy
+		(title_id, profile, monitored, minimum_availability, revision, created_at)
+		SELECT ?, s.profile, s.monitored, 'released', 1, strftime('%s','now')
+		FROM slot s WHERE s.title_id = ? AND s.is_primary = 1
+		ON CONFLICT (title_id) DO NOTHING`, titleID, titleID); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 func loadDefaults(ctx context.Context, tx *sql.Tx, id LibraryID) (LibraryDefaults, error) {

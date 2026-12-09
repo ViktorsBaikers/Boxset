@@ -323,6 +323,8 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	backend.GrabDrivers = effects.Drivers
 	backend.Clients = effects.Clients
 	backend.Secrets = effects.Secrets
+	backend.Roots = effects.Roots
+	backend.Placer = effects.Placer
 	backend.DB = db
 	srv.Attach(backend)
 

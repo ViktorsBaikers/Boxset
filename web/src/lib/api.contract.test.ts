@@ -8,7 +8,10 @@ import type {
 	ClientView,
 	ReleaseSearchResult,
 	GrabResult,
-	ClientSchema
+	ClientSchema,
+	movieManagement,
+	renamePreview,
+	namingSettings
 } from './api';
 
 type Equals<A, B> =
@@ -46,8 +49,17 @@ export const contract: [
 	Equals<ClientView['credentials'], string[]>,
 	Equals<ClientSchema['fields'][number]['masked'], boolean>,
 	Equals<ReleaseSearchResult['state'], 'complete' | 'unavailable'>,
-	Equals<GrabResult['reconciling'], boolean | undefined>
+	Equals<GrabResult['reconciling'], boolean | undefined>,
+	// Management, rename and naming read the same generated document.
+	Equals<Awaited<ReturnType<typeof movieManagement>>, Schemas['MovieManagement']>,
+	Equals<Awaited<ReturnType<typeof renamePreview>>, Schemas['RenamePreview']>,
+	Equals<Awaited<ReturnType<typeof namingSettings>>, Schemas['NamingView']>,
+	Equals<Schemas['NamingExample']['basis'], 'synthetic' | 'current'>
 ] = [
+	true,
+	true,
+	true,
+	true,
 	true,
 	true,
 	true,

@@ -146,6 +146,19 @@ func (l *Library) AddMovie(ctx context.Context, req AddMovieRequest) (MovieDetai
 		if err != nil {
 			return err
 		}
+		monitored := 0
+		if req.Monitored {
+			monitored = 1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO movie_policy
+			(title_id, profile, monitored, minimum_availability, revision, created_at)
+			VALUES (?, ?, ?, 'released', 1, strftime('%s','now'))
+			ON CONFLICT (title_id) DO UPDATE SET profile = excluded.profile, monitored = excluded.monitored,
+				revision = movie_policy.revision + CASE
+					WHEN movie_policy.profile = excluded.profile AND movie_policy.monitored = excluded.monitored
+					THEN 0 ELSE 1 END`, titleID, req.Profile, monitored); err != nil {
+			return err
+		}
 		changed, err := applyFactsIfChanged(ctx, tx, titleID, req.Facts)
 		if err != nil {
 			return err

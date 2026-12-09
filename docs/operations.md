@@ -195,3 +195,31 @@ Artifacts stream to `<data-dir>/spool`, are validated by the bounded NZB/torrent
 decoders, and are uploaded from the sealed file. A refused artifact leaves no spool
 file, no intent and no client add.
 
+## Media roots, the recycle bin and naming
+
+One media root is configured with `BOXSET_MEDIA_ROOT` (an absolute path) and
+`BOXSET_MEDIA_ROOT_ID` (default `media`). Rows in `fileplace_root` configure
+additional roots; the server registers both at startup, so a root change is a
+restart rather than a live path rewrite.
+
+Each root gets a same-filesystem bin at `<root>/.boxset-recycle/`. A replacement
+preserves the old file there with a timestamped, collision-safe name before the new
+file is published. A full or unavailable bin, an unwritable destination or exhausted
+free space blocks the work; the original file and the destination stay untouched and
+the refusal carries a reason code.
+
+Movie naming is seeded once at `file_naming_config`: `{Movie Title} ({Release Year})
+{Quality Full}` for files and `{Movie Title} ({Release Year})` for folders, with
+`RenameMovies` off. Settings › Naming shows those templates and rendered examples
+read-only. Rendered components are sanitised (path separators, controls, reserved
+Windows names, raw dot runs) and trimmed; the final path is asserted beneath the
+title folder through the opened root. The physical file name appends the original
+source extension once and is never guessed from quality.
+
+`GET /api/v1/settings/naming` reports the persisted revision, the root observation
+and examples. Without a root it answers `root_required`; an unavailable or changed
+root answers a bounded reason instead of invented examples. A current example only
+uses already admitted facts, and a folder example carries the real current folder
+association without a child filename.
+
+

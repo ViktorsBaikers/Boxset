@@ -39,6 +39,9 @@ export type ReleaseSearchInput = components['schemas']['ReleaseSearchInput'];
 export type ReleaseSearchResult = components['schemas']['ReleaseSearchResult'];
 export type GrabInput = components['schemas']['GrabInput'];
 export type GrabResult = components['schemas']['GrabResult'];
+export type MovieManagement = components['schemas']['MovieManagement'];
+export type RenamePreview = components['schemas']['RenamePreview'];
+export type NamingView = components['schemas']['NamingView'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -206,6 +209,51 @@ export async function movie(id: number, signal?: AbortSignal): Promise<MovieDeta
 	try {
 		result = await client.GET('/api/v1/movies/{id}', {
 			params: { path: { id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function movieManagement(id: number, signal?: AbortSignal): Promise<MovieManagement> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/movies/{id}/management', {
+			params: { path: { id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function renamePreview(id: number, signal?: AbortSignal): Promise<RenamePreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/movies/{id}/rename', {
+			params: { path: { id } },
+			body: { action: 'preview' },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data?.preview) return result.data.preview;
+	throw failure(result.response, result.error);
+}
+
+export async function namingSettings(rootId?: string, signal?: AbortSignal): Promise<NamingView> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/naming', {
+			params: { query: rootId ? { rootId } : {} },
 			cache: 'no-store',
 			signal
 		});
