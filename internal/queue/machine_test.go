@@ -670,8 +670,9 @@ func TestCompletionToImportingCohort(t *testing.T) {
 	}
 }
 
-// shortcut: the true production import-start latency is owned by SLICE-007's
-// Place wiring; this cohort starts importing directly at the outcome boundary.
+// The production completion→Importing start is driven by the identify
+// importer over the same outcome boundary; this cohort keeps the queue-owned
+// instant and delay arithmetic independent of that composition.
 
 // TestQueueBindsEmptySubmissionByInfohash proves a qBittorrent submission that
 // recorded no item id still binds through the retained btih/v1, and the matched

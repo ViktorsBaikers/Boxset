@@ -212,6 +212,28 @@ removed client item is visible with its reason and never fabricates a completion
 The queue records the completion and import-start instants so a healthy delay is
 reported, and an unhealthy one names its cause.
 
+A completion starts its import through the identified member's durable source,
+observation and accepted selection binding. A uniquely tracked generic or numbered
+multilingual file imports; an orphan, wrong-client, conflicting, two-feature or
+multi-material file stays in review with its own reason, and a sample, trailer or
+extra is recorded as non-media. The review reads `GET /api/v1/import` with
+`operationId`, and pages by `after`/`limit`; the full selected denominator stays
+visible. `correctionId` with the original `namespace` returns exactly that accepted
+correction, never the latest one, and carries no cursor; omitting it is inspection
+only. Review and correction need `library:manage`.
+
+Technical fields come from the release name or file name only. When they are
+missing, media inspection refuses closed unless the packaged ffprobe admission —
+build, publisher, integrity, licence, maintenance, supported target and child
+containment — is present, and the executable's bytes still match the admitted
+build hash. Until then the fields stay unknown, the member stays reviewable, and no
+process or network resource is opened. Rooted input and the remaining AC-018
+controls are not yet proven, so inspection stays off.
+
+Each poll retries any item left `import_pending` by a crash, so a restart resumes
+the import instead of waiting for a new completion; a failed pass is logged and does
+not stop the other clients.
+
 | Operation | Route |
 | --- | --- |
 | tracked queue | `GET /api/v1/activity/queue` |

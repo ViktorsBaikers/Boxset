@@ -42,6 +42,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
+	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -2605,6 +2606,294 @@ func TestManagementImportRealStore(t *testing.T) {
 	if selectionID != 1 || selectionRevision != 1 || selectedFileID != fileID {
 		t.Fatalf("selection provenance = %d/%d/%d", selectionID, selectionRevision, selectedFileID)
 	}
+}
+
+// TestRetryPendingImports proves every enabled client is asked to resume its
+// pending imports, and one client's failure never stops the next.
+func TestRetryPendingImports(t *testing.T) {
+	w := newManagementWorld(t)
+	if err := seedImportSelection(t, w.in.db, w.slot); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO client_config
+			(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			 origin_scheme, origin_host, origin_port, scope_revision, settings, created_at, updated_at)
+			VALUES ('usenet', 1, 'sabnzbd', 'Usenet', 1, 'usenet', 2, 'sabnzbd', '4.0', '2.0',
+			 'http', '127.0.0.1', 8082, 1, '{}', 1, 1)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	retryPendingImports(t.Context(), w.in.db, nil, func(_ context.Context, clientID string) error {
+		seen = append(seen, clientID)
+		if clientID == "cinema" {
+			return errors.New("import pass failed")
+		}
+		return nil
+	})
+	if !slices.Equal(seen, []string{"cinema", "usenet"}) {
+		t.Fatalf("retried clients = %v, want both enabled clients", seen)
+	}
+	// The poll handler starts the same import pass even when it observes no
+	// new completion, so a crash-left import_pending row is resumed.
+	seen = nil
+	handler := pollHandler(queue.NewMachine(w.in.db), func() grab.DriverSource { return nil },
+		w.in.db, nil, func(_ context.Context, clientID string) error {
+			seen = append(seen, clientID)
+			return nil
+		})
+	handler.Run(t.Context(), nil)
+	if !slices.Equal(seen, []string{"cinema", "usenet"}) {
+		t.Fatalf("poll-triggered import clients = %v, want both enabled clients", seen)
+	}
+	retryPendingImports(t.Context(), w.in.db, nil, nil)
+}
+
+// completedDriver is a configured client that observes one fixed completion,
+// so a poll handler test drives the real queue poll without an external client.
+type completedDriver struct {
+	items []client.ItemObservation
+}
+
+func (completedDriver) Test(context.Context) error { return nil }
+
+func (completedDriver) Add(context.Context, client.Submission, client.Artifact) (client.ItemRef, error) {
+	return client.ItemRef{}, nil
+}
+
+func (completedDriver) Locate(context.Context, client.ItemRef) (client.SelectedMember, error) {
+	return client.SelectedMember{}, nil
+}
+
+func (completedDriver) Sync(context.Context) ([]client.SelectedMember, error) { return nil, nil }
+
+func (completedDriver) Remove(context.Context, client.ItemRef) error { return nil }
+
+func (d completedDriver) Observe(context.Context) ([]client.ItemObservation, error) {
+	return d.items, nil
+}
+
+// TestPollStartsCompletedImport proves a completion observed in one poll pass
+// starts that client's import before the pass ends: the queue poll records the
+// completed item as import_pending, and the same pass advances it to Importing
+// with its start instant. The direct cohort keeps the p95 arithmetic.
+func TestPollStartsCompletedImport(t *testing.T) {
+	ctx := t.Context()
+	w := newManagementWorld(t)
+	if err := seedImportSelection(t, w.in.db, w.slot); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.in.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE selected_member SET state = 'admitted' WHERE selected_work_id = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	machine := queue.NewMachine(w.in.db)
+	clock := time.Unix(1000, 0)
+	machine.Now = func() time.Time { return clock }
+	if _, err := machine.TrackItem(ctx, "cinema", 1, "item-1", "torrent", "Dune 2021", 100); err != nil {
+		t.Fatal(err)
+	}
+	var starts []string
+	startImport := func(ctx context.Context, clientID string) error {
+		starts = append(starts, clientID)
+		return w.in.db.Write(ctx, func(tx *sql.Tx) error {
+			var pending int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_item
+				WHERE client_id = ? AND state = 'import_pending'`, clientID).Scan(&pending); err != nil {
+				return err
+			}
+			if pending == 0 {
+				return nil
+			}
+			_, err := queue.AdvanceOutcome(ctx, tx, 1, w.slot, queue.OutcomeImporting, "", queue.Placement{}, clock.Unix())
+			return err
+		})
+	}
+	source := grab.DriverFunc(func(context.Context, string) (client.Driver, error) {
+		return completedDriver{items: []client.ItemObservation{{
+			ItemRef: client.ItemRef{ClientID: "cinema", ItemID: "item-1"},
+			Name:    "Dune 2021", SizeBytes: 100, State: client.ItemCompleted,
+		}}}, nil
+	})
+	outcome := pollHandler(machine, func() grab.DriverSource { return source }, w.in.db, nil, startImport).Run(ctx, nil)
+	if outcome.Result != jobs.Succeeded {
+		t.Fatalf("poll outcome = %+v", outcome)
+	}
+	var state string
+	var started sql.NullInt64
+	if err := w.in.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT state, import_started_at FROM download_item WHERE item_id = 'item-1'`).
+			Scan(&state, &started)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state != "importing" || !started.Valid {
+		t.Fatalf("completed item = %q start %+v, want importing with a start instant", state, started)
+	}
+	if !slices.Contains(starts, "cinema") {
+		t.Fatalf("import starts = %v, want the polled client", starts)
+	}
+}
+
+// TestApplyImportPagesFullPreview proves an apply stages the complete selected
+// denominator, not only the default review page of 50 members.
+func TestApplyImportPagesFullPreview(t *testing.T) {
+	ctx := t.Context()
+	w := newManagementWorld(t)
+	if err := seedImportSelection(t, w.in.db, w.slot); err != nil {
+		t.Fatal(err)
+	}
+	const members = 60
+	if err := w.in.db.Write(ctx, func(tx *sql.Tx) error {
+		for i := 2; i <= members; i++ {
+			slot := int64(100 + i)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO slot
+				(id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language)
+				VALUES (?, ?, ?, 'member', 'HD-1080p', 0, 'local', 1, 'en', 'en')`,
+				slot, w.title, "member-"+fmt.Sprint(i)); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO selected_member
+				(selected_work_id, slot_id, ordinal, state) VALUES (1, ?, ?, 'pending')`, slot, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wrote := request(w.in.h, "POST", "/api/v1/import", `{"action":"apply","operationId":1,"selectionId":1,"selectionRevision":1,"expectedRevision":1,"requestId":"import-full"}`,
+		"Cookie", w.cookie.Name+"="+w.cookie.Value)
+	if wrote.Code != http.StatusOK {
+		t.Fatalf("apply status = %d, body = %s", wrote.Code, wrote.Body.String())
+	}
+	var result api.ImportResult
+	if err := json.Unmarshal(wrote.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Operation == nil || result.Operation.Total != members {
+		t.Fatalf("operation = %+v, want total %d", result.Operation, members)
+	}
+	var steps int
+	if err := w.in.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM fileplace_effect_step
+			WHERE operation_id = ? AND kind = 'stage'`, result.Operation.ID).Scan(&steps)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if steps != members {
+		t.Fatalf("stage rows = %d, want %d", steps, members)
+	}
+}
+
+// TestCorrectionProjection proves the GET verifier returns the exact accepted
+// correction named by its unique id after a later correction exists, rejects a
+// namespace/operation mismatch, and carries no cursor.
+func TestCorrectionProjection(t *testing.T) {
+	ctx := t.Context()
+	w := newManagementWorld(t)
+	if err := seedImportSelection(t, w.in.db, w.slot); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("a", 64)
+	evidence := strings.Repeat("b", 64)
+	if err := w.in.db.Write(ctx, func(tx *sql.Tx) error {
+		statements := []string{
+			`INSERT INTO indexer_search (id, source_id, mode, state, accepted_at, completed_queries, total_queries,
+				physical_reserved, physical_finished, revision)
+			 VALUES (1, 1, 'interactive', 'complete', 1, 1, 1, 1, 1, 1)`,
+			`INSERT INTO indexer_query (id, search_id, mode, query, state, physical_used, result_count, reason, revision)
+			 VALUES (1, 1, 'movie', 'Dune', 'complete', 1, 1, '', 1)`,
+			`INSERT INTO release_cache (id, source_id, search_id, query_id, key, revision, protocol, name, body, created_at)
+			 VALUES (2, 1, 1, 1, 'release-2', 1, 'torrent', 'Release 2', '{}', 1)`,
+			`INSERT INTO release_artifact (id, kind, sha256, infohash_v1, infohash_v2, size_bytes, expires_at, staging, locator, decoded_length, created_at)
+			 VALUES (1, 'torrent', NULL, NULL, NULL, NULL, NULL, 'unknown', '', NULL, 1)`,
+			`INSERT INTO selected_work (id, client_id, release_id, execution_id, installation_id, subject_kind, subject_key,
+				protocol, release_key, state, revision, created_at, updated_at)
+			 SELECT 2, client_id, 2, execution_id, installation_id, subject_kind, subject_key,
+				protocol, 'release-2', state, revision, created_at, updated_at FROM selected_work WHERE id = 1`,
+			fmt.Sprintf(`INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state) VALUES (2, %d, 1, 'admitted')`, w.slot),
+			fmt.Sprintf(`INSERT INTO grab_intent (id, selected_work_id, client_id, release_id, release_revision, search_id, query_id,
+				artifact_id, execution_id, protocol, kind, title, manifest_sha256, intent_sha256, state, revision, created_at, updated_at)
+			 VALUES (1, 1, 'cinema', 1, 1, 1, 1, 1, 1, 'torrent', 'torrent', 'Release 1', '%[1]s', '%[1]s', 'submitted', 1, 1, 1)`, digest),
+			fmt.Sprintf(`INSERT INTO grab_intent (id, selected_work_id, client_id, release_id, release_revision, search_id, query_id,
+				artifact_id, execution_id, protocol, kind, title, manifest_sha256, intent_sha256, state, revision, created_at, updated_at)
+			 VALUES (2, 2, 'cinema', 2, 1, 1, 1, 1, 1, 'torrent', 'torrent', 'Release 2', '%[1]s', '%[1]s', 'submitted', 1, 1, 1)`, digest),
+			fmt.Sprintf(`INSERT INTO grab_correction (id, namespace, operation_id, execution_id, subject_key, member_denominator,
+				payload_sha256, binding_sha256, state, created_at)
+			 VALUES (1, 'grab', 1, 1, '%s', 1, '%s', '%s', 'accepted', 1)`, digest, evidence, evidence),
+			fmt.Sprintf(`INSERT INTO grab_correction (id, namespace, operation_id, execution_id, subject_key, member_denominator,
+				payload_sha256, binding_sha256, state, created_at)
+			 VALUES (2, 'grab', 2, 1, '%s', 1, '%s', '%s', 'accepted', 2)`, digest, evidence, evidence),
+			fmt.Sprintf(`INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
+			 VALUES (1, 1, %d, 'succeeded', 'checked')`, w.slot),
+			fmt.Sprintf(`INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
+			 VALUES (2, 1, %d, 'remaining_fault', 'checked')`, w.slot),
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request := func(target string) *httptest.ResponseRecorder {
+		return managementWorldRequest(t, w, target)
+	}
+	first := request("/api/v1/import?operationId=1&namespace=grab&correctionId=1")
+	if first.Code != http.StatusOK {
+		t.Fatalf("Q1 status = %d, body = %s", first.Code, first.Body.String())
+	}
+	var q1 api.ImportReviewPage
+	if err := json.Unmarshal(first.Body.Bytes(), &q1); err != nil {
+		t.Fatal(err)
+	}
+	if q1.Correction == nil || q1.Correction.ID != 1 || q1.Correction.Members[0].Outcome != "succeeded" || q1.NextCursor != nil {
+		t.Fatalf("Q1 = %+v", q1.Correction)
+	}
+	second := request("/api/v1/import?operationId=2&namespace=grab&correctionId=2")
+	if second.Code != http.StatusOK {
+		t.Fatalf("Q2 status = %d", second.Code)
+	}
+	mismatch := request("/api/v1/import?operationId=2&namespace=grab&correctionId=1")
+	if mismatch.Code != http.StatusNotFound {
+		t.Fatalf("mismatch status = %d, want 404", mismatch.Code)
+	}
+	// grab_correction is UNIQUE(namespace, operation_id): two accepted
+	// corrections for one operation cannot be stored. Q1/Q2 therefore live on
+	// different operations; same-operation selection stays schema-limited.
+	if err := w.in.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO grab_correction
+			(id, namespace, operation_id, execution_id, subject_key, member_denominator,
+			 payload_sha256, binding_sha256, state, created_at)
+			VALUES (3, 'grab', 1, 1, ?, 1, ?, ?, 'accepted', 3)`, digest, evidence, evidence)
+		return err
+	}); err == nil {
+		t.Fatal("a second correction for one operation was accepted")
+	}
+	// The later Q2 exists; Q1 still resolves to its own record.
+	again := request("/api/v1/import?operationId=1&namespace=grab&correctionId=1")
+	if again.Code != http.StatusOK {
+		t.Fatalf("Q1 after Q2 status = %d", again.Code)
+	}
+	var replay api.ImportReviewPage
+	if err := json.Unmarshal(again.Body.Bytes(), &replay); err != nil {
+		t.Fatal(err)
+	}
+	if replay.Correction == nil || replay.Correction.ID != 1 || replay.Correction.State != "accepted" {
+		t.Fatalf("Q1 after Q2 = %+v", replay.Correction)
+	}
+}
+
+func managementWorldRequest(t *testing.T, w *managementWorld, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	return request(w.in.h, "GET", target, "", "Cookie", w.cookie.Name+"="+w.cookie.Value)
 }
 
 func seedImportSelection(t *testing.T, db *store.DB, slotID int64) error {

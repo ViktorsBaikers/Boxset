@@ -147,7 +147,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Read the import review or one accepted correction */
+        get: operations["getImportReview"];
         put?: never;
         /** Preview or apply an import */
         post: operations["importMovie"];
@@ -696,6 +697,19 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AcceptedCorrection: {
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            memberDenominator: number;
+            members: components["schemas"]["ImportCorrectionMember"][];
+            /** @enum {string} */
+            namespace: "grab" | "removal";
+            /** Format: int64 */
+            operationId: number;
+            /** @enum {string} */
+            state: "accepted" | "recorded" | "unknown";
+        };
         AcquisitionInput: {
             clientId: string;
             releaseKey: string;
@@ -1055,11 +1069,22 @@ export interface components {
             /** Format: int64 */
             revision: number;
         };
+        ImportCorrectionMember: {
+            evidence: string;
+            /** @enum {string} */
+            outcome: "succeeded" | "failed" | "remaining_fault" | "reconciling";
+            /** Format: int64 */
+            slotId: number;
+        };
         ImportQuery: {
             /** @enum {string} */
             action: "preview" | "apply";
             /** Format: int64 */
+            after?: number;
+            /** Format: int64 */
             expectedRevision?: number;
+            /** Format: int64 */
+            limit?: number;
             /** Format: int64 */
             operationId: number;
             requestId?: string;
@@ -1073,6 +1098,8 @@ export interface components {
             review?: components["schemas"]["ImportReviewPage"];
         };
         ImportReviewItem: {
+            /** @enum {string} */
+            kind: "matched" | "unmatched" | "conflicting" | "technical_unknown" | "blocked" | "removed";
             /** Format: int64 */
             ordinal: number;
             reason?: string;
@@ -1082,6 +1109,7 @@ export interface components {
             state: "pending" | "admitted" | "blocked" | "removed";
         };
         ImportReviewPage: {
+            correction?: components["schemas"]["AcceptedCorrection"];
             items: components["schemas"]["ImportReviewItem"][];
             nextCursor?: string;
             /** Format: int64 */
@@ -2610,6 +2638,113 @@ export interface operations {
             };
             /** @description Bad Gateway */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getImportReview: {
+        parameters: {
+            query?: {
+                operationId?: number;
+                namespace?: "grab" | "removal";
+                correctionId?: number;
+                after?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportReviewPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

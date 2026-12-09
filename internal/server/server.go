@@ -1487,9 +1487,10 @@ func actionState(state string) string {
 	return "failed"
 }
 
-// PreviewImport reads the retained selected members of one selection. Decision
-// eligibility is a later owner; the page never invents an accepted decision.
-func (s *Server) PreviewImport(ctx context.Context, _ auth.Actor, query api.ImportQuery) (api.ImportReviewPage, error) {
+// PreviewImport reads the retained selected members of one selection. The
+// review denominator is complete and pageable; an identity decision that has
+// not started importing is its own review kind, never an accepted import.
+func (s *Server) PreviewImport(ctx context.Context, actor auth.Actor, query api.ImportQuery) (api.ImportReviewPage, error) {
 	if query.OperationID <= 0 {
 		return api.ImportReviewPage{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
 	}
@@ -1497,25 +1498,59 @@ func (s *Server) PreviewImport(ctx context.Context, _ auth.Actor, query api.Impo
 	if b == nil || b.DB == nil {
 		return api.ImportReviewPage{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
 	}
+	limit := query.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		return api.ImportReviewPage{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
 	page := api.ImportReviewPage{OperationID: query.OperationID, Revision: 1, Items: []api.ImportReviewItem{}}
 	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT slot_id, ordinal, state FROM selected_member
-			WHERE selected_work_id = ? ORDER BY ordinal LIMIT 500`, query.OperationID)
+		if _, err := actor.Recheck(ctx, storedb.New(tx), auth.RightLibraryManage, time.Now().UTC(), s); err != nil {
+			return err
+		}
+		var one int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM selected_work WHERE id = ?`, query.OperationID).Scan(&one); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return api.NewProblem(http.StatusNotFound, "resource_not_found")
+			}
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM selected_member WHERE selected_work_id = ?`,
+			query.OperationID).Scan(&page.Total); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT m.slot_id, m.ordinal, m.state,
+				COALESCE(o.state, ''), COALESCE(o.reason, '')
+			FROM selected_member m
+			LEFT JOIN download_outcome o ON o.selected_work_id = m.selected_work_id AND o.slot_id = m.slot_id
+			WHERE m.selected_work_id = ? AND m.ordinal > ? ORDER BY m.ordinal LIMIT ?`,
+			query.OperationID, query.After, limit+1)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var item api.ImportReviewItem
-			if err := rows.Scan(&item.SlotID, &item.Ordinal, &item.State); err != nil {
+			var outcomeState, reason string
+			if err := rows.Scan(&item.SlotID, &item.Ordinal, &item.State, &outcomeState, &reason); err != nil {
 				return err
+			}
+			item.Kind = importReviewKind(outcomeState, reason)
+			if reason != "" {
+				item.Reason = &reason
 			}
 			page.Items = append(page.Items, item)
 		}
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		page.Total = len(page.Items)
+		if len(page.Items) > limit {
+			page.Items = page.Items[:limit]
+			next := strconv.FormatInt(int64(page.Items[len(page.Items)-1].Ordinal), 10)
+			page.NextCursor = &next
+		}
 		if page.Total > 0 {
 			page.Selection = &api.SelectionRef{ID: query.OperationID, Revision: 1, Count: page.Total}
 		}
@@ -1525,6 +1560,132 @@ func (s *Server) PreviewImport(ctx context.Context, _ auth.Actor, query api.Impo
 		return api.ImportReviewPage{}, err
 	}
 	return page, nil
+}
+
+// fullImportReview collects the complete selected denominator so an apply
+// never stages only the default page. The cursor is the last ordinal, so a
+// non-advancing page ends the loop instead of repeating members.
+func (s *Server) fullImportReview(ctx context.Context, actor auth.Actor, operationID int64) (api.ImportReviewPage, error) {
+	page, err := s.PreviewImport(ctx, actor, api.ImportQuery{Action: "preview", OperationID: operationID, Limit: 500})
+	if err != nil {
+		return api.ImportReviewPage{}, err
+	}
+	items := page.Items
+	for page.NextCursor != nil && len(items) < page.Total {
+		after, err := strconv.ParseInt(*page.NextCursor, 10, 64)
+		if err != nil {
+			return api.ImportReviewPage{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+		}
+		next, err := s.PreviewImport(ctx, actor, api.ImportQuery{Action: "preview", OperationID: operationID, After: after, Limit: 500})
+		if err != nil {
+			return api.ImportReviewPage{}, err
+		}
+		if len(next.Items) == 0 {
+			break
+		}
+		items = append(items, next.Items...)
+		page.NextCursor = next.NextCursor
+	}
+	if len(items) > page.Total {
+		items = items[:page.Total]
+	}
+	page.Items = items
+	page.NextCursor = nil
+	return page, nil
+}
+
+func importReviewKind(outcomeState, reason string) string {
+	switch outcomeState {
+	case "imported", "importing":
+		return "matched"
+	case "removed", "ignored":
+		return "removed"
+	case "blocked", "failed":
+		switch reason {
+		case "technical_unknown", "probe_admission_missing", "probe_failed", "file_quality_unknown":
+			return "technical_unknown"
+		case "multiple_features", "identity_conflict", "target_stale", "fence_conflict", "ordinal_ambiguous", "wrong_client_observation":
+			return "conflicting"
+		case "orphan_file":
+			return "unmatched"
+		}
+		return "blocked"
+	}
+	return "unmatched"
+}
+
+// ImportCorrection reads exactly one accepted correction by its unique id.
+// The original namespace and operation must match; an omission is inspection
+// only and never selects a different record.
+func (s *Server) ImportCorrection(ctx context.Context, actor auth.Actor, query api.ImportCorrectionQuery) (api.AcceptedCorrection, error) {
+	if query.CorrectionID <= 0 || query.OperationID <= 0 || (query.Namespace != "grab" && query.Namespace != "removal") {
+		return api.AcceptedCorrection{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	b := s.backend.Load()
+	if b == nil || b.DB == nil {
+		return api.AcceptedCorrection{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	var out api.AcceptedCorrection
+	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		if _, err := actor.Recheck(ctx, storedb.New(tx), auth.RightLibraryManage, time.Now().UTC(), s); err != nil {
+			return err
+		}
+		if err := operationExists(ctx, tx, query.Namespace, query.OperationID); err != nil {
+			return err
+		}
+		var namespace, state string
+		if err := tx.QueryRowContext(ctx, `SELECT id, namespace, operation_id, member_denominator, state
+			FROM grab_correction WHERE id = ?`, query.CorrectionID).
+			Scan(&out.ID, &namespace, &out.OperationID, &out.MemberDenominator, &state); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return api.NewProblem(http.StatusNotFound, "resource_not_found")
+			}
+			return err
+		}
+		if namespace != query.Namespace || out.OperationID != query.OperationID {
+			return api.NewProblem(http.StatusNotFound, "resource_not_found")
+		}
+		out.Namespace, out.State = namespace, state
+		rows, err := tx.QueryContext(ctx, `SELECT slot_id, outcome, check_evidence
+			FROM grab_correction_member WHERE correction_id = ? ORDER BY ordinal`, out.ID)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		out.Members = []api.ImportCorrectionMember{}
+		for rows.Next() {
+			var member api.ImportCorrectionMember
+			if err := rows.Scan(&member.SlotID, &member.Outcome, &member.Evidence); err != nil {
+				return err
+			}
+			out.Members = append(out.Members, member)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return api.AcceptedCorrection{}, err
+	}
+	return out, nil
+}
+
+func operationExists(ctx context.Context, tx *sql.Tx, namespace string, id int64) error {
+	var one int
+	var table string
+	switch namespace {
+	case "grab":
+		table = "grab_intent"
+	case "removal":
+		table = "grab_removal"
+	default:
+		return api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM `+table+` WHERE id = ?`, id).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return api.NewProblem(http.StatusNotFound, "resource_not_found")
+		}
+		return err
+	}
+	return nil
 }
 
 // ApplyImport rechecks the actor, records the replay key and persists one
@@ -1539,7 +1700,7 @@ func (s *Server) ApplyImport(ctx context.Context, actor auth.Actor, apply api.Im
 	if b == nil || b.DB == nil {
 		return api.Operation{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
 	}
-	page, err := s.PreviewImport(ctx, actor, api.ImportQuery{Action: "preview", OperationID: apply.OperationID})
+	page, err := s.fullImportReview(ctx, actor, apply.OperationID)
 	if err != nil {
 		return api.Operation{}, err
 	}

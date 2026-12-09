@@ -176,6 +176,64 @@ func (l *Library) AddMovie(ctx context.Context, req AddMovieRequest) (MovieDetai
 	return l.MovieDetail(ctx, titleID)
 }
 
+// MediaFileRecord is one imported material file of a slot. Quality, edition
+// and release group carry the release-name facts the identifier recorded; an
+// empty quality means the material facts are unknown, never guessed.
+type MediaFileRecord struct {
+	SlotID       SlotID
+	RootKey      string
+	RelativePath string
+	SizeBytes    int64
+	Quality      string
+	Edition      string
+	ReleaseGroup string
+}
+
+// RecordMediaFile registers one imported media file. A replay of the exact
+// path and slot changes nothing; a different slot or size for the same path is
+// an identity conflict and writes nothing.
+func (l *Library) RecordMediaFile(ctx context.Context, rec MediaFileRecord) (int64, error) {
+	if rec.SlotID <= 0 || rec.RootKey == "" || rec.RelativePath == "" || rec.SizeBytes < 0 {
+		return 0, invalid("file", "needs a slot, root, path and non-negative size")
+	}
+	if len(rec.RootKey) > 128 || len(rec.RelativePath) > 1024 {
+		return 0, invalid("file", "path exceeds the stored bound")
+	}
+	var id int64
+	err := l.db.Write(ctx, func(tx *sql.Tx) error {
+		if err := needSlot(ctx, tx, rec.SlotID); err != nil {
+			return err
+		}
+		var slot SlotID
+		var size int64
+		err := tx.QueryRowContext(ctx, `SELECT id, slot_id, size_bytes FROM file WHERE root_key = ? AND relative_path = ?`,
+			rec.RootKey, rec.RelativePath).Scan(&id, &slot, &size)
+		switch {
+		case err == nil:
+			if slot != rec.SlotID || size != rec.SizeBytes {
+				return fmt.Errorf("%w: file %s/%s is held by slot %d with %d bytes", ErrIdentityConflict, rec.RootKey, rec.RelativePath, slot, size)
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE file SET
+				quality = CASE WHEN quality = '' THEN ? ELSE quality END,
+				edition = CASE WHEN edition = '' THEN ? ELSE edition END,
+				release_group = CASE WHEN release_group = '' THEN ? ELSE release_group END
+				WHERE id = ?`, rec.Quality, rec.Edition, rec.ReleaseGroup, id)
+			return err
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes, quality, edition, release_group)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			rec.SlotID, rec.RootKey, rec.RelativePath, rec.SizeBytes, rec.Quality, rec.Edition, rec.ReleaseGroup)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	})
+	return id, err
+}
+
 // requireProfile refuses a profile the installation does not configure.
 func requireProfile(ctx context.Context, tx *sql.Tx, name string) error {
 	var one int

@@ -18,6 +18,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
+	"github.com/ViktorsBaikers/Boxset/internal/identify"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
@@ -52,6 +53,7 @@ type Effects struct {
 	Queue    *queue.Machine
 	Roots    *fileplace.Registry
 	Placer   *fileplace.Placer
+	Identify *identify.Importer
 	Log      *slog.Logger
 }
 
@@ -108,6 +110,9 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	machine := queue.NewMachine(db)
 	machine.Now = now
 	var configuredDrivers *clientDrivers
+	// startImport is set once the roots, placer and library are composed; the
+	// runtime starts after NewEffects returns, so no poll sees it unset.
+	var startImport func(context.Context, string) (identify.ImportReport, error)
 	runtime, err := jobs.New(db, jobs.Config{
 		Now:     cfg.Now,
 		After:   cfg.After,
@@ -124,7 +129,13 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		},
 		Zone: installZone(log),
 	}, []jobs.Handler{jobs.PurgeHandler(lib), jobs.PruneHandler(db), rssHandler(func() *indexer.Source { return source }, db, engine, parser),
-		pollHandler(machine, func() grab.DriverSource { return configuredDrivers }, db)})
+		pollHandler(machine, func() grab.DriverSource { return configuredDrivers }, db, log, func(ctx context.Context, clientID string) error {
+			if startImport == nil {
+				return nil
+			}
+			_, err := startImport(ctx, clientID)
+			return err
+		})})
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +243,24 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	}); err != nil {
 		return nil, err
 	}
+	placer := fileplace.NewPlacer(roots, db)
+	importer := &identify.Importer{
+		DB: db, Identifier: identify.NewIdentifier(parser, engine), Library: lib,
+		Roots: roots, Placer: placer, Now: now,
+	}
+	importer.Locate = func(ctx context.Context, clientID, itemID string) (client.SelectedMember, error) {
+		if configuredDrivers == nil {
+			return client.SelectedMember{}, errors.New("server: clients unavailable")
+		}
+		driver, err := configuredDrivers.Driver(ctx, clientID)
+		if err != nil {
+			return client.SelectedMember{}, err
+		}
+		return driver.Locate(ctx, client.ItemRef{ClientID: clientID, ItemID: itemID})
+	}
+	startImport = func(ctx context.Context, clientID string) (identify.ImportReport, error) {
+		return importer.StartClient(ctx, clientID)
+	}
 	return &Effects{
 		DB:       db,
 		Jobs:     runtime,
@@ -253,7 +282,8 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Drivers:  drivers,
 		Queue:    machine,
 		Roots:    roots,
-		Placer:   fileplace.NewPlacer(roots, db),
+		Placer:   placer,
+		Identify: importer,
 		Log:      log,
 	}, nil
 }
@@ -443,10 +473,49 @@ func recoverPolls(ctx context.Context, machine *queue.Machine) error {
 	return nil
 }
 
+// retryPendingImports starts the bounded import pass for every enabled client.
+// It runs before each poll, so a crash that left an item import_pending is
+// retried on startup and on every later pass instead of waiting for a new
+// completion. One client's failure is logged and never stops its siblings.
+func retryPendingImports(ctx context.Context, db *store.DB, log *slog.Logger, startImport func(context.Context, string) error) {
+	if startImport == nil {
+		return
+	}
+	var clients []string
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM client_config WHERE enabled = 1 ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			clients = append(clients, id)
+		}
+		return rows.Err()
+	}); err != nil {
+		if log != nil {
+			log.Warn("pending import retry skipped", "reason", "clients_unavailable")
+		}
+		return
+	}
+	for _, id := range clients {
+		if err := startImport(ctx, id); err != nil && log != nil {
+			log.Warn("pending import retry failed", "client", id, "error", err)
+		}
+	}
+}
+
 // pollHandler observes every enabled client once. One client's refusal leaves
 // its siblings polled, and publication happens only after the poll transaction
-// committed.
-func pollHandler(machine *queue.Machine, drivers func() grab.DriverSource, db *store.DB) jobs.Handler {
+// committed. The pending-import pass runs before the poll, so a restart
+// retries import_pending rows. A completion in this pass starts that client's
+// import after the observation committed, so Importing is the actual start the
+// cohort measures; a failed start is logged and makes the pass retry.
+func pollHandler(machine *queue.Machine, drivers func() grab.DriverSource, db *store.DB, log *slog.Logger, startImport func(context.Context, string) error) jobs.Handler {
 	return jobs.Handler{
 		Kind:        KindClientPoll,
 		Class:       jobs.ClassOptional,
@@ -455,6 +524,7 @@ func pollHandler(machine *queue.Machine, drivers func() grab.DriverSource, db *s
 		MaxAttempts: pollMaxAttempts,
 		Deadline:    pollDeadline,
 		Run: func(ctx context.Context, attempt *jobs.Attempt) jobs.Outcome {
+			retryPendingImports(ctx, db, log, startImport)
 			source := drivers()
 			if source == nil {
 				return jobs.Outcome{Result: jobs.Failed, Reason: "clients_unavailable"}
@@ -496,6 +566,14 @@ func pollHandler(machine *queue.Machine, drivers func() grab.DriverSource, db *s
 				}
 				observed += report.Observed
 				completed += report.Completed
+				if report.Completed > 0 && startImport != nil {
+					if err := startImport(ctx, id); err != nil {
+						failed++
+						if log != nil {
+							log.Warn("completed import start failed", "client", id, "error", err)
+						}
+					}
+				}
 			}
 			params := map[string]string{"observed": fmt.Sprint(observed), "completed": fmt.Sprint(completed), "failed": fmt.Sprint(failed)}
 			if failed > 0 {

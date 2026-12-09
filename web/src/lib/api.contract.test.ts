@@ -54,8 +54,22 @@ export const contract: [
 	Equals<Awaited<ReturnType<typeof movieManagement>>, Schemas['MovieManagement']>,
 	Equals<Awaited<ReturnType<typeof renamePreview>>, Schemas['RenamePreview']>,
 	Equals<Awaited<ReturnType<typeof namingSettings>>, Schemas['NamingView']>,
-	Equals<Schemas['NamingExample']['basis'], 'synthetic' | 'current'>
+	Equals<Schemas['NamingExample']['basis'], 'synthetic' | 'current'>,
+	// The import review and its accepted correction projection are generated from
+	// the same production document the review component consumes.
+	Equals<
+		Schemas['ImportReviewItem']['kind'],
+		'matched' | 'unmatched' | 'conflicting' | 'technical_unknown' | 'blocked' | 'removed'
+	>,
+	Equals<Schemas['ImportReviewPage']['correction'], Schemas['AcceptedCorrection'] | undefined>,
+	Equals<
+		Schemas['AcceptedCorrection']['members'][number]['outcome'],
+		'succeeded' | 'failed' | 'remaining_fault' | 'reconciling'
+	>
 ] = [
+	true,
+	true,
+	true,
 	true,
 	true,
 	true,

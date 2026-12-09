@@ -2,7 +2,15 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { ApiError, movie, movieManagement, renamePreview, session } from '../../../lib/api';
+	import {
+		ApiError,
+		importCorrection,
+		importReview,
+		movie,
+		movieManagement,
+		renamePreview,
+		session
+	} from '../../../lib/api';
 	import Review from '../../../lib/movies/review.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
@@ -47,6 +55,56 @@
 		gcTime: 0,
 		staleTime: 0
 	}));
+	// The import review is keyed by the selected operation. The page URL names
+	// it explicitly; the management read is only a fallback for a current one.
+	const reviewOperation = $derived(
+		Number(page.url.searchParams.get('operationId') ?? '') ||
+			management.data?.currentOperation?.id ||
+			0
+	);
+	const correctionId = $derived(Number(page.url.searchParams.get('correctionId') ?? '') || 0);
+	const correctionNamespace = $derived(
+		page.url.searchParams.get('namespace') === 'removal' ? 'removal' : 'grab'
+	);
+	const review = createQuery(() => ({
+		queryKey: ['movie-import-review', reviewOperation],
+		queryFn: ({ signal }) => importReview(reviewOperation, 0, 50, signal),
+		enabled: canManage && validId && reviewOperation > 0,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const correction = createQuery(() => ({
+		queryKey: ['movie-import-correction', reviewOperation, correctionId, correctionNamespace],
+		queryFn: ({ signal }) =>
+			importCorrection(reviewOperation, correctionId, correctionNamespace, signal),
+		enabled: canManage && validId && reviewOperation > 0 && correctionId > 0,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	let selectedSlot = $state<number | null>(null);
+	const reviewError = $derived.by(() => {
+		if (!review.isError) return '';
+		const status = review.error instanceof ApiError ? review.error.status : 0;
+		if (status === 401) return m.session_required();
+		if (status === 404) return m.review_import_empty();
+		return m.review_error();
+	});
+	const correctionError = $derived.by(() => {
+		if (!correction.isError) return '';
+		const status = correction.error instanceof ApiError ? correction.error.status : 0;
+		if (status === 401) return m.session_required();
+		return m.review_error();
+	});
+
+	// A selected review row is inspection only; the accepted correction is
+	// read by its own unique id from the URL, never by "latest".
+	function selectCorrection(slotId: number) {
+		selectedSlot = slotId;
+	}
 	const managementDenied = $derived(
 		!canManage || (management.error instanceof ApiError && management.error.status === 403)
 	);
@@ -158,11 +216,19 @@
 		<Review
 			management={management.data}
 			preview={preview.data}
+			review={review.data}
+			correction={correction.data}
 			pending={canManage && management.isPending}
 			previewPending={canManage && preview.isPending}
+			reviewPending={canManage && review.isFetching}
+			correctionPending={canManage && correction.isFetching}
 			{previewError}
+			{reviewError}
+			{correctionError}
+			{selectedSlot}
 			denied={managementDenied}
 			error={managementError}
+			onCorrection={selectCorrection}
 		/>
 		<section class="flex flex-col gap-2">
 			<h2 class="text-title">{m.movie_detail_files()}</h2>

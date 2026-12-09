@@ -41,6 +41,9 @@ export type GrabInput = components['schemas']['GrabInput'];
 export type GrabResult = components['schemas']['GrabResult'];
 export type MovieManagement = components['schemas']['MovieManagement'];
 export type RenamePreview = components['schemas']['RenamePreview'];
+export type ImportReviewPage = components['schemas']['ImportReviewPage'];
+export type ImportReviewItem = components['schemas']['ImportReviewItem'];
+export type AcceptedCorrection = components['schemas']['AcceptedCorrection'];
 export type NamingView = components['schemas']['NamingView'];
 export type QueueItem = components['schemas']['QueueItem'];
 export type QueuePage = components['schemas']['QueuePage'];
@@ -252,6 +255,50 @@ export async function renamePreview(id: number, signal?: AbortSignal): Promise<R
 		throw new ApiError(0, 'offline');
 	}
 	if (result.data?.preview) return result.data.preview;
+	throw failure(result.response, result.error);
+}
+
+// Reads one page of the import review for a selected operation. The cursor is
+// the last shown ordinal, so the caller pages until `nextCursor` is absent.
+export async function importReview(
+	operationId: number,
+	after = 0,
+	limit = 50,
+	signal?: AbortSignal
+): Promise<ImportReviewPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/import', {
+			params: { query: { operationId, after, limit } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Reads exactly one accepted correction by its unique id. The original
+// namespace and operation must match; the projection carries no cursor.
+export async function importCorrection(
+	operationId: number,
+	correctionId: number,
+	namespace: 'grab' | 'removal',
+	signal?: AbortSignal
+): Promise<AcceptedCorrection> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/import', {
+			params: { query: { operationId, correctionId, namespace } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data?.correction) return result.data.correction;
 	throw failure(result.response, result.error);
 }
 

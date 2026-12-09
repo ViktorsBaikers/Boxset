@@ -1,14 +1,24 @@
 import { afterAll, afterEach, expect, test, vi } from 'vitest';
-import { page } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { cleanup, render } from 'vitest-browser-svelte';
 import type { Snippet } from 'svelte';
 import Layout from '../../+layout.svelte';
 import Page from './+page.svelte';
 import type { Session } from '../../../lib/api';
 
-const route = vi.hoisted(() => ({ id: '7' }));
+const route = vi.hoisted(() => ({
+	id: '7',
+	url: new URL('http://localhost/movies/7')
+}));
 
-vi.mock('$app/state', () => ({ page: { params: route } }));
+vi.mock('$app/state', () => ({
+	page: {
+		params: route,
+		get url() {
+			return route.url;
+		}
+	}
+}));
 
 const http = vi.hoisted(() => {
 	const original = globalThis.fetch.bind(globalThis);
@@ -50,7 +60,25 @@ type Routes = {
 	detail?: () => Response;
 	management?: () => Response;
 	rename?: () => Response;
+	importReview?: () => Response;
+	importCorrection?: () => Response;
 	mediaState?: string;
+};
+
+const importReview = {
+	operationId: 5,
+	revision: 1,
+	total: 2,
+	items: [
+		{ slotId: 1, ordinal: 1, state: 'admitted', kind: 'matched' },
+		{
+			slotId: 2,
+			ordinal: 2,
+			state: 'pending',
+			kind: 'technical_unknown',
+			reason: 'probe_admission_missing'
+		}
+	]
 };
 
 function fixture(routes: Routes) {
@@ -96,6 +124,29 @@ function fixture(routes: Routes) {
 						preview: { id: 7, revision: 1, renameEnabled: true, changedCount: 0, items: [] }
 					});
 		}
+		if (path === '/api/v1/import') {
+			const params = new URL(request.url).searchParams;
+			if (params.get('correctionId')) {
+				return (
+					routes.importCorrection?.() ??
+					Response.json({
+						operationId: 5,
+						revision: 1,
+						total: 0,
+						items: [],
+						correction: {
+							id: 9,
+							namespace: 'grab',
+							operationId: 5,
+							memberDenominator: 1,
+							state: 'accepted',
+							members: [{ slotId: 2, outcome: 'succeeded', evidence: 'checked' }]
+						}
+					})
+				);
+			}
+			return routes.importReview?.() ?? Response.json(importReview);
+		}
 		if (path.startsWith('/api/v1/movies/')) {
 			return routes.detail
 				? routes.detail()
@@ -139,6 +190,7 @@ afterEach(async () => {
 	await cleanup();
 	http.fixture.handle = undefined;
 	route.id = '7';
+	route.url = new URL('http://localhost/movies/7');
 	vi.restoreAllMocks();
 });
 
@@ -217,4 +269,24 @@ test('a refused management read keeps its own message', async () => {
 		.element(page.getByText('The movie management view could not be loaded.'))
 		.toBeVisible();
 	expect(document.body.textContent).not.toContain('internal_error');
+});
+
+test('the mounted detail shows the import review and selects a row', async () => {
+	fixture({ rights: ['status:read', 'library:read', 'library:manage'] });
+	route.url = new URL('http://localhost/movies/7?operationId=5');
+	await renderPage();
+	await expect.element(page.getByText('Showing 2 of 2 selected files')).toBeVisible();
+	await expect.element(page.getByText('Technical fields unknown')).toBeVisible();
+	const buttons = page.getByRole('button').elements();
+	const selected = buttons[1];
+	await userEvent.click(selected);
+	await expect.element(page.getByRole('button').nth(1)).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('the mounted detail reads one accepted correction by its unique id', async () => {
+	fixture({ rights: ['status:read', 'library:read', 'library:manage'] });
+	route.url = new URL('http://localhost/movies/7?operationId=5&correctionId=9&namespace=grab');
+	await renderPage();
+	await expect.element(page.getByText('Correction 9 was accepted.')).toBeVisible();
+	await expect.element(page.getByText(/done/)).toBeVisible();
 });

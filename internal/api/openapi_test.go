@@ -332,6 +332,12 @@ var expected = map[string]struct {
 		"413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"},
 		"503": {"dependency_unavailable", "draining", "recovering"},
 	}},
+	"GET /api/v1/import": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"secret_in_url", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"movie_not_found", "resource_not_found"}, "409": {"revision_conflict", "identity_conflict", "effect_conflict", "preview_stale", "root_changed"},
+		"413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"},
+		"503": {"dependency_unavailable", "draining", "recovering"},
+	}},
 	"POST /api/v1/movies/{id}/rename": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
 		"400": {"secret_in_url", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
 		"404": {"movie_not_found", "resource_not_found"}, "409": {"revision_conflict", "identity_conflict", "effect_conflict", "preview_stale", "root_changed"},

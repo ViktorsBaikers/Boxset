@@ -21,6 +21,7 @@ type ManagementService interface {
 	ApplyRename(context.Context, auth.Actor, library.TitleID, RenameApply) (Operation, error)
 	PreviewImport(context.Context, auth.Actor, ImportQuery) (ImportReviewPage, error)
 	ApplyImport(context.Context, auth.Actor, ImportApply) (Operation, error)
+	ImportCorrection(context.Context, auth.Actor, ImportCorrectionQuery) (AcceptedCorrection, error)
 	NamingSettings(context.Context, auth.Actor, NamingQuery) (NamingView, error)
 }
 
@@ -139,17 +140,48 @@ type ImportReviewItem struct {
 	SlotID  int64   `json:"slotId" minimum:"1"`
 	Ordinal int     `json:"ordinal" minimum:"1"`
 	State   string  `json:"state" enum:"pending,admitted,blocked,removed"`
+	Kind    string  `json:"kind" enum:"matched,unmatched,conflicting,technical_unknown,blocked,removed"`
 	Reason  *string `json:"reason,omitempty"`
 }
 
 // ImportReviewPage is one page of the current import review.
 type ImportReviewPage struct {
-	OperationID int64              `json:"operationId" minimum:"1"`
-	Revision    int64              `json:"revision" minimum:"1"`
-	Selection   *SelectionRef      `json:"selection,omitempty"`
-	Items       []ImportReviewItem `json:"items" nullable:"false"`
-	Total       int                `json:"total" minimum:"0"`
-	NextCursor  *string            `json:"nextCursor,omitempty"`
+	OperationID int64               `json:"operationId" minimum:"1"`
+	Revision    int64               `json:"revision" minimum:"1"`
+	Selection   *SelectionRef       `json:"selection,omitempty"`
+	Items       []ImportReviewItem  `json:"items" nullable:"false"`
+	Total       int                 `json:"total" minimum:"0"`
+	NextCursor  *string             `json:"nextCursor,omitempty"`
+	Correction  *AcceptedCorrection `json:"correction,omitempty"`
+}
+
+// ImportCorrectionQuery addresses one accepted correction by its unique id
+// and the original namespace and operation.
+type ImportCorrectionQuery struct {
+	OperationID  int64  `query:"operationId" minimum:"1"`
+	Namespace    string `query:"namespace" enum:"grab,removal"`
+	CorrectionID int64  `query:"correctionId" minimum:"1"`
+	After        int64  `query:"after" minimum:"0"`
+	Limit        int    `query:"limit" minimum:"0" maximum:"500"`
+}
+
+// ImportCorrectionMember is one accepted correction member.
+type ImportCorrectionMember struct {
+	SlotID   int64  `json:"slotId" minimum:"1"`
+	Outcome  string `json:"outcome" enum:"succeeded,failed,remaining_fault,reconciling"`
+	Evidence string `json:"evidence" maxLength:"4096"`
+}
+
+// AcceptedCorrection is the immutable accepted correction projection. The
+// unique id selects exactly this record even after a later correction exists;
+// the projection carries no cursor.
+type AcceptedCorrection struct {
+	ID                int64                    `json:"id" minimum:"1"`
+	Namespace         string                   `json:"namespace" enum:"grab,removal"`
+	OperationID       int64                    `json:"operationId" minimum:"1"`
+	MemberDenominator int64                    `json:"memberDenominator" minimum:"1"`
+	State             string                   `json:"state" enum:"accepted,recorded,unknown"`
+	Members           []ImportCorrectionMember `json:"members" nullable:"false"`
 }
 
 // ImportQuery is one preview/apply request.
@@ -160,6 +192,8 @@ type ImportQuery struct {
 	SelectionRevision int64  `json:"selectionRevision,omitempty" minimum:"0"`
 	ExpectedRevision  int64  `json:"expectedRevision,omitempty" minimum:"0"`
 	RequestID         string `json:"requestId,omitempty" maxLength:"64"`
+	After             int64  `json:"after,omitempty" minimum:"0"`
+	Limit             int    `json:"limit,omitempty" minimum:"0" maximum:"500"`
 }
 
 // ImportApply is the accepted import identity.
@@ -324,6 +358,36 @@ func (h *handlers) importMovie(ctx context.Context, in *ImportInput) (*ImportOut
 	}
 }
 
+func (h *handlers) getImportReview(ctx context.Context, in *ImportCorrectionQuery) (*struct{ Body ImportReviewPage }, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	svc, ok := h.svc.(ManagementService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	if in.CorrectionID > 0 {
+		correction, err := svc.ImportCorrection(ctx, actor, *in)
+		if err != nil {
+			return nil, managementProblem(err)
+		}
+		return &struct{ Body ImportReviewPage }{Body: ImportReviewPage{
+			OperationID: in.OperationID, Revision: 1, Items: []ImportReviewItem{}, Correction: &correction,
+		}}, nil
+	}
+	page, err := svc.PreviewImport(ctx, actor, ImportQuery{
+		Action: "preview", OperationID: in.OperationID, After: in.After, Limit: in.Limit,
+	})
+	if err != nil {
+		return nil, managementProblem(err)
+	}
+	return &struct{ Body ImportReviewPage }{Body: page}, nil
+}
+
 func (h *handlers) namingSettings(ctx context.Context, in *NamingQuery) (*NamingOutput, error) {
 	p, ok := auth.PrincipalFrom(ctx)
 	if !ok {
@@ -410,6 +474,11 @@ func managementOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "importMovie", Method: http.MethodPost, Path: Prefix + "/import", Summary: "Preview or apply an import", Tags: []string{"movies"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.importMovie) },
+			class:    ClassPrincipal, right: auth.RightLibraryManage, errors: managementErrors,
+		},
+		{
+			op:       huma.Operation{OperationID: "getImportReview", Method: http.MethodGet, Path: Prefix + "/import", Summary: "Read the import review or one accepted correction", Tags: []string{"movies"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getImportReview) },
 			class:    ClassPrincipal, right: auth.RightLibraryManage, errors: managementErrors,
 		},
 		{
