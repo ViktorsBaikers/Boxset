@@ -319,6 +319,10 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	backend.Library = effects.Library
 	backend.Metadata = effects.Metadata
 	backend.Indexer = effects.Indexer
+	backend.Grab = effects.Grab
+	backend.GrabDrivers = effects.Drivers
+	backend.Clients = effects.Clients
+	backend.Secrets = effects.Secrets
 	backend.DB = db
 	srv.Attach(backend)
 
@@ -421,6 +425,17 @@ func (s *Serving) Stop(ctx context.Context) error {
 			return stop(&StopError{Reason: ReasonOutboundDrain, Err: err})
 		}
 	}
+	stage("outbound")
+	if s.Effects != nil {
+		closeDrivers := s.Effects.Drivers.Close
+		if s.closeDrivers != nil {
+			closeDrivers = s.closeDrivers
+		}
+		if err := closeDrivers(ctx); err != nil {
+			return stop(&StopError{Reason: ReasonClientDrain, Err: err})
+		}
+	}
+	stage("clients")
 	if s.Effects != nil && s.Effects.Jobs != nil {
 		jobsCtx, cancel := stopDeadline(ctx)
 		err := s.Effects.Jobs.Stop(jobsCtx)

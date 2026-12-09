@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -232,12 +233,61 @@ func TestGrabSearch(t *testing.T) {
 			t.Fatalf("malformed feed = %+v, %v", out, err)
 		}
 	})
-	t.Run("a throttled search keeps the source unavailable", func(t *testing.T) {
-		fake.search = indexer.RSSResult{}
-		fake.searchErr = &outbound.Error{Reason: outbound.ReasonBudgetExhausted}
+	t.Run("an oversized answer keeps the first 500 ranked releases", func(t *testing.T) {
+		releases := make([]indexer.Release, 0, 501)
+		for i := 1; i <= 501; i++ {
+			releases = append(releases, indexer.Release{Key: "rel-" + strconv.Itoa(i)})
+		}
+		fake.search = indexer.RSSResult{State: "complete", Releases: releases}
+		fake.searchErr = nil
 		out, err := h.searchReleases(t.Context(), &struct{ Body ReleaseSearchInput }{Body: ReleaseSearchInput{IndexerID: 1, Query: "Dune"}})
-		if err != nil || out.Body.State != "unavailable" {
-			t.Fatalf("throttled search = %+v, %v", out, err)
+		if err != nil || len(out.Body.Releases) != 500 || out.Body.Releases[499].Key != "rel-500" {
+			t.Fatalf("501-release search = %d releases, %v", len(out.Body.Releases), err)
 		}
 	})
+}
+
+// TestSearchBudgetIsRefused proves a spent source budget answers the mounted
+// search route with the published 429 and its wait, not a 200 "unavailable".
+func TestSearchBudgetIsRefused(t *testing.T) {
+	fake := &indexerFake{searchErr: &outbound.Error{
+		Reason: outbound.ReasonBudgetExhausted,
+		Params: map[string]string{"retry_after_s": "3"},
+	}}
+	ts := indexerServer(t, fake, auth.RightLibraryManage)
+	resp, problem := searchRoute(t, ts)
+	if resp.StatusCode != http.StatusTooManyRequests || problem.Code != "budget_exhausted" {
+		t.Fatalf("search = %d %+v, want 429 budget_exhausted", resp.StatusCode, problem)
+	}
+	if wait := resp.Header.Get("Retry-After"); wait != "3" {
+		t.Fatalf("Retry-After = %q, want 3", wait)
+	}
+}
+
+// TestSearchQueueFull proves a full search queue answers the mounted route with
+// the published 503 queue_full, not a 200 "unavailable".
+func TestSearchQueueFull(t *testing.T) {
+	fake := &indexerFake{searchErr: &outbound.Error{Reason: outbound.ReasonQueueFull}}
+	ts := indexerServer(t, fake, auth.RightLibraryManage)
+	resp, problem := searchRoute(t, ts)
+	if resp.StatusCode != http.StatusServiceUnavailable || problem.Code != "queue_full" {
+		t.Fatalf("search = %d %+v, want 503 queue_full", resp.StatusCode, problem)
+	}
+}
+
+func searchRoute(t *testing.T, ts *httptest.Server) (*http.Response, Problem) {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/releases/search", strings.NewReader(`{"indexerId":1,"query":"Dune"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	var problem Problem
+	_ = json.NewDecoder(resp.Body).Decode(&problem)
+	return resp, problem
 }

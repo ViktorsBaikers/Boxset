@@ -1,5 +1,5 @@
 import { afterAll, afterEach, expect, test, vi } from 'vitest';
-import { page } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { cleanup, render } from 'vitest-browser-svelte';
 import type { Snippet } from 'svelte';
 import Layout from '../../routes/+layout.svelte';
@@ -72,6 +72,8 @@ type Routes = {
 	profiles?: () => Response;
 	search?: () => Response;
 	add?: (body: unknown) => Response;
+	indexers?: () => Response | Promise<Response>;
+	releases?: () => Response;
 };
 
 function fixture(routes: Routes) {
@@ -106,6 +108,11 @@ function fixture(routes: Routes) {
 			return routes.profiles ? routes.profiles() : Response.json([{ name: 'HD-1080p' }]);
 		if (path === '/api/v1/metadata/search')
 			return routes.search ? routes.search() : Response.json([]);
+		if (path === '/api/v1/indexers') return routes.indexers ? routes.indexers() : Response.json([]);
+		if (path === '/api/v1/releases/search')
+			return routes.releases
+				? routes.releases()
+				: Response.json({ indexerId: 1, state: 'complete', releases: [] });
 		throw new Error(`unexpected request: ${path}`);
 	};
 }
@@ -284,4 +291,122 @@ test('a search hit adds to the resolved library and leaves the form in its added
 	await page.getByRole('button', { name: 'Add to library' }).click();
 	await expect.element(page.getByText('The Matrix is on the shelf.')).toBeVisible();
 	expect(added).toMatchObject({ tmdbId: 603, libraryId: 7, monitored: true });
+});
+
+test('the release search mounts for both rights and stays search-only', async () => {
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage', 'providers:manage']),
+		indexers: () => Response.json([{ id: 1, name: 'News' }]),
+		releases: () =>
+			Response.json({
+				indexerId: 1,
+				state: 'complete',
+				releases: [
+					{
+						ref: { id: 11, sourceId: 1, searchId: 21, queryId: 31, key: 'rel-11', revision: 2 },
+						key: 'rel-11',
+						title: 'Dune 2021 1080p',
+						protocol: 'torrent',
+						indexerName: 'News',
+						sizeBytes: 8589934592,
+						artifact: { id: 41, kind: 'torrent', sizeBytes: 8589934592 }
+					}
+				]
+			})
+	});
+	await renderPage();
+	await expect.element(page.getByRole('textbox', { name: 'Release search' })).toBeVisible();
+	await page.getByRole('textbox', { name: 'Release search' }).fill('Dune');
+	await page.getByRole('button', { name: 'Search' }).click();
+	await expect.element(page.getByText('Dune 2021 1080p')).toBeVisible();
+	expect(page.getByRole('button', { name: 'Grab Dune 2021 1080p' }).query()).toBeNull();
+});
+
+test('the release search waits for its sources and names empty and failed loads', async () => {
+	const held = Promise.withResolvers<Response>();
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage', 'providers:manage']),
+		indexers: () => held.promise
+	});
+	await renderPage();
+	await expect.element(page.getByText('Loading search sources…')).toBeVisible();
+	await page.getByRole('textbox', { name: 'Release search' }).fill('Dune');
+	expect(
+		(page.getByRole('button', { name: 'Search' }).element() as HTMLButtonElement).disabled
+	).toBe(true);
+	held.resolve(Response.json([{ id: 1, name: 'News' }]));
+	await expect
+		.poll(
+			() => (page.getByRole('button', { name: 'Search' }).element() as HTMLButtonElement).disabled
+		)
+		.toBe(false);
+
+	await cleanup();
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage', 'providers:manage']),
+		indexers: () => Response.json([])
+	});
+	await renderPage();
+	await expect
+		.element(page.getByText('No indexer is configured, so there is nothing to search.'))
+		.toBeVisible();
+	expect(page.getByRole('button', { name: 'Search' }).element()).toBeDisabled();
+
+	await cleanup();
+	let attempts = 0;
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage', 'providers:manage']),
+		indexers: () => {
+			attempts++;
+			return attempts === 1
+				? Response.json({ status: 500, code: 'internal_error' }, { status: 500 })
+				: Response.json([{ id: 1, name: 'News' }]);
+		}
+	});
+	await renderPage();
+	await expect.element(page.getByText('The search sources could not be loaded.')).toBeVisible();
+	await page.getByRole('button', { name: 'Retry' }).click();
+	await expect.poll(() => attempts).toBe(2);
+	expect(page.getByText('The search sources could not be loaded.').query()).toBeNull();
+});
+
+test('a second submitted query mounts a fresh search and searches again', async () => {
+	let searches = 0;
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage', 'providers:manage']),
+		indexers: () => Response.json([{ id: 1, name: 'News' }]),
+		releases: () => {
+			searches++;
+			return Response.json({ indexerId: 1, state: 'complete', releases: [] });
+		}
+	});
+	await renderPage();
+	await page.getByRole('textbox', { name: 'Release search' }).fill('Dune');
+	await page.getByRole('button', { name: 'Search' }).click();
+	await expect.poll(() => searches).toBe(1);
+	await userEvent.keyboard('{Escape}');
+	await expect.poll(() => page.getByRole('dialog').query()).toBeNull();
+	await page.getByRole('textbox', { name: 'Release search' }).fill('Arrival');
+	await page.getByRole('button', { name: 'Search' }).click();
+	await expect.poll(() => searches).toBe(2);
+});
+
+test('a caller without library management sees no search entry', async () => {
+	fixture({
+		session: session(['status:read', 'library:read', 'providers:manage']),
+		movies: () => movies('The Matrix')
+	});
+	await renderPage();
+	await expect.element(page.getByRole('link', { name: 'The Matrix' })).toBeVisible();
+	expect(page.getByRole('textbox', { name: 'Release search' }).query()).toBeNull();
+});
+
+test('a caller without provider management sees no search entry', async () => {
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => movies('The Matrix')
+	});
+	await renderPage();
+	await expect.element(page.getByRole('link', { name: 'The Matrix' })).toBeVisible();
+	expect(page.getByRole('textbox', { name: 'Release search' }).query()).toBeNull();
 });

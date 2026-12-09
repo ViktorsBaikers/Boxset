@@ -1,7 +1,15 @@
 // Type-level contract between the generated API types and api.ts, checked by svelte-check in
 // `bun --cwd=web run check:api`. A drift that breaks one of these lines fails that check.
 import type { components } from './api.gen';
-import type { setup, Session, User } from './api';
+import type {
+	setup,
+	Session,
+	User,
+	ClientView,
+	ReleaseSearchResult,
+	GrabResult,
+	ClientSchema
+} from './api';
 
 type Equals<A, B> =
 	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -31,5 +39,29 @@ export const contract: [
 	Equals<
 		MovieDecision['traces'][number]['specType'],
 		'allowed' | 'cutoff' | 'size' | 'already_have' | 'blocklist' | 'minimum_availability' | 'file'
-	>
-] = [true, true, true, true, true, true, true, true, true, true, true];
+	>,
+	// The client settings response reports a pin's presence and credential
+	// field names only, never their values.
+	Equals<ClientView['pinConfigured'], boolean>,
+	Equals<ClientView['credentials'], string[]>,
+	Equals<ClientSchema['fields'][number]['masked'], boolean>,
+	Equals<ReleaseSearchResult['state'], 'complete' | 'unavailable'>,
+	Equals<GrabResult['reconciling'], boolean | undefined>
+] = [
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true
+];

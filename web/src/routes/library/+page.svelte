@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
-	import { ApiError, session } from '../../lib/api';
+	import { ApiError, indexers as listIndexers, session } from '../../lib/api';
 	import Library from '../../lib/movies/library.svelte';
+	import SearchModal from '../../lib/movies/search-modal.svelte';
+	import Button from '../../lib/ui/Button.svelte';
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
@@ -16,6 +18,22 @@
 	const rights = $derived(current.data?.rights ?? []);
 	const canRead = $derived(rights.includes('library:read'));
 	const canManage = $derived(rights.includes('library:manage'));
+	// Search needs the release API and its indexer sources: one right alone
+	// leaves no working entry point, so no entry is shown.
+	const canSearch = $derived(canManage && rights.includes('providers:manage'));
+	const sources = createQuery(() => ({
+		queryKey: ['release-search', 'indexers'],
+		queryFn: ({ signal }) => listIndexers(signal),
+		enabled: canSearch,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const sourceList = $derived(sources.data ?? []);
+	const sourcesReady = $derived(sources.isSuccess && sourceList.length > 0);
+	let query = $state('');
+	let submitted = $state('');
 	const failure = $derived.by(() => {
 		const status = current.error instanceof ApiError ? current.error.status : 0;
 		if (status === 401) return m.session_required();
@@ -34,6 +52,40 @@
 	{:else if !canRead}
 		<Status tone="fault">{m.library_denied()}</Status>
 	{:else}
+		{#if canSearch}
+			<form
+				class="flex flex-wrap items-end gap-2"
+				onsubmit={(event) => {
+					event.preventDefault();
+					submitted = query.trim();
+				}}
+			>
+				<label class="flex flex-col gap-1 text-label text-ink-muted">
+					{m.search_query()}
+					<input
+						type="text"
+						class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
+						bind:value={query}
+					/>
+				</label>
+				<Button type="submit" variant="primary" disabled={!query.trim() || !sourcesReady}>
+					{m.search_submit()}
+				</Button>
+			</form>
+			{#if sources.isPending}
+				<Status>{m.search_sources_loading()}</Status>
+			{:else if sources.isError}
+				<Status tone="fault">{m.search_sources_error()}</Status>
+				<Button variant="ghost" onclick={() => void sources.refetch()}>{m.search_retry()}</Button>
+			{:else if sourceList.length === 0}
+				<Status>{m.search_sources_empty()}</Status>
+			{/if}
+			{#if submitted}
+				{#key submitted}
+					<SearchModal query={submitted} indexers={sourceList} onclose={() => (submitted = '')} />
+				{/key}
+			{/if}
+		{/if}
 		<Library editable={canManage} />
 	{/if}
 </main>

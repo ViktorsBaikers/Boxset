@@ -204,7 +204,118 @@ func register(a huma.API, o operation) Route {
 type handlers struct{ svc Service }
 
 func (h *handlers) operations() []operation {
-	return append(append(append(h.operationsBase(), profileOperations(h)...), indexerOperations(h)...), movieOperations(h)...)
+	ops := h.operationsBase()
+	ops = append(ops, profileOperations(h)...)
+	ops = append(ops, indexerOperations(h)...)
+	ops = append(ops, movieOperations(h)...)
+	ops = append(ops, grabOperations(h)...)
+	ops = append(ops, acquisitionOperations(h)...)
+	ops = append(ops, clientOperations(h)...)
+	return ops
+}
+
+// operationErrors merges extra refusal codes into a base map without mutating
+// whatever map the base shares with another operation.
+func operationErrors(base map[int][]string, extras map[int][]string) map[int][]string {
+	out := make(map[int][]string, len(base)+len(extras))
+	for status, codes := range base {
+		out[status] = append([]string(nil), codes...)
+	}
+	for status, codes := range extras {
+		out[status] = append(out[status], codes...)
+	}
+	return out
+}
+
+// grabOperations registers the interactive search, grab, selected work,
+// removal and correction surface.
+func grabOperations(h *handlers) []operation {
+	unavailable := map[int][]string{http.StatusServiceUnavailable: {"draining", "recovering", "queue_full"}}
+	refusals := map[int][]string{
+		http.StatusBadRequest:            {"body_invalid", "secret_in_url"},
+		http.StatusUnauthorized:          {"unauthenticated", "credential_invalid"},
+		http.StatusForbidden:             {"forbidden", "cross_origin_denied"},
+		http.StatusNotFound:              {"member_not_found", "source_not_found"},
+		http.StatusConflict:              {"release_blocked", "grab_conflict", "source_disabled", "source_unhealthy", "grab_unknown_outcome"},
+		http.StatusGone:                  {"release_expired", "artifact_unavailable"},
+		http.StatusRequestEntityTooLarge: {"body_too_large"},
+		http.StatusUnprocessableEntity:   {"validation_failed", "artifact_invalid"},
+		http.StatusTooManyRequests:       {"budget_exhausted"},
+		http.StatusBadGateway:            {"artifact_redirect_denied", "client_rejected"},
+	}
+	for status, codes := range unavailable {
+		refusals[status] = codes
+	}
+	read := map[int][]string{
+		http.StatusBadRequest:          {"secret_in_url"},
+		http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+		http.StatusForbidden:           {"forbidden"},
+		http.StatusNotFound:            {"member_not_found"},
+		http.StatusConflict:            {"grab_conflict"},
+		http.StatusGone:                {"release_expired", "artifact_unavailable"},
+		http.StatusUnprocessableEntity: {"validation_failed"},
+	}
+	for status, codes := range unavailable {
+		read[status] = codes
+	}
+	return []operation{
+		{
+			op:       huma.Operation{OperationID: "searchReleases", Method: http.MethodPost, Path: Prefix + "/releases/search", Summary: "Search one indexer for releases", Tags: []string{"releases"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.searchReleases) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: refusals,
+		},
+		{
+			op:       huma.Operation{OperationID: "grabRelease", Method: http.MethodPost, Path: Prefix + "/grabs", Summary: "Grab one release", Tags: []string{"releases"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.grabRelease) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: refusals,
+		},
+		{
+			op:       huma.Operation{OperationID: "reconcileGrab", Method: http.MethodPost, Path: Prefix + "/grabs/{id}", Summary: "Reconcile one grab", Tags: []string{"releases"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.reconcileGrab) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: operationErrors(read, map[int][]string{
+				http.StatusForbidden:          {"cross_origin_denied"},
+				http.StatusMisdirectedRequest: {"host_forbidden"},
+				http.StatusTooManyRequests:    {"budget_exhausted"},
+				http.StatusBadGateway:         {"client_rejected"},
+			}),
+		},
+		{
+			op:       huma.Operation{OperationID: "getSelectedWork", Method: http.MethodGet, Path: Prefix + "/selected-work/{id}", Summary: "Read one selected download", Tags: []string{"releases"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.selectedWork) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: read,
+		},
+		{
+			op:       huma.Operation{OperationID: "removeSelected", Method: http.MethodPost, Path: Prefix + "/selected-work/removals", Summary: "Remove one selected member", Tags: []string{"releases"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.removeSelected) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: operationErrors(refusals, map[int][]string{http.StatusConflict: {"removal_conflict"}}),
+		},
+		{
+			op:       huma.Operation{OperationID: "recordCorrection", Method: http.MethodPost, Path: Prefix + "/corrections", Summary: "Record one accepted correction", Tags: []string{"releases"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.recordCorrection) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: operationErrors(refusals, map[int][]string{http.StatusConflict: {"correction_conflict"}}),
+		},
+	}
+}
+
+// acquisitionOperations registers the durable acquisition read. The member
+// admission and custody writers stay unpublished until they bind an execution
+// identity: an execution-less write names its subject in the body.
+func acquisitionOperations(h *handlers) []operation {
+	read := map[int][]string{
+		http.StatusBadRequest:          {"body_invalid", "secret_in_url"},
+		http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+		http.StatusForbidden:           {"forbidden"},
+		http.StatusNotFound:            {"acquisition_not_found"},
+		http.StatusUnprocessableEntity: {"validation_failed"},
+		http.StatusServiceUnavailable:  {"draining", "recovering"},
+	}
+	return []operation{
+		{
+			op:       huma.Operation{OperationID: "readAcquisition", Method: http.MethodPost, Path: Prefix + "/acquisitions/read", Summary: "Read the acquisition a client and release own", Tags: []string{"releases"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.acquisitionScope) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: read,
+		},
+	}
 }
 
 func (h *handlers) operationsBase() []operation {

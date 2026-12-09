@@ -2,6 +2,7 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { ApiError, session } from '../../lib/api';
 	import Indexers from '../../lib/settings/indexers.svelte';
+	import Clients from '../../lib/settings/clients.svelte';
 	import Metadata from '../../lib/settings/metadata.svelte';
 	import Profiles from '../../lib/settings/profiles.svelte';
 	import Status from '../../lib/ui/Status.svelte';
@@ -50,5 +51,6 @@
 		<Profiles editable={canManage} />
 		<Metadata editable={canProviders} />
 		<Indexers editable={canProviders} refresh={indexerRefresh.data} />
+		<Clients />
 	{/if}
 </main>

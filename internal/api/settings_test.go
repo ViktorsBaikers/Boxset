@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/client"
 	"github.com/ViktorsBaikers/Boxset/internal/profile"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
@@ -182,5 +183,99 @@ func TestProfileReadAndEditContract(t *testing.T) {
 	}
 	if updated.Revision != target.Revision+1 || updated.Cutoff != target.Cutoff || len(updated.Items) != 19 {
 		t.Fatalf("updated = %+v", updated)
+	}
+}
+
+type clientFake struct {
+	fakeService
+	schema ClientSchema
+	view   ClientView
+	save   client.ConfigSave
+	tested string
+	err    error
+}
+
+func (f *clientFake) ClientSchema(context.Context, client.ConfigSchemaQuery) (ClientSchema, error) {
+	return f.schema, f.err
+}
+
+func (f *clientFake) SaveClientConfig(_ context.Context, save client.ConfigSave) (ClientView, error) {
+	f.save = save
+	return f.view, f.err
+}
+
+func (f *clientFake) ClientConfig(context.Context, string) (ClientView, error) {
+	return f.view, f.err
+}
+
+func (f *clientFake) TestClientConfig(_ context.Context, id string) (ClientTest, error) {
+	f.tested = id
+	return ClientTest{State: "ok"}, f.err
+}
+
+func TestClientConfigHTTP(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	view := ClientView{
+		ID: "cinema", Revision: 1, Kind: "qbittorrent", Name: "Cinema", Enabled: true,
+		Protocol: "torrent", Priority: 5, Implementation: "qbittorrent", Version: "5.0.0", APIVersion: "2",
+		OriginScheme: "https", OriginHost: "127.0.0.1", OriginPort: 8443, Category: "movies",
+		PinConfigured: true, Credentials: []string{"password", "username"},
+	}
+	svc := &clientFake{
+		schema: ClientSchema{ID: "qbittorrent.qbittorrent", Revision: 1, Digest: digest, Implementation: "qbittorrent", Version: "5.0.0", APIVersion: "2",
+			Fields: []ClientField{{Field: "username", Type: "text", Required: true, Masked: true}}},
+		view: view,
+	}
+	mux := http.NewServeMux()
+	New(mux, svc)
+	manage := []string{auth.RightProvidersManage}
+
+	w := settingsRequest(t, mux, "GET", "/settings/clients/schema?kind=qbittorrent", "", manage, "cookie")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"masked":true`) {
+		t.Fatalf("schema = %d %s", w.Code, w.Body.String())
+	}
+
+	const password = "s3cret-credential"
+	const pin = "cGlucGlu"
+	body := `{"clientId":"cinema","requestId":"` + strings.Repeat("b", 32) + `","kind":"qbittorrent","implementation":"qbittorrent","version":"5.0.0","apiVersion":"2","schemaRevision":1,"schemaDigest":"` + digest + `","fields":["username","name","originScheme","originHost","originPort","tlsPin"],"values":{"name":"Cinema","originScheme":"https","originHost":"127.0.0.1","originPort":8443,"tlsPinSPKI":"` + pin + `"},"secrets":[{"field":"username","action":"replace","value":"` + password + `"}]}`
+	w = settingsRequest(t, mux, "POST", "/settings/clients", body, manage, "cookie")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", w.Code, w.Body.String())
+	}
+	if svc.save.Request.Mode != client.ModeCreate || svc.save.Request.ClientID != "cinema" ||
+		len(svc.save.Secrets) != 1 || string(svc.save.Secrets[0].Value) != password {
+		t.Fatalf("saved = %+v", svc.save)
+	}
+	if strings.Contains(w.Body.String(), password) || strings.Contains(w.Body.String(), pin) {
+		t.Fatal("client response echoed a credential or pin")
+	}
+
+	w = settingsRequest(t, mux, "PATCH", "/settings/clients/cinema", `{"requestId":"`+strings.Repeat("c", 32)+`","expectedRevision":1,"schemaRevision":1,"schemaDigest":"`+digest+`","fields":["password"],"values":{},"secrets":[{"field":"password","action":"replace","value":"next-credential"}]}`, manage, "cookie")
+	if w.Code != http.StatusOK || svc.save.Request.Mode != client.ModePatch || svc.save.Request.ClientID != "cinema" ||
+		svc.save.ExpectedRevision == nil || *svc.save.ExpectedRevision != 1 || string(svc.save.Secrets[0].Value) != "next-credential" {
+		t.Fatalf("patch = %d %+v %s", w.Code, svc.save, w.Body.String())
+	}
+
+	w = settingsRequest(t, mux, "PATCH", "/settings/clients/cinema", `{"requestId":"`+strings.Repeat("e", 32)+`","expectedRevision":1,"schemaRevision":1,"schemaDigest":"`+digest+`","fields":["password"],"values":{},"secrets":[{"field":"password","action":"keep","value":"dropped-value"}]}`, manage, "cookie")
+	if w.Code != http.StatusOK || len(svc.save.Secrets) != 1 || string(svc.save.Secrets[0].Value) != "dropped-value" {
+		t.Fatalf("keep value = %d %+v %s", w.Code, svc.save.Secrets, w.Body.String())
+	}
+
+	w = settingsRequest(t, mux, "POST", "/settings/clients/cinema/test", "", manage, "cookie")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"ok"`) || svc.tested != "cinema" {
+		t.Fatalf("test = %d %s", w.Code, w.Body.String())
+	}
+
+	svc.err = client.ErrConfigConflict
+	if w := settingsRequest(t, mux, "PATCH", "/settings/clients/cinema", `{"requestId":"`+strings.Repeat("d", 32)+`","expectedRevision":2,"schemaRevision":1,"schemaDigest":"`+digest+`","fields":["category"],"values":{"category":"other"},"secrets":[]}`, manage, "cookie"); w.Code != http.StatusConflict || problemCode(t, w) != "client_conflict" {
+		t.Fatalf("conflict = %d %s", w.Code, w.Body.String())
+	}
+	svc.err = client.ErrPinMismatch
+	if w := settingsRequest(t, mux, "POST", "/settings/clients/cinema/test", "", manage, "cookie"); w.Code != http.StatusConflict || problemCode(t, w) != "client_pin_mismatch" {
+		t.Fatalf("pin = %d %s", w.Code, w.Body.String())
+	}
+	svc.err = auth.ErrForbidden
+	if w := settingsRequest(t, mux, "GET", "/settings/clients/cinema", "", manage, "cookie"); w.Code != http.StatusForbidden || problemCode(t, w) != "forbidden" {
+		t.Fatalf("denied = %d %s", w.Code, w.Body.String())
 	}
 }

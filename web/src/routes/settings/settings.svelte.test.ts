@@ -73,6 +73,11 @@ type Phase = {
 	denyIndexers?: boolean;
 	createIndexer?: (body: unknown) => Response;
 	updateIndexer?: (body: unknown) => Response;
+	clientSchema?: () => Response;
+	createClient?: (body: unknown) => Response;
+	testClient?: () => Response;
+	denyClients?: boolean;
+	clientView?: unknown;
 };
 const calls: string[] = [];
 
@@ -137,6 +142,26 @@ function fixture(phase: Phase) {
 			return phase.metadata
 				? phase.metadata()
 				: Response.json({ configured: true, masked: '••••abcd', source: 'stored' });
+		}
+		if (path === '/api/v1/settings/clients/schema') {
+			if (phase.denyClients || !phase.clientSchema)
+				return Response.json({ status: 403, code: 'forbidden' }, { status: 403 });
+			return phase.clientSchema();
+		}
+		if (path === '/api/v1/settings/clients' && request.method === 'POST') {
+			return phase.createClient
+				? phase.createClient(await request.json())
+				: Response.json({ status: 403, code: 'forbidden' }, { status: 403 });
+		}
+		if (path.startsWith('/api/v1/settings/clients/')) {
+			if (path.endsWith('/test')) {
+				return phase.testClient
+					? phase.testClient()
+					: Response.json({ status: 403, code: 'forbidden' }, { status: 403 });
+			}
+			return phase.clientView
+				? Response.json(phase.clientView)
+				: Response.json({ status: 403, code: 'forbidden' }, { status: 403 });
 		}
 		if (
 			path === '/api/v1/indexers' ||
@@ -462,4 +487,112 @@ test('an indexer can be enabled after its Test', async () => {
 	expect(patched).toMatchObject({ enabled: true, key: 'news', expectedRevision: 2 });
 	await expect.element(page.getByText('Enabled')).toBeVisible();
 	expect(page.getByRole('button', { name: 'Enable News' }).query()).toBeNull();
+});
+
+const clientSchemaFixture = {
+	id: 'qbittorrent.qbittorrent',
+	revision: 1,
+	digest: 'a'.repeat(64),
+	implementation: 'qbittorrent',
+	version: '5.0.0',
+	apiVersion: '2',
+	fields: [
+		{
+			field: 'username',
+			type: 'text',
+			required: true,
+			masked: true,
+			readOnly: false,
+			nullable: false,
+			maxLength: 4096
+		},
+		{
+			field: 'password',
+			type: 'text',
+			required: true,
+			masked: true,
+			readOnly: false,
+			nullable: false,
+			maxLength: 4096
+		},
+		{
+			field: 'category',
+			type: 'text',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: false,
+			maxLength: 64
+		}
+	]
+};
+
+const clientViewFixture = {
+	id: 'cinema',
+	revision: 1,
+	kind: 'qbittorrent',
+	name: 'Cinema',
+	enabled: true,
+	protocol: 'torrent',
+	priority: 5,
+	implementation: 'qbittorrent',
+	version: '5.0.0',
+	apiVersion: '2',
+	originScheme: 'https',
+	originHost: '127.0.0.1',
+	originPort: 8443,
+	category: 'movies',
+	pinConfigured: true,
+	credentials: ['password', 'username']
+};
+
+test('the settings route mounts the download client surface with add, Test and pin', async () => {
+	let created: unknown;
+	fixture({
+		session: confirmedSession([
+			'status:read',
+			'library:read',
+			'library:manage',
+			'providers:manage'
+		]),
+		clientSchema: () => Response.json(structuredClone(clientSchemaFixture)),
+		createClient: (body) => {
+			created = body;
+			return Response.json(structuredClone(clientViewFixture), { status: 201 });
+		},
+		testClient: () => Response.json({ state: 'ok' })
+	});
+	await renderPage();
+	await expect.element(page.getByRole('textbox', { name: 'Client ID' })).toBeVisible();
+	expect(calls).toContain('/api/v1/settings/clients/schema');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Client ID' }), 'cinema');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }).nth(1), 'Cinema');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Host' }), '127.0.0.1');
+	await userEvent.fill(page.getByRole('spinbutton', { name: 'Port' }), '8443');
+	await userEvent.fill(page.getByLabelText(/Username/), 'owner');
+	await userEvent.fill(page.getByLabelText(/Password/), 'secret-1');
+	await userEvent.fill(page.getByLabelText('Certificate fingerprint (SPKI, base64)'), 'cGlucGlu');
+	await userEvent.click(page.getByLabelText('I confirmed this fingerprint with the client owner.'));
+	await page.getByRole('button', { name: 'Add client' }).click();
+	await expect.element(page.getByText('Saved Cinema.')).toBeVisible();
+	expect(created).toMatchObject({
+		clientId: 'cinema',
+		values: expect.objectContaining({ tlsPinSPKI: 'cGlucGlu' })
+	});
+	await page.getByRole('button', { name: 'Test Cinema' }).click();
+	await expect.element(page.getByText('Cinema answered.')).toBeVisible();
+	expect(calls).toContain('/api/v1/settings/clients/cinema/test');
+	expect(document.body.textContent).not.toContain('secret-1');
+});
+
+test('an account without provider management sees the client denial', async () => {
+	fixture({
+		session: confirmedSession(['status:read', 'library:read', 'library:manage']),
+		denyClients: true
+	});
+	await renderPage();
+	await expect
+		.element(page.getByText('This account cannot manage download clients.'))
+		.toBeVisible();
+	expect(page.getByRole('button', { name: 'Add client' }).query()).toBeNull();
 });

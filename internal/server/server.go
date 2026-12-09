@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -23,13 +24,17 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/bounded"
+	"github.com/ViktorsBaikers/Boxset/internal/client"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
+	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/profile"
+	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
@@ -82,6 +87,14 @@ type Backend struct {
 	Metadata *metadata.Client
 	// Indexer is the installation's configured source owner.
 	Indexer *indexer.Source
+	// Grab is the selected-work owner; GrabDrivers builds one configured
+	// download client participant.
+	Grab        *grab.Service
+	GrabDrivers grab.DriverSource
+	// Clients is the canonical download-client configuration participant and
+	// Secrets reads the installation key a fresh acceptance seals under.
+	Clients *client.ConfigService
+	Secrets *secret.Store
 }
 
 // Server is one http.Server with the recorded runtime bounds and a lifecycle state.
@@ -486,6 +499,262 @@ func profileItems(items []api.ProfileQuality) []profile.Item {
 		out = append(out, profile.Item{Quality: item.Quality, Allowed: item.Allowed, CustomFormatScore: item.CustomFormatScore})
 	}
 	return out
+}
+
+// SearchIndexer runs one finite interactive search on a configured source.
+func (s *Server) SearchIndexer(ctx context.Context, id int64, query string) (indexer.RSSResult, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return indexer.RSSResult{}, api.NewProblem(503, "recovering")
+	}
+	result, err := b.Indexer.Search(ctx, indexer.SourceID(id), query)
+	// A spent budget or a full queue is the query's refusal, not this source's
+	// unavailable state: the documented answer keeps its status and wait.
+	var refused *outbound.Error
+	if err != nil && errors.As(err, &refused) {
+		switch refused.Reason {
+		case outbound.ReasonBudgetExhausted:
+			seconds := 1
+			if wait, conv := strconv.Atoi(refused.Params["retry_after_s"]); conv == nil && wait >= 1 {
+				seconds = wait
+			}
+			return indexer.RSSResult{}, api.WithRetryAfter(api.NewProblem(http.StatusTooManyRequests, refused.Reason), seconds)
+		case outbound.ReasonQueueFull:
+			return indexer.RSSResult{}, api.NewProblem(http.StatusServiceUnavailable, refused.Reason)
+		}
+	}
+	return result, err
+}
+
+// Grab hands one selected release to its client after durable intent.
+func (s *Server) Grab(ctx context.Context, actor auth.Actor, req grab.Request) (grab.Receipt, error) {
+	b := s.backend.Load()
+	if b == nil || b.Grab == nil {
+		return grab.Receipt{}, api.NewProblem(503, "recovering")
+	}
+	return b.Grab.Grab(ctx, actor, req)
+}
+
+// Reconcile resolves one unknown grab outcome through the client's own item.
+func (s *Server) Reconcile(ctx context.Context, actor auth.Actor, id int64) (grab.Receipt, error) {
+	b := s.backend.Load()
+	if b == nil || b.Grab == nil {
+		return grab.Receipt{}, api.NewProblem(503, "recovering")
+	}
+	return b.Grab.Reconcile(ctx, actor, id)
+}
+
+// SelectedWork reads one selected download and its members.
+func (s *Server) SelectedWork(ctx context.Context, id int64) (grab.WorkView, error) {
+	b := s.backend.Load()
+	if b == nil || b.Grab == nil {
+		return grab.WorkView{}, api.NewProblem(503, "recovering")
+	}
+	return b.Grab.SelectedWork(ctx, id)
+}
+
+// Remove removes one selected member under its recorded effect.
+func (s *Server) Remove(ctx context.Context, actor auth.Actor, req grab.RemovalRequest) (grab.Receipt, error) {
+	b := s.backend.Load()
+	if b == nil || b.Grab == nil {
+		return grab.Receipt{}, api.NewProblem(503, "recovering")
+	}
+	return b.Grab.Remove(ctx, actor, req)
+}
+
+// RecordCorrection records one accepted correction against its operation.
+func (s *Server) RecordCorrection(ctx context.Context, actor auth.Actor, binding grab.CorrectionBinding, members []grab.CorrectionMember) (int64, error) {
+	b := s.backend.Load()
+	if b == nil || b.Grab == nil {
+		return 0, api.NewProblem(503, "recovering")
+	}
+	return b.Grab.RecordCorrection(ctx, actor, binding, members)
+}
+
+// Correction reads one recorded correction.
+func (s *Server) Correction(ctx context.Context, namespace string, id int64) (grab.CorrectionView, error) {
+	b := s.backend.Load()
+	if b == nil || b.Grab == nil {
+		return grab.CorrectionView{}, api.NewProblem(503, "recovering")
+	}
+	return b.Grab.Correction(ctx, namespace, id)
+}
+
+// Acquisition reads the durable acquisition a client and release pair own.
+func (s *Server) Acquisition(ctx context.Context, clientID, releaseKey string) (library.AcquisitionScope, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.AcquisitionScope{}, api.NewProblem(503, "recovering")
+	}
+	return b.Library.Acquisition(ctx, clientID, releaseKey)
+}
+
+// Admit records one corroborated member admission.
+func (s *Server) Admit(ctx context.Context, workID, slotID, observationID int64, decision, reason string) error {
+	b := s.backend.Load()
+	if b == nil || b.Grab == nil {
+		return api.NewProblem(503, "recovering")
+	}
+	return b.Grab.Admit(ctx, workID, slotID, observationID, decision, reason)
+}
+
+// Custody records one member's placed custody state.
+func (s *Server) Custody(ctx context.Context, workID, slotID int64, rootKey, relativePath, state string) error {
+	b := s.backend.Load()
+	if b == nil || b.Grab == nil {
+		return api.NewProblem(503, "recovering")
+	}
+	return b.Grab.Custody(ctx, workID, slotID, rootKey, relativePath, state)
+}
+
+// ClientSchema reads the admitted field inventory of one configured client, or
+// the server-owned inventory of an explicit create profile.
+func (s *Server) ClientSchema(ctx context.Context, query client.ConfigSchemaQuery) (api.ClientSchema, error) {
+	b := s.backend.Load()
+	if b == nil || b.Clients == nil {
+		return api.ClientSchema{}, api.NewProblem(503, "recovering")
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return api.ClientSchema{}, api.NewProblem(401, "credential_invalid")
+	}
+	// A create inventory carries the same recorded protocol versions the client
+	// participant declares; the caller reads them back in the response.
+	if query.ClientID == "" {
+		switch query.Kind {
+		case client.ClientQBittorrent:
+			if query.Implementation == "" {
+				query.Implementation = string(client.ClientQBittorrent)
+			}
+			if query.Version == "" {
+				query.Version = "5.0.0"
+			}
+		case client.ClientSABnzbd:
+			if query.Implementation == "" {
+				query.Implementation = string(client.ClientSABnzbd)
+			}
+			if query.Version == "" {
+				query.Version = "4.0.0"
+			}
+		default:
+			return api.ClientSchema{}, api.NewProblem(422, "validation_failed")
+		}
+		if query.APIVersion == "" {
+			query.APIVersion = "2"
+		}
+	}
+	schema, err := b.Clients.ReadSchema(ctx, actor, query, s)
+	if err != nil {
+		return api.ClientSchema{}, err
+	}
+	return clientSchema(schema), nil
+}
+
+func clientSchema(schema client.ConfigSchema) api.ClientSchema {
+	out := api.ClientSchema{
+		ID: schema.ID, Revision: schema.Revision, Digest: schema.Digest,
+		Implementation: schema.Implementation, Version: schema.Version, APIVersion: schema.APIVersion,
+		Fields: make([]api.ClientField, 0, len(schema.Fields)),
+	}
+	for _, field := range schema.Fields {
+		out.Fields = append(out.Fields, api.ClientField{
+			Field: field.Field, Type: field.Type, Required: field.Required, Masked: field.Secret,
+			ReadOnly: field.ReadOnly, Nullable: field.Nullable, MaxLength: field.MaxLength,
+		})
+	}
+	return out
+}
+
+// SaveClientConfig accepts one create or patch under the installation's current
+// key and the caller's rechecked providers:manage right.
+func (s *Server) SaveClientConfig(ctx context.Context, save client.ConfigSave) (api.ClientView, error) {
+	b := s.backend.Load()
+	if b == nil || b.Clients == nil || b.Secrets == nil {
+		return api.ClientView{}, api.NewProblem(503, "recovering")
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return api.ClientView{}, api.NewProblem(401, "credential_invalid")
+	}
+	keyID, ok, err := b.Secrets.CurrentKeyID(ctx)
+	if err != nil {
+		return api.ClientView{}, err
+	}
+	if !ok {
+		return api.ClientView{}, api.NewProblem(503, "recovering")
+	}
+	key, err := b.Secrets.ReadKey(keyID)
+	if err != nil {
+		return api.ClientView{}, err
+	}
+	result, err := b.Clients.Save(ctx, actor, save, client.ConfigKey{ID: keyID, Bytes: key}, s)
+	if err != nil {
+		return api.ClientView{}, err
+	}
+	return clientView(result.Config), nil
+}
+
+// ClientConfig reads one configured client after the same current-authority
+// recheck a fresh write performs.
+func (s *Server) ClientConfig(ctx context.Context, id string) (api.ClientView, error) {
+	b := s.backend.Load()
+	if b == nil || b.Clients == nil {
+		return api.ClientView{}, api.NewProblem(503, "recovering")
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return api.ClientView{}, api.NewProblem(401, "credential_invalid")
+	}
+	if _, err := b.Clients.ReadSchema(ctx, actor, client.ConfigSchemaQuery{ClientID: id}, s); err != nil {
+		return api.ClientView{}, err
+	}
+	cfg, _, err := b.Clients.LoadConfig(ctx, id)
+	if err != nil {
+		return api.ClientView{}, err
+	}
+	return clientView(cfg), nil
+}
+
+// TestClientConfig constructs the real protocol participant and runs its Test.
+func (s *Server) TestClientConfig(ctx context.Context, id string) (api.ClientTest, error) {
+	b := s.backend.Load()
+	if b == nil || b.Clients == nil || b.GrabDrivers == nil {
+		return api.ClientTest{}, api.NewProblem(503, "recovering")
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return api.ClientTest{}, api.NewProblem(401, "credential_invalid")
+	}
+	if _, err := b.Clients.ReadSchema(ctx, actor, client.ConfigSchemaQuery{ClientID: id}, s); err != nil {
+		return api.ClientTest{}, err
+	}
+	driver, err := b.GrabDrivers.Driver(ctx, id)
+	if err != nil {
+		return api.ClientTest{}, err
+	}
+	if err := driver.Test(ctx); err != nil {
+		return api.ClientTest{}, err
+	}
+	return api.ClientTest{State: "ok"}, nil
+}
+
+// clientView reports only the presence of a pin and credential fields; neither
+// value is ever part of the response.
+func clientView(cfg client.ClientConfig) api.ClientView {
+	view := api.ClientView{
+		ID: cfg.ID, Revision: cfg.Revision, Kind: cfg.Kind.String(), Name: cfg.Name,
+		Enabled: cfg.Enabled, Protocol: string(cfg.Protocol), Priority: cfg.Priority,
+		Implementation: cfg.Implementation, Version: cfg.Version, APIVersion: cfg.APIVersion,
+		OriginScheme: cfg.OriginScheme, OriginHost: cfg.OriginHost, OriginPort: cfg.OriginPort,
+		Category: cfg.Category, PinConfigured: cfg.TLSPinSPKI != "",
+		Settings: cfg.Settings, RemoveCompletedDownloads: cfg.RemoveCompletedDownloads,
+		RemoveFailedDownloads: cfg.RemoveFailedDownloads, Credentials: make([]string, 0, len(cfg.Credentials)),
+	}
+	for _, binding := range cfg.Credentials {
+		view.Credentials = append(view.Credentials, binding.Field)
+	}
+	slices.Sort(view.Credentials)
+	return view
 }
 
 // ListLibraries is the add flow's library choice: the configured libraries a

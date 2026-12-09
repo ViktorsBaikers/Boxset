@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/client"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
@@ -38,6 +42,11 @@ type Effects struct {
 	Keys     *auth.Keys
 	Hub      *events.Hub
 	Indexer  *indexer.Source
+	Grab     *grab.Service
+	Spool    *grab.Spool
+	Clients  *client.ConfigService
+	Secrets  *secret.Store
+	Drivers  *clientDrivers
 	Log      *slog.Logger
 }
 
@@ -47,6 +56,9 @@ type Effects struct {
 func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logger, current auth.CurrentAuthority) (*Effects, error) {
 	if db == nil || setup == nil {
 		return nil, errors.New("server: effects without a store")
+	}
+	if cfg.DataDir == "" {
+		return nil, errors.New("server: effects without a data directory")
 	}
 	now := cfg.Now
 	if now == nil {
@@ -111,7 +123,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	// slot is its slot, so a physical send spends the same ceiling the attempts do,
 	// and the composition's clock is its clock, so a budget wait is the one the
 	// runtime already measures.
-	client := outbound.New(outbound.Config{
+	httpClient := outbound.New(outbound.Config{
 		Resolver:       cfg.Outbound.Resolver,
 		Slot:           runtime.Slot,
 		Now:            cfg.Now,
@@ -121,10 +133,26 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		ForbiddenHosts: cfg.Outbound.ForbiddenHosts,
 		Budget:         budgetStore{db: db},
 	})
-	if err := client.RestoreBudget(context.Background()); err != nil {
+	if err := httpClient.RestoreBudget(context.Background()); err != nil {
 		return nil, err
 	}
-	source = indexer.New(db, client, secret.New(db, cfg.DataDir), indexer.Config{Now: cfg.Now, Log: log})
+	secrets := secret.New(db, cfg.DataDir)
+	source = indexer.New(db, httpClient, secrets, indexer.Config{Now: cfg.Now, Log: log})
+	configs := client.NewConfigService(db, secrets)
+	drivers := &clientDrivers{
+		configs: configs, http: httpClient, cfg: outbound.Config{
+			Resolver: cfg.Outbound.Resolver, Slot: runtime.Slot, Now: cfg.Now, After: cfg.After,
+			Version: cfg.Version, ForbiddenHosts: cfg.Outbound.ForbiddenHosts, Budget: budgetStore{db: db},
+		},
+	}
+	spool, err := grab.OpenSpool(filepath.Join(cfg.DataDir, "spool"))
+	if err != nil {
+		return nil, fmt.Errorf("server: artifact spool: %w", err)
+	}
+	grabs := grab.New(db, grab.Config{
+		Spool: spool, Drivers: drivers, Fetcher: grab.NewSourceFetcher(source),
+		Now: cfg.Now, Current: current,
+	})
 	// An installation that configured a source before this build has no RSS
 	// schedule row yet. Seeding it here composes the one schedule a restart keeps:
 	// an existing row is left untouched, so the stored instant is not rewritten.
@@ -160,9 +188,9 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	return &Effects{
 		DB:       db,
 		Jobs:     runtime,
-		Outbound: client,
+		Outbound: httpClient,
 		Library:  lib,
-		Metadata: metadata.NewClient(db, client, secret.New(db, cfg.DataDir), metadata.Config{
+		Metadata: metadata.NewClient(db, httpClient, secrets, metadata.Config{
 			EnvKey:    cfg.MetadataEnvKey,
 			Authorize: recheck(auth.RightProvidersManage),
 		}),
@@ -171,6 +199,11 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Keys:     setup.Sessions().Keys(),
 		Hub:      hub,
 		Indexer:  source,
+		Grab:     grabs,
+		Spool:    spool,
+		Clients:  configs,
+		Secrets:  secrets,
+		Drivers:  drivers,
 		Log:      log,
 	}, nil
 }
@@ -424,4 +457,71 @@ func identityFact[T any](fact *indexer.Fact[T]) *decision.IdentityFact {
 		return nil
 	}
 	return &decision.IdentityFact{State: string(fact.State), Value: fmt.Sprint(fact.Value), Source: fact.Source}
+}
+
+// clientDrivers builds one configured client participant. The stored pin is
+// selected on every call, so a rotated pin takes effect without rebuilding the
+// composition.
+type clientDrivers struct {
+	configs *client.ConfigService
+	http    *outbound.Client
+	cfg     outbound.Config
+
+	mu     sync.Mutex
+	pinned map[string]*outbound.Client
+}
+
+func (d *clientDrivers) Driver(ctx context.Context, clientID string) (client.Driver, error) {
+	cfg, _, err := d.configs.LoadConfig(ctx, clientID)
+	if err != nil {
+		return nil, err
+	}
+	httpClient := d.http
+	if cfg.TLSPinSPKI != "" {
+		httpClient, err = d.pinnedClient(ctx, cfg.TLSPinSPKI)
+		if err != nil {
+			return nil, err
+		}
+	}
+	driver, err := client.NewDriver(ctx, d.configs, httpClient, cfg.TLSPinSPKI, clientID)
+	if err != nil {
+		return nil, err
+	}
+	return driver, nil
+}
+
+// pinnedClient retains one outbound client per confirmed pin: the pin is fixed
+// on the transport at construction, so a safe read's merged flight carries it.
+func (d *clientDrivers) pinnedClient(ctx context.Context, pin string) (*outbound.Client, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pinned == nil {
+		d.pinned = map[string]*outbound.Client{}
+	}
+	if existing, ok := d.pinned[pin]; ok {
+		return existing, nil
+	}
+	cfg := d.cfg
+	cfg.Transport = client.PinnedTransport(pin)
+	built := outbound.New(cfg)
+	if err := built.RestoreBudget(ctx); err != nil {
+		return nil, err
+	}
+	d.pinned[pin] = built
+	return built, nil
+}
+
+// Close ends every pin-scoped client before the shared client drains.
+func (d *clientDrivers) Close(ctx context.Context) error {
+	d.mu.Lock()
+	clients := d.pinned
+	d.pinned = nil
+	d.mu.Unlock()
+	var failures []error
+	for _, pinned := range clients {
+		if err := pinned.Close(ctx); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
 }

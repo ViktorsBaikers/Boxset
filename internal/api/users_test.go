@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -567,5 +568,76 @@ func TestUserWriteFailureDoesNotPublish(t *testing.T) {
 			}
 			t.Logf("USER-WRITE-FAILURE boundary=%s published=false rows_revision_validator_unchanged=true", failure)
 		})
+	}
+}
+
+type grabHTTPService struct {
+	fakeService
+	request grab.Request
+	receipt grab.Receipt
+}
+
+func (g *grabHTTPService) Grab(_ context.Context, _ auth.Actor, req grab.Request) (grab.Receipt, error) {
+	g.request = req
+	return g.receipt, nil
+}
+func (g *grabHTTPService) Reconcile(context.Context, auth.Actor, int64) (grab.Receipt, error) {
+	return g.receipt, nil
+}
+func (g *grabHTTPService) SelectedWork(context.Context, int64) (grab.WorkView, error) {
+	return grab.WorkView{}, nil
+}
+func (g *grabHTTPService) Remove(context.Context, auth.Actor, grab.RemovalRequest) (grab.Receipt, error) {
+	return g.receipt, nil
+}
+func (g *grabHTTPService) RecordCorrection(context.Context, auth.Actor, grab.CorrectionBinding, []grab.CorrectionMember) (int64, error) {
+	return 1, nil
+}
+func (g *grabHTTPService) Correction(context.Context, string, int64) (grab.CorrectionView, error) {
+	return grab.CorrectionView{}, nil
+}
+
+func TestGrabStreamHTTP(t *testing.T) {
+	svc := &grabHTTPService{receipt: grab.Receipt{SelectedWorkID: 7, IntentID: 8, State: "submitted"}}
+	mux := http.NewServeMux()
+	New(mux, svc)
+	body := `{"clientId":"cinema","releaseId":11,"releaseRevision":2,"searchId":21,"queryId":31,"artifactId":41,"artifactKind":"torrent","releaseKey":"rel-11","title":"Dune 2021 1080p","protocol":"torrent","slots":[1],"executionId":55}`
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/grabs", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r = r.WithContext(auth.WithActor(r.Context(), auth.Actor{}))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("grab = %d %s", w.Code, w.Body.String())
+	}
+	if svc.request.Execution.ID != 55 || svc.request.ClientID != "cinema" || svc.request.Release.ID != 11 {
+		t.Fatalf("request = %+v", svc.request)
+	}
+	if strings.Contains(w.Body.String(), `"userId"`) || !strings.Contains(w.Body.String(), `"state":"submitted"`) {
+		t.Fatalf("grab response = %s", w.Body.String())
+	}
+	// The request body has no identity member: only executionId names the
+	// durable operation the server rechecks.
+	raw, err := Document()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]any `json:"properties"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"userId", "subjectKey", "username"} {
+		if _, ok := doc.Components.Schemas["GrabInput"].Properties[forbidden]; ok {
+			t.Fatalf("GrabInput carries body identity %s", forbidden)
+		}
+	}
+	if _, ok := doc.Components.Schemas["GrabInput"].Properties["executionId"]; !ok {
+		t.Fatal("GrabInput lacks executionId")
 	}
 }

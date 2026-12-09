@@ -261,6 +261,71 @@ var expected = map[string]struct {
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"409": {"metadata_key_missing", "metadata_key_unreadable"}, "422": {"validation_failed", "metadata_key_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"POST /api/v1/releases/search": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"member_not_found", "source_not_found"}, "409": {"release_blocked", "grab_conflict", "source_disabled", "source_unhealthy", "grab_unknown_outcome"},
+		"410": {"release_expired", "artifact_unavailable"}, "413": {"body_too_large"}, "422": {"validation_failed", "artifact_invalid"},
+		"429": {"budget_exhausted"}, "500": {"internal_error"}, "502": {"artifact_redirect_denied", "client_rejected"}, "503": {"draining", "recovering", "queue_full"},
+	}},
+	"POST /api/v1/grabs": {ClassPrincipal, auth.RightLibraryManage, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"member_not_found", "source_not_found"}, "409": {"release_blocked", "grab_conflict", "source_disabled", "source_unhealthy", "grab_unknown_outcome"},
+		"410": {"release_expired", "artifact_unavailable"}, "413": {"body_too_large"}, "422": {"validation_failed", "artifact_invalid"},
+		"429": {"budget_exhausted"}, "500": {"internal_error"}, "502": {"artifact_redirect_denied", "client_rejected"}, "503": {"draining", "recovering", "queue_full"},
+	}},
+	"POST /api/v1/grabs/{id}": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"member_not_found"}, "409": {"grab_conflict"}, "410": {"release_expired", "artifact_unavailable"},
+		"421": {"host_forbidden"}, "422": {"validation_failed"}, "429": {"budget_exhausted"}, "500": {"internal_error"},
+		"502": {"client_rejected"}, "503": {"draining", "recovering", "queue_full"},
+	}},
+	"GET /api/v1/selected-work/{id}": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"member_not_found"}, "409": {"grab_conflict"}, "410": {"release_expired", "artifact_unavailable"},
+		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering", "queue_full"},
+	}},
+	"POST /api/v1/selected-work/removals": {ClassPrincipal, auth.RightLibraryManage, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"member_not_found", "source_not_found"}, "409": {"release_blocked", "grab_conflict", "source_disabled", "source_unhealthy", "grab_unknown_outcome", "removal_conflict"},
+		"410": {"release_expired", "artifact_unavailable"}, "413": {"body_too_large"}, "422": {"validation_failed", "artifact_invalid"},
+		"429": {"budget_exhausted"}, "500": {"internal_error"}, "502": {"artifact_redirect_denied", "client_rejected"}, "503": {"draining", "recovering", "queue_full"},
+	}},
+	"POST /api/v1/corrections": {ClassPrincipal, auth.RightLibraryManage, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"member_not_found", "source_not_found"}, "409": {"release_blocked", "grab_conflict", "source_disabled", "source_unhealthy", "grab_unknown_outcome", "correction_conflict"},
+		"410": {"release_expired", "artifact_unavailable"}, "413": {"body_too_large"}, "422": {"validation_failed", "artifact_invalid"},
+		"429": {"budget_exhausted"}, "500": {"internal_error"}, "502": {"artifact_redirect_denied", "client_rejected"}, "503": {"draining", "recovering", "queue_full"},
+	}},
+	"POST /api/v1/acquisitions/read": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"acquisition_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/settings/clients/schema": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"client_not_found"}, "409": {"client_schema_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/settings/clients/{id}": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"client_not_found"}, "409": {"client_schema_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/settings/clients": {ClassPrincipal, auth.RightProvidersManage, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"client_not_found"}, "409": {"client_conflict", "client_key_unavailable", "client_schema_conflict", "client_pin_mismatch"},
+		"413": {"body_too_large"}, "422": {"validation_failed", "client_patch_empty", "client_secret_required", "client_test_failed"},
+		"429": {"budget_exhausted"}, "500": {"internal_error"}, "503": {"queue_full", "draining", "recovering"},
+	}},
+	"PATCH /api/v1/settings/clients/{id}": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"client_not_found"}, "409": {"client_conflict", "client_key_unavailable", "client_schema_conflict", "client_pin_mismatch"},
+		"413": {"body_too_large"}, "422": {"validation_failed", "client_patch_empty", "client_secret_required", "client_test_failed"},
+		"429": {"budget_exhausted"}, "500": {"internal_error"}, "503": {"queue_full", "draining", "recovering"},
+	}},
+	"POST /api/v1/settings/clients/{id}/test": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"client_not_found"}, "409": {"client_conflict", "client_key_unavailable", "client_schema_conflict", "client_pin_mismatch"},
+		"413": {"body_too_large"}, "422": {"validation_failed", "client_patch_empty", "client_secret_required", "client_test_failed"},
+		"429": {"budget_exhausted"}, "500": {"internal_error"}, "503": {"queue_full", "draining", "recovering"},
+	}},
 }
 
 func TestOpenAPISemantics(t *testing.T) {

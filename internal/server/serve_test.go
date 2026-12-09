@@ -481,6 +481,100 @@ func TestServeJobsRoute(t *testing.T) {
 		t.Fatal("the jobs page carried no items list, want an empty page rather than a refusal")
 	}
 
+	// The client settings and grab surfaces answer from the composition Start
+	// attached: an attached-but-empty capability would refuse 503.
+	schemaRequest, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/api/v1/settings/clients/schema?kind=qbittorrent", nil)
+	if err != nil {
+		t.Fatalf("schema request: %v", err)
+	}
+	schemaRequest.AddCookie(&http.Cookie{Name: cookies[0].Name, Value: cookies[0].Value})
+	schemaResponse, err := client.Do(schemaRequest)
+	if err != nil {
+		t.Fatalf("GET client schema: %v", err)
+	}
+	defer func() { _ = schemaResponse.Body.Close() }()
+	var schema struct {
+		Revision       int64  `json:"revision"`
+		Digest         string `json:"digest"`
+		Implementation string `json:"implementation"`
+		Version        string `json:"version"`
+		APIVersion     string `json:"apiVersion"`
+		Fields         []struct {
+			Field  string `json:"field"`
+			Masked bool   `json:"masked"`
+		} `json:"fields"`
+	}
+	if err := json.NewDecoder(schemaResponse.Body).Decode(&schema); err != nil {
+		t.Fatalf("schema body: %v", err)
+	}
+	if schemaResponse.StatusCode != http.StatusOK || schema.Implementation != "qbittorrent" {
+		t.Fatalf("client schema = %d %q, want the composed inventory", schemaResponse.StatusCode, schema.Implementation)
+	}
+	fieldNames := make([]string, 0, len(schema.Fields)+5)
+	for _, field := range schema.Fields {
+		if !field.Masked {
+			fieldNames = append(fieldNames, field.Field)
+		}
+	}
+	fieldNames = append(fieldNames, "name", "originScheme", "originHost", "originPort", "tlsPin")
+	if len(schema.Fields) == 0 {
+		t.Fatalf("client schema carried no field inventory: %v", schema.Fields)
+	}
+	search := post("/api/v1/releases/search", `{"indexerId":1,"query":"Dune"}`, "Cookie", cookies[0].Name+"="+cookies[0].Value)
+	searchBody, _ := io.ReadAll(search.Body)
+	_ = search.Body.Close()
+	if search.StatusCode == http.StatusServiceUnavailable {
+		t.Fatalf("release search = %d, want the composed grab service: %s", search.StatusCode, searchBody)
+	}
+	if search.StatusCode != http.StatusNotFound || !strings.Contains(string(searchBody), "source_not_found") {
+		t.Fatalf("release search = %d %s, want the resolved source refusal", search.StatusCode, searchBody)
+	}
+
+	// The grab write route reaches the selected-work owner too: an unknown
+	// execution is a resolved refusal, never the 503 of an empty capability.
+	grab := post("/api/v1/grabs", `{"clientId":"probe","releaseId":1,"releaseRevision":1,"searchId":1,"queryId":1,"artifactId":1,"artifactKind":"torrent","releaseKey":"rel-1","title":"Dune","protocol":"torrent","slots":[1],"executionId":1}`, "Cookie", cookies[0].Name+"="+cookies[0].Value)
+	grabBody, _ := io.ReadAll(grab.Body)
+	_ = grab.Body.Close()
+	if grab.StatusCode == http.StatusServiceUnavailable || !strings.Contains(string(grabBody), "validation_failed") {
+		t.Fatalf("release grab = %d %s, want the resolved execution refusal", grab.StatusCode, grabBody)
+	}
+
+	// The client create and Test routes reach the key and driver composition: a
+	// create seals the probe credential and Test asks that driver to dial.
+	create, err := json.Marshal(map[string]any{
+		"clientId":       "probe",
+		"requestId":      strings.Repeat("a", 32),
+		"kind":           "qbittorrent",
+		"implementation": schema.Implementation,
+		"version":        schema.Version,
+		"apiVersion":     schema.APIVersion,
+		"schemaRevision": schema.Revision,
+		"schemaDigest":   schema.Digest,
+		"fields":         fieldNames,
+		"values": map[string]any{
+			"name": "Probe", "originScheme": "http", "originHost": "127.0.0.1", "originPort": 1,
+		},
+		"secrets": []map[string]string{
+			{"field": "username", "action": "replace", "value": "probe-user"},
+			{"field": "password", "action": "replace", "value": "probe-pass"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create body: %v", err)
+	}
+	created := post("/api/v1/settings/clients", string(create), "Cookie", cookies[0].Name+"="+cookies[0].Value)
+	createdBody, _ := io.ReadAll(created.Body)
+	_ = created.Body.Close()
+	if created.StatusCode != http.StatusCreated {
+		t.Fatalf("client create = %d %s, want the sealed configuration", created.StatusCode, createdBody)
+	}
+	tested := post("/api/v1/settings/clients/probe/test", "", "Cookie", cookies[0].Name+"="+cookies[0].Value)
+	testedBody, _ := io.ReadAll(tested.Body)
+	_ = tested.Body.Close()
+	if tested.StatusCode == http.StatusServiceUnavailable {
+		t.Fatalf("client test = %d, want the composed driver: %s", tested.StatusCode, testedBody)
+	}
+
 	// Stop drains in the landed order, and a first start's outbound client is closed
 	// by it: the same client refuses admission after the stop.
 	stopCtx, cancel := context.WithTimeout(context.Background(), DrainTimeout)
@@ -501,6 +595,9 @@ func TestServeJobsRoute(t *testing.T) {
 	var refused *outbound.Error
 	if !errors.As(err, &refused) || refused.Reason != outbound.ReasonClientClosed {
 		t.Fatalf("Do after Stop = %v, want the drained client's client_closed", err)
+	}
+	if _, err := serving.Effects.Spool.Begin("nzb"); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("spool after Stop = %v, want the closed spool", err)
 	}
 }
 

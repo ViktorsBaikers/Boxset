@@ -3,19 +3,25 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,8 +31,10 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/client"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
@@ -104,6 +112,7 @@ func TestEffectsOutboundComposition(t *testing.T) {
 
 	var callerSlot atomic.Int64
 	effects, err := NewEffects(db, setup, ServeConfig{
+		DataDir: dir,
 		Version: "test",
 		Outbound: outbound.Config{
 			Resolver: fixedResolver{"peer.test": {netip.MustParseAddr("127.0.0.1")}},
@@ -157,6 +166,26 @@ func TestEffectsOutboundComposition(t *testing.T) {
 	release()
 	if got := callerSlot.Load(); got != 0 {
 		t.Fatalf("the config slot was called %d times, want the composition's runtime slot", got)
+	}
+}
+
+// TestEffectsRequireDataDir proves the composition refuses an empty data
+// directory instead of creating a relative spool.
+func TestEffectsRequireDataDir(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	t.Chdir(t.TempDir())
+	if _, err := NewEffects(db, setup, ServeConfig{Version: "test"}, slog.New(slog.DiscardHandler), testCurrent{}); err == nil {
+		t.Fatal("effects accepted an empty data directory")
+	}
+	if _, err := os.Stat("spool"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty data directory left a relative spool: %v", err)
 	}
 }
 
@@ -1582,5 +1611,551 @@ func TestBudgetHoldSurvivesRealStoreRestart(t *testing.T) {
 	}
 	if len(waits) == 0 || waits[len(waits)-1] < 3600*time.Second {
 		t.Fatalf("restarted waits = %v, want the retained hold", waits)
+	}
+}
+
+// pinOfCertificate is the SPKI pin the composition stores for one TLS peer.
+func pinOfCertificate(t *testing.T, server *httptest.Server) string {
+	t.Helper()
+	sum := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func TestClientConfigComposition(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	if _, err := setup.Arm(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if reason, err := secret.New(db, dir).Check(ctx); err != nil || reason != "" {
+		t.Fatalf("key check = %q, %v", reason, err)
+	}
+	log := slog.New(slog.DiscardHandler)
+	srv, err := newServer(fakeDist(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	effects, err := NewEffects(db, setup, ServeConfig{DataDir: dir, Version: "test"}, log, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attach := func() http.Handler {
+		srv.Attach(Backend{
+			Setup: setup, DB: db, Log: log, Version: "test",
+			Library: effects.Library, Metadata: effects.Metadata, Indexer: effects.Indexer,
+			Grab: effects.Grab, GrabDrivers: effects.Drivers,
+			Clients: effects.Clients, Secrets: effects.Secrets,
+		})
+		srv.SetState(Ready)
+		return srv.http.Handler
+	}
+	h := attach()
+	if _, err := auth.CreateUser(ctx, db, auth.NewHasher(), "owner", password, auth.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	login := request(h, "POST", "/api/v1/session", credentials("owner"))
+	if login.Code != http.StatusCreated {
+		t.Fatalf("login = %d %s", login.Code, login.Body.String())
+	}
+	cookie := login.Result().Cookies()[0]
+	cookieHeader := cookie.Name + "=" + cookie.Value
+
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "synthetic"})
+			_, _ = io.WriteString(w, "Ok.")
+		case "/api/v2/app/version":
+			_, _ = io.WriteString(w, "v5.0.0")
+		case "/api":
+			if r.URL.Query().Get("mode") != "version" {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = io.WriteString(w, `{"version":"4.0.0"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(peer.Close)
+	peerURL, err := url.Parse(peer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(peerURL.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := pinOfCertificate(t, peer)
+
+	schemaBody := request(h, "GET", "/api/v1/settings/clients/schema?kind=qbittorrent", "", "Cookie", cookieHeader)
+	if schemaBody.Code != http.StatusOK {
+		t.Fatalf("schema = %d %s", schemaBody.Code, schemaBody.Body.String())
+	}
+	var schema api.ClientSchema
+	if err := json.Unmarshal(schemaBody.Body.Bytes(), &schema); err != nil {
+		t.Fatal(err)
+	}
+	if schema.Implementation != "qbittorrent" || schema.Version == "" || schema.APIVersion == "" {
+		t.Fatalf("schema = %+v", schema)
+	}
+
+	create := func(req, pinValue string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]any{
+			"clientId": "cinema", "requestId": req, "kind": "qbittorrent",
+			"implementation": schema.Implementation, "version": schema.Version, "apiVersion": schema.APIVersion,
+			"schemaRevision": schema.Revision, "schemaDigest": schema.Digest,
+			"fields": []string{"name", "originScheme", "originHost", "originPort", "tlsPin", "category"},
+			"values": map[string]any{
+				"name": "Cinema", "originScheme": "https", "originHost": "127.0.0.1",
+				"originPort": port, "tlsPinSPKI": pinValue, "category": "movies",
+			},
+			"secrets": []map[string]any{
+				{"field": "username", "action": "replace", "value": "admin"},
+				{"field": "password", "action": "replace", "value": "correct horse battery"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return request(h, "POST", "/api/v1/settings/clients", string(body), "Cookie", cookieHeader)
+	}
+	created := create(strings.Repeat("a", 32), pin)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", created.Code, created.Body.String())
+	}
+	for _, sentinel := range []string{pin, "correct horse battery"} {
+		if strings.Contains(created.Body.String(), sentinel) {
+			t.Fatal("create response echoed a pin or credential")
+		}
+	}
+	var view api.ClientView
+	if err := json.Unmarshal(created.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if !view.PinConfigured || view.ID != "cinema" || !slices.Equal(view.Credentials, []string{"password", "username"}) {
+		t.Fatalf("view = %+v", view)
+	}
+
+	testRoute := "/api/v1/settings/clients/cinema/test"
+	if w := request(h, "POST", testRoute, "", "Cookie", cookieHeader); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"ok"`) {
+		t.Fatalf("test = %d %s", w.Code, w.Body.String())
+	}
+
+	// A rotated certificate stops on the stored pin until the owner saves the
+	// confirmed replacement pin.
+	other := strings.Repeat("A", 43) + "="
+	patch := func(req string, revision int64, pinValue string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]any{
+			"requestId": req, "expectedRevision": revision,
+			"schemaRevision": schema.Revision, "schemaDigest": schema.Digest,
+			"fields":  []string{"tlsPin"},
+			"values":  map[string]any{"tlsPinSPKI": pinValue},
+			"secrets": []map[string]any{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return request(h, "PATCH", "/api/v1/settings/clients/cinema", string(body), "Cookie", cookieHeader)
+	}
+	repinned := patch(strings.Repeat("b", 32), view.Revision, other)
+	if repinned.Code != http.StatusOK {
+		t.Fatalf("re-pin = %d %s", repinned.Code, repinned.Body.String())
+	}
+	if w := request(h, "POST", testRoute, "", "Cookie", cookieHeader); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "client_pin_mismatch") {
+		t.Fatalf("rotated pin test = %d %s", w.Code, w.Body.String())
+	}
+	if w := patch(strings.Repeat("c", 32), view.Revision+1, pin); w.Code != http.StatusOK {
+		t.Fatalf("restore pin = %d %s", w.Code, w.Body.String())
+	}
+	if w := request(h, "POST", testRoute, "", "Cookie", cookieHeader); w.Code != http.StatusOK {
+		t.Fatalf("re-pinned test = %d %s", w.Code, w.Body.String())
+	}
+
+	// Switching the kind refetches the other inventory and creates with that kind.
+	sabSchemaBody := request(h, "GET", "/api/v1/settings/clients/schema?kind=sabnzbd", "", "Cookie", cookieHeader)
+	if sabSchemaBody.Code != http.StatusOK {
+		t.Fatalf("sab schema = %d %s", sabSchemaBody.Code, sabSchemaBody.Body.String())
+	}
+	var sabSchema api.ClientSchema
+	if err := json.Unmarshal(sabSchemaBody.Body.Bytes(), &sabSchema); err != nil {
+		t.Fatal(err)
+	}
+	maskedKey := false
+	for _, field := range sabSchema.Fields {
+		maskedKey = maskedKey || (field.Field == "apiKey" && field.Masked)
+	}
+	if sabSchema.Implementation != "sabnzbd" || sabSchema.Version != "4.0.0" || !maskedKey {
+		t.Fatalf("sab schema = %+v, want the refetched SABnzbd inventory", sabSchema)
+	}
+	sabBody, err := json.Marshal(map[string]any{
+		"clientId": "usenet", "requestId": strings.Repeat("d", 32), "kind": "sabnzbd",
+		"implementation": sabSchema.Implementation, "version": sabSchema.Version, "apiVersion": sabSchema.APIVersion,
+		"schemaRevision": sabSchema.Revision, "schemaDigest": sabSchema.Digest,
+		"fields": []string{"name", "originScheme", "originHost", "originPort", "tlsPin", "category"},
+		"values": map[string]any{
+			"name": "Usenet", "originScheme": "https", "originHost": "127.0.0.1",
+			"originPort": port, "tlsPinSPKI": pin, "category": "tv",
+		},
+		"secrets": []map[string]any{
+			{"field": "apiKey", "action": "replace", "value": "sab-key"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdSAB := request(h, "POST", "/api/v1/settings/clients", string(sabBody), "Cookie", cookieHeader)
+	if createdSAB.Code != http.StatusCreated {
+		t.Fatalf("sab create = %d %s", createdSAB.Code, createdSAB.Body.String())
+	}
+	if strings.Contains(createdSAB.Body.String(), "sab-key") {
+		t.Fatal("sab create response echoed its credential")
+	}
+	var sabView api.ClientView
+	if err := json.Unmarshal(createdSAB.Body.Bytes(), &sabView); err != nil {
+		t.Fatal(err)
+	}
+	if sabView.ID != "usenet" || sabView.Kind != "sabnzbd" {
+		t.Fatalf("sab view = %+v, want the kind the body named", sabView)
+	}
+
+	// Restart: the same data directory recomposes the client and its Test runs.
+	if err := effects.Spool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := effects.Outbound.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	restartedSetup := auth.NewSetup(reopened, auth.NewHasher(), dir)
+	restarted, err := newServer(fakeDist(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restartedEffects, err := NewEffects(reopened, restartedSetup, ServeConfig{DataDir: dir, Version: "test"}, log, restarted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.Attach(Backend{
+		Setup: restartedSetup, DB: reopened, Log: log, Version: "test",
+		Library: restartedEffects.Library, Metadata: restartedEffects.Metadata, Indexer: restartedEffects.Indexer,
+		Grab: restartedEffects.Grab, GrabDrivers: restartedEffects.Drivers,
+		Clients: restartedEffects.Clients, Secrets: restartedEffects.Secrets,
+	})
+	restarted.SetState(Ready)
+	restartedHandler := restarted.http.Handler
+	again := request(restartedHandler, "POST", "/api/v1/session", credentials("owner"))
+	if again.Code != http.StatusCreated {
+		t.Fatalf("restart login = %d %s", again.Code, again.Body.String())
+	}
+	againCookie := again.Result().Cookies()[0]
+	againHeader := againCookie.Name + "=" + againCookie.Value
+	if w := request(restartedHandler, "GET", "/api/v1/settings/clients/cinema", "", "Cookie", againHeader); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"pinConfigured":true`) {
+		t.Fatalf("restart read = %d %s", w.Code, w.Body.String())
+	}
+	if w := request(restartedHandler, "POST", testRoute, "", "Cookie", againHeader); w.Code != http.StatusOK {
+		t.Fatalf("restart test = %d %s", w.Code, w.Body.String())
+	}
+	if w := request(restartedHandler, "GET", "/api/v1/settings/clients/usenet", "", "Cookie", againHeader); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"kind":"sabnzbd"`) {
+		t.Fatalf("restart sab read = %d %s", w.Code, w.Body.String())
+	}
+	if w := request(restartedHandler, "POST", "/api/v1/settings/clients/usenet/test", "", "Cookie", againHeader); w.Code != http.StatusOK {
+		t.Fatalf("restart sab test = %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestSearchBudgetIsRefused proves a spent search budget answers the documented
+// 429 instead of a 200 "unavailable" the SPA cannot tell from a quiet source.
+func TestSearchBudgetIsRefused(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer peer.Close()
+	client := outbound.New(outbound.Config{
+		Slot: func(context.Context) (func(), error) { return func() {}, nil },
+		After: func(time.Duration) <-chan time.Time {
+			ready := make(chan time.Time, 1)
+			ready <- time.Now()
+			return ready
+		},
+		Version: "test",
+	})
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: peer.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if err := storedb.New(tx).UpsertIndexerStatus(ctx, storedb.UpsertIndexerStatusParams{
+			SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision,
+		}); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE indexer_config SET enabled = 1 WHERE id = ?`, int64(saved.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Attach(Backend{Indexer: source})
+	_, err = srv.SearchIndexer(ctx, int64(saved.ID), "Dune")
+	var problem *api.Problem
+	if !errors.As(err, &problem) || problem.Status != http.StatusTooManyRequests || problem.Code != "budget_exhausted" {
+		t.Fatalf("search = %v, want 429 budget_exhausted", err)
+	}
+}
+
+// repeatBytes yields one unit repeatedly for a fixed byte count.
+type repeatBytes struct {
+	unit []byte
+	left int64
+	off  int
+}
+
+func (r *repeatBytes) Read(p []byte) (int, error) {
+	if r.left <= 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.unit[r.off:])
+	r.off += n
+	if r.off == len(r.unit) {
+		r.off = 0
+	}
+	if int64(n) > r.left {
+		n = int(r.left)
+	}
+	r.left -= int64(n)
+	return n, nil
+}
+
+// heapSampler records the largest heap in use while one stream is read, so a
+// whole-file buffer is a visible oracle rather than a timing guess.
+type heapSampler struct {
+	r        io.Reader
+	read     int64
+	sampleAt int64
+	peak     uint64
+}
+
+func (h *heapSampler) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	h.read += int64(n)
+	if h.read >= h.sampleAt {
+		h.sampleAt += 256 << 10
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		if stats.HeapAlloc > h.peak {
+			h.peak = stats.HeapAlloc
+		}
+	}
+	return n, err
+}
+
+func TestGrabStreamComposition(t *testing.T) {
+	const size = 200 << 20
+	const tail = `</segments></file></nzb>`
+	const prefix = `<?xml version="1.0" encoding="UTF-8"?><nzb><file subject="x" poster="y" date="1"><segments>`
+	unit := []byte("<segment bytes=\"1\" number=\"1\">" + strings.Repeat("a", 60<<10) + "</segment>")
+	repeats := (size - int64(len(prefix)) - int64(len(tail))) / int64(len(unit))
+	pad := size - int64(len(prefix)) - int64(len(tail)) - repeats*int64(len(unit))
+	stream := io.MultiReader(
+		strings.NewReader(prefix),
+		&repeatBytes{unit: unit, left: repeats * int64(len(unit))},
+		strings.NewReader(strings.Repeat(" ", int(pad))+tail),
+	)
+
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	download := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/get/1" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.Copy(w, stream)
+	}))
+	defer download.Close()
+	source := indexer.New(db, outbound.New(outbound.Config{
+		Slot: func(context.Context) (func(), error) { return func() {}, nil }, Version: "test",
+	}), secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: download.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseID int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if err := storedb.New(tx).UpsertIndexerStatus(ctx, storedb.UpsertIndexerStatusParams{
+			SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision,
+		}); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE indexer_config SET enabled = 1 WHERE id = ?`, int64(saved.ID)); err != nil {
+			return err
+		}
+		artifactID, err := storedb.New(tx).InsertReleaseArtifact(ctx, storedb.InsertReleaseArtifactParams{
+			Kind: "nzb", Staging: "unknown", Locator: download.URL + "/get/1", CreatedAt: 1,
+		})
+		if err != nil {
+			return err
+		}
+		releaseID, err = storedb.New(tx).InsertRelease(ctx, storedb.InsertReleaseParams{
+			SourceID: int64(saved.ID), Key: "rel-11", Revision: 1, Protocol: "usenet", Name: "Dune 2021 1080p",
+			ArtifactID: sql.NullInt64{Int64: artifactID, Valid: true}, Body: `{}`, CreatedAt: 1,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	spool, err := grab.OpenSpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = spool.Close() }()
+	writer, err := spool.Begin("nzb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	sampler := &heapSampler{}
+	sink := &outbound.BodySink{MaxDecodedBytes: writer.Max(), Consume: func(ctx context.Context, r io.Reader) error {
+		sampler.r = r
+		return writer.Consume(ctx, sampler)
+	}}
+	fetched, err := grab.NewSourceFetcher(source).FetchArtifact(ctx, indexer.ReleaseRef{
+		ID: indexer.ReleaseID(releaseID), Revision: 1,
+	}, sink)
+	if err != nil {
+		t.Fatalf("200 MiB fetch: %v", err)
+	}
+	if fetched.Magnet != "" {
+		t.Fatalf("fetch = %+v, want the streamed artifact", fetched)
+	}
+	artifact, manifest, err := writer.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.SizeBytes != size || manifest.Kind != "nzb" {
+		t.Fatalf("manifest = %+v", manifest)
+	}
+	if sampler.peak == 0 {
+		t.Fatal("the heap oracle never sampled the download")
+	}
+	if sampler.peak > before.HeapAlloc && sampler.peak-before.HeapAlloc > 64<<20 {
+		t.Fatalf("the download grew the heap by %d bytes, want a bounded stream", sampler.peak-before.HeapAlloc)
+	}
+
+	received := sha256.New()
+	var uploaded int64
+	var mu sync.Mutex
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "synthetic"})
+			_, _ = io.WriteString(w, "Ok.")
+		case "/api/v2/torrents/add":
+			buffered := bufio.NewReader(r.Body)
+			line, err := buffered.ReadString('\n')
+			if err != nil {
+				t.Errorf("boundary: %v", err)
+				return
+			}
+			boundary := strings.TrimSuffix(strings.TrimSpace(line), "--")
+			boundary = strings.TrimPrefix(boundary, "--")
+			reader := multipart.NewReader(io.MultiReader(strings.NewReader(line), buffered), boundary)
+			for {
+				part, err := reader.NextPart()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Errorf("part: %v", err)
+					return
+				}
+				if part.FormName() == "torrents" {
+					n, err := io.Copy(received, part)
+					if err != nil {
+						t.Errorf("copy: %v", err)
+					}
+					mu.Lock()
+					uploaded = n
+					mu.Unlock()
+				}
+			}
+			_, _ = io.WriteString(w, "Ok.")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer peer.Close()
+	peerURL, err := url.Parse(peer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(peerURL.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := pinOfCertificate(t, peer)
+	httpClient := outbound.New(outbound.Config{
+		Slot:      func(context.Context) (func(), error) { return func() {}, nil },
+		Version:   "test",
+		Transport: client.PinnedTransport(pin),
+	})
+	cfg := client.ClientConfig{
+		ID: "cinema", Kind: client.ClientQBittorrent, Name: "Cinema", Enabled: true, Protocol: client.ProtocolTorrent,
+		Priority: 5, Implementation: "qbittorrent", Version: "5.0.0", APIVersion: "2",
+		OriginScheme: "https", OriginHost: "127.0.0.1", OriginPort: port, TLSPinSPKI: pin,
+		ScopeRevision: 1, Settings: map[string]string{},
+	}
+	driver, err := client.NewQBittorrent(cfg, httpClient, map[string][]byte{"username": []byte("admin"), "password": []byte("secret")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := driver.Add(t.Context(), client.Submission{ReleaseKey: "rel-11", Title: "Dune", Protocol: client.ProtocolTorrent, ClientID: "cinema"}, artifact); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if uploaded != size {
+		t.Fatalf("receiver bytes = %d, want %d", uploaded, size)
+	}
+	if got := hex.EncodeToString(received.Sum(nil)); got != manifest.SHA256 {
+		t.Fatalf("receiver digest = %s, want %s", got, manifest.SHA256)
 	}
 }

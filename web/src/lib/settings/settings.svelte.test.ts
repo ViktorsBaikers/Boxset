@@ -3,6 +3,7 @@ import { page, userEvent } from 'vitest/browser';
 import { cleanup, render } from 'vitest-browser-svelte';
 import Profiles from './profiles.svelte';
 import Indexers from './indexers.svelte';
+import Clients from './clients.svelte';
 import { ApiError } from '../api';
 
 const nav = vi.hoisted(() => ({
@@ -40,7 +41,12 @@ const api = vi.hoisted(() => ({
 	testIndexer: vi.fn(),
 	pullIndexers: vi.fn(),
 	indexerSettings: vi.fn(),
-	saveIndexerSettings: vi.fn()
+	saveIndexerSettings: vi.fn(),
+	clientSchema: vi.fn(),
+	clientConfig: vi.fn(),
+	createClientConfig: vi.fn(),
+	updateClientConfig: vi.fn(),
+	testClientConfig: vi.fn()
 }));
 
 vi.mock('../api', async (importOriginal) => {
@@ -55,7 +61,12 @@ vi.mock('../api', async (importOriginal) => {
 		testIndexer: api.testIndexer,
 		pullIndexers: api.pullIndexers,
 		indexerSettings: api.indexerSettings,
-		saveIndexerSettings: api.saveIndexerSettings
+		saveIndexerSettings: api.saveIndexerSettings,
+		clientSchema: api.clientSchema,
+		clientConfig: api.clientConfig,
+		createClientConfig: api.createClientConfig,
+		updateClientConfig: api.updateClientConfig,
+		testClientConfig: api.testClientConfig
 	};
 });
 
@@ -69,6 +80,11 @@ afterEach(async () => {
 	api.pullIndexers.mockReset();
 	api.indexerSettings.mockReset();
 	api.saveIndexerSettings.mockReset();
+	api.clientSchema.mockReset();
+	api.clientConfig.mockReset();
+	api.createClientConfig.mockReset();
+	api.updateClientConfig.mockReset();
+	api.testClientConfig.mockReset();
 	nav.beforeNavigate.mockReset();
 	nav.goto.mockReset();
 	nav.callback = null;
@@ -379,8 +395,307 @@ test('a denied indexer load names the permission and hides edit controls', async
 	expect(page.getByRole('button', { name: 'Add indexer' }).query()).toBeNull();
 });
 
+const clientSchemaFixture = {
+	id: 'qbittorrent.qbittorrent',
+	revision: 1,
+	digest: 'a'.repeat(64),
+	implementation: 'qbittorrent',
+	version: '5.0.0',
+	apiVersion: '2',
+	fields: [
+		{
+			field: 'username',
+			type: 'text',
+			required: true,
+			masked: true,
+			readOnly: false,
+			nullable: false,
+			maxLength: 4096
+		},
+		{
+			field: 'password',
+			type: 'text',
+			required: true,
+			masked: true,
+			readOnly: false,
+			nullable: false,
+			maxLength: 4096
+		},
+		{
+			field: 'startPaused',
+			type: 'boolean',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: false
+		},
+		{
+			field: 'category',
+			type: 'text',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: false,
+			maxLength: 64
+		},
+		{
+			field: 'removeCompletedDownloads',
+			type: 'boolean',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: true
+		},
+		{
+			field: 'removeFailedDownloads',
+			type: 'boolean',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: true
+		}
+	]
+};
+
+const clientViewFixture = {
+	id: 'cinema',
+	revision: 1,
+	kind: 'qbittorrent',
+	name: 'Cinema',
+	enabled: true,
+	protocol: 'torrent',
+	priority: 5,
+	implementation: 'qbittorrent',
+	version: '5.0.0',
+	apiVersion: '2',
+	originScheme: 'https',
+	originHost: '127.0.0.1',
+	originPort: 8443,
+	category: 'movies',
+	pinConfigured: true,
+	credentials: ['password', 'username']
+};
+
+const sabSchemaFixture = {
+	id: 'sabnzbd.sabnzbd',
+	revision: 1,
+	digest: 'b'.repeat(64),
+	implementation: 'sabnzbd',
+	version: '4.0.0',
+	apiVersion: '2',
+	fields: [
+		{
+			field: 'apiKey',
+			type: 'text',
+			required: true,
+			masked: true,
+			readOnly: false,
+			nullable: false,
+			maxLength: 4096
+		},
+		{
+			field: 'category',
+			type: 'text',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: false,
+			maxLength: 64
+		},
+		{
+			field: 'removeCompletedDownloads',
+			type: 'boolean',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: true
+		}
+	]
+};
+
+test('a client is added with a confirmed pin and then tested', async () => {
+	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
+	api.createClientConfig.mockResolvedValue(structuredClone(clientViewFixture));
+	api.testClientConfig.mockResolvedValue({ state: 'ok' });
+	await render(Clients, {});
+	await userEvent.fill(page.getByRole('textbox', { name: 'Client ID' }), 'cinema');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'Cinema');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Host' }), '127.0.0.1');
+	await userEvent.fill(page.getByRole('spinbutton', { name: 'Port' }), '8443');
+	await userEvent.fill(page.getByLabelText(/Username/), 'owner');
+	await userEvent.fill(page.getByLabelText(/Password/), 'secret-1');
+	await userEvent.fill(page.getByLabelText('Certificate fingerprint (SPKI, base64)'), 'cGlucGlu');
+	await userEvent.click(page.getByLabelText('I confirmed this fingerprint with the client owner.'));
+	await userEvent.click(page.getByRole('button', { name: 'Add client' }));
+	await expect.element(page.getByText('Saved Cinema.')).toBeVisible();
 	const created = api.createClientConfig.mock.calls[0]?.[0] as { requestId?: string };
 	expect(created.requestId).toMatch(/^[0-9a-f]{32}$/);
+	expect(api.createClientConfig).toHaveBeenCalledWith(
+		expect.objectContaining({
+			clientId: 'cinema',
+			kind: 'qbittorrent',
+			values: expect.objectContaining({ tlsPinSPKI: 'cGlucGlu', originPort: 8443 }),
+			secrets: expect.arrayContaining([
+				{ field: 'username', action: 'replace', value: 'owner' },
+				{ field: 'password', action: 'replace', value: 'secret-1' }
+			])
+		})
+	);
+	await userEvent.click(page.getByRole('button', { name: 'Test Cinema' }));
+	await expect.element(page.getByText('Cinema answered.')).toBeVisible();
+	expect(api.testClientConfig).toHaveBeenCalledWith('cinema');
+});
+
+test('switching to SABnzbd refetches its schema and creates that kind', async () => {
+	api.clientSchema.mockImplementation(async (query: { kind?: string }) =>
+		structuredClone(query.kind === 'sabnzbd' ? sabSchemaFixture : clientSchemaFixture)
+	);
+	api.createClientConfig.mockResolvedValue({
+		...structuredClone(clientViewFixture),
+		id: 'usenet',
+		kind: 'sabnzbd',
+		name: 'Usenet',
+		implementation: 'sabnzbd'
+	});
+	await render(Clients, {});
+	await userEvent.selectOptions(page.getByRole('combobox', { name: 'Client type' }), 'sabnzbd');
+	expect(api.clientSchema).toHaveBeenLastCalledWith({ kind: 'sabnzbd' });
+	await expect.element(page.getByLabelText(/API key/)).toBeVisible();
+	await userEvent.fill(page.getByRole('textbox', { name: 'Client ID' }), 'usenet');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'Usenet');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Host' }), '127.0.0.1');
+	await userEvent.fill(page.getByRole('spinbutton', { name: 'Port' }), '8080');
+	await userEvent.fill(page.getByLabelText(/API key/), 'sab-key');
+	await userEvent.click(page.getByRole('button', { name: 'Add client' }));
+	await expect.element(page.getByText('Saved Usenet.')).toBeVisible();
+	expect(api.createClientConfig).toHaveBeenCalledWith(
+		expect.objectContaining({
+			clientId: 'usenet',
+			kind: 'sabnzbd',
+			implementation: 'sabnzbd',
+			schemaDigest: 'b'.repeat(64),
+			secrets: [{ field: 'apiKey', action: 'replace', value: 'sab-key' }]
+		})
+	);
+});
+
+test('a failed kind switch restores the previous kind and disables saving', async () => {
+	api.clientSchema
+		.mockResolvedValueOnce(structuredClone(clientSchemaFixture))
+		.mockRejectedValueOnce(new ApiError(503, 'recovering'))
+		.mockResolvedValueOnce(structuredClone(sabSchemaFixture));
+	await render(Clients, {});
+	const select = page.getByRole('combobox', { name: 'Client type' });
+	await userEvent.selectOptions(select, 'sabnzbd');
+	await expect.element(page.getByText('The download clients could not be loaded.')).toBeVisible();
+	expect((select.element() as HTMLSelectElement).value).toBe('qbittorrent');
+	expect(page.getByRole('button', { name: 'Add client' }).query()).toHaveProperty('disabled', true);
+	await userEvent.click(page.getByRole('button', { name: 'Retry' }));
+	await expect.element(page.getByLabelText(/API key/)).toBeVisible();
+	expect((select.element() as HTMLSelectElement).value).toBe('sabnzbd');
+});
+
+test('a pin without confirmation is refused before the save', async () => {
+	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
+	await render(Clients, {});
+	await userEvent.fill(page.getByRole('textbox', { name: 'Client ID' }), 'cinema');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'Cinema');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Host' }), '127.0.0.1');
+	await userEvent.fill(page.getByRole('spinbutton', { name: 'Port' }), '8443');
+	await userEvent.fill(page.getByLabelText(/Username/), 'owner');
+	await userEvent.fill(page.getByLabelText(/Password/), 'secret-1');
+	await userEvent.fill(page.getByLabelText('Certificate fingerprint (SPKI, base64)'), 'cGlucGlu');
+	await userEvent.click(page.getByRole('button', { name: 'Add client' }));
+	await expect.element(page.getByText('Confirm the fingerprint before saving it.')).toBeVisible();
+	expect(api.createClientConfig).not.toHaveBeenCalled();
+});
+
+test('an existing client rotates one credential and reports a changed pin', async () => {
+	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
+	api.clientConfig.mockResolvedValue(structuredClone(clientViewFixture));
+	api.updateClientConfig.mockResolvedValue({ ...structuredClone(clientViewFixture), revision: 2 });
+	await render(Clients, { props: { clientId: 'cinema' } });
+	await expect
+		.element(page.getByText('A certificate fingerprint is confirmed for this client.'))
+		.toBeVisible();
+	await userEvent.fill(page.getByLabelText(/Password/), 'secret-2');
+	await userEvent.click(page.getByRole('button', { name: 'Save client' }));
+	await expect.element(page.getByText('Saved Cinema.')).toBeVisible();
+	expect(api.updateClientConfig).toHaveBeenCalledWith(
+		'cinema',
+		expect.objectContaining({
+			expectedRevision: 1,
+			secrets: [
+				{ field: 'username', action: 'keep' },
+				{ field: 'password', action: 'replace', value: 'secret-2' }
+			]
+		})
+	);
+
+	await cleanup();
+	api.clientConfig.mockResolvedValue(structuredClone(clientViewFixture));
+	api.testClientConfig.mockRejectedValue(new ApiError(409, 'client_pin_mismatch'));
+	await render(Clients, { props: { clientId: 'cinema' } });
+	await userEvent.click(page.getByRole('button', { name: 'Test Cinema' }));
+	await expect
+		.element(
+			page.getByText(
+				'The client certificate changed. Confirm the new fingerprint before testing again.'
+			)
+		)
+		.toBeVisible();
+});
+
+test('a denied client load hides the surface', async () => {
+	api.clientSchema.mockRejectedValue(new ApiError(403, 'forbidden'));
+	api.clientConfig.mockRejectedValue(new ApiError(403, 'forbidden'));
+	await render(Clients, { props: { clientId: 'cinema' } });
+	await expect
+		.element(page.getByText('This account cannot manage download clients.'))
+		.toBeVisible();
+	expect(page.getByRole('button', { name: 'Add client' }).query()).toBeNull();
+});
+
+test('stored settings arrive as checked boxes and keep their values', async () => {
+	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
+	api.clientConfig.mockResolvedValue({
+		...structuredClone(clientViewFixture),
+		settings: { startPaused: 'true' },
+		removeCompletedDownloads: true,
+		removeFailedDownloads: false
+	});
+	api.updateClientConfig.mockResolvedValue({ ...structuredClone(clientViewFixture), revision: 2 });
+	await render(Clients, { props: { clientId: 'cinema' } });
+	await expect.element(page.getByRole('checkbox', { name: 'Start paused' })).toBeChecked();
+	await expect
+		.element(page.getByRole('checkbox', { name: 'Remove completed downloads' }))
+		.toBeChecked();
+	await expect
+		.element(page.getByRole('checkbox', { name: 'Remove failed downloads' }))
+		.not.toBeChecked();
+	await userEvent.click(page.getByRole('button', { name: 'Save client' }));
+	expect(api.updateClientConfig).toHaveBeenCalledWith(
+		'cinema',
+		expect.objectContaining({
+			values: expect.objectContaining({
+				removeCompletedDownloads: true,
+				removeFailedDownloads: false,
+				settings: expect.objectContaining({ startPaused: 'true' })
+			})
+		})
+	);
+});
+
+test('a failed client load retries', async () => {
+	api.clientSchema.mockRejectedValueOnce(new ApiError(500, 'internal_error'));
+	await render(Clients, {});
+	await expect.element(page.getByText('The download clients could not be loaded.')).toBeVisible();
+	api.clientSchema.mockResolvedValueOnce(structuredClone(clientSchemaFixture));
+	await userEvent.click(page.getByRole('button', { name: 'Retry' }));
+	await expect.element(page.getByRole('button', { name: 'Add client' })).toBeVisible();
+	expect(api.clientSchema).toHaveBeenCalledTimes(2);
+});
+
 test('client Test failures never echo problem codes and the secret hint names the action', async () => {
 	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
 	api.clientConfig.mockResolvedValue(structuredClone(clientViewFixture));

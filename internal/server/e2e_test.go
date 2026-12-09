@@ -2336,7 +2336,7 @@ func newBrowserStreamInstallation(t *testing.T, base, firstAdmin string, account
 	if err != nil {
 		t.Fatal(err)
 	}
-	effects, err := NewEffects(db, setup, ServeConfig{Boot: "browser-stream", Version: "test"}, nil, s)
+	effects, err := NewEffects(db, setup, ServeConfig{DataDir: dir, Boot: "browser-stream", Version: "test"}, nil, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2396,7 +2396,7 @@ func newBrowserStreamInstallation(t *testing.T, base, firstAdmin string, account
 		if err != nil {
 			return nil, err
 		}
-		restarted, err := NewEffects(db, setup, ServeConfig{Boot: "browser-stream-restart", Version: "test"}, nil, next)
+		restarted, err := NewEffects(db, setup, ServeConfig{DataDir: dir, Boot: "browser-stream-restart", Version: "test"}, nil, next)
 		if err != nil {
 			return nil, err
 		}

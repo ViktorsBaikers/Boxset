@@ -30,7 +30,18 @@ type ReleaseSearchInput struct {
 type ReleaseSearchResult struct {
 	IndexerID int64             `json:"indexerId" minimum:"1"`
 	State     string            `json:"state" enum:"complete,unavailable"`
-	Releases  []indexer.Release `json:"releases"`
+	Releases  []indexer.Release `json:"releases" maxItems:"500"`
+}
+
+// releaseSearchLimit is the P-04 page maximum: one answer carries at most the
+// first 500 releases in the source's ranked order.
+const releaseSearchLimit = 500
+
+func rankedReleases(releases []indexer.Release) []indexer.Release {
+	if len(releases) > releaseSearchLimit {
+		return releases[:releaseSearchLimit]
+	}
+	return releases
 }
 
 // SearchService is the configured-source search capability.
@@ -100,27 +111,26 @@ func (h *handlers) searchReleases(ctx context.Context, in *struct{ Body ReleaseS
 	}
 	result, err := svc.SearchIndexer(ctx, in.Body.IndexerID, in.Body.Query)
 	if err != nil {
-		// A malformed feed or a waiting budget is this source's own unavailable
-		// state; another source's search still answers.
+		// A refused budget or a full queue is the query's answer, not this
+		// source's own unavailability: it keeps the route's published status.
+		var refusal *outbound.Error
+		if errors.As(err, &refusal) && (refusal.Reason == outbound.ReasonBudgetExhausted || refusal.Reason == outbound.ReasonQueueFull) {
+			return nil, grabProblem(err)
+		}
+		// A malformed feed is this source's own unavailable state; another
+		// source's search still answers.
 		if result.State == "unavailable" || sourceUnavailable(err) {
-			return &struct{ Body ReleaseSearchResult }{Body: ReleaseSearchResult{IndexerID: in.Body.IndexerID, State: "unavailable", Releases: result.Releases}}, nil
+			return &struct{ Body ReleaseSearchResult }{Body: ReleaseSearchResult{IndexerID: in.Body.IndexerID, State: "unavailable", Releases: rankedReleases(result.Releases)}}, nil
 		}
 		return nil, grabProblem(err)
 	}
-	return &struct{ Body ReleaseSearchResult }{Body: ReleaseSearchResult{IndexerID: in.Body.IndexerID, State: result.State, Releases: result.Releases}}, nil
+	return &struct{ Body ReleaseSearchResult }{Body: ReleaseSearchResult{IndexerID: in.Body.IndexerID, State: result.State, Releases: rankedReleases(result.Releases)}}, nil
 }
 
 // sourceUnavailable reports one source's own refusal: a feed that decoded to
-// nothing usable, or a throttle that deferred the send.
+// nothing usable. A spent budget or full queue is refused by the route instead.
 func sourceUnavailable(err error) bool {
-	if errors.Is(err, indexer.ErrTestFailed) {
-		return true
-	}
-	var refusal *outbound.Error
-	if errors.As(err, &refusal) {
-		return refusal.Reason == outbound.ReasonBudgetExhausted || refusal.Reason == outbound.ReasonQueueFull
-	}
-	return false
+	return errors.Is(err, indexer.ErrTestFailed)
 }
 
 func (h *handlers) grabRelease(ctx context.Context, in *struct{ Body GrabInput }) (*GrabOutput, error) {

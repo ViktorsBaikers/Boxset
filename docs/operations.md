@@ -128,3 +128,70 @@ readable as an owner-only regular file of the allowed size.
 `restore_unsupported` on Windows, before anything is created or changed. Key import
 and `secret reenter` are available, with the metadata barrier described in
 `docs/portability.md`; their Windows behaviour is compile-only and not run.
+
+## Download clients
+
+qBittorrent and SABnzbd are configured under Settings › Download clients. The field
+inventory comes from the server; values are validated against it, and the response
+reports only the presence of a certificate pin and the names of stored credential
+fields. A credential or pin value is never returned.
+
+| Operation | Route |
+| --- | --- |
+| field inventory for one `kind` or one configured client | `GET /api/v1/settings/clients/schema` |
+| read one client | `GET /api/v1/settings/clients/{id}` |
+| add a client | `POST /api/v1/settings/clients` |
+| edit, rotate a credential, or re-pin | `PATCH /api/v1/settings/clients/{id}` |
+| test | `POST /api/v1/settings/clients/{id}/test` |
+
+The add and edit bodies carry `requestId` (32 lowercase hex), the admitted schema
+revision and digest, the field mask, the non-secret values and one action per
+credential field: `keep`, `replace` with a new value, or `clear` for an optional
+field. The same request id and body replay the accepted result instead of writing a
+second configuration.
+
+A fresh write requires the installation's current key. A request replayed after the
+key rotated is refused (`client_key_unavailable`); re-send it with a new request id
+only after confirming the change is still wanted. A stale revision answers
+`client_conflict`; reload before saving.
+
+### Certificate pins
+
+A client on TLS can carry one confirmed SPKI fingerprint. Save it only after the
+operator has read the fingerprint from the client or its host. Test then uses that
+pin as the trust decision for the configured origin. A rotated certificate stops at
+`client_pin_mismatch`; confirm the new fingerprint and save it before testing again.
+No pin means normal certificate-chain verification.
+
+## Searching and grabbing
+
+Interactive search and grab are `library:manage` operations:
+
+| Operation | Route |
+| --- | --- |
+| search one indexer | `POST /api/v1/releases/search` |
+| grab one release | `POST /api/v1/grabs` |
+| reconcile one grab | `POST /api/v1/grabs/{id}` |
+| selected download and members | `GET /api/v1/selected-work/{id}` |
+| remove one selected member | `POST /api/v1/selected-work/removals` |
+| record one accepted correction | `POST /api/v1/corrections` |
+
+Search answers per source with `complete` or `unavailable`; one source's failure
+never hides another's results. One answer carries at most the first 500 releases in
+the source's ranked order. The search body carries an `indexerId` and the query
+text. A spent or waiting source budget answers `429 budget_exhausted` with
+`Retry-After`; a full search queue answers `503 queue_full`; only a source that
+cannot answer (malformed feed, disabled, unhealthy) is reported as `unavailable`.
+
+Grab request bodies carry the retained release identity, the selected slots, the
+client id and `executionId` only. Identity always comes from the authenticated
+request, never the body. An evicted retained release answers `410 release_expired`
+with the durable title in `params.query`; offer a re-search for that title. An
+unknown client outcome returns 201 with `reconciling: true`; reconcile it through
+`POST /api/v1/grabs/{id}` (recovery is a mutation that rechecks the intent's
+execution against the authenticated actor) and never resend the grab.
+
+Artifacts stream to `<data-dir>/spool`, are validated by the bounded NZB/torrent
+decoders, and are uploaded from the sealed file. A refused artifact leaves no spool
+file, no intent and no client add.
+

@@ -28,19 +28,35 @@ export type IndexerTest = components['schemas']['IndexerTest'];
 export type IndexerPull = components['schemas']['IndexerPull'];
 export type IndexerPullResult = components['schemas']['IndexerPullResult'];
 export type SearchResult = components['schemas']['SearchResult'];
+export type ClientSchema = components['schemas']['ClientSchema'];
+export type ClientField = components['schemas']['ClientField'];
+export type ClientView = components['schemas']['ClientView'];
+export type ClientTest = components['schemas']['ClientTest'];
+export type ClientCreateBody = components['schemas']['ClientCreateBody'];
+export type ClientPatchBody = components['schemas']['ClientPatchBody'];
+export type Release = components['schemas']['Release'];
+export type ReleaseSearchInput = components['schemas']['ReleaseSearchInput'];
+export type ReleaseSearchResult = components['schemas']['ReleaseSearchResult'];
+export type GrabInput = components['schemas']['GrabInput'];
+export type GrabResult = components['schemas']['GrabResult'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
 const base = resolve('/').replace(/\/$/, '');
 
-const client = createClient<paths>({ baseUrl: base });
+const client = createClient<paths>({
+	baseUrl: base,
+	// Resolve the runtime's fetch per request instead of binding it at import.
+	fetch: (request) => globalThis.fetch(request)
+});
 
 // A failed call: the problem's code, or `offline` when no response arrived.
 export class ApiError extends Error {
 	constructor(
 		readonly status: number,
 		readonly code: string,
-		readonly fields: readonly ValidationField[] = []
+		readonly fields: readonly ValidationField[] = [],
+		readonly params: Readonly<Record<string, string | number>> = {}
 	) {
 		super(code);
 	}
@@ -54,7 +70,11 @@ function failure(response: Response, problem: Problem | undefined): ApiError {
 			if (error?.location === 'body.password') fields.add('password');
 		}
 	}
-	return new ApiError(response.status, problem?.code ?? 'unexpected_response', [...fields]);
+	const params: Record<string, string | number> = {};
+	for (const [name, value] of Object.entries(problem?.params ?? {})) {
+		if (typeof value === 'string' || typeof value === 'number') params[name] = value;
+	}
+	return new ApiError(response.status, problem?.code ?? 'unexpected_response', [...fields], params);
 }
 
 // Creates the first admin with the setup token. The token travels only in the Authorization
@@ -583,6 +603,108 @@ export async function saveIndexerSettings(
 	try {
 		result = await client.PATCH('/api/v1/settings/indexers', {
 			body: { rssMinutes, expectedRevision }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function searchReleases(
+	indexerId: number,
+	query: string,
+	signal?: AbortSignal
+): Promise<ReleaseSearchResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/releases/search', {
+			body: { indexerId, query },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function grabRelease(body: GrabInput): Promise<GrabResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/grabs', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function clientSchema(input: {
+	clientId?: string;
+	kind?: 'qbittorrent' | 'sabnzbd';
+	implementation?: string;
+	version?: string;
+	apiVersion?: string;
+}): Promise<ClientSchema> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/clients/schema', {
+			params: { query: input },
+			cache: 'no-store'
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function clientConfig(id: string, signal?: AbortSignal): Promise<ClientView> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/clients/{id}', {
+			params: { path: { id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function createClientConfig(body: ClientCreateBody): Promise<ClientView> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/settings/clients', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function updateClientConfig(id: string, body: ClientPatchBody): Promise<ClientView> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/settings/clients/{id}', {
+			params: { path: { id } },
+			body
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function testClientConfig(id: string): Promise<ClientTest> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/settings/clients/{id}/test', {
+			params: { path: { id } }
 		});
 	} catch {
 		throw new ApiError(0, 'offline');
