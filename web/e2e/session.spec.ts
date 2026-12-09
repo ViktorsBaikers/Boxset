@@ -169,14 +169,16 @@ if (mode === 'states') {
 					pageRequests++;
 			});
 			await page.goto(origin!);
-			await expect(page.getByRole('status')).toHaveText('Sign in to check this Boxset.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText(
+				'Sign in to check this Boxset.'
+			);
 			await page.getByRole('link', { name: 'Sign in', exact: true }).click();
 			await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 			await expect(page.getByLabel('Username')).toBeFocused();
 			await expect(page.getByLabel('Username')).toHaveAttribute('aria-invalid', 'true');
 			await fill(page, 'wrong synthetic password');
 			await page.getByLabel('Password', { exact: true }).press('Enter');
-			await expect(page.getByRole('status')).toHaveText(
+			await expect(page.getByRole('main').getByRole('status')).toHaveText(
 				'The username or password is incorrect. Try again.'
 			);
 			await expect(page.getByLabel('Password', { exact: true })).toHaveValue('');
@@ -188,7 +190,7 @@ if (mode === 'states') {
 			);
 			void initialPageSession.catch(() => {});
 			await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-			await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			await expect(page.getByText('owner', { exact: true })).toBeVisible();
 			const current = await page.request.get(new URL('api/v1/session', origin!).href);
 			expect(current.status()).toBe(200);
@@ -318,9 +320,10 @@ if (mode === 'states') {
 						.poll(() => pageRequests, { timeout: 5000, message: 'FRESHNESS_SESSION_REQUEST' })
 						.toBe(oldRequests + 1);
 					await bounded(fetched, 'FRESHNESS_RESPONSE_FETCH');
-					await expect(page.getByRole('status'), 'FRESHNESS_PUBLIC_PENDING').toHaveText(
-						'Loading Boxset…'
-					);
+					await expect(
+						page.getByRole('main').getByRole('status'),
+						'FRESHNESS_PUBLIC_PENDING'
+					).toHaveText('Loading Boxset…');
 					await expect(
 						page.getByText('owner', { exact: true }),
 						'FRESHNESS_NO_PRIVATE_PAINT'
@@ -344,7 +347,7 @@ if (mode === 'states') {
 						expect((await actual.json()).code, 'FRESHNESS_PAGE_REVOCATION').toBe(
 							'credential_invalid'
 						);
-					await expect(page.getByRole('status')).toHaveText(
+					await expect(page.getByRole('main').getByRole('status')).toHaveText(
 						operation === 'revoke' ? 'Sign in to check this Boxset.' : 'Boxset is ready.'
 					);
 				} finally {
@@ -362,7 +365,7 @@ if (mode === 'states') {
 			await page.getByRole('link', { name: 'Sign in', exact: true }).click();
 			await fill(page);
 			await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-			await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			await page.evaluate(() => {
 				document.documentElement.dataset.sessionDocument = 'retained';
 			});
@@ -398,14 +401,14 @@ if (mode === 'states') {
 						});
 						await page.getByRole('button', { name: 'Retry' }).click();
 					}
-					await expect(page.getByRole('status')).toHaveText('Loading Boxset…');
+					await expect(page.getByRole('main').getByRole('status')).toHaveText('Loading Boxset…');
 					await expect(page.getByText('owner', { exact: true })).toHaveCount(0);
 					await bounded(requested, 'FRESHNESS_LIFECYCLE_REQUEST');
 					expect(await page.evaluate(() => document.documentElement.dataset.sessionDocument)).toBe(
 						'retained'
 					);
 					release();
-					await expect(page.getByRole('status')).toHaveText(
+					await expect(page.getByRole('main').getByRole('status')).toHaveText(
 						transition === 'visibility' ? 'Boxset is ready.' : 'Sign in to check this Boxset.'
 					);
 				} finally {
@@ -413,19 +416,21 @@ if (mode === 'states') {
 					await page.unroute('**/ping');
 				}
 			}
-			await expect(page.getByRole('status')).toHaveText('Sign in to check this Boxset.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText(
+				'Sign in to check this Boxset.'
+			);
 			await expect(page.getByText('owner', { exact: true })).toHaveCount(0);
 			await page.getByRole('link', { name: 'Sign in', exact: true }).click();
 			await fill(page);
 			await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-			await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			// A transport failure does not end server authority, but must hide private paint.
 			await page.route('**/api/v1/session', async (route) => {
 				if (route.request().method() === 'DELETE') await route.abort('connectionfailed');
 				else await route.continue();
 			});
 			await page.getByRole('button', { name: 'Sign out' }).click();
-			await expect(page.getByRole('status')).toHaveText(
+			await expect(page.getByRole('main').getByRole('status')).toHaveText(
 				'Sign-out could not be confirmed. Retry to end this session.'
 			);
 			await expect(page.getByText('owner', { exact: true })).toHaveCount(0);
@@ -437,7 +442,7 @@ if (mode === 'states') {
 			for (const outcome of ['lost', 'revoked']) {
 				await fill(page);
 				await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-				await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+				await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 				const credential = (await page.context().cookies(origin!)).filter((cookie) =>
 					cookie.name.startsWith('boxset-')
 				);
@@ -473,7 +478,7 @@ if (mode === 'states') {
 							} else await route.continue();
 						});
 						await page.getByRole('button', { name: 'Sign out' }).click();
-						await expect(page.getByRole('status')).toHaveText(
+						await expect(page.getByRole('main').getByRole('status')).toHaveText(
 							'Sign-out could not be confirmed. Retry to end this session.'
 						);
 						await expect(page.getByText('owner', { exact: true })).toHaveCount(0);
@@ -593,13 +598,13 @@ if (mode === 'states') {
 									});
 								});
 								await submit();
-								await expect(page.getByRole('status')).toHaveText('Signing in…');
+								await expect(page.getByRole('main').getByRole('status')).toHaveText('Signing in…');
 								await expect(
 									page.getByRole('button', { name: 'Sign in', exact: true })
 								).toBeDisabled();
 								await inspect(page);
 								release();
-								await expect(page.getByRole('status')).toHaveText(
+								await expect(page.getByRole('main').getByRole('status')).toHaveText(
 									'The username or password is incorrect. Try again.'
 								);
 								await expect(page.getByLabel('Password', { exact: true })).toHaveValue('');
@@ -608,7 +613,9 @@ if (mode === 'states') {
 								await page.unroute('**/api/v1/session');
 								await fill(page);
 								await submit();
-								await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+								await expect(page.getByRole('main').getByRole('status')).toHaveText(
+									'Boxset is ready.'
+								);
 								await inspect(page);
 								await page.route('**/api/v1/system/status', (route) =>
 									route.fulfill({
@@ -618,7 +625,7 @@ if (mode === 'states') {
 									})
 								);
 								await page.reload();
-								await expect(page.getByRole('status')).toHaveText(
+								await expect(page.getByRole('main').getByRole('status')).toHaveText(
 									'You do not have permission to view this information.'
 								);
 								await expect(page.getByText('owner', { exact: true })).toHaveCount(0);
@@ -636,7 +643,7 @@ if (mode === 'states') {
 										})
 									);
 									await page.reload();
-									await expect(page.getByRole('status')).toHaveText(message);
+									await expect(page.getByRole('main').getByRole('status')).toHaveText(message);
 									await inspect(page);
 									await page.unroute('**/ping');
 								}
@@ -659,21 +666,26 @@ if (mode === 'states') {
 									});
 									window.dispatchEvent(new Event('online'));
 								});
-								await expect(page.getByRole('status')).toHaveText(
+								await expect(page.getByRole('main').getByRole('status')).toHaveText(
 									'You do not have permission to view this information.'
 								);
-								await page.getByRole('status').evaluate((element) => {
-									const span = element.querySelector('span')!;
-									span.textContent =
-										'[Ýöü dö nöt hávë përmïssïön tö vïëw thïs ïnförmátïön. Expanded translation for a longer explanation.]';
-									span.style.lineHeight = '1.5';
-									span.style.letterSpacing = '0.12em';
-									span.style.wordSpacing = '0.16em';
-								});
+								await page
+									.getByRole('main')
+									.getByRole('status')
+									.evaluate((element) => {
+										const span = element.querySelector('span')!;
+										span.textContent =
+											'[Ýöü dö nöt hávë përmïssïön tö vïëw thïs ïnförmátïön. Expanded translation for a longer explanation.]';
+										span.style.lineHeight = '1.5';
+										span.style.letterSpacing = '0.12em';
+										span.style.wordSpacing = '0.16em';
+									});
 								await inspect(page);
 								await page.unroute('**/api/v1/system/status');
 								await page.reload();
-								await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+								await expect(page.getByRole('main').getByRole('status')).toHaveText(
+									'Boxset is ready.'
+								);
 								if (input === 'keyboard')
 									await page.getByRole('button', { name: 'Sign out' }).press('Enter');
 								else await page.getByRole('button', { name: 'Sign out' }).click();
@@ -681,7 +693,9 @@ if (mode === 'states') {
 									page.getByRole('heading', { name: 'Sign in', exact: true })
 								).toBeVisible();
 								await page.goto(origin!);
-								await expect(page.getByRole('status')).toHaveText('Sign in to check this Boxset.');
+								await expect(page.getByRole('main').getByRole('status')).toHaveText(
+									'Sign in to check this Boxset.'
+								);
 								await expect(page.getByText('owner', { exact: true })).toHaveCount(0);
 								await inspect(page);
 								expect(errors).toEqual([]);
@@ -718,7 +732,7 @@ if (mode === 'states') {
 					await page.goto(`${origin}${base}/sign-in`);
 					await fill(page);
 					await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-					await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+					await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 				}
 				const cookies = (await context.cookies()).filter((cookie) =>
 					cookie.name.includes('boxset-')
@@ -739,12 +753,12 @@ if (mode === 'states') {
 					)
 				).toBe(true);
 				await a.reload();
-				await expect(a.getByRole('status')).toHaveText('Boxset is ready.');
+				await expect(a.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 				await a.getByRole('button', { name: 'Sign out' }).click();
 				await expect(a.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
 				expect((await context.request.get(`${origin}/a/api/v1/session`)).status()).toBe(401);
 				await b.reload();
-				await expect(b.getByRole('status')).toHaveText('Boxset is ready.');
+				await expect(b.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 				expect((await context.request.get(`${origin}/b/api/v1/system/status`)).status()).toBe(200);
 				await b.getByRole('button', { name: 'Sign out' }).click();
 				await expect(b.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
@@ -775,7 +789,7 @@ if (mode === 'states') {
 				return response.json();
 			};
 			await page.goto(origin!);
-			await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			await expect(warning).toBeVisible();
 			await expect(localAccess).toBeVisible();
 			await expect(page.getByText('owner', { exact: true })).toHaveCount(0);
@@ -799,14 +813,14 @@ if (mode === 'states') {
 				await route.continue();
 			});
 			await page.evaluate(() => window.dispatchEvent(new Event('online')));
-			await expect(page.getByRole('status')).toHaveText('Loading Boxset…');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText('Loading Boxset…');
 			await expect(warning).toBeVisible();
 			await expect(localAccess).toHaveCount(0);
 			await expect(page.getByText('owner', { exact: true })).toHaveCount(0);
 			release();
 			// Unroute only once the barrier delivered its response: removing a route whose
 			// handler is still suspended continues that request itself.
-			await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			await expect(localAccess).toBeVisible();
 			await page.unroute(sessionURL);
 			await page.evaluate(() => {
@@ -820,11 +834,11 @@ if (mode === 'states') {
 				Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
 				window.dispatchEvent(new Event('online'));
 			});
-			await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			await page.getByRole('link', { name: 'Sign in', exact: true }).click();
 			await fill(page);
 			await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-			await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
 			await expect(warning).toBeVisible();
 			const signedIn = await confirmed();
@@ -841,7 +855,7 @@ if (mode === 'states') {
 				else await route.continue();
 			});
 			await page.getByRole('button', { name: 'Sign out' }).click();
-			await expect(page.getByRole('status')).toHaveText(
+			await expect(page.getByRole('main').getByRole('status')).toHaveText(
 				'Sign-out could not be confirmed. Retry to end this session.'
 			);
 			await expect(warning).toBeVisible();
@@ -867,7 +881,7 @@ if (mode === 'states') {
 				await replay.dispose();
 			}
 			await page.goto(origin!);
-			await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			await expect(warning).toBeVisible();
 			await expect(localAccess).toBeVisible();
 			expect((await confirmed()).canLogout).toBe(false);
@@ -929,7 +943,7 @@ if (mode === 'states') {
 					await context.addCookies([{ name, value, url: origin }]);
 					const response = await page.goto(origin!);
 					expect(response?.status(), 'cold navigation serves the shell').toBe(200);
-					await expect(page.getByRole('status')).toHaveText(
+					await expect(page.getByRole('main').getByRole('status')).toHaveText(
 						'Boxset is recovering. Check the server before trying again.'
 					);
 					await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();

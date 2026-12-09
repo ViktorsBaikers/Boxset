@@ -188,18 +188,18 @@ async function signInHere(page: Page, username = 'owner'): Promise<void> {
 	await page.getByLabel('Username').fill(username);
 	await page.getByLabel('Password', { exact: true }).fill(password);
 	await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-	await expect(page.getByRole('status')).toHaveText(ready);
+	await expect(page.getByRole('main').getByRole('status')).toHaveText(ready);
 }
 
 async function signIn(page: Page, origin: string, username = 'owner'): Promise<void> {
 	await online(page);
 	await page.goto(origin);
-	await expect(page.getByRole('status')).toHaveText(
+	await expect(page.getByRole('main').getByRole('status')).toHaveText(
 		/^\s*(Boxset is ready\.|Sign in to check this Boxset\.)\s*$/
 	);
 	const link = page.getByRole('link', { name: 'Sign in', exact: true });
 	if (await link.isVisible()) await signInHere(page, username);
-	await expect(page.getByRole('status')).toHaveText(ready);
+	await expect(page.getByRole('main').getByRole('status')).toHaveText(ready);
 }
 
 // edit acts as the installation's own administrator over its HTTP API, so every frame
@@ -256,7 +256,7 @@ for (const [base, origin] of Object.entries(origins)) {
 		// The document that signed in and created the worker is graded before it leaves.
 		expect(await violations(first), 'the owner document reported a policy violation').toEqual([]);
 		await first.close();
-		await expect(second.getByRole('status')).toHaveText(ready);
+		await expect(second.getByRole('main').getByRole('status')).toHaveText(ready);
 		// The surviving tabs keep one open stream between them; a re-established one has
 		// announced its hello and refetched before the frame is published.
 		await new Promise((resolve) => setTimeout(resolve, 2500));
@@ -274,7 +274,7 @@ for (const [base, origin] of Object.entries(origins)) {
 		const after = await counters(third);
 		expect(after.requests - after.ended, 'the owner exit left one open stream').toBe(1);
 		expect(after.hello).toBe(true);
-		await expect(third.getByRole('status')).toHaveText(ready);
+		await expect(third.getByRole('main').getByRole('status')).toHaveText(ready);
 		console.info(`EVENTS-SHARED base=${base} tabs=3 streams=1 owner_exit=kept frames=1`);
 	});
 
@@ -301,7 +301,7 @@ for (const [base, origin] of Object.entries(origins)) {
 				{ timeout: 20_000 }
 			)
 			.toBe(1);
-		await expect(page.getByRole('status')).toHaveText(ready);
+		await expect(page.getByRole('main').getByRole('status')).toHaveText(ready);
 		// The reconnect's delivered frame is a resync with its watermark: the server
 		// closes that stream, so the worker opens one more from the recovery watermark.
 		await expect
@@ -373,7 +373,7 @@ for (const [base, origin] of Object.entries(origins)) {
 		await expect.poll(() => held, { timeout: 10_000 }).toBe(1);
 		expect(statuses.value).toBe(0);
 		release();
-		await expect(late.getByRole('status')).toHaveText(ready);
+		await expect(late.getByRole('main').getByRole('status')).toHaveText(ready);
 		await expect.poll(() => statuses.value, { timeout: 10_000 }).toBe(2);
 		await settle();
 		expect(statuses.value, 'exactly one extra refetch from the replayed hello').toBe(2);
@@ -396,10 +396,10 @@ for (const [base, origin] of Object.entries(origins)) {
 		const before = await counters(second);
 		await first.getByRole('button', { name: 'Sign out' }).click();
 		await expect(first.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
-		await expect(second.getByRole('status'), 'the other tab kept stale authority').toHaveText(
-			required,
-			{ timeout: 30_000 }
-		);
+		await expect(
+			second.getByRole('main').getByRole('status'),
+			'the other tab kept stale authority'
+		).toHaveText(required, { timeout: 30_000 });
 		expect(await second.getByText('owner', { exact: true }).count()).toBe(0);
 		await expect.poll(async () => (await counters(second)).ended).toBeGreaterThan(before.ended);
 		console.info(`EVENTS-SIGN-OUT base=${base} tabs=2 state=sign-in`);
@@ -410,10 +410,10 @@ for (const [base, origin] of Object.entries(origins)) {
 		await signIn(page, origin, 'disabled');
 		const before = await counters(page);
 		await edit(origin, 'disabled', { disabled: true });
-		await expect(page.getByRole('status'), 'a disabled credential stays private').toHaveText(
-			required,
-			{ timeout: 15_000 }
-		);
+		await expect(
+			page.getByRole('main').getByRole('status'),
+			'a disabled credential stays private'
+		).toHaveText(required, { timeout: 15_000 });
 		expect(await page.getByText('disabled', { exact: true }).count()).toBe(0);
 		await expect.poll(async () => (await counters(page)).ended).toBeGreaterThan(before.ended);
 		console.info(`EVENTS-DISABLED base=${base} state=sign-in`);
@@ -430,10 +430,10 @@ for (const [base, origin] of Object.entries(origins)) {
 		const confirmed = await counters(page);
 		expect(confirmed.requests - before.requests, 'the sign-in opened no stream').toBe(1);
 		await control(page, origin, 'expire');
-		await expect(page.getByRole('status'), 'an expired session stays private').toHaveText(
-			required,
-			{ timeout: 30_000 }
-		);
+		await expect(
+			page.getByRole('main').getByRole('status'),
+			'an expired session stays private'
+		).toHaveText(required, { timeout: 30_000 });
 		// The refusal is a generation, not an identity: the same user signing in again
 		// opens exactly one more stream instead of staying refused for every tab.
 		const refused = await counters(page);
@@ -451,7 +451,7 @@ for (const [base, origin] of Object.entries(origins)) {
 		const late = await context.newPage();
 		const lateStatuses = statusRequests(late);
 		await late.goto(origin);
-		await expect(late.getByRole('status')).toHaveText(ready);
+		await expect(late.getByRole('main').getByRole('status')).toHaveText(ready);
 		expect((await counters(late)).requests).toBe(reopened.requests);
 		// access() reads status on mount, so the baseline, not zero, is the proof: the
 		// delivered frame must add exactly one refetch.
@@ -477,7 +477,7 @@ for (const [base, origin] of Object.entries(origins)) {
 		await expect
 			.poll(async () => (await counters(page)).requests, { timeout: 15_000 })
 			.toBe(before.requests + 1);
-		await expect(page.getByRole('status')).toHaveText(ready);
+		await expect(page.getByRole('main').getByRole('status')).toHaveText(ready);
 		expect(await page.getByText('downgradee', { exact: true }).isVisible()).toBe(true);
 		expect(await page.getByRole('heading', { name: 'Sign in', exact: true }).count()).toBe(0);
 		expect(await page.getByText('You do not have permission').count()).toBe(0);
@@ -489,7 +489,7 @@ for (const [base, origin] of Object.entries(origins)) {
 	}) => {
 		await online(page);
 		await page.goto(origin);
-		await expect(page.getByRole('status')).toHaveText(required);
+		await expect(page.getByRole('main').getByRole('status')).toHaveText(required);
 		const before = await counters(page);
 		await settle();
 		const after = await counters(page);
@@ -531,7 +531,7 @@ for (const [base, origin] of Object.entries(origins)) {
 		const after = await counters(second);
 		expect(after.requests, 'a leaving tab opened another stream').toBe(before.requests);
 		expect(after.requests - after.ended, 'a leaving tab ended the shared stream').toBe(1);
-		await expect(second.getByRole('status')).toHaveText(ready);
+		await expect(second.getByRole('main').getByRole('status')).toHaveText(ready);
 
 		// Closing the last confirmed document tells the worker to leave: with no port left
 		// it ends the installation's stream instead of letting it outlive every tab.
@@ -574,7 +574,7 @@ for (const [base, origin] of Object.entries(origins)) {
 		const after = await counters(second);
 		expect(after.requests).toBe(before.requests);
 		expect(after.requests - after.ended).toBe(1);
-		await expect(second.getByRole('status')).toHaveText(ready);
+		await expect(second.getByRole('main').getByRole('status')).toHaveText(ready);
 		console.info(`EVENTS-SIGN-OUT-FAILED base=${base} state=sign-out-error streams=1 frames=1`);
 	});
 
@@ -607,14 +607,14 @@ for (const [base, origin] of Object.entries(origins)) {
 		await page.evaluate(() => {
 			document.querySelector('[role="status"]')?.setAttribute('data-surface', 'kept');
 		});
-		await expect(page.getByRole('status')).toHaveText(ready);
+		await expect(page.getByRole('main').getByRole('status')).toHaveText(ready);
 		expect(await page.getByText(loading).count(), 'the loading branch replaced the ready one').toBe(
 			0
 		);
 		expect(await page.evaluate(() => document.activeElement?.textContent)).toBe('Sign out');
 		expect(statuses.value, 'one system frame issued more than one refetch').toBe(refetches + 1);
 		release();
-		await expect(page.getByRole('status')).toHaveText(ready);
+		await expect(page.getByRole('main').getByRole('status')).toHaveText(ready);
 		expect(
 			await page.locator('[role="status"][data-surface="kept"]').count(),
 			'the status node was replaced across the release'
@@ -649,7 +649,7 @@ for (const [base, origin] of Object.entries(origins)) {
 		await page.evaluate(() => {
 			document.documentElement.dataset.theme = 'light';
 		});
-		await expect(page.getByRole('status')).toHaveText(required);
+		await expect(page.getByRole('main').getByRole('status')).toHaveText(required);
 		const capture = async (state: string) => {
 			expect(await page.evaluate(() => window.innerWidth)).toBe(320);
 			expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
@@ -858,7 +858,7 @@ test('two installations with equal user id and epoch stay isolated by installati
 	release();
 	await expect(first.getByText('owner', { exact: true })).toHaveCount(0);
 	await expect(first.getByText('installed-b', { exact: true })).toBeVisible({ timeout: 15_000 });
-	await expect(first.getByRole('status')).toHaveText(ready);
+	await expect(first.getByRole('main').getByRole('status')).toHaveText(ready);
 	await expect
 		.poll(
 			async () => {

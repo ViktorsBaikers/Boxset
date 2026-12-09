@@ -793,11 +793,11 @@ try {
   await page.getByLabel('Username').fill('owner');
   await page.getByLabel('Password', { exact: true }).fill('correct horse battery staple');
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-  await expect(page.getByRole('status')).toHaveText('Boxset is ready.');
+  await expect(page.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
   console.log('LOGOUT-RESTART-STARTING');
   await expect.poll(async () => (await page.request.get(new URL('ping', origin).href)).headers()['x-boxset-state']).toBe('starting');
   await page.getByRole('button', { name: 'Sign out' }).click();
-  await expect(page.getByRole('status')).toHaveText('Sign-out could not be confirmed. Retry to end this session.');
+  await expect(page.getByRole('main').getByRole('status')).toHaveText('Sign-out could not be confirmed. Retry to end this session.');
   await expect(page.getByText('owner', { exact: true })).toHaveCount(0);
   assert.equal(new URL(page.url()).pathname, new URL(origin).pathname);
   await expect(page.getByRole('link', { name: 'Sign in', exact: true })).toHaveAttribute('href', new URL('sign-in', origin).pathname);
@@ -2586,7 +2586,7 @@ try {
 			const policy = loaded.headers()['content-security-policy'];
 			assert.match(policy, /script-src 'self'/);
 			assert.match(policy, /connect-src 'self'/);
-			await expect(owner.getByRole('status')).toHaveText('Sign in to check this Boxset.');
+			await expect(owner.getByRole('main').getByRole('status')).toHaveText('Sign in to check this Boxset.');
 			assert.equal(await owner.evaluate(() => window.isSecureContext), false, 'the mapped origin is not a secure context');
 			assert.equal((await counters(owner)).requests, 0, 'an unconfirmed tab opened a stream');
 
@@ -2594,7 +2594,7 @@ try {
 			await owner.getByLabel('Username').fill('owner');
 			await owner.getByLabel('Password', { exact: true }).fill('correct horse battery staple');
 			await owner.getByRole('button', { name: 'Sign in', exact: true }).click();
-			await expect(owner.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(owner.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			const first = await oneOpenStream(owner);
 
 			const second = await context.newPage();
@@ -2603,7 +2603,7 @@ try {
 				if (candidate.method() === 'GET' && new URL(candidate.url()).pathname.endsWith('/api/v1/system/status')) secondStatus++;
 			});
 			await second.goto(origin);
-			await expect(second.getByRole('status')).toHaveText('Boxset is ready.');
+			await expect(second.getByRole('main').getByRole('status')).toHaveText('Boxset is ready.');
 			const shared = await settled(second);
 			assert.equal(shared.requests, 1, 'two tabs opened more than one stream');
 			assert.equal(shared.requests - shared.ended, 1, 'both tabs did not share one open stream');

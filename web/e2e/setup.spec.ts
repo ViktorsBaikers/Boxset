@@ -114,10 +114,12 @@ for (const [base, origin] of Object.entries(origins)) {
 							});
 							await submit();
 							await expect(page.getByRole('button', { name: 'Create admin' })).toBeDisabled();
-							await expect(page.getByRole('status')).toHaveText('Creating the admin…');
+							await expect(page.getByRole('main').getByRole('status')).toHaveText(
+								'Creating the admin…'
+							);
 							await inspect(page);
 							release();
-							await expect(page.getByRole('status')).toContainText(
+							await expect(page.getByRole('main').getByRole('status')).toContainText(
 								'That setup token is not valid.'
 							);
 							await expect(page.getByLabel('Password', { exact: true })).toHaveValue('');
@@ -183,7 +185,9 @@ for (const [base, origin] of Object.entries(origins)) {
 		await page.goto(`${origin}setup`);
 		await fill(page, 'wrong-credential');
 		await page.getByRole('button', { name: 'Create admin' }).click();
-		await expect(page.getByRole('status')).toContainText('That setup token is not valid.');
+		await expect(page.getByRole('main').getByRole('status')).toContainText(
+			'That setup token is not valid.'
+		);
 		await fill(page);
 		await page.getByLabel('Username').fill('hidden' + String.fromCodePoint(0x202e) + 'format');
 		const rejected = page.waitForResponse(
@@ -209,7 +213,7 @@ for (const [base, origin] of Object.entries(origins)) {
 		await expect(username).not.toHaveAttribute('aria-invalid', 'true');
 		await page.getByRole('button', { name: 'Create admin' }).click();
 		await expect(page.getByRole('heading', { name: 'Admin created' })).toBeVisible();
-		await expect(page.getByRole('status')).toContainText('owner is the admin');
+		await expect(page.getByRole('main').getByRole('status')).toContainText('owner is the admin');
 		await page.getByRole('link', { name: 'Open Boxset' }).focus();
 		await page.keyboard.press('Enter');
 		await expect(page).toHaveURL(origin!);

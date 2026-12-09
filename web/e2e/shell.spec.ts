@@ -1160,7 +1160,7 @@ for (const mode of ['dev', 'preview'] as const) {
 							if (isSessionURL(origin!, response.url())) sessions.push(response.status());
 						});
 						const settled = async () => {
-							await expect(page.getByRole('status')).toHaveText(
+							await expect(page.getByRole('main').getByRole('status')).toHaveText(
 								expectedCue === 'ready'
 									? host === 'production'
 										? 'Sign in to check this Boxset.'
@@ -1228,7 +1228,9 @@ for (const mode of ['dev', 'preview'] as const) {
 						// The first dev request can trigger one dependency-optimizer reload; settle it.
 						const response = await page.goto(attribution ? documentURL : origin!);
 						try {
-							await expect(page.getByRole('status')).toHaveText('Loading Boxset…');
+							await expect(page.getByRole('main').getByRole('status')).toHaveText(
+								'Loading Boxset…'
+							);
 							expect(await page.locator('form, input, a').count()).toBe(0);
 							expect(requests.filter((request) => request.path.includes('/api/'))).toEqual([]);
 						} finally {
@@ -1385,7 +1387,7 @@ for (const mode of ['dev', 'preview'] as const) {
 							];
 							for (const online of [true, false]) {
 								await page.evaluate((value) => window.__boxsetSetOnline(value), online);
-								await expect(page.getByRole('status')).toBeVisible();
+								await expect(page.getByRole('main').getByRole('status')).toBeVisible();
 								if (online) await settled();
 								for (const width of widths) {
 									await page.setViewportSize({ width, height: 900 });
