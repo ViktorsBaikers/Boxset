@@ -298,6 +298,144 @@ func checkState(state string, size int64) error {
 	return nil
 }
 
+// ProviderRef is one verified provider identity for a series or an episode.
+// ID is a canonical positive decimal string; no floating-point form exists.
+type ProviderRef struct {
+	Provider string
+	ID       string
+}
+
+// SeriesReadContext is the exact resolved scope a provider page was requested
+// under. The adapter builds it from the endpoint and configuration, never from
+// a browser request body.
+type SeriesReadContext struct {
+	Series          ProviderRef
+	RequestedOrder  string
+	RequestedSeason int
+	Language        string
+	Representation  string
+	ConfigRevision  int64
+	SourceRef       string
+}
+
+// Enumeration values of one catalogue observation. A single season page is
+// always partial; complete requires adapter-owned whole-catalogue evidence.
+const (
+	EnumerationPartial  = "partial"
+	EnumerationComplete = "complete"
+)
+
+// Air precision values. An instant carries UTC seconds; a date carries a
+// calendar source date and no instant; unknown carries neither and never
+// implies a release.
+const (
+	AirInstant = "instant"
+	AirDate    = "date"
+	AirUnknown = "unknown"
+)
+
+// SourceEvidence is the acquisition lineage one normalized fact retains. The
+// transport facts map exactly from metadata.SeriesPageEvidence; a decoder
+// timestamp or local revision never substitutes for them.
+type SourceEvidence struct {
+	Provider              string
+	APIVersion            string
+	SourceRef             string
+	InputSHA256           string
+	FetchedAt             int64
+	ProviderRevision      string
+	ConfigurationRevision int64
+	Language              string
+	Representation        string
+	CacheState            string
+	RevalidatedAt         int64
+}
+
+// Air is one episode airing with its precision and source lineage.
+type Air struct {
+	Precision  string
+	SourceDate string
+	SourceUTC  int64
+	SourceZone string
+	Evidence   SourceEvidence
+}
+
+// EpisodeObservation is one decoded provider episode.
+type EpisodeObservation struct {
+	ProviderID string
+	Season     int
+	Number     int
+	Air        Air
+	Name       *string
+	Overview   *string
+}
+
+// CatalogueObservation is one decoded provider season page. It is a proposal
+// input, not an authority: no observed order, complete enumeration or removal
+// is inferred from a single page.
+type CatalogueObservation struct {
+	Series         ProviderRef
+	RequestedOrder string
+	ObservedOrder  string
+	Episodes       []EpisodeObservation
+	Enumeration    string
+	Evidence       SourceEvidence
+}
+
+// CanonicalEpisode is one existing canonical episode with its verified
+// provider crosswalk. ProviderID is empty for a legacy unverified row.
+type CanonicalEpisode struct {
+	EpisodeID  int64
+	Season     int
+	Number     int
+	Provider   string
+	ProviderID string
+}
+
+// SeriesAuthoritySnapshot is the canonical authority and crosswalk a proposal
+// is prepared against. It is input only; preparation never writes it.
+type SeriesAuthoritySnapshot struct {
+	TitleID     int64
+	Revision    int64
+	State       string
+	ActiveOrder string
+	Episodes    []CanonicalEpisode
+}
+
+// Dispositions of one proposed correspondence entry.
+const (
+	DispositionMatched   = "matched"
+	DispositionNew       = "new"
+	DispositionAmbiguous = "ambiguous"
+	DispositionRemoved   = "removed"
+)
+
+// Proposal admission values. A proposal grants no write or activation.
+const (
+	AdmissionStage       = "stage"
+	AdmissionReview      = "review"
+	AdmissionUnsupported = "unsupported"
+)
+
+// ProposalEntry is one observed episode and how it corresponds to canonical
+// state. EpisodeID is set only for a provider-identity match.
+type ProposalEntry struct {
+	Disposition string
+	Season      int
+	Number      int
+	ProviderID  string
+	EpisodeID   int64
+}
+
+// CatalogueProposal is a bounded correspondence proposal prepared from one
+// observation and the current authority snapshot. Review blocks activation.
+type CatalogueProposal struct {
+	BaseRevision int64
+	Admission    string
+	Reason       string
+	Entries      []ProposalEntry
+}
+
 // Token is one bounded configuration identity used by a resource key.
 type Token string
 
