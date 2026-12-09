@@ -7,6 +7,7 @@ package indexer
 // wire unit is never converted into a local policy value.
 
 import (
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -14,16 +15,21 @@ import (
 // torrentSource is the provenance of a fact read from the Torznab attributes.
 const torrentSource = "torznab"
 
+// maxTorrentCategories bounds the distinct categories one release retains. The
+// list stays far below the release-body column bound even when a provider
+// repeats thousands of category attributes.
+const maxTorrentCategories = 64
+
 // torrentItemFacts reads the torrent attributes of one item. A repeated
 // attribute that disagrees with the first observation is a conflict, never a
 // last-write-wins value.
 func torrentItemFacts(item oneItem) TorrentFacts {
 	out := TorrentFacts{
 		Hash:            UnknownFact[string](),
-		Category:        UnknownFact[int](),
 		MinimumRatio:    UnknownFact[int64](),
 		MinimumSeedTime: UnknownFact[int64](),
 	}
+	categories := make(map[int]bool)
 	for _, attr := range item.Attrs {
 		value := strings.TrimSpace(attr.Value)
 		switch strings.ToLower(strings.TrimSpace(attr.Name)) {
@@ -32,8 +38,12 @@ func torrentItemFacts(item oneItem) TorrentFacts {
 				out.Hash = observedFact(out.Hash, hash, torrentSource)
 			}
 		case "category":
-			if id, err := strconv.Atoi(value); err == nil && id > 0 {
-				out.Category = observedFact(out.Category, id, torrentSource)
+			// Torznab repeats category attributes for a list. Distinct values
+			// are retained in wire order up to the release-body bound; a
+			// duplicate is not a conflict.
+			if id, err := strconv.Atoi(value); err == nil && id > 0 && !categories[id] && len(out.Categories) < maxTorrentCategories {
+				categories[id] = true
+				out.Categories = append(out.Categories, id)
 			}
 		case "minimumratio":
 			if milli, ok := ratioMilli(value); ok {
@@ -48,17 +58,45 @@ func torrentItemFacts(item oneItem) TorrentFacts {
 	return out
 }
 
-// torrentMagnet returns one item's magnet locator. The attribute is the
-// preferred torrent locator; a link is not guessed to be one.
+// torrentMagnet returns one item's magnet locator only when it is a bounded
+// magnet carrying a BitTorrent v1 or v2 infohash. Anything else is not a
+// locator, so a valid torrent link stays the grabbable artifact.
 func torrentMagnet(item oneItem) string {
 	for _, attr := range item.Attrs {
 		if !strings.EqualFold(strings.TrimSpace(attr.Name), "magneturl") {
 			continue
 		}
 		value := strings.TrimSpace(attr.Value)
-		if strings.HasPrefix(strings.ToLower(value), "magnet:") {
-			return value
+		if !strings.HasPrefix(strings.ToLower(value), "magnet:") {
+			return ""
 		}
+		if artifactLocator(value) == "" {
+			return ""
+		}
+		parsed, err := url.Parse(value)
+		if err != nil {
+			return ""
+		}
+		for _, xt := range parsed.Query()["xt"] {
+			token := strings.ToLower(strings.TrimSpace(xt))
+			switch {
+			case strings.HasPrefix(token, "urn:btih:"):
+				hash := strings.TrimPrefix(token, "urn:btih:")
+				if _, ok := infoHash(hash); ok || base32InfoHash(hash) {
+					return value
+				}
+			case strings.HasPrefix(token, "urn:btmh:1220"):
+				// A v2 magnet carries the 0x12 0x20 multihash prefix and one
+				// 32-byte hash: exactly 64 hexadecimal characters.
+				hash := strings.TrimPrefix(token, "urn:btmh:1220")
+				if len(hash) == 64 {
+					if _, ok := infoHash(hash); ok {
+						return value
+					}
+				}
+			}
+		}
+		return ""
 	}
 	return ""
 }
@@ -83,7 +121,6 @@ func observedFact[T comparable](current Fact[T], value T, source string) Fact[T]
 // carried it. Unknown facts keep no source.
 func (f TorrentFacts) withSource(source string) TorrentFacts {
 	f.Hash = factSource(f.Hash, source)
-	f.Category = factSource(f.Category, source)
 	f.MinimumRatio = factSource(f.MinimumRatio, source)
 	f.MinimumSeedTime = factSource(f.MinimumSeedTime, source)
 	return f
@@ -107,7 +144,21 @@ func infoHash(value string) (string, bool) {
 			return "", false
 		}
 	}
-	return value, true
+	return strings.ToLower(value), true
+}
+
+// base32InfoHash admits the 32-character RFC 4648 base32 form a v1 magnet may
+// carry instead of hex. The infohash attribute itself stays hex-only.
+func base32InfoHash(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for _, r := range value {
+		if (r < 'a' || r > 'z') && (r < '2' || r > '7') {
+			return false
+		}
+	}
+	return true
 }
 
 // ratioMilli converts an exact decimal ratio into thousandths. More than three

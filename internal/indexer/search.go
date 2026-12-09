@@ -155,7 +155,7 @@ func (s *Source) recordTest(ctx context.Context, row storedb.IndexerConfig, caps
 			if _, err := tx.ExecContext(ctx, `UPDATE indexer_config SET capability_revision = ? WHERE id = ?`, revision, row.ID); err != nil {
 				return err
 			}
-			payload, err := json.Marshal(caps)
+			payload, err := marshalCapabilityPayload(caps)
 			if err != nil {
 				return err
 			}
@@ -166,7 +166,7 @@ func (s *Source) recordTest(ctx context.Context, row storedb.IndexerConfig, caps
 			if err := q.UpsertIndexerCapability(ctx, storedb.UpsertIndexerCapabilityParams{
 				SourceID: row.ID, Revision: revision, ConfigRevision: row.ConfigRevision,
 				Protocol: caps.Protocol, Representation: caps.Representation, PageLimit: page,
-				Payload: string(payload), TestedAt: now,
+				Payload: payload, TestedAt: now,
 			}); err != nil {
 				return err
 			}

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -673,6 +674,23 @@ type Fact[T any] struct {
 	Source string    `json:"source,omitempty"`
 }
 
+// MarshalJSON keeps a known zero value visible. The plain omitempty tag would
+// drop a real zero seed count or ratio, making it indistinguishable from an
+// unknown fact; unknown and conflict facts still carry no value.
+func (f Fact[T]) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		State  FactState `json:"state"`
+		Value  *T        `json:"value,omitempty"`
+		Source string    `json:"source,omitempty"`
+	}
+	out := wire{State: f.State, Source: f.Source}
+	if f.State == FactKnown {
+		value := f.Value
+		out.Value = &value
+	}
+	return json.Marshal(out)
+}
+
 // KnownFact returns a known fact observed from source.
 func KnownFact[T any](value T, source string) Fact[T] {
 	return Fact[T]{State: FactKnown, Value: value, Source: source}
@@ -756,10 +774,11 @@ type Release struct {
 // TorrentFacts is the torrent-only evidence one Torznab release carries. A
 // missing attribute stays unknown and never becomes zero; the seed time is the
 // wire value in seconds and the ratio is exact thousandths, so neither is
-// reinterpreted as a configured minute or a rounded float.
+// reinterpreted as a configured minute or a rounded float. Categories is the
+// distinct list a provider repeats across category attributes.
 type TorrentFacts struct {
 	Hash            Fact[string] `json:"hash"`
-	Category        Fact[int]    `json:"category"`
+	Categories      []int        `json:"categories,omitempty"`
 	MinimumRatio    Fact[int64]  `json:"minimumRatioMilli"`
 	MinimumSeedTime Fact[int64]  `json:"minimumSeedTimeSeconds"`
 }

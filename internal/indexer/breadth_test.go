@@ -88,6 +88,9 @@ func TestM06ProviderSchema(t *testing.T) {
 	if release.Protocol != "usenet" || caps.Representation != "newznab" || release.Protocol == caps.Representation {
 		t.Fatalf("protocol %q versus representation %q", release.Protocol, caps.Representation)
 	}
+	if release.Torrent != nil {
+		t.Fatalf("a Newznab release carried torrent facts: %+v", release.Torrent)
+	}
 	if release.ProviderIdentities.Movie == nil || release.ProviderIdentities.Movie.Value != 9007199254740993 {
 		t.Fatalf("a provider id above 2^53 was truncated: %+v", release.ProviderIdentities.Movie)
 	}
@@ -147,6 +150,9 @@ func TestM06ProviderSchema(t *testing.T) {
 	}
 	if len(storedCaps.Categories) != 2 || storedCaps.Categories[1] != 5070 {
 		t.Fatalf("stored categories = %v", storedCaps.Categories)
+	}
+	if len(storedCaps.CategoryNames) != 0 || len(storedCaps.AnimeCategories) != 0 {
+		t.Fatalf("a Newznab caps answer gained torrent category labels: %+v", storedCaps)
 	}
 	if storedCaps.Representation != capability.Representation || storedCaps.Protocol != capability.Protocol {
 		t.Fatalf("capability row disagrees with payload: %+v", capability)

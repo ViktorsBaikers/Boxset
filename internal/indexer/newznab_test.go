@@ -175,8 +175,8 @@ func newznabCapsAndSearch(t *testing.T) {
 	if caps.PageLimit == nil || *caps.PageLimit != 60 || caps.PageDefault == nil || *caps.PageDefault != 25 {
 		t.Fatalf("caps limits = %+v", caps)
 	}
-	if len(caps.Categories) != 3 || caps.Categories[0] != 2000 || caps.Categories[2] != 5070 {
-		t.Fatalf("caps categories = %v", caps.Categories)
+	if len(caps.Categories) != 5 || caps.Categories[0] != 2000 || caps.Categories[1] != 2040 || caps.Categories[4] != 5070 {
+		t.Fatalf("caps categories = %v, want parents and subcategories", caps.Categories)
 	}
 	if modeState(caps, "movie") != "supported" || modeState(caps, "tv") != "supported" || modeState(caps, "text") != "supported" {
 		t.Fatalf("caps modes = %+v", caps.SearchModes)

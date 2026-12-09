@@ -1016,12 +1016,6 @@ export interface components {
             kind: "user" | "local_bypass";
             userId?: string;
         };
-        FactInt: {
-            source?: string;
-            state: string;
-            /** Format: int64 */
-            value?: number;
-        };
         FactInt64: {
             source?: string;
             state: string;
@@ -1912,7 +1906,7 @@ export interface components {
             setupMs?: number;
         };
         TorrentFacts: {
-            category: components["schemas"]["FactInt"];
+            categories?: number[] | null;
             hash: components["schemas"]["FactString"];
             minimumRatioMilli: components["schemas"]["FactInt64"];
             minimumSeedTimeSeconds: components["schemas"]["FactInt64"];

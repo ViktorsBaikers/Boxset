@@ -16,15 +16,18 @@ A Torznab result carries torrent evidence only when the provider reports it:
 
 - seeders and peers, kept as separate facts;
 - the infohash, when the provider sends a 40- or 64-character hexadecimal hash;
-- the advertised category and its provider label;
-- the category's label when the provider itself names it as anime;
+- the advertised categories as a distinct list, with their provider labels;
+- the categories whose provider label names anime;
 - the exact minimum ratio in thousandths;
 - the minimum seed time in **seconds**, exactly as the wire sent it.
 
 A missing value is unknown, never zero and never a guessed default. A repeated
-attribute that disagrees with the first observation is a conflict, not the last
-value. The settings form does not set a seed policy, and the source never
-converts the wire seed time into configured minutes.
+scalar attribute that disagrees with the first observation is a conflict, not
+the last value; repeated categories are a list, deduplicated and bounded. A
+magnet is used only when it carries a valid v1 or v2 infohash and stays within
+the locator bound; otherwise the torrent link remains the artifact. The settings
+form does not set a seed policy, and the source never converts the wire seed
+time into configured minutes.
 
 Search support follows the provider's own caps answer. A Torznab text query is
 refused when the provider marked its text search unavailable; it does not

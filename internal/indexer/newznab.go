@@ -6,6 +6,7 @@ package indexer
 // owns only the protocol shape both kinds share.
 
 import (
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"net/url"
@@ -59,8 +60,12 @@ type capsDocument struct {
 	Searching  capsSearching `xml:"searching"`
 	Categories struct {
 		Category []struct {
-			ID   int    `xml:"id,attr"`
-			Name string `xml:"name,attr"`
+			ID          int    `xml:"id,attr"`
+			Name        string `xml:"name,attr"`
+			Subcategory []struct {
+				ID   int    `xml:"id,attr"`
+				Name string `xml:"name,attr"`
+			} `xml:"subcat"`
 		} `xml:"category"`
 	} `xml:"categories"`
 }
@@ -151,23 +156,81 @@ func newznabCapabilities(row storedb.IndexerConfig, body string) (Capabilities, 
 	}
 	caps.SearchModes = newznabModes(document.Searching)
 	for _, category := range document.Categories.Category {
-		if category.ID <= 0 || len(caps.Categories) == maxCapabilityCategories {
-			continue
-		}
-		caps.Categories = append(caps.Categories, category.ID)
-		if row.Kind == "torznab" {
-			name := strings.TrimSpace(category.Name)
-			caps.CategoryNames = append(caps.CategoryNames, name)
-			if animeCategory(name) {
-				caps.AnimeCategories = append(caps.AnimeCategories, category.ID)
-			}
+		caps.addCategory(row.Kind == "torznab", category.ID, category.Name)
+		for _, subcategory := range category.Subcategory {
+			caps.addCategory(row.Kind == "torznab", subcategory.ID, subcategory.Name)
 		}
 	}
 	return caps, nil
 }
 
-// maxCapabilityCategories bounds the category identifiers one answer retains.
-const maxCapabilityCategories = 512
+// Category name bounds keep the stored capability payload well inside its
+// column. A name over the per-name bound, or one that would exceed the total
+// name budget, becomes an empty placeholder so CategoryNames stays aligned with
+// Categories instead of overflowing or failing the whole caps answer.
+const (
+	maxCategoryNameBytes    = 128
+	maxCategoryNameBudget   = 32 << 10
+	maxCapabilityCategories = 512
+)
+
+// addCategory appends one advertised category and, for Torznab, its provider
+// label and anime derivation. The identifier bound is shared by categories and
+// subcategories.
+func (c *Capabilities) addCategory(torznab bool, id int, name string) {
+	if id <= 0 || len(c.Categories) >= maxCapabilityCategories {
+		return
+	}
+	c.Categories = append(c.Categories, id)
+	if !torznab {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if len(name) > maxCategoryNameBytes || categoryNameBytes(c.CategoryNames)+len(name) > maxCategoryNameBudget {
+		name = ""
+	}
+	c.CategoryNames = append(c.CategoryNames, name)
+	if name != "" && animeCategory(name) {
+		c.AnimeCategories = append(c.AnimeCategories, id)
+	}
+}
+
+func categoryNameBytes(names []string) int {
+	total := 0
+	for _, name := range names {
+		total += len(name)
+	}
+	return total
+}
+
+// maxCapabilityPayloadBytes keeps the stored capability JSON inside its column.
+// Names are already byte-budgeted, but JSON escaping of a hostile name can still
+// multiply the payload; dropping the labels is safe because Categories and the
+// mode facts remain.
+const maxCapabilityPayloadBytes = 64 << 10
+
+// marshalCapabilityPayload encodes the admitted facts and enforces the stored
+// bound. On overflow it drops the Torznab category labels and retries; a payload
+// that is still oversized is a typed provider-body refusal, never a store error.
+func marshalCapabilityPayload(caps *Capabilities) (string, error) {
+	payload, err := json.Marshal(caps)
+	if err != nil {
+		return "", err
+	}
+	if len(payload) < maxCapabilityPayloadBytes {
+		return string(payload), nil
+	}
+	caps.CategoryNames = nil
+	caps.AnimeCategories = nil
+	payload, err = json.Marshal(caps)
+	if err != nil {
+		return "", err
+	}
+	if len(payload) >= maxCapabilityPayloadBytes {
+		return "", ErrProviderBody
+	}
+	return string(payload), nil
+}
 
 // newznabModes maps the advertised searching element onto mode states. A mode
 // the answer did not mention is absent, which a consumer reads as unknown.

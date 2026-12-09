@@ -565,7 +565,7 @@ func TestM06TorznabHTTP(t *testing.T) {
 		`"minimumRatioMilli":{"state":"known","value":1500`,
 		`"minimumSeedTimeSeconds":{"state":"known","value":3600`,
 		`"seeders":{"state":"known","value":7`,
-		`"category":{"state":"known","value":5070`,
+		`"categories":[5070]`,
 	} {
 		if !strings.Contains(searchBody, want) {
 			t.Fatalf("search body lacks %s: %s", want, searchBody)
