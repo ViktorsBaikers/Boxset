@@ -796,6 +796,8 @@ test('the acquisition composition mounts the same indexer schema and save path',
 	expect(api.indexers).toHaveBeenCalledTimes(1);
 	expect(api.indexerSettings).toHaveBeenCalledTimes(1);
 	await cleanup();
+});
+
 const namingView = {
 	config: {
 		id: 1,
