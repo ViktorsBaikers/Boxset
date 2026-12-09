@@ -17,7 +17,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,6 +75,154 @@ type SelectedMember struct {
 	ItemRef
 	Name      string `json:"name"`
 	SizeBytes int64  `json:"sizeBytes"`
+	// State is the queue-facing state a completed poll observed. An empty value
+	// is a member whose driver predates the observation contract and is treated
+	// as still downloading, never as completed.
+	State       ItemState `json:"state,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	ContentPath string    `json:"contentPath,omitempty"`
+}
+
+// ItemState is the canonical client item state the queue records. A driver
+// normalizes its protocol's raw status into one of these values; the queue never
+// parses protocol strings.
+type ItemState string
+
+const (
+	ItemDownloading ItemState = "downloading"
+	ItemCompleted   ItemState = "completed"
+	ItemFailed      ItemState = "failed"
+	ItemRemoved     ItemState = "removed"
+)
+
+// ItemObservation is one item a poll observed. The queue records the state and
+// reason, and a completed item's content path is the physical source a later
+// placement reads.
+type ItemObservation struct {
+	ItemRef
+	Name        string    `json:"name"`
+	SizeBytes   int64     `json:"sizeBytes"`
+	State       ItemState `json:"state"`
+	Reason      string    `json:"reason,omitempty"`
+	ContentPath string    `json:"contentPath,omitempty"`
+}
+
+// Poller is the observation capability a configured driver exposes. A driver
+// that does not implement it is not polled instead of being guessed complete.
+type Poller interface {
+	Observe(context.Context) ([]ItemObservation, error)
+}
+
+// sabHistory is the bounded completed/failed page SABnzbd reports. A slot that
+// also appears in the queue is still in progress and is observed once from the
+// queue list.
+type sabHistory struct {
+	History struct {
+		Slots []sabHistorySlot `json:"slots"`
+	} `json:"history"`
+}
+
+type sabHistorySlot struct {
+	NZOID   string `json:"nzo_id"`
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Storage string `json:"storage"`
+	Bytes   int64  `json:"bytes"`
+}
+
+// Observe reports one qBittorrent info snapshot normalized to the queue's item
+// states. A completed torrent keeps seeding, so completion is its own status,
+// never absence from the list.
+func (q *QBittorrent) Observe(ctx context.Context) ([]ItemObservation, error) {
+	response, err := q.authenticated(ctx, outbound.Op{
+		Name:   "qbittorrent.info",
+		Method: http.MethodGet,
+		URL:    &url.URL{Scheme: q.cfg.OriginScheme, Host: net.JoinHostPort(q.cfg.OriginHost, strconv.Itoa(q.cfg.OriginPort)), Path: "/api/v2/torrents/info"},
+		Safe:   true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct {
+		Hash        string  `json:"hash"`
+		Name        string  `json:"name"`
+		Size        int64   `json:"size"`
+		State       string  `json:"state"`
+		ContentPath string  `json:"content_path"`
+		Progress    float64 `json:"progress"`
+	}
+	if err := json.Unmarshal([]byte(response.Body), &rows); err != nil {
+		return nil, fmt.Errorf("client: qbittorrent info: %w", err)
+	}
+	out := make([]ItemObservation, 0, len(rows))
+	for _, row := range rows {
+		state, reason := qbittorrentState(row.State)
+		path := row.ContentPath
+		if path == "" && state == ItemCompleted {
+			path = row.Name
+		}
+		out = append(out, ItemObservation{
+			ItemRef: ItemRef{ClientID: q.cfg.ID, ItemID: row.Hash}, Name: row.Name,
+			SizeBytes: row.Size, State: state, Reason: reason, ContentPath: path,
+		})
+	}
+	return out, nil
+}
+
+// qbittorrentState maps qBittorrent's status vocabulary to the queue states. A
+// status this build does not know stays downloading: an unknown status is not
+// evidence that the item failed or completed.
+func qbittorrentState(raw string) (ItemState, string) {
+	switch raw {
+	case "error", "missingFiles", "unknown":
+		return ItemFailed, raw
+	case "uploading", "stalledUP", "queuedUP", "pausedUP", "forcedUP", "checkingUP", "moving", "completed":
+		return ItemCompleted, ""
+	default:
+		return ItemDownloading, ""
+	}
+}
+
+// Observe reports one SABnzbd snapshot: queue slots are in progress and the
+// bounded history page names completed or failed slots. The same NZO id keeps
+// one identity across both lists.
+func (s *SABnzbd) Observe(ctx context.Context) ([]ItemObservation, error) {
+	queued, err := s.Sync(ctx)
+	if err != nil {
+		return nil, err
+	}
+	response, err := s.http.Do(ctx, outbound.Op{
+		Name:   "sabnzbd.history",
+		Target: s.target(),
+		Method: http.MethodGet,
+		URL:    s.api("history", url.Values{"start": {"0"}, "limit": {"100"}}),
+		Safe:   true,
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var parsed sabHistory
+	if err := json.Unmarshal([]byte(response.Body), &parsed); err != nil {
+		return nil, fmt.Errorf("client: sabnzbd history: %w", err)
+	}
+	out := make([]ItemObservation, 0, len(queued)+len(parsed.History.Slots))
+	for _, member := range queued {
+		out = append(out, ItemObservation{ItemRef: member.ItemRef, Name: member.Name, SizeBytes: member.SizeBytes, State: ItemDownloading})
+	}
+	for _, slot := range parsed.History.Slots {
+		state, reason := ItemDownloading, ""
+		switch slot.Status {
+		case "Completed":
+			state = ItemCompleted
+		case "Failed":
+			state, reason = ItemFailed, "client_failed"
+		}
+		out = append(out, ItemObservation{
+			ItemRef: ItemRef{ClientID: s.cfg.ID, ItemID: slot.NZOID}, Name: slot.Name,
+			SizeBytes: slot.Bytes, State: state, Reason: reason, ContentPath: slot.Storage,
+		})
+	}
+	return out, nil
 }
 
 // Artifact is one validated spool source a client upload consumes. Open returns
@@ -705,6 +855,21 @@ func (s *ConfigService) accept(ctx context.Context, tx *sql.Tx, q *storedb.Queri
 		}); err != nil {
 			return err
 		}
+	}
+
+	// A save makes the client poll due under the one stored interval. Seeding the
+	// row here means a client configured after the composition starts polling
+	// without a restart; an unchanged interval keeps the stored instant.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schedule (name, kind, rule, interval_s, next_due_at, revision)
+		SELECT 'client.poll', 'client.poll', 'interval', interval_seconds, ?, 1
+		FROM download_poll_config WHERE id = 1
+		ON CONFLICT (name) DO UPDATE SET
+			interval_s = excluded.interval_s,
+			next_due_at = CASE WHEN schedule.interval_s <> excluded.interval_s
+				THEN excluded.next_due_at ELSE schedule.next_due_at END,
+			revision = schedule.revision + CASE WHEN schedule.interval_s <> excluded.interval_s
+				THEN 1 ELSE 0 END`, now.Unix()); err != nil {
+		return err
 	}
 
 	credentials, err := applySecrets(ctx, tx, q, save, schema, key, now.Unix())

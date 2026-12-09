@@ -350,6 +350,18 @@ var expected = map[string]struct {
 		"413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"},
 		"503": {"dependency_unavailable", "draining", "recovering"},
 	}},
+	"GET /api/v1/activity/queue": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/activity/history": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/activity/blocklist": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 }
 
 func TestOpenAPISemantics(t *testing.T) {

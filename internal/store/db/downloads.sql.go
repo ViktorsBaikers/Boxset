@@ -451,3 +451,759 @@ func (q *Queries) ListClientConfigCredentials(ctx context.Context, clientID stri
 	}
 	return items, nil
 }
+
+const insertDownloadItem = `-- name: InsertDownloadItem :one
+INSERT INTO download_item (
+    client_id, selected_work_id, item_id, protocol, name, size_bytes, state, reason,
+    completed_at, import_started_at, revision, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+RETURNING id
+`
+
+type InsertDownloadItemParams struct {
+	ClientID        string
+	SelectedWorkID  sql.NullInt64
+	ItemID          string
+	Protocol        string
+	Name            string
+	SizeBytes       int64
+	State           string
+	Reason          string
+	CompletedAt     sql.NullInt64
+	ImportStartedAt sql.NullInt64
+	CreatedAt       int64
+	UpdatedAt       int64
+}
+
+func (q *Queries) InsertDownloadItem(ctx context.Context, arg InsertDownloadItemParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, insertDownloadItem,
+		arg.ClientID, arg.SelectedWorkID, arg.ItemID, arg.Protocol, arg.Name, arg.SizeBytes,
+		arg.State, arg.Reason, arg.CompletedAt, arg.ImportStartedAt, arg.CreatedAt, arg.UpdatedAt)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const getDownloadItem = `-- name: GetDownloadItem :one
+SELECT id, client_id, selected_work_id, item_id, protocol, name, size_bytes, state, reason,
+       completed_at, import_started_at, revision, created_at, updated_at
+FROM download_item WHERE client_id = ? AND item_id = ?
+`
+
+type GetDownloadItemParams struct {
+	ClientID string
+	ItemID   string
+}
+
+func (q *Queries) GetDownloadItem(ctx context.Context, arg GetDownloadItemParams) (DownloadItem, error) {
+	row := q.db.QueryRowContext(ctx, getDownloadItem, arg.ClientID, arg.ItemID)
+	var i DownloadItem
+	err := row.Scan(&i.ID, &i.ClientID, &i.SelectedWorkID, &i.ItemID, &i.Protocol, &i.Name,
+		&i.SizeBytes, &i.State, &i.Reason, &i.CompletedAt, &i.ImportStartedAt, &i.Revision,
+		&i.CreatedAt, &i.UpdatedAt)
+	return i, err
+}
+
+const getDownloadItemByID = `-- name: GetDownloadItemByID :one
+SELECT id, client_id, selected_work_id, item_id, protocol, name, size_bytes, state, reason,
+       completed_at, import_started_at, revision, created_at, updated_at
+FROM download_item WHERE id = ?
+`
+
+func (q *Queries) GetDownloadItemByID(ctx context.Context, id int64) (DownloadItem, error) {
+	row := q.db.QueryRowContext(ctx, getDownloadItemByID, id)
+	var i DownloadItem
+	err := row.Scan(&i.ID, &i.ClientID, &i.SelectedWorkID, &i.ItemID, &i.Protocol, &i.Name,
+		&i.SizeBytes, &i.State, &i.Reason, &i.CompletedAt, &i.ImportStartedAt, &i.Revision,
+		&i.CreatedAt, &i.UpdatedAt)
+	return i, err
+}
+
+const updateDownloadItemState = `-- name: UpdateDownloadItemState :execrows
+UPDATE download_item SET
+    state = ?, reason = ?, name = ?, size_bytes = ?,
+    completed_at = COALESCE(?, completed_at),
+    import_started_at = COALESCE(?, import_started_at),
+    revision = revision + 1, updated_at = ?
+WHERE id = ? AND revision = ?
+`
+
+type UpdateDownloadItemStateParams struct {
+	State           string
+	Reason          string
+	Name            string
+	SizeBytes       int64
+	CompletedAt     sql.NullInt64
+	ImportStartedAt sql.NullInt64
+	UpdatedAt       int64
+	ID              int64
+	Revision        int64
+}
+
+func (q *Queries) UpdateDownloadItemState(ctx context.Context, arg UpdateDownloadItemStateParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateDownloadItemState,
+		arg.State, arg.Reason, arg.Name, arg.SizeBytes, arg.CompletedAt, arg.ImportStartedAt,
+		arg.UpdatedAt, arg.ID, arg.Revision)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const listDownloadItems = `-- name: ListDownloadItems :many
+SELECT id, client_id, selected_work_id, item_id, protocol, name, size_bytes, state, reason,
+       completed_at, import_started_at, revision, created_at, updated_at
+FROM download_item WHERE id > ? ORDER BY id LIMIT ?
+`
+
+type ListDownloadItemsParams struct {
+	After int64
+	Limit int64
+}
+
+func (q *Queries) ListDownloadItems(ctx context.Context, arg ListDownloadItemsParams) ([]DownloadItem, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadItems, arg.After, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DownloadItem
+	for rows.Next() {
+		var i DownloadItem
+		if err := rows.Scan(&i.ID, &i.ClientID, &i.SelectedWorkID, &i.ItemID, &i.Protocol, &i.Name,
+			&i.SizeBytes, &i.State, &i.Reason, &i.CompletedAt, &i.ImportStartedAt, &i.Revision,
+			&i.CreatedAt, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return items, rows.Err()
+}
+
+const countDownloadItems = `-- name: CountDownloadItems :one
+SELECT COUNT(*) FROM download_item
+`
+
+func (q *Queries) CountDownloadItems(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countDownloadItems)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const insertDownloadObservation = `-- name: InsertDownloadObservation :one
+INSERT INTO download_observation (client_id, item_id, generation, sequence, state, reason, observed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+RETURNING id
+`
+
+type InsertDownloadObservationParams struct {
+	ClientID   string
+	ItemID     string
+	Generation int64
+	Sequence   int64
+	State      string
+	Reason     string
+	ObservedAt int64
+}
+
+func (q *Queries) InsertDownloadObservation(ctx context.Context, arg InsertDownloadObservationParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, insertDownloadObservation,
+		arg.ClientID, arg.ItemID, arg.Generation, arg.Sequence, arg.State, arg.Reason, arg.ObservedAt)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const nextDownloadObservationSequence = `-- name: NextDownloadObservationSequence :one
+SELECT COALESCE(MAX(sequence), -1) + 1 FROM download_observation WHERE client_id = ? AND generation = ?
+`
+
+type NextDownloadObservationSequenceParams struct {
+	ClientID   string
+	Generation int64
+}
+
+func (q *Queries) NextDownloadObservationSequence(ctx context.Context, arg NextDownloadObservationSequenceParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, nextDownloadObservationSequence, arg.ClientID, arg.Generation)
+	var sequence int64
+	err := row.Scan(&sequence)
+	return sequence, err
+}
+
+const getDownloadPoll = `-- name: GetDownloadPoll :one
+SELECT client_id, generation, state, coalesced, started_at, finished_at, reset_at, revision
+FROM download_poll WHERE client_id = ?
+`
+
+func (q *Queries) GetDownloadPoll(ctx context.Context, clientID string) (DownloadPoll, error) {
+	row := q.db.QueryRowContext(ctx, getDownloadPoll, clientID)
+	var i DownloadPoll
+	err := row.Scan(&i.ClientID, &i.Generation, &i.State, &i.Coalesced, &i.StartedAt,
+		&i.FinishedAt, &i.ResetAt, &i.Revision)
+	return i, err
+}
+
+const insertDownloadPoll = `-- name: InsertDownloadPoll :exec
+INSERT INTO download_poll (client_id, generation, state, coalesced, started_at, finished_at, reset_at, revision)
+VALUES (?, ?, 'idle', 0, NULL, NULL, NULL, 1)
+`
+
+type InsertDownloadPollParams struct {
+	ClientID   string
+	Generation int64
+}
+
+func (q *Queries) InsertDownloadPoll(ctx context.Context, arg InsertDownloadPollParams) error {
+	_, err := q.db.ExecContext(ctx, insertDownloadPoll, arg.ClientID, arg.Generation)
+	return err
+}
+
+const beginDownloadPoll = `-- name: BeginDownloadPoll :execrows
+UPDATE download_poll SET
+    state = 'running', started_at = ?, revision = revision + 1
+WHERE client_id = ? AND state = 'idle'
+`
+
+type BeginDownloadPollParams struct {
+	StartedAt sql.NullInt64
+	ClientID  string
+}
+
+func (q *Queries) BeginDownloadPoll(ctx context.Context, arg BeginDownloadPollParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, beginDownloadPoll, arg.StartedAt, arg.ClientID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const coalesceDownloadPoll = `-- name: CoalesceDownloadPoll :exec
+UPDATE download_poll SET coalesced = coalesced + 1, revision = revision + 1
+WHERE client_id = ? AND state = 'running'
+`
+
+func (q *Queries) CoalesceDownloadPoll(ctx context.Context, clientID string) error {
+	_, err := q.db.ExecContext(ctx, coalesceDownloadPoll, clientID)
+	return err
+}
+
+const finishDownloadPoll = `-- name: FinishDownloadPoll :execrows
+UPDATE download_poll SET
+    state = 'idle', finished_at = ?, revision = revision + 1
+WHERE client_id = ? AND state = 'running'
+`
+
+type FinishDownloadPollParams struct {
+	FinishedAt sql.NullInt64
+	ClientID   string
+}
+
+func (q *Queries) FinishDownloadPoll(ctx context.Context, arg FinishDownloadPollParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, finishDownloadPoll, arg.FinishedAt, arg.ClientID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const resetDownloadPoll = `-- name: ResetDownloadPoll :execrows
+UPDATE download_poll SET
+    generation = generation + 1, reset_at = ?, state = 'idle', finished_at = ?,
+    revision = revision + 1
+WHERE client_id = ?
+`
+
+type ResetDownloadPollParams struct {
+	ResetAt    sql.NullInt64
+	FinishedAt sql.NullInt64
+	ClientID   string
+}
+
+func (q *Queries) ResetDownloadPoll(ctx context.Context, arg ResetDownloadPollParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, resetDownloadPoll, arg.ResetAt, arg.FinishedAt, arg.ClientID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const getDownloadPollConfig = `-- name: GetDownloadPollConfig :one
+SELECT id, interval_seconds, revision, updated_at FROM download_poll_config WHERE id = 1
+`
+
+func (q *Queries) GetDownloadPollConfig(ctx context.Context) (DownloadPollConfig, error) {
+	row := q.db.QueryRowContext(ctx, getDownloadPollConfig)
+	var i DownloadPollConfig
+	err := row.Scan(&i.ID, &i.IntervalSeconds, &i.Revision, &i.UpdatedAt)
+	return i, err
+}
+
+const insertDownloadStage = `-- name: InsertDownloadStage :one
+INSERT INTO download_stage (selected_work_id, slot_id, stage, state, reason, observed_at)
+VALUES (?, ?, ?, ?, ?, ?)
+RETURNING id
+`
+
+type InsertDownloadStageParams struct {
+	SelectedWorkID int64
+	SlotID         int64
+	Stage          string
+	State          string
+	Reason         string
+	ObservedAt     int64
+}
+
+func (q *Queries) InsertDownloadStage(ctx context.Context, arg InsertDownloadStageParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, insertDownloadStage,
+		arg.SelectedWorkID, arg.SlotID, arg.Stage, arg.State, arg.Reason, arg.ObservedAt)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const listDownloadStages = `-- name: ListDownloadStages :many
+SELECT id, selected_work_id, slot_id, stage, state, reason, observed_at
+FROM download_stage WHERE selected_work_id = ? AND slot_id = ? ORDER BY id
+`
+
+type ListDownloadStagesParams struct {
+	SelectedWorkID int64
+	SlotID         int64
+}
+
+func (q *Queries) ListDownloadStages(ctx context.Context, arg ListDownloadStagesParams) ([]DownloadStage, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadStages, arg.SelectedWorkID, arg.SlotID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DownloadStage
+	for rows.Next() {
+		var i DownloadStage
+		if err := rows.Scan(&i.ID, &i.SelectedWorkID, &i.SlotID, &i.Stage, &i.State, &i.Reason, &i.ObservedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return items, rows.Err()
+}
+
+const insertDownloadOutcome = `-- name: InsertDownloadOutcome :one
+INSERT INTO download_outcome (
+    selected_work_id, slot_id, ordinal, state, reason, observation_id, admission_id,
+    intent_id, submission_id, execution_id, imported_identity, imported_material,
+    source_profile_binding, source_header, release_key, evidence_sha256, check_state,
+    binding_sha256, operation_id, publication_receipt_id, bin_entry_id,
+    revision, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+RETURNING id
+`
+
+type InsertDownloadOutcomeParams struct {
+	SelectedWorkID       int64
+	SlotID               int64
+	Ordinal              int64
+	State                string
+	Reason               string
+	ObservationID        sql.NullInt64
+	AdmissionID          sql.NullInt64
+	IntentID             sql.NullInt64
+	SubmissionID         sql.NullInt64
+	ExecutionID          sql.NullInt64
+	ImportedIdentity     string
+	ImportedMaterial     string
+	SourceProfileBinding sql.NullString
+	SourceHeader         string
+	ReleaseKey           string
+	EvidenceSha256       string
+	CheckState           string
+	BindingSha256        string
+	OperationID          sql.NullInt64
+	PublicationReceiptID sql.NullInt64
+	BinEntryID           sql.NullInt64
+	CreatedAt            int64
+	UpdatedAt            int64
+}
+
+func (q *Queries) InsertDownloadOutcome(ctx context.Context, arg InsertDownloadOutcomeParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, insertDownloadOutcome,
+		arg.SelectedWorkID, arg.SlotID, arg.Ordinal, arg.State, arg.Reason, arg.ObservationID,
+		arg.AdmissionID, arg.IntentID, arg.SubmissionID, arg.ExecutionID, arg.ImportedIdentity,
+		arg.ImportedMaterial, arg.SourceProfileBinding, arg.SourceHeader, arg.ReleaseKey,
+		arg.EvidenceSha256, arg.CheckState, arg.BindingSha256, arg.OperationID,
+		arg.PublicationReceiptID, arg.BinEntryID, arg.CreatedAt, arg.UpdatedAt)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const getDownloadOutcome = `-- name: GetDownloadOutcome :one
+SELECT id, selected_work_id, slot_id, ordinal, state, reason, observation_id, admission_id,
+       intent_id, submission_id, execution_id, imported_identity, imported_material,
+       source_profile_binding, source_header, release_key, evidence_sha256, check_state,
+       binding_sha256, operation_id, publication_receipt_id, bin_entry_id,
+       revision, created_at, updated_at
+FROM download_outcome WHERE selected_work_id = ? AND slot_id = ?
+`
+
+type GetDownloadOutcomeParams struct {
+	SelectedWorkID int64
+	SlotID         int64
+}
+
+func (q *Queries) GetDownloadOutcome(ctx context.Context, arg GetDownloadOutcomeParams) (DownloadOutcome, error) {
+	row := q.db.QueryRowContext(ctx, getDownloadOutcome, arg.SelectedWorkID, arg.SlotID)
+	var i DownloadOutcome
+	err := row.Scan(&i.ID, &i.SelectedWorkID, &i.SlotID, &i.Ordinal, &i.State, &i.Reason,
+		&i.ObservationID, &i.AdmissionID, &i.IntentID, &i.SubmissionID, &i.ExecutionID,
+		&i.ImportedIdentity, &i.ImportedMaterial, &i.SourceProfileBinding, &i.SourceHeader,
+		&i.ReleaseKey, &i.EvidenceSha256, &i.CheckState, &i.BindingSha256, &i.OperationID,
+		&i.PublicationReceiptID, &i.BinEntryID, &i.Revision, &i.CreatedAt, &i.UpdatedAt)
+	return i, err
+}
+
+const listDownloadOutcomes = `-- name: ListDownloadOutcomes :many
+SELECT id, selected_work_id, slot_id, ordinal, state, reason, observation_id, admission_id,
+       intent_id, submission_id, execution_id, imported_identity, imported_material,
+       source_profile_binding, source_header, release_key, evidence_sha256, check_state,
+       binding_sha256, operation_id, publication_receipt_id, bin_entry_id,
+       revision, created_at, updated_at
+FROM download_outcome WHERE selected_work_id = ? ORDER BY ordinal
+`
+
+func (q *Queries) ListDownloadOutcomes(ctx context.Context, selectedWorkID int64) ([]DownloadOutcome, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadOutcomes, selectedWorkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DownloadOutcome
+	for rows.Next() {
+		var i DownloadOutcome
+		if err := rows.Scan(&i.ID, &i.SelectedWorkID, &i.SlotID, &i.Ordinal, &i.State, &i.Reason,
+			&i.ObservationID, &i.AdmissionID, &i.IntentID, &i.SubmissionID, &i.ExecutionID,
+			&i.ImportedIdentity, &i.ImportedMaterial, &i.SourceProfileBinding, &i.SourceHeader,
+			&i.ReleaseKey, &i.EvidenceSha256, &i.CheckState, &i.BindingSha256, &i.OperationID,
+			&i.PublicationReceiptID, &i.BinEntryID, &i.Revision, &i.CreatedAt, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return items, rows.Err()
+}
+
+const updateDownloadOutcomeState = `-- name: UpdateDownloadOutcomeState :execrows
+UPDATE download_outcome SET
+    state = ?, reason = ?, check_state = ?, operation_id = COALESCE(?, operation_id),
+    publication_receipt_id = COALESCE(?, publication_receipt_id),
+    bin_entry_id = COALESCE(?, bin_entry_id), revision = revision + 1, updated_at = ?
+WHERE id = ? AND revision = ?
+`
+
+type UpdateDownloadOutcomeStateParams struct {
+	State                string
+	Reason               string
+	CheckState           string
+	OperationID          sql.NullInt64
+	PublicationReceiptID sql.NullInt64
+	BinEntryID           sql.NullInt64
+	UpdatedAt            int64
+	ID                   int64
+	Revision             int64
+}
+
+func (q *Queries) UpdateDownloadOutcomeState(ctx context.Context, arg UpdateDownloadOutcomeStateParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateDownloadOutcomeState,
+		arg.State, arg.Reason, arg.CheckState, arg.OperationID, arg.PublicationReceiptID,
+		arg.BinEntryID, arg.UpdatedAt, arg.ID, arg.Revision)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const countOpenDownloadOutcomes = `-- name: CountOpenDownloadOutcomes :one
+SELECT COUNT(*) FROM download_outcome WHERE selected_work_id = ? AND state NOT IN ('imported', 'ignored')
+`
+
+func (q *Queries) CountOpenDownloadOutcomes(ctx context.Context, selectedWorkID int64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countOpenDownloadOutcomes, selectedWorkID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const insertDownloadHistory = `-- name: InsertDownloadHistory :one
+INSERT INTO download_history (
+    kind, title_id, slot_id, episode_id, required_part_id, native_operation_id,
+    imported_identity, imported_material, event_key, event_time, observed_at, source_header,
+    indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id
+`
+
+type InsertDownloadHistoryParams struct {
+	Kind                 string
+	TitleID              int64
+	SlotID               sql.NullInt64
+	EpisodeID            sql.NullInt64
+	RequiredPartID       sql.NullInt64
+	NativeOperationID    sql.NullInt64
+	ImportedIdentity     string
+	ImportedMaterial     string
+	EventKey             string
+	EventTime            int64
+	ObservedAt           int64
+	SourceHeader         string
+	IndexerName          sql.NullString
+	SourceProfileBinding sql.NullString
+	RetentionRoute       string
+	RetainedNulls        sql.NullString
+	Detail               string
+	CreatedAt            int64
+}
+
+func (q *Queries) InsertDownloadHistory(ctx context.Context, arg InsertDownloadHistoryParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, insertDownloadHistory,
+		arg.Kind, arg.TitleID, arg.SlotID, arg.EpisodeID, arg.RequiredPartID,
+		arg.NativeOperationID, arg.ImportedIdentity, arg.ImportedMaterial, arg.EventKey,
+		arg.EventTime, arg.ObservedAt, arg.SourceHeader, arg.IndexerName,
+		arg.SourceProfileBinding, arg.RetentionRoute, arg.RetainedNulls, arg.Detail, arg.CreatedAt)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const downloadHistoryColumns = `id, kind, title_id, slot_id, episode_id, required_part_id,
+       native_operation_id, imported_identity, imported_material, event_key, event_time,
+       observed_at, source_header, indexer_name, source_profile_binding, retention_route,
+       retained_nulls, detail, created_at`
+
+func scanDownloadHistory(row interface{ Scan(...any) error }) (DownloadHistory, error) {
+	var i DownloadHistory
+	err := row.Scan(&i.ID, &i.Kind, &i.TitleID, &i.SlotID, &i.EpisodeID, &i.RequiredPartID,
+		&i.NativeOperationID, &i.ImportedIdentity, &i.ImportedMaterial, &i.EventKey,
+		&i.EventTime, &i.ObservedAt, &i.SourceHeader, &i.IndexerName, &i.SourceProfileBinding,
+		&i.RetentionRoute, &i.RetainedNulls, &i.Detail, &i.CreatedAt)
+	return i, err
+}
+
+const getDownloadHistory = `-- name: GetDownloadHistory :one
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id,
+       native_operation_id, imported_identity, imported_material, event_key, event_time,
+       observed_at, source_header, indexer_name, source_profile_binding, retention_route,
+       retained_nulls, detail, created_at
+FROM download_history WHERE id = ?
+`
+
+func (q *Queries) GetDownloadHistory(ctx context.Context, id int64) (DownloadHistory, error) {
+	return scanDownloadHistory(q.db.QueryRowContext(ctx, getDownloadHistory, id))
+}
+
+const getDownloadHistoryByEventKey = `-- name: GetDownloadHistoryByEventKey :one
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id,
+       native_operation_id, imported_identity, imported_material, event_key, event_time,
+       observed_at, source_header, indexer_name, source_profile_binding, retention_route,
+       retained_nulls, detail, created_at
+FROM download_history WHERE event_key = ?
+`
+
+func (q *Queries) GetDownloadHistoryByEventKey(ctx context.Context, eventKey string) (DownloadHistory, error) {
+	return scanDownloadHistory(q.db.QueryRowContext(ctx, getDownloadHistoryByEventKey, eventKey))
+}
+
+const listDownloadHistory = `-- name: ListDownloadHistory :many
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id,
+       native_operation_id, imported_identity, imported_material, event_key, event_time,
+       observed_at, source_header, indexer_name, source_profile_binding, retention_route,
+       retained_nulls, detail, created_at
+FROM download_history WHERE id > ? ORDER BY id LIMIT ?
+`
+
+type ListDownloadHistoryParams struct {
+	After int64
+	Limit int64
+}
+
+func (q *Queries) ListDownloadHistory(ctx context.Context, arg ListDownloadHistoryParams) ([]DownloadHistory, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadHistory, arg.After, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DownloadHistory
+	for rows.Next() {
+		i, err := scanDownloadHistory(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return items, rows.Err()
+}
+
+const listDownloadHistoryByTitle = `-- name: ListDownloadHistoryByTitle :many
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id,
+       native_operation_id, imported_identity, imported_material, event_key, event_time,
+       observed_at, source_header, indexer_name, source_profile_binding, retention_route,
+       retained_nulls, detail, created_at
+FROM download_history WHERE title_id = ? AND id > ? ORDER BY id LIMIT ?
+`
+
+type ListDownloadHistoryByTitleParams struct {
+	TitleID int64
+	After   int64
+	Limit   int64
+}
+
+func (q *Queries) ListDownloadHistoryByTitle(ctx context.Context, arg ListDownloadHistoryByTitleParams) ([]DownloadHistory, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadHistoryByTitle, arg.TitleID, arg.After, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DownloadHistory
+	for rows.Next() {
+		i, err := scanDownloadHistory(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return items, rows.Err()
+}
+
+const seekDownloadHistory = `-- name: SeekDownloadHistory :many
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id,
+       native_operation_id, imported_identity, imported_material, event_key, event_time,
+       observed_at, source_header, indexer_name, source_profile_binding, retention_route,
+       retained_nulls, detail, created_at
+FROM download_history
+WHERE title_id = ? AND (event_time, id) < (?, ?)
+ORDER BY event_time DESC, id DESC LIMIT ?
+`
+
+type SeekDownloadHistoryParams struct {
+	TitleID   int64
+	EventTime int64
+	ID        int64
+	Limit     int64
+}
+
+func (q *Queries) SeekDownloadHistory(ctx context.Context, arg SeekDownloadHistoryParams) ([]DownloadHistory, error) {
+	rows, err := q.db.QueryContext(ctx, seekDownloadHistory, arg.TitleID, arg.EventTime, arg.ID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DownloadHistory
+	for rows.Next() {
+		i, err := scanDownloadHistory(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return items, rows.Err()
+}
+
+const countDownloadHistory = `-- name: CountDownloadHistory :one
+SELECT COUNT(*) FROM download_history
+`
+
+func (q *Queries) CountDownloadHistory(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countDownloadHistory)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const insertDownloadHistoryMapping = `-- name: InsertDownloadHistoryMapping :exec
+INSERT INTO download_history_mapping (history_id, ordinal, episode_id, required_part_id, file_path, evidence)
+VALUES (?, ?, ?, ?, ?, ?)
+`
+
+type InsertDownloadHistoryMappingParams struct {
+	HistoryID      int64
+	Ordinal        int64
+	EpisodeID      sql.NullInt64
+	RequiredPartID sql.NullInt64
+	FilePath       string
+	Evidence       string
+}
+
+func (q *Queries) InsertDownloadHistoryMapping(ctx context.Context, arg InsertDownloadHistoryMappingParams) error {
+	_, err := q.db.ExecContext(ctx, insertDownloadHistoryMapping,
+		arg.HistoryID, arg.Ordinal, arg.EpisodeID, arg.RequiredPartID, arg.FilePath, arg.Evidence)
+	return err
+}
+
+const listDownloadHistoryMappings = `-- name: ListDownloadHistoryMappings :many
+SELECT history_id, ordinal, episode_id, required_part_id, file_path, evidence
+FROM download_history_mapping WHERE history_id = ? ORDER BY ordinal
+`
+
+func (q *Queries) ListDownloadHistoryMappings(ctx context.Context, historyID int64) ([]DownloadHistoryMapping, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadHistoryMappings, historyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DownloadHistoryMapping
+	for rows.Next() {
+		var i DownloadHistoryMapping
+		if err := rows.Scan(&i.HistoryID, &i.Ordinal, &i.EpisodeID, &i.RequiredPartID, &i.FilePath, &i.Evidence); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return items, rows.Err()
+}
+
+const insertDownloadRemoval = `-- name: InsertDownloadRemoval :one
+INSERT INTO download_removal (selected_work_id, slot_id, client_id, item_id, execution_id, state, reason, revision, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, 'requested', ?, 1, ?, ?)
+RETURNING id
+`
+
+type InsertDownloadRemovalParams struct {
+	SelectedWorkID int64
+	SlotID         int64
+	ClientID       string
+	ItemID         string
+	ExecutionID    int64
+	Reason         string
+	CreatedAt      int64
+	UpdatedAt      int64
+}
+
+func (q *Queries) InsertDownloadRemoval(ctx context.Context, arg InsertDownloadRemovalParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, insertDownloadRemoval,
+		arg.SelectedWorkID, arg.SlotID, arg.ClientID, arg.ItemID, arg.ExecutionID,
+		arg.Reason, arg.CreatedAt, arg.UpdatedAt)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}

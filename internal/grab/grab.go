@@ -1215,9 +1215,16 @@ func (s *Service) commitIntent(ctx context.Context, req Request, release Release
 		} else {
 			// The accepted magnet replaces the feed's HTTP locator in the same
 			// transaction as the intent, so replay and adopt return the exact
-			// link the client received.
-			if _, err := tx.ExecContext(ctx, `UPDATE release_artifact SET locator = ? WHERE id = ?`,
-				magnet, release.ArtifactID); err != nil {
+			// link the client received. A 40-character btih is also retained as
+			// the artifact's v1 infohash, the exact post-add identity a client
+			// that returns no item id is later observed under.
+			infohash := magnetInfohash(magnet)
+			if len(infohash) != 40 {
+				infohash = ""
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE release_artifact SET locator = ?,
+				infohash_v1 = CASE WHEN ? = '' THEN infohash_v1 ELSE ? END WHERE id = ?`,
+				magnet, infohash, infohash, release.ArtifactID); err != nil {
 				return err
 			}
 		}

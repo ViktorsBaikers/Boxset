@@ -1338,3 +1338,102 @@ func TestRestoreClientConfigReceiptKeys(t *testing.T) {
 		t.Fatalf("restore of a malformed receipt = %v, want its damaged-inventory refusal", err)
 	}
 }
+
+// TestRestoreImportedHistory proves a loaded restore keeps the complete imported
+// history row, its plural mappings and the native arm instead of rebuilding or
+// dropping the activity population.
+func TestRestoreImportedHistory(t *testing.T) {
+	l := installFixture(t)
+	db, err := store.Open(t.Context(), l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(t.Context(), `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','The Matrix')`)
+		if err != nil {
+			return err
+		}
+		titleID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO download_history
+			(kind, title_id, native_operation_id, event_key, event_time, observed_at, detail, created_at)
+			VALUES ('native_operation', ?, 1, 'native:1', 10, 10, '{}', 10)`, titleID); err != nil {
+			return err
+		}
+		res, err = tx.ExecContext(t.Context(), `INSERT INTO download_history
+			(kind, title_id, imported_identity, imported_material, event_key, event_time, observed_at,
+			 indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at)
+			VALUES ('imported_source', ?, 'event-1', 'material-1', 'imported:event-1', 20, 20,
+			'News', '{"id":"hd-1080p","revision":2,"family":"movie","representation":"canonical","contractDigest":"`+strings.Repeat("a", 64)+`","provenance":{"owner":"local","source":"manual","sourceId":"p-1"}}',
+			'standard', '["slotId"]',
+			'{"origin":{"source":"manual","sourceId":"event-1","sourceRevision":"7"},"release":{"title":"The Matrix","year":1999,"quality":"Bluray-1080p","protocol":"torrent","indexerName":"News"},"download":{"client":"cinema","clientItemId":"item-1","contentPath":"/downloads/matrix"},"mappings":[{"filePath":"matrix.mkv","evidence":"source"}],"outcome":"imported","retentionRoute":"standard","retainedNulls":["slotId"]}', 20)`, titleID)
+		if err != nil {
+			return err
+		}
+		historyID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(t.Context(), `INSERT INTO download_history_mapping
+			(history_id, ordinal, episode_id, required_part_id, file_path, evidence)
+			VALUES (?, 0, NULL, NULL, 'matrix.mkv', 'source')`, historyID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := snapshotOf(t, l)
+	rec := &recorder{}
+	if _, err := Restore(t.Context(), l, snapshot, rec.options()); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	restored, err := store.Open(t.Context(), l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restored.Close() })
+	if err := restored.Read(t.Context(), func(tx *sql.Tx) error {
+		var native, imported, mappings int
+		if err := tx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM download_history WHERE kind = 'native_operation'`).Scan(&native); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM download_history WHERE kind = 'imported_source' AND imported_material = 'material-1'`).Scan(&imported); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM download_history_mapping`).Scan(&mappings); err != nil {
+			return err
+		}
+		if native != 1 || imported != 1 || mappings != 1 {
+			t.Fatalf("restored history = native %d imported %d mappings %d", native, imported, mappings)
+		}
+		// The complete imported body survives, not just its identity columns.
+		var detail string
+		var indexer, profile, route, nulls string
+		if err := tx.QueryRowContext(t.Context(), `SELECT detail, indexer_name, source_profile_binding, retention_route, retained_nulls
+			FROM download_history WHERE imported_identity = 'event-1'`).
+			Scan(&detail, &indexer, &profile, &route, &nulls); err != nil {
+			return err
+		}
+		if indexer != "News" || route != "standard" || !strings.Contains(nulls, "slotId") {
+			t.Fatalf("restored retained columns = %q/%q/%q", indexer, route, nulls)
+		}
+		if !strings.Contains(profile, `"id":"hd-1080p"`) || !strings.Contains(profile, `"revision":2`) {
+			t.Fatalf("restored profile binding = %s", profile)
+		}
+		for _, want := range []string{
+			`"sourceRevision":"7"`, `"quality":"Bluray-1080p"`, `"indexerName":"News"`,
+			`"clientItemId":"item-1"`, `"contentPath":"/downloads/matrix"`, `"outcome":"imported"`,
+		} {
+			if !strings.Contains(detail, want) {
+				t.Fatalf("restored detail lacks %s: %s", want, detail)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

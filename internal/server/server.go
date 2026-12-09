@@ -42,6 +42,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
 	"github.com/ViktorsBaikers/Boxset/internal/profile"
+	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -103,6 +104,8 @@ type Backend struct {
 	// Secrets reads the installation key a fresh acceptance seals under.
 	Clients *client.ConfigService
 	Secrets *secret.Store
+	// Queue is the tracked queue and activity reader.
+	Queue *queue.Machine
 	// Roots is the configured media-root table and Placer the physical
 	// placement protocol over it.
 	Roots  *fileplace.Registry
@@ -595,6 +598,33 @@ func (s *Server) Correction(ctx context.Context, namespace string, id int64) (gr
 		return grab.CorrectionView{}, api.NewProblem(503, "recovering")
 	}
 	return b.Grab.Correction(ctx, namespace, id)
+}
+
+// Queue reads one tracked activity page.
+func (s *Server) Queue(ctx context.Context, after int64, limit int) (queue.QueuePage, error) {
+	b := s.backend.Load()
+	if b == nil || b.Queue == nil {
+		return queue.QueuePage{}, api.NewProblem(503, "recovering")
+	}
+	return b.Queue.Queue(ctx, after, limit)
+}
+
+// History reads one durable activity history page.
+func (s *Server) History(ctx context.Context, q queue.HistoryQuery) (queue.HistoryPage, error) {
+	b := s.backend.Load()
+	if b == nil || b.Queue == nil {
+		return queue.HistoryPage{}, api.NewProblem(503, "recovering")
+	}
+	return b.Queue.History(ctx, q)
+}
+
+// Blocklist reads one active blocklist page.
+func (s *Server) Blocklist(ctx context.Context, after int64, limit int) (queue.BlocklistPage, error) {
+	b := s.backend.Load()
+	if b == nil || b.Queue == nil {
+		return queue.BlocklistPage{}, api.NewProblem(503, "recovering")
+	}
+	return b.Queue.Blocklist(ctx, after, limit)
 }
 
 // Acquisition reads the durable acquisition a client and release pair own.

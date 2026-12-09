@@ -2836,3 +2836,44 @@ func TestMovieEventFrame(t *testing.T) {
 		t.Fatalf("movie payload = %+v, %v", payload, err)
 	}
 }
+
+// TestEventNames proves the registered event names and their delivery rights
+// are one contract: every name a publisher emits appears once with the right its
+// frames are gated by, and no name is invented at a call site.
+func TestEventNames(t *testing.T) {
+	body, err := os.ReadFile("names.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []struct {
+		Name  string `json:"name"`
+		Right string `json:"right"`
+	}
+	if err := json.Unmarshal(body, &names); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		events.NameJob:      "status:read",
+		events.NameUsers:    "users:read",
+		events.NameMovie:    "library:read",
+		events.NameIndexers: "providers:manage",
+		events.NameSystem:   "",
+	}
+	seen := map[string]bool{}
+	for _, entry := range names {
+		if seen[entry.Name] {
+			t.Fatalf("event %q declared twice", entry.Name)
+		}
+		seen[entry.Name] = true
+		right, ok := want[entry.Name]
+		if !ok {
+			t.Fatalf("event %q is not a registered constant", entry.Name)
+		}
+		if entry.Right != right {
+			t.Fatalf("event %q right = %q, want %q", entry.Name, entry.Right, right)
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("declared events = %d, want %d", len(seen), len(want))
+	}
+}

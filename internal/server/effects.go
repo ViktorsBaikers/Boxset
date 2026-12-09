@@ -24,6 +24,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
+	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -48,6 +49,7 @@ type Effects struct {
 	Clients  *client.ConfigService
 	Secrets  *secret.Store
 	Drivers  *clientDrivers
+	Queue    *queue.Machine
 	Roots    *fileplace.Registry
 	Placer   *fileplace.Placer
 	Log      *slog.Logger
@@ -103,6 +105,9 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	}
 	engine = decision.NewEngine(parser, cfg.Now)
 	var source *indexer.Source
+	machine := queue.NewMachine(db)
+	machine.Now = now
+	var configuredDrivers *clientDrivers
 	runtime, err := jobs.New(db, jobs.Config{
 		Now:     cfg.Now,
 		After:   cfg.After,
@@ -118,7 +123,8 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 			log.Warn("job runtime", append([]any{"reason", reason}, kv...)...)
 		},
 		Zone: installZone(log),
-	}, []jobs.Handler{jobs.PurgeHandler(lib), jobs.PruneHandler(db), rssHandler(func() *indexer.Source { return source }, db, engine, parser)})
+	}, []jobs.Handler{jobs.PurgeHandler(lib), jobs.PruneHandler(db), rssHandler(func() *indexer.Source { return source }, db, engine, parser),
+		pollHandler(machine, func() grab.DriverSource { return configuredDrivers }, db)})
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +154,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 			Version: cfg.Version, ForbiddenHosts: cfg.Outbound.ForbiddenHosts, Budget: budgetStore{db: db},
 		},
 	}
+	configuredDrivers = drivers
 	spool, err := grab.OpenSpool(filepath.Join(cfg.DataDir, "spool"))
 	if err != nil {
 		return nil, fmt.Errorf("server: artifact spool: %w", err)
@@ -160,6 +167,12 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	// schedule row yet. Seeding it here composes the one schedule a restart keeps:
 	// an existing row is left untouched, so the stored instant is not rewritten.
 	if err := seedRSSSchedule(db, now); err != nil {
+		return nil, err
+	}
+	if err := seedPollSchedule(db, now); err != nil {
+		return nil, err
+	}
+	if err := recoverPolls(context.Background(), machine); err != nil {
 		return nil, err
 	}
 	// The ready-time installation identity: the same read the cookie name and the
@@ -238,6 +251,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Clients:  configs,
 		Secrets:  secrets,
 		Drivers:  drivers,
+		Queue:    machine,
 		Roots:    roots,
 		Placer:   fileplace.NewPlacer(roots, db),
 		Log:      log,
@@ -364,6 +378,132 @@ func seedRSSSchedule(db *store.DB, now func() time.Time) error {
 		})
 		return err
 	})
+}
+
+// KindClientPoll is the scheduled per-client observation pass.
+const KindClientPoll = "client.poll"
+
+const (
+	pollMaxAttempts = 3
+	pollDeadline    = 45 * time.Second
+)
+
+// seedPollSchedule writes the client-poll schedule once when an installation
+// has a configured client. The one stored interval is the queue's clamped poll
+// interval, so the schedule and a manual poll agree.
+func seedPollSchedule(db *store.DB, now func() time.Time) error {
+	return db.Write(context.Background(), func(tx *sql.Tx) error {
+		var clients int
+		if err := tx.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM client_config`).Scan(&clients); err != nil {
+			return err
+		}
+		if clients == 0 {
+			return nil
+		}
+		interval, err := queue.ReadPollInterval(context.Background(), tx)
+		if err != nil {
+			return err
+		}
+		q := storedb.New(tx)
+		_, err = q.InsertScheduleIfAbsent(context.Background(), storedb.InsertScheduleIfAbsentParams{
+			Name: KindClientPoll, Kind: KindClientPoll, Rule: "interval",
+			IntervalS: sql.NullInt64{Int64: interval, Valid: true},
+			NextDueAt: now().Unix(),
+		})
+		return err
+	})
+}
+
+// recoverPolls leaves every poll a crash left running idle without advancing the
+// generation: the observations already stored under it stay ordered.
+func recoverPolls(ctx context.Context, machine *queue.Machine) error {
+	var clients []string
+	if err := machine.DB.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT client_id FROM download_poll WHERE state = 'running'`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			clients = append(clients, id)
+		}
+		return rows.Err()
+	}); err != nil {
+		return err
+	}
+	for _, id := range clients {
+		if err := machine.RecoverPoll(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pollHandler observes every enabled client once. One client's refusal leaves
+// its siblings polled, and publication happens only after the poll transaction
+// committed.
+func pollHandler(machine *queue.Machine, drivers func() grab.DriverSource, db *store.DB) jobs.Handler {
+	return jobs.Handler{
+		Kind:        KindClientPoll,
+		Class:       jobs.ClassOptional,
+		Lane:        jobs.LaneBackground,
+		RunNow:      true,
+		MaxAttempts: pollMaxAttempts,
+		Deadline:    pollDeadline,
+		Run: func(ctx context.Context, attempt *jobs.Attempt) jobs.Outcome {
+			source := drivers()
+			if source == nil {
+				return jobs.Outcome{Result: jobs.Failed, Reason: "clients_unavailable"}
+			}
+			var clients []string
+			if err := db.Read(ctx, func(tx *sql.Tx) error {
+				rows, err := tx.QueryContext(ctx, `SELECT id FROM client_config WHERE enabled = 1 ORDER BY id`)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = rows.Close() }()
+				for rows.Next() {
+					var id string
+					if err := rows.Scan(&id); err != nil {
+						return err
+					}
+					clients = append(clients, id)
+				}
+				return rows.Err()
+			}); err != nil {
+				return jobs.Outcome{Result: jobs.Retry, Reason: "poll_clients_unavailable"}
+			}
+			observed, completed, failed := 0, 0, 0
+			for _, id := range clients {
+				driver, err := source.Driver(ctx, id)
+				if err != nil {
+					failed++
+					continue
+				}
+				poller, ok := driver.(client.Poller)
+				if !ok {
+					failed++
+					continue
+				}
+				report, err := machine.Poll(ctx, id, poller)
+				if err != nil {
+					failed++
+					continue
+				}
+				observed += report.Observed
+				completed += report.Completed
+			}
+			params := map[string]string{"observed": fmt.Sprint(observed), "completed": fmt.Sprint(completed), "failed": fmt.Sprint(failed)}
+			if failed > 0 {
+				return jobs.Outcome{Result: jobs.Retry, Reason: "poll_incomplete", Params: params}
+			}
+			return jobs.Outcome{Result: jobs.Succeeded, Reason: "poll_complete", Params: params}
+		},
+	}
 }
 
 // rssHandler runs each enabled source's bounded RSS pass and hands the retained

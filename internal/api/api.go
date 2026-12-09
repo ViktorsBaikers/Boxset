@@ -212,6 +212,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, acquisitionOperations(h)...)
 	ops = append(ops, clientOperations(h)...)
 	ops = append(ops, managementOperations(h)...)
+	ops = append(ops, activityOperations(h)...)
 	return ops
 }
 

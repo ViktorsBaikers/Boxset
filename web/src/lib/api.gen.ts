@@ -21,6 +21,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/activity/blocklist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List active blocklist entries */
+        get: operations["listBlocklist"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List activity history */
+        get: operations["listHistory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/activity/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List tracked downloads */
+        get: operations["listQueue"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/corrections": {
         parameters: {
             query?: never;
@@ -671,6 +722,37 @@ export interface components {
             /** Format: int64 */
             sizeBytes?: number;
         };
+        BlocklistEntry: {
+            /** Format: int64 */
+            createdAt: number;
+            /** Format: int64 */
+            id: number;
+            importedIdentity?: string;
+            importedMaterial?: string;
+            importedRelationship?: string;
+            importedResult?: string;
+            indexer?: string;
+            infohash?: string;
+            origin: string;
+            protocol: string;
+            reason: string;
+            releaseKey: string;
+            /** Format: int64 */
+            removedAt?: number;
+            /** Format: int64 */
+            sealedAt?: number;
+            sourceHeader?: string;
+            state: string;
+            title: string;
+            /** Format: int64 */
+            titleId?: number;
+        };
+        BlocklistPage: {
+            items: components["schemas"]["BlocklistEntry"][] | null;
+            more: boolean;
+            /** Format: int64 */
+            total: number;
+        };
         ClientCreateBody: {
             apiVersion: string;
             clientId: string;
@@ -924,6 +1006,55 @@ export interface components {
             receipt: components["schemas"]["Receipt"];
             reconciling?: boolean;
         };
+        HistoryEntry: {
+            /** Format: int64 */
+            createdAt: number;
+            detail: components["schemas"]["ImportedDetail"];
+            /** Format: int64 */
+            episodeId?: number;
+            eventKey: string;
+            /** Format: int64 */
+            eventTime: number;
+            /** Format: int64 */
+            id: number;
+            importedIdentity?: string;
+            importedMaterial?: string;
+            indexerName?: string;
+            kind: string;
+            /** Format: int64 */
+            nativeOperationId?: number;
+            /** Format: int64 */
+            observedAt: number;
+            outcome: string;
+            profile?: components["schemas"]["HistoryProfileBinding"];
+            reason?: string;
+            /** Format: int64 */
+            requiredPartId?: number;
+            retainedNulls?: string[] | null;
+            retentionRoute?: string;
+            /** Format: int64 */
+            slotId?: number;
+            sourceHeader?: string;
+            /** Format: int64 */
+            titleId: number;
+            /** Format: int64 */
+            workId?: number;
+        };
+        HistoryPage: {
+            items: components["schemas"]["HistoryEntry"][] | null;
+            more: boolean;
+            /** Format: int64 */
+            total: number;
+        };
+        HistoryProfileBinding: {
+            contractDigest: string;
+            family: string;
+            id: string;
+            provenance: components["schemas"]["Provenance"];
+            representation: string;
+            /** Format: int64 */
+            revision: number;
+        };
         ImportQuery: {
             /** @enum {string} */
             action: "preview" | "apply";
@@ -960,6 +1091,57 @@ export interface components {
             selection?: components["schemas"]["SelectionRef"];
             /** Format: int64 */
             total: number;
+        };
+        ImportedDetail: {
+            download: components["schemas"]["ImportedDownloadFacts"];
+            mappings: components["schemas"]["ImportedMapping"][] | null;
+            origin: components["schemas"]["ImportedOrigin"];
+            outcome?: string;
+            profile?: components["schemas"]["HistoryProfileBinding"];
+            reason?: string;
+            release: components["schemas"]["ImportedReleaseFacts"];
+            retainedNulls?: string[] | null;
+            retentionRoute?: string;
+        };
+        ImportedDownloadFacts: {
+            category?: string;
+            client: string;
+            clientItemId?: string;
+            /** Format: int64 */
+            completedAt?: number;
+            contentPath?: string;
+            /** Format: int64 */
+            downloadBytes?: number;
+            /** Format: int64 */
+            sizeBytes?: number;
+        };
+        ImportedMapping: {
+            /** Format: int64 */
+            episodeId?: number;
+            evidence?: string;
+            filePath?: string;
+            /** Format: int64 */
+            requiredPartId?: number;
+        };
+        ImportedOrigin: {
+            provenanceHash?: string;
+            source: string;
+            sourceId: string;
+            sourceRevision?: string;
+        };
+        ImportedReleaseFacts: {
+            codec?: string;
+            indexerName?: string;
+            language?: string;
+            protocol?: string;
+            quality?: string;
+            releaseGroup?: string;
+            /** Format: int64 */
+            sizeBytes?: number;
+            source?: string;
+            title: string;
+            /** Format: int64 */
+            year?: number;
         };
         Indexer: {
             /** Format: int32 */
@@ -1366,11 +1548,46 @@ export interface components {
             customFormatScore: number;
             quality: string;
         };
+        Provenance: {
+            inputSha256?: string;
+            /** Format: int64 */
+            observedAt?: number;
+            owner: string;
+            source: string;
+            sourceId?: string;
+            sourceRevision?: string;
+        };
         ProviderTitleIdentities: {
             imdb?: components["schemas"]["FactString"];
             movie?: components["schemas"]["FactInt64"];
             source?: string;
             tvdb?: components["schemas"]["FactInt64"];
+        };
+        QueueItem: {
+            clientId: string;
+            /** Format: int64 */
+            completedAt?: number;
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            importStartedAt?: number;
+            itemId: string;
+            name: string;
+            protocol: string;
+            reason?: string;
+            /** Format: int64 */
+            selectedWorkId?: number;
+            /** Format: int64 */
+            sizeBytes: number;
+            state: string;
+            /** Format: int64 */
+            updatedAt: number;
+        };
+        QueuePage: {
+            items: components["schemas"]["QueueItem"][] | null;
+            more: boolean;
+            /** Format: int64 */
+            total: number;
         };
         Receipt: {
             clientId: string;
@@ -1677,6 +1894,243 @@ export interface operations {
             };
             /** @description Not Found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listBlocklist: {
+        parameters: {
+            query?: {
+                after?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlocklistPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listHistory: {
+        parameters: {
+            query?: {
+                titleId?: number;
+                after?: number;
+                beforeTime?: number;
+                beforeId?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listQueue: {
+        parameters: {
+            query?: {
+                after?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueuePage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

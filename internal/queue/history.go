@@ -365,3 +365,604 @@ func ReadBlocklistChunks(ctx context.Context, tx *sql.Tx, blocklistID int64) ([]
 	}
 	return out, rows.Err()
 }
+
+// History arms and the closed event vocabulary.
+const (
+	HistoryNativeOperation = "native_operation"
+	HistoryImportedSource  = "imported_source"
+
+	HistoryImported = "imported"
+	HistoryIgnored  = "ignored"
+	HistoryFailed   = "failed"
+)
+
+// History bounds. The body is the complete generic imported representation; a
+// row never truncates it to fit a page.
+const (
+	maxHistoryBodyBytes = 1 << 20
+	maxHistoryMappings  = 500
+	maxHistoryPage      = 500
+)
+
+// ErrHistoryInvalid refuses a malformed history row.
+var ErrHistoryInvalid = errors.New("queue: invalid history entry")
+
+// ErrHistoryConflict refuses a second event with the same identity but
+// different material facts, profile or mappings.
+var ErrHistoryConflict = errors.New("queue: history conflict")
+
+// Provenance is the source attribution one imported fact retains. Times and
+// hashes are evidence, never part of the dedupe identity.
+type Provenance struct {
+	Owner          string `json:"owner"`
+	Source         string `json:"source"`
+	SourceID       string `json:"sourceId,omitempty"`
+	SourceRevision string `json:"sourceRevision,omitempty"`
+	InputSHA256    string `json:"inputSha256,omitempty"`
+	ObservedAt     int64  `json:"observedAt,omitempty"`
+}
+
+// HistoryProfileBinding is the retained source dictionary a fact came from.
+type HistoryProfileBinding struct {
+	ID             string     `json:"id"`
+	Revision       int64      `json:"revision"`
+	Family         string     `json:"family"`
+	Representation string     `json:"representation"`
+	ContractDigest string     `json:"contractDigest"`
+	Provenance     Provenance `json:"provenance"`
+}
+
+// ImportedOrigin is the source event identity. Two decodes of the same event
+// share Origin.Source and Origin.SourceID regardless of decode time.
+type ImportedOrigin struct {
+	Source         string `json:"source"`
+	SourceID       string `json:"sourceId"`
+	SourceRevision string `json:"sourceRevision,omitempty"`
+	ProvenanceHash string `json:"provenanceHash,omitempty"`
+}
+
+// ImportedReleaseFacts is the complete release-side detail a history row keeps.
+type ImportedReleaseFacts struct {
+	Title        string `json:"title"`
+	Year         int    `json:"year,omitempty"`
+	Quality      string `json:"quality,omitempty"`
+	Source       string `json:"source,omitempty"`
+	Codec        string `json:"codec,omitempty"`
+	ReleaseGroup string `json:"releaseGroup,omitempty"`
+	IndexerName  string `json:"indexerName,omitempty"`
+	Protocol     string `json:"protocol,omitempty"`
+	SizeBytes    int64  `json:"sizeBytes,omitempty"`
+	Language     string `json:"language,omitempty"`
+}
+
+// ImportedDownloadFacts is the complete client-side detail a history row keeps.
+type ImportedDownloadFacts struct {
+	Client        string `json:"client"`
+	ClientItemID  string `json:"clientItemId,omitempty"`
+	Category      string `json:"category,omitempty"`
+	CompletedAt   int64  `json:"completedAt,omitempty"`
+	ContentPath   string `json:"contentPath,omitempty"`
+	SizeBytes     int64  `json:"sizeBytes,omitempty"`
+	DownloadBytes int64  `json:"downloadBytes,omitempty"`
+}
+
+// ImportedMapping is one plural title/episode/part/file link. A Movie history
+// row carries no mappings; the generic shape retains every Series link.
+type ImportedMapping struct {
+	EpisodeID      *int64 `json:"episodeId,omitempty"`
+	RequiredPartID *int64 `json:"requiredPartId,omitempty"`
+	FilePath       string `json:"filePath,omitempty"`
+	Evidence       string `json:"evidence,omitempty"`
+}
+
+// ImportedDetail is the complete generic imported body. Outcome and Reason are
+// part of the body so an ignored event stays visible without a work.
+type ImportedDetail struct {
+	Origin         ImportedOrigin         `json:"origin"`
+	Release        ImportedReleaseFacts   `json:"release"`
+	Download       ImportedDownloadFacts  `json:"download"`
+	Mappings       []ImportedMapping      `json:"mappings"`
+	Profile        *HistoryProfileBinding `json:"profile,omitempty"`
+	RetentionRoute string                 `json:"retentionRoute,omitempty"`
+	RetainedNulls  []string               `json:"retainedNulls,omitempty"`
+	Outcome        string                 `json:"outcome,omitempty"`
+	Reason         string                 `json:"reason,omitempty"`
+}
+
+// HistoryEntry is one durable activity row. An imported row keeps the complete
+// generic detail; a native row names its own operation. WorkID is nullable so
+// an ignored event stays visible without a fabricated work.
+type HistoryEntry struct {
+	ID                int64                  `json:"id"`
+	Kind              string                 `json:"kind"`
+	TitleID           int64                  `json:"titleId"`
+	SlotID            *int64                 `json:"slotId,omitempty"`
+	EpisodeID         *int64                 `json:"episodeId,omitempty"`
+	RequiredPartID    *int64                 `json:"requiredPartId,omitempty"`
+	NativeOperationID *int64                 `json:"nativeOperationId,omitempty"`
+	WorkID            *int64                 `json:"workId,omitempty"`
+	ImportedIdentity  string                 `json:"importedIdentity,omitempty"`
+	ImportedMaterial  string                 `json:"importedMaterial,omitempty"`
+	EventKey          string                 `json:"eventKey"`
+	EventTime         int64                  `json:"eventTime"`
+	ObservedAt        int64                  `json:"observedAt"`
+	SourceHeader      string                 `json:"sourceHeader,omitempty"`
+	IndexerName       *string                `json:"indexerName,omitempty"`
+	Profile           *HistoryProfileBinding `json:"profile,omitempty"`
+	RetentionRoute    string                 `json:"retentionRoute,omitempty"`
+	RetainedNulls     []string               `json:"retainedNulls,omitempty"`
+	Outcome           string                 `json:"outcome"`
+	Reason            string                 `json:"reason,omitempty"`
+	Detail            ImportedDetail         `json:"detail"`
+	CreatedAt         int64                  `json:"createdAt"`
+}
+
+// ValidateHistory checks the native/imported arms and every bound before a
+// write or after a decode.
+func ValidateHistory(e HistoryEntry) error {
+	if e.TitleID < 1 || e.EventTime <= 0 {
+		return fmt.Errorf("%w: title and event time", ErrHistoryInvalid)
+	}
+	switch e.Kind {
+	case HistoryNativeOperation:
+		if e.NativeOperationID == nil || *e.NativeOperationID < 1 {
+			return fmt.Errorf("%w: native row needs its operation", ErrHistoryInvalid)
+		}
+		if e.ImportedIdentity != "" || e.ImportedMaterial != "" {
+			return fmt.Errorf("%w: native row carries imported identity", ErrHistoryInvalid)
+		}
+	case HistoryImportedSource:
+		if e.ImportedIdentity == "" || e.ImportedMaterial == "" {
+			return fmt.Errorf("%w: imported row needs identity and material", ErrHistoryInvalid)
+		}
+		if e.NativeOperationID != nil {
+			return fmt.Errorf("%w: imported row carries a native operation", ErrHistoryInvalid)
+		}
+		if e.Detail.Origin.Source == "" || e.Detail.Origin.SourceID == "" {
+			return fmt.Errorf("%w: imported detail needs its origin", ErrHistoryInvalid)
+		}
+		if len(e.Detail.Mappings) > maxHistoryMappings {
+			return fmt.Errorf("%w: mapping bound", ErrHistoryInvalid)
+		}
+		for _, mapping := range e.Detail.Mappings {
+			if (mapping.EpisodeID == nil) != (mapping.RequiredPartID == nil) {
+				return fmt.Errorf("%w: a mapping names both episode and part or neither", ErrHistoryInvalid)
+			}
+		}
+	default:
+		return fmt.Errorf("%w: kind %q", ErrHistoryInvalid, e.Kind)
+	}
+	switch e.Outcome {
+	case HistoryImported, HistoryIgnored, HistoryFailed:
+	default:
+		return fmt.Errorf("%w: outcome %q", ErrHistoryInvalid, e.Outcome)
+	}
+	if len(e.SourceHeader) > maxBlocklistChunkBytes {
+		return fmt.Errorf("%w: source header bound", ErrHistoryInvalid)
+	}
+	if len(e.Reason) > 64 || len(e.RetentionRoute) > 64 || len(e.ImportedIdentity) > 256 || len(e.ImportedMaterial) > 256 {
+		return fmt.Errorf("%w: field bound", ErrHistoryInvalid)
+	}
+	return nil
+}
+
+// historyEventKey is the canonical dedupe identity: the native operation or the
+// imported source event. Observation time and provenance never form the key.
+func historyEventKey(e HistoryEntry) (string, error) {
+	if e.Kind == HistoryNativeOperation && e.NativeOperationID != nil {
+		return fmt.Sprintf("native:%d", *e.NativeOperationID), nil
+	}
+	if e.ImportedIdentity != "" {
+		return "imported:" + e.ImportedIdentity, nil
+	}
+	return "", fmt.Errorf("%w: event identity", ErrHistoryInvalid)
+}
+
+// canonicalHistoryBody compares the retained material facts while intentionally
+// excluding decode time and acquisition attribution.
+func canonicalHistoryBody(e HistoryEntry) (string, error) {
+	body, err := json.Marshal(struct {
+		TitleID        int64                  `json:"titleId"`
+		SlotID         *int64                 `json:"slotId,omitempty"`
+		EpisodeID      *int64                 `json:"episodeId,omitempty"`
+		RequiredPartID *int64                 `json:"requiredPartId,omitempty"`
+		Material       string                 `json:"material"`
+		Outcome        string                 `json:"outcome"`
+		Reason         string                 `json:"reason,omitempty"`
+		Release        ImportedReleaseFacts   `json:"release"`
+		Mappings       []ImportedMapping      `json:"mappings"`
+		Profile        *HistoryProfileBinding `json:"profile,omitempty"`
+		Retention      string                 `json:"retention"`
+		Nulls          []string               `json:"nulls,omitempty"`
+	}{e.TitleID, e.SlotID, e.EpisodeID, e.RequiredPartID, e.ImportedMaterial, e.Outcome, e.Reason,
+		e.Detail.Release, e.Detail.Mappings, e.Profile, e.RetentionRoute, e.RetainedNulls})
+	if err != nil {
+		return "", err
+	}
+	if len(body) > maxHistoryBodyBytes {
+		return "", fmt.Errorf("%w: body bound", ErrHistoryInvalid)
+	}
+	return string(body), nil
+}
+
+func nilIfEmpty(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
+const historyColumns = `id, kind, title_id, slot_id, episode_id, required_part_id, native_operation_id,
+	imported_identity, imported_material, event_key, event_time, observed_at, source_header,
+	indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at`
+
+func scanHistory(row interface{ Scan(...any) error }) (HistoryEntry, error) {
+	var e HistoryEntry
+	var slot, episode, part, native sql.NullInt64
+	var indexer, profile, nulls sql.NullString
+	var detail string
+	if err := row.Scan(&e.ID, &e.Kind, &e.TitleID, &slot, &episode, &part, &native,
+		&e.ImportedIdentity, &e.ImportedMaterial, &e.EventKey, &e.EventTime, &e.ObservedAt,
+		&e.SourceHeader, &indexer, &profile, &e.RetentionRoute, &nulls, &detail, &e.CreatedAt); err != nil {
+		return HistoryEntry{}, err
+	}
+	e.SlotID = intPtr(slot)
+	e.EpisodeID = intPtr(episode)
+	e.RequiredPartID = intPtr(part)
+	e.NativeOperationID = intPtr(native)
+	if indexer.Valid {
+		v := indexer.String
+		e.IndexerName = &v
+	}
+	if profile.Valid {
+		var binding HistoryProfileBinding
+		if err := json.Unmarshal([]byte(profile.String), &binding); err != nil {
+			return HistoryEntry{}, fmt.Errorf("%w: stored profile binding", ErrHistoryInvalid)
+		}
+		e.Profile = &binding
+	}
+	if nulls.Valid {
+		if err := json.Unmarshal([]byte(nulls.String), &e.RetainedNulls); err != nil {
+			return HistoryEntry{}, fmt.Errorf("%w: stored retained nulls", ErrHistoryInvalid)
+		}
+	}
+	if err := json.Unmarshal([]byte(detail), &e.Detail); err != nil {
+		return HistoryEntry{}, fmt.Errorf("%w: stored detail", ErrHistoryInvalid)
+	}
+	e.RetentionRoute = e.Detail.RetentionRoute
+	switch e.Kind {
+	case HistoryImportedSource:
+		e.Outcome = e.Detail.Outcome
+		e.Reason = e.Detail.Reason
+	default:
+		e.Outcome = HistoryImported
+	}
+	return e, nil
+}
+
+// normalizeHistory keeps the top-level retained facts and the complete detail
+// body in one spelling. A caller may set the profile or indexer only on either
+// side; the other is filled. Two different values are a conflict, never a
+// silent pick.
+func normalizeHistory(e HistoryEntry) (HistoryEntry, error) {
+	switch {
+	case e.Profile == nil && e.Detail.Profile != nil:
+		e.Profile = e.Detail.Profile
+	case e.Profile != nil && e.Detail.Profile == nil:
+		e.Detail.Profile = e.Profile
+	case e.Profile != nil && e.Detail.Profile != nil && *e.Profile != *e.Detail.Profile:
+		return HistoryEntry{}, fmt.Errorf("%w: profile binding differs between row and detail", ErrHistoryConflict)
+	}
+	switch {
+	case e.IndexerName == nil && e.Detail.Release.IndexerName != "":
+		name := e.Detail.Release.IndexerName
+		e.IndexerName = &name
+	case e.IndexerName != nil && e.Detail.Release.IndexerName == "":
+		e.Detail.Release.IndexerName = *e.IndexerName
+	case e.IndexerName != nil && e.Detail.Release.IndexerName != *e.IndexerName:
+		return HistoryEntry{}, fmt.Errorf("%w: indexer differs between row and detail", ErrHistoryConflict)
+	}
+	return e, nil
+}
+
+// ImportHistory inserts one event or returns the identical already-retained
+// row. The same source event at a later observed time converges; a genuine
+// material, profile or mapping sibling is a conflict, never a second row.
+func ImportHistory(ctx context.Context, tx *sql.Tx, e HistoryEntry) (int64, error) {
+	e, err := normalizeHistory(e)
+	if err != nil {
+		return 0, err
+	}
+	if err := ValidateHistory(e); err != nil {
+		return 0, err
+	}
+	key, err := historyEventKey(e)
+	if err != nil {
+		return 0, err
+	}
+	e.EventKey = key
+	body, err := json.Marshal(e.Detail)
+	if err != nil {
+		return 0, err
+	}
+	if len(body) > maxHistoryBodyBytes {
+		return 0, fmt.Errorf("%w: body bound", ErrHistoryInvalid)
+	}
+	if err := ensureTitle(ctx, tx, e.TitleID); err != nil {
+		return 0, err
+	}
+	var existingID int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM download_history WHERE event_key = ?`, key).Scan(&existingID)
+	if err == nil {
+		existing, err := getHistory(ctx, tx, existingID)
+		if err != nil {
+			return 0, err
+		}
+		want, err := canonicalHistoryBody(e)
+		if err != nil {
+			return 0, err
+		}
+		got, err := canonicalHistoryBody(existing)
+		if err != nil {
+			return 0, err
+		}
+		if want != got {
+			return 0, fmt.Errorf("%w: same event identity with different facts", ErrHistoryConflict)
+		}
+		return existingID, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	var slot, episode, part, native any
+	if e.SlotID != nil {
+		slot = *e.SlotID
+	}
+	if e.EpisodeID != nil {
+		episode = *e.EpisodeID
+	}
+	if e.RequiredPartID != nil {
+		part = *e.RequiredPartID
+	}
+	if e.NativeOperationID != nil {
+		native = *e.NativeOperationID
+	}
+	var profile, nulls any
+	if e.Profile != nil {
+		encoded, err := json.Marshal(e.Profile)
+		if err != nil {
+			return 0, err
+		}
+		profile = string(encoded)
+	}
+	if len(e.RetainedNulls) > 0 {
+		encoded, err := json.Marshal(e.RetainedNulls)
+		if err != nil {
+			return 0, err
+		}
+		nulls = string(encoded)
+	}
+	// The stored detail keeps the complete body, including the outcome the
+	// activity surface reads.
+	e.Detail.Outcome = e.Outcome
+	e.Detail.Reason = e.Reason
+	e.Detail.RetentionRoute = e.RetentionRoute
+	e.Detail.RetainedNulls = e.RetainedNulls
+	body, err = json.Marshal(e.Detail)
+	if err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO download_history
+		(kind, title_id, slot_id, episode_id, required_part_id, native_operation_id,
+		 imported_identity, imported_material, event_key, event_time, observed_at, source_header,
+		 indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.Kind, e.TitleID, slot, episode, part, native, e.ImportedIdentity, e.ImportedMaterial,
+		key, e.EventTime, e.ObservedAt, e.SourceHeader, nilIfEmpty(e.Detail.Release.IndexerName),
+		profile, e.RetentionRoute, nulls, string(body), e.EventTime)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	for ordinal, mapping := range e.Detail.Mappings {
+		var mappingEpisode, mappingPart any
+		if mapping.EpisodeID != nil {
+			mappingEpisode = *mapping.EpisodeID
+		}
+		if mapping.RequiredPartID != nil {
+			mappingPart = *mapping.RequiredPartID
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO download_history_mapping
+			(history_id, ordinal, episode_id, required_part_id, file_path, evidence)
+			VALUES (?, ?, ?, ?, ?, ?)`, id, ordinal, mappingEpisode, mappingPart, mapping.FilePath, mapping.Evidence); err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
+}
+
+func ensureTitle(ctx context.Context, tx *sql.Tx, titleID int64) error {
+	var one int64
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM title WHERE id = ?`, titleID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: unknown title %d", ErrHistoryInvalid, titleID)
+	}
+	return err
+}
+
+func getHistory(ctx context.Context, tx *sql.Tx, id int64) (HistoryEntry, error) {
+	row := tx.QueryRowContext(ctx, `SELECT `+historyColumns+` FROM download_history WHERE id = ?`, id)
+	return scanHistory(row)
+}
+
+// GetHistory reads one row by id and completes its plural mappings.
+func GetHistory(ctx context.Context, tx *sql.Tx, id int64) (HistoryEntry, error) {
+	e, err := getHistory(ctx, tx, id)
+	if err != nil {
+		return HistoryEntry{}, err
+	}
+	mappings, err := listHistoryMappings(ctx, tx, id)
+	if err != nil {
+		return HistoryEntry{}, err
+	}
+	e.Detail.Mappings = mappings
+	return e, nil
+}
+
+func listHistoryMappings(ctx context.Context, tx *sql.Tx, id int64) ([]ImportedMapping, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT episode_id, required_part_id, file_path, evidence
+		FROM download_history_mapping WHERE history_id = ? ORDER BY ordinal`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ImportedMapping
+	for rows.Next() {
+		var mapping ImportedMapping
+		var episode, part sql.NullInt64
+		if err := rows.Scan(&episode, &part, &mapping.FilePath, &mapping.Evidence); err != nil {
+			return nil, err
+		}
+		mapping.EpisodeID = intPtr(episode)
+		mapping.RequiredPartID = intPtr(part)
+		out = append(out, mapping)
+	}
+	return out, rows.Err()
+}
+
+// HistoryQuery is one keyset page request. TitleID narrows to one title;
+// AfterID pages forward; BeforeTime/BeforeID page backward through the seek
+// index the history view reads.
+type HistoryQuery struct {
+	TitleID    int64
+	AfterID    int64
+	BeforeTime int64
+	BeforeID   int64
+	Limit      int
+}
+
+// HistoryPage is one page and its further flag.
+type HistoryPage struct {
+	Items []HistoryEntry `json:"items"`
+	More  bool           `json:"more"`
+	Total int64          `json:"total"`
+}
+
+// ListHistory returns one keyset page. A title filter never leaks another
+// title's rows.
+func ListHistory(ctx context.Context, tx *sql.Tx, q HistoryQuery) (HistoryPage, error) {
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > maxHistoryPage {
+		return HistoryPage{}, fmt.Errorf("%w: page limit", ErrHistoryInvalid)
+	}
+	var total int64
+	if q.TitleID > 0 {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_history WHERE title_id = ?`, q.TitleID).Scan(&total); err != nil {
+			return HistoryPage{}, err
+		}
+	} else if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_history`).Scan(&total); err != nil {
+		return HistoryPage{}, err
+	}
+	var rows *sql.Rows
+	var err error
+	switch {
+	case q.TitleID > 0 && q.BeforeTime > 0:
+		rows, err = tx.QueryContext(ctx, `SELECT `+historyColumns+` FROM download_history
+			WHERE title_id = ? AND (event_time, id) < (?, ?) ORDER BY event_time DESC, id DESC LIMIT ?`,
+			q.TitleID, q.BeforeTime, q.BeforeID, limit+1)
+	case q.TitleID > 0:
+		rows, err = tx.QueryContext(ctx, `SELECT `+historyColumns+` FROM download_history
+			WHERE title_id = ? AND id > ? ORDER BY id LIMIT ?`, q.TitleID, q.AfterID, limit+1)
+	case q.BeforeTime > 0:
+		rows, err = tx.QueryContext(ctx, `SELECT `+historyColumns+` FROM download_history
+			WHERE (event_time, id) < (?, ?) ORDER BY event_time DESC, id DESC LIMIT ?`,
+			q.BeforeTime, q.BeforeID, limit+1)
+	default:
+		rows, err = tx.QueryContext(ctx, `SELECT `+historyColumns+` FROM download_history
+			WHERE id > ? ORDER BY id LIMIT ?`, q.AfterID, limit+1)
+	}
+	if err != nil {
+		return HistoryPage{}, err
+	}
+	defer func() { _ = rows.Close() }()
+	page := HistoryPage{Total: total}
+	for rows.Next() {
+		e, err := scanHistory(rows)
+		if err != nil {
+			return HistoryPage{}, err
+		}
+		page.Items = append(page.Items, e)
+	}
+	if err := rows.Err(); err != nil {
+		return HistoryPage{}, err
+	}
+	if len(page.Items) > limit {
+		page.Items = page.Items[:limit]
+		page.More = true
+	}
+	for i := range page.Items {
+		mappings, err := listHistoryMappings(ctx, tx, page.Items[i].ID)
+		if err != nil {
+			return HistoryPage{}, err
+		}
+		page.Items[i].Detail.Mappings = mappings
+	}
+	return page, nil
+}
+
+// History is the queue service read of one history page.
+func (m *Machine) History(ctx context.Context, q HistoryQuery) (HistoryPage, error) {
+	var page HistoryPage
+	err := m.DB.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		page, err = ListHistory(ctx, tx, q)
+		return err
+	})
+	return page, err
+}
+
+// BlocklistPage is one active blocklist page.
+type BlocklistPage struct {
+	Items []BlocklistEntry `json:"items"`
+	Total int64            `json:"total"`
+	More  bool             `json:"more"`
+}
+
+// Blocklist is the queue service read of one active blocklist page.
+func (m *Machine) Blocklist(ctx context.Context, after int64, limit int) (BlocklistPage, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var page BlocklistPage
+	err := m.DB.Read(ctx, func(tx *sql.Tx) error {
+		items, total, more, err := ListBlocklist(ctx, tx, after, limit)
+		if err != nil {
+			return err
+		}
+		page = BlocklistPage{Items: items, Total: total, More: more}
+		return nil
+	})
+	return page, err
+}
+
+// QueuePage is one tracked item page.
+type QueuePage struct {
+	Items []QueueItem `json:"items"`
+	Total int64       `json:"total"`
+	More  bool        `json:"more"`
+}
+
+// Queue is the queue service read of one tracked item page.
+func (m *Machine) Queue(ctx context.Context, after int64, limit int) (QueuePage, error) {
+	items, total, more, err := m.ListItems(ctx, after, limit)
+	if err != nil {
+		return QueuePage{}, err
+	}
+	return QueuePage{Items: items, Total: total, More: more}, nil
+}

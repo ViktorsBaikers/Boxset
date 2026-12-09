@@ -42,6 +42,95 @@ func TestSelectedIdentity(t *testing.T) {
 	}
 }
 
+func TestQueueStates(t *testing.T) {
+	// Completion is a status, never absence from the client's list: a seeding
+	// qBittorrent torrent stays visible after its download completed.
+	cases := map[string]ItemState{
+		"downloading":  ItemDownloading,
+		"stalledDL":    ItemDownloading,
+		"metaDL":       ItemDownloading,
+		"uploading":    ItemCompleted,
+		"stalledUP":    ItemCompleted,
+		"pausedUP":     ItemCompleted,
+		"checkingUP":   ItemCompleted,
+		"error":        ItemFailed,
+		"missingFiles": ItemFailed,
+		"futureState":  ItemDownloading,
+	}
+	for raw, want := range cases {
+		if got, _ := qbittorrentState(raw); got != want {
+			t.Fatalf("state %q = %q, want %q", raw, got, want)
+		}
+	}
+	if _, reason := qbittorrentState("missingFiles"); reason != "missingFiles" {
+		t.Fatalf("failed reason = %q", reason)
+	}
+	// A pre-observation driver member stays downloading instead of being read as
+	// a completed item.
+	var legacy SelectedMember
+	if legacy.State != "" {
+		t.Fatalf("zero member state = %q", legacy.State)
+	}
+	observation := ItemObservation{ItemRef: ItemRef{ClientID: "cinema", ItemID: "nzo-1"},
+		Name: "Dune", SizeBytes: 10, State: ItemCompleted, ContentPath: "/downloads/dune"}
+	if observation.State != ItemCompleted || observation.ContentPath == "" {
+		t.Fatalf("observation = %+v", observation)
+	}
+}
+
+// TestClientSaveMakesPollDue proves a saved client seeds the one client.poll
+// schedule due now, and a later save keeps the stored interval and instant
+// unless the interval itself changes.
+func TestClientSaveMakesPollDue(t *testing.T) {
+	fixture := newClientFixture(t)
+	service := NewConfigService(fixture.db, fixture.keys)
+	ctx := t.Context()
+	server, _, _ := newUploadServer(t, "Ok.")
+	pin := pinOf(server.Certificate())
+	schema, err := service.ReadSchema(ctx, fixture.actor, ConfigSchemaQuery{Kind: ClientQBittorrent, Implementation: "qbittorrent", Version: "5.0.0", APIVersion: "2"}, fixture.current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := qbitCreate(t, schema, "127.0.0.1", server.Listener.Addr().(*net.TCPAddr).Port, pin)
+	if _, err := service.Save(ctx, fixture.actor, save, fixture.key(t), fixture.current); err != nil {
+		t.Fatal(err)
+	}
+	read := func() storedb.Schedule {
+		t.Helper()
+		var row storedb.Schedule
+		if err := fixture.db.Read(ctx, func(tx *sql.Tx) error {
+			var err error
+			row, err = storedb.New(tx).GetScheduleByName(ctx, "client.poll")
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	seeded := read()
+	if seeded.Kind != "client.poll" || seeded.Rule != "interval" || !seeded.IntervalS.Valid || seeded.IntervalS.Int64 != 60 {
+		t.Fatalf("seeded poll schedule = %+v", seeded)
+	}
+	if seeded.NextDueAt > time.Now().Unix() {
+		t.Fatalf("saved client not due: %+v", seeded)
+	}
+	// A patch save leaves the accepted instant alone.
+	patch := ConfigSave{
+		Request:          ConfigRequest{Mode: ModePatch, ClientID: "cinema", RequestID: strings.Repeat("b", 32)},
+		ExpectedRevision: ptr(int64(1)),
+		SchemaRevision:   schema.Revision,
+		SchemaDigest:     schema.Digest,
+		Fields:           []string{"priority"},
+		Values:           ConfigValues{Priority: ptr(9)},
+	}
+	if _, err := service.Save(ctx, fixture.actor, patch, fixture.key(t), fixture.current); err != nil {
+		t.Fatal(err)
+	}
+	if again := read(); again.NextDueAt != seeded.NextDueAt || again.Revision != seeded.Revision {
+		t.Fatalf("a patch rewrote the poll schedule: %+v, want %+v", again, seeded)
+	}
+}
+
 type fixedAuthority struct {
 	cfg auth.BypassConfig
 	ok  bool

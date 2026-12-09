@@ -1360,6 +1360,16 @@ func TestGrabStream(t *testing.T) {
 		if err != nil || receipt.State != "submitted" || driver.magnet != magnet {
 			t.Fatalf("magnet handoff = %+v magnet=%q err=%v", receipt, driver.magnet, err)
 		}
+		var infohash sql.NullString
+		if err := fx.db.Read(t.Context(), func(tx *sql.Tx) error {
+			return tx.QueryRowContext(t.Context(), `SELECT infohash_v1 FROM release_artifact WHERE id = ?`,
+				fx.release.ArtifactID).Scan(&infohash)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !infohash.Valid || infohash.String != "0123456789abcdef0123456789abcdef01234567" {
+			t.Fatalf("retained magnet infohash = %+v", infohash)
+		}
 	})
 	t.Run("a non-magnet fetch that redirects to a magnet hands off without a spool", func(t *testing.T) {
 		fx := newGrabFixture(t)
@@ -1719,4 +1729,102 @@ func TestGrabMagnetHandoff(t *testing.T) {
 			t.Fatalf("a driver without AddMagnet made %d client requests", got)
 		}
 	})
+}
+
+// TestCorrectionRecorderMatrix proves the recorder accepts exactly the four
+// member outcomes, refuses the others, and rejects an unbounded evidence body.
+func TestCorrectionRecorderMatrix(t *testing.T) {
+	for _, outcome := range []string{"succeeded", "failed", "remaining_fault", "reconciling"} {
+		t.Run(outcome, func(t *testing.T) {
+			fx := newGrabFixture(t)
+			svc := fx.service(t, &fakeFetcher{body: []byte(validNZB)}, driverOf(&fakeDriver{ref: client.ItemRef{ClientID: "cinema", ItemID: "nzo-1"}}))
+			receipt, err := svc.Grab(t.Context(), fx.actor, fx.request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			binding := CorrectionBinding{
+				Namespace: "grab", OperationID: receipt.IntentID, MemberDenominator: 2,
+				PayloadSHA256: strings.Repeat("a", 64),
+				Execution:     Execution{ID: 50, InstallationID: fx.execution.InstallationID, SubjectKind: "user", SubjectKey: fx.execution.SubjectKey},
+			}
+			members := []CorrectionMember{{SlotID: 1, Outcome: outcome}, {SlotID: 2, Outcome: "succeeded"}}
+			insertExecution(t, fx.db, binding.Execution, correctionExecutionScope(binding, members, receipt.SelectedWorkID), receipt.IntentID)
+			id, err := svc.RecordCorrection(t.Context(), fx.actor, binding, members)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := svc.Correction(t.Context(), "grab", receipt.IntentID)
+			if err != nil || view.ID != id || view.Members[0].Outcome != outcome {
+				t.Fatalf("recorded %s = %+v, %v", outcome, view, err)
+			}
+		})
+	}
+	fx := newGrabFixture(t)
+	svc := fx.service(t, &fakeFetcher{body: []byte(validNZB)}, driverOf(&fakeDriver{ref: client.ItemRef{ClientID: "cinema", ItemID: "nzo-1"}}))
+	receipt, err := svc.Grab(t.Context(), fx.actor, fx.request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := CorrectionBinding{
+		Namespace: "grab", OperationID: receipt.IntentID, MemberDenominator: 2,
+		PayloadSHA256: strings.Repeat("b", 64),
+		Execution:     Execution{ID: 51, InstallationID: fx.execution.InstallationID, SubjectKind: "user", SubjectKey: fx.execution.SubjectKey},
+	}
+	for _, outcome := range []string{"skipped", "", "SUCCEEDED"} {
+		if _, err := svc.RecordCorrection(t.Context(), fx.actor, binding, []CorrectionMember{
+			{SlotID: 1, Outcome: outcome}, {SlotID: 2, Outcome: "succeeded"},
+		}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("outcome %q = %v, want ErrInvalidRequest", outcome, err)
+		}
+	}
+	if _, err := svc.RecordCorrection(t.Context(), fx.actor, binding, []CorrectionMember{
+		{SlotID: 1, Outcome: "succeeded", Evidence: strings.Repeat("e", 4097)}, {SlotID: 2, Outcome: "succeeded"},
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("oversized evidence = %v, want ErrInvalidRequest", err)
+	}
+}
+
+// TestSelectedCorrection proves a correction records the whole selected scope,
+// including a failed member, without fabricating completion of the selected
+// work or rewriting the accepted queue outcomes.
+func TestSelectedCorrection(t *testing.T) {
+	fx := newGrabFixture(t)
+	svc := fx.service(t, &fakeFetcher{body: []byte(validNZB)}, driverOf(&fakeDriver{ref: client.ItemRef{ClientID: "cinema", ItemID: "nzo-1"}}))
+	receipt, err := svc.Grab(t.Context(), fx.actor, fx.request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	members := []CorrectionMember{
+		{SlotID: 1, Outcome: "succeeded", Evidence: "placed"},
+		{SlotID: 2, Outcome: "failed", Evidence: "checksum"},
+	}
+	binding := CorrectionBinding{
+		Namespace: "grab", OperationID: receipt.IntentID, MemberDenominator: 2,
+		PayloadSHA256: strings.Repeat("f", 64),
+		Execution:     Execution{ID: 52, InstallationID: fx.execution.InstallationID, SubjectKind: "user", SubjectKey: fx.execution.SubjectKey},
+	}
+	insertExecution(t, fx.db, binding.Execution, correctionExecutionScope(binding, members, receipt.SelectedWorkID), receipt.IntentID)
+	id, err := svc.RecordCorrection(t.Context(), fx.actor, binding, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := svc.RecordCorrection(t.Context(), fx.actor, binding, members)
+	if err != nil || replay != id {
+		t.Fatalf("selected correction replay = %d, %v", replay, err)
+	}
+	if got := countRows(t, fx.db, `SELECT COUNT(*) FROM grab_correction_member WHERE correction_id = ?`, id); got != 2 {
+		t.Fatalf("correction members = %d, want the whole selected scope", got)
+	}
+	if got := countRows(t, fx.db, `SELECT COUNT(*) FROM selected_work WHERE id = ? AND state = 'completed'`, receipt.SelectedWorkID); got != 0 {
+		t.Fatal("a recorded correction completed the selected work")
+	}
+	// A changed member set for the same operation is a conflict, not a second
+	// accepted correction.
+	changed := binding
+	changed.PayloadSHA256 = strings.Repeat("e", 64)
+	changed.Execution = Execution{ID: 53, InstallationID: fx.execution.InstallationID, SubjectKind: "user", SubjectKey: fx.execution.SubjectKey}
+	insertExecution(t, fx.db, changed.Execution, correctionExecutionScope(changed, members, receipt.SelectedWorkID), receipt.IntentID)
+	if _, err := svc.RecordCorrection(t.Context(), fx.actor, changed, members); !errors.Is(err, ErrCorrectionConflict) {
+		t.Fatalf("changed selected correction = %v, want ErrCorrectionConflict", err)
+	}
 }

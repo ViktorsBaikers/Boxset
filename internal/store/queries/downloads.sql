@@ -101,3 +101,176 @@ ORDER BY id LIMIT 1;
 SELECT id, params, state
 FROM job
 WHERE id = ? AND kind = 'client.config' AND class = 'required';
+
+-- name: InsertDownloadItem :one
+INSERT INTO download_item (
+    client_id, selected_work_id, item_id, protocol, name, size_bytes, state, reason,
+    completed_at, import_started_at, revision, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+RETURNING id;
+
+-- name: GetDownloadItem :one
+SELECT id, client_id, selected_work_id, item_id, protocol, name, size_bytes, state, reason,
+       completed_at, import_started_at, revision, created_at, updated_at
+FROM download_item WHERE client_id = ? AND item_id = ?;
+
+-- name: GetDownloadItemByID :one
+SELECT id, client_id, selected_work_id, item_id, protocol, name, size_bytes, state, reason,
+       completed_at, import_started_at, revision, created_at, updated_at
+FROM download_item WHERE id = ?;
+
+-- name: UpdateDownloadItemState :execrows
+UPDATE download_item SET
+    state = ?, reason = ?, name = ?, size_bytes = ?,
+    completed_at = COALESCE(?, completed_at),
+    import_started_at = COALESCE(?, import_started_at),
+    revision = revision + 1, updated_at = ?
+WHERE id = ? AND revision = ?;
+
+-- name: ListDownloadItems :many
+SELECT id, client_id, selected_work_id, item_id, protocol, name, size_bytes, state, reason,
+       completed_at, import_started_at, revision, created_at, updated_at
+FROM download_item WHERE id > ? ORDER BY id LIMIT ?;
+
+-- name: CountDownloadItems :one
+SELECT COUNT(*) FROM download_item;
+
+-- name: InsertDownloadObservation :one
+INSERT INTO download_observation (client_id, item_id, generation, sequence, state, reason, observed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+RETURNING id;
+
+-- name: NextDownloadObservationSequence :one
+SELECT COALESCE(MAX(sequence), -1) + 1 FROM download_observation WHERE client_id = ? AND generation = ?;
+
+-- name: GetDownloadPoll :one
+SELECT client_id, generation, state, coalesced, started_at, finished_at, reset_at, revision
+FROM download_poll WHERE client_id = ?;
+
+-- name: InsertDownloadPoll :exec
+INSERT INTO download_poll (client_id, generation, state, coalesced, started_at, finished_at, reset_at, revision)
+VALUES (?, ?, 'idle', 0, NULL, NULL, NULL, 1);
+
+-- name: BeginDownloadPoll :execrows
+UPDATE download_poll SET
+    state = 'running', started_at = ?, revision = revision + 1
+WHERE client_id = ? AND state = 'idle';
+
+-- name: CoalesceDownloadPoll :exec
+UPDATE download_poll SET coalesced = coalesced + 1, revision = revision + 1
+WHERE client_id = ? AND state = 'running';
+
+-- name: FinishDownloadPoll :execrows
+UPDATE download_poll SET
+    state = 'idle', finished_at = ?, revision = revision + 1
+WHERE client_id = ? AND state = 'running';
+
+-- name: ResetDownloadPoll :execrows
+UPDATE download_poll SET
+    generation = generation + 1, reset_at = ?, state = 'idle', finished_at = ?,
+    revision = revision + 1
+WHERE client_id = ?;
+
+-- name: GetDownloadPollConfig :one
+SELECT id, interval_seconds, revision, updated_at FROM download_poll_config WHERE id = 1;
+
+-- name: InsertDownloadOutcome :one
+INSERT INTO download_outcome (
+    selected_work_id, slot_id, ordinal, state, reason, observation_id, admission_id,
+    intent_id, submission_id, execution_id, imported_identity, imported_material,
+    source_profile_binding, source_header, release_key, evidence_sha256, check_state,
+    binding_sha256, operation_id, publication_receipt_id, bin_entry_id,
+    revision, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+RETURNING id;
+
+-- name: GetDownloadOutcome :one
+SELECT id, selected_work_id, slot_id, ordinal, state, reason, observation_id, admission_id,
+       intent_id, submission_id, execution_id, imported_identity, imported_material,
+       source_profile_binding, source_header, release_key, evidence_sha256, check_state,
+       binding_sha256, operation_id, publication_receipt_id, bin_entry_id,
+       revision, created_at, updated_at
+FROM download_outcome WHERE selected_work_id = ? AND slot_id = ?;
+
+-- name: ListDownloadOutcomes :many
+SELECT id, selected_work_id, slot_id, ordinal, state, reason, observation_id, admission_id,
+       intent_id, submission_id, execution_id, imported_identity, imported_material,
+       source_profile_binding, source_header, release_key, evidence_sha256, check_state,
+       binding_sha256, operation_id, publication_receipt_id, bin_entry_id,
+       revision, created_at, updated_at
+FROM download_outcome WHERE selected_work_id = ? ORDER BY ordinal;
+
+-- name: UpdateDownloadOutcomeState :execrows
+UPDATE download_outcome SET
+    state = ?, reason = ?, check_state = ?, operation_id = COALESCE(?, operation_id),
+    publication_receipt_id = COALESCE(?, publication_receipt_id),
+    bin_entry_id = COALESCE(?, bin_entry_id), revision = revision + 1, updated_at = ?
+WHERE id = ? AND revision = ?;
+
+-- name: CountOpenDownloadOutcomes :one
+SELECT COUNT(*) FROM download_outcome WHERE selected_work_id = ? AND state NOT IN ('imported', 'ignored');
+
+-- name: InsertDownloadStage :one
+INSERT INTO download_stage (selected_work_id, slot_id, stage, state, reason, observed_at)
+VALUES (?, ?, ?, ?, ?, ?)
+RETURNING id;
+
+-- name: ListDownloadStages :many
+SELECT id, selected_work_id, slot_id, stage, state, reason, observed_at
+FROM download_stage WHERE selected_work_id = ? AND slot_id = ? ORDER BY id;
+
+-- name: InsertDownloadHistory :one
+INSERT INTO download_history (
+    kind, title_id, slot_id, episode_id, required_part_id, native_operation_id,
+    imported_identity, imported_material, event_key, event_time, observed_at, source_header,
+    indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id;
+
+-- name: GetDownloadHistory :one
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id, native_operation_id,
+       imported_identity, imported_material, event_key, event_time, observed_at, source_header,
+       indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at
+FROM download_history WHERE id = ?;
+
+-- name: GetDownloadHistoryByEventKey :one
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id, native_operation_id,
+       imported_identity, imported_material, event_key, event_time, observed_at, source_header,
+       indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at
+FROM download_history WHERE event_key = ?;
+
+-- name: ListDownloadHistory :many
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id, native_operation_id,
+       imported_identity, imported_material, event_key, event_time, observed_at, source_header,
+       indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at
+FROM download_history WHERE id > ? ORDER BY id LIMIT ?;
+
+-- name: ListDownloadHistoryByTitle :many
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id, native_operation_id,
+       imported_identity, imported_material, event_key, event_time, observed_at, source_header,
+       indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at
+FROM download_history WHERE title_id = ? AND id > ? ORDER BY id LIMIT ?;
+
+-- name: SeekDownloadHistory :many
+SELECT id, kind, title_id, slot_id, episode_id, required_part_id, native_operation_id,
+       imported_identity, imported_material, event_key, event_time, observed_at, source_header,
+       indexer_name, source_profile_binding, retention_route, retained_nulls, detail, created_at
+FROM download_history
+WHERE title_id = ? AND (event_time, id) < (?, ?)
+ORDER BY event_time DESC, id DESC LIMIT ?;
+
+-- name: CountDownloadHistory :one
+SELECT COUNT(*) FROM download_history;
+
+-- name: InsertDownloadHistoryMapping :exec
+INSERT INTO download_history_mapping (history_id, ordinal, episode_id, required_part_id, file_path, evidence)
+VALUES (?, ?, ?, ?, ?, ?);
+
+-- name: ListDownloadHistoryMappings :many
+SELECT history_id, ordinal, episode_id, required_part_id, file_path, evidence
+FROM download_history_mapping WHERE history_id = ? ORDER BY ordinal;
+
+-- name: InsertDownloadRemoval :one
+INSERT INTO download_removal (selected_work_id, slot_id, client_id, item_id, execution_id, state, reason, revision, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, 'requested', ?, 1, ?, ?)
+RETURNING id;

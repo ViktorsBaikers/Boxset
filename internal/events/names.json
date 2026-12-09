@@ -1,0 +1,7 @@
+[
+	{ "name": "job", "right": "status:read" },
+	{ "name": "users", "right": "users:read" },
+	{ "name": "movie", "right": "library:read" },
+	{ "name": "indexers", "right": "providers:manage" },
+	{ "name": "system", "right": "" }
+]

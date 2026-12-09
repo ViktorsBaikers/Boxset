@@ -195,6 +195,36 @@ Artifacts stream to `<data-dir>/spool`, are validated by the bounded NZB/torrent
 decoders, and are uploaded from the sealed file. A refused artifact leaves no spool
 file, no intent and no client add.
 
+## Tracking downloads and activity
+
+The scheduler polls each enabled client once per configured interval. The interval
+defaults to one minute and never polls faster than one minute; a request that arrives
+while a client's poll is running is coalesced instead of starting a second call. A
+lost client session resets that client's observation sequence; a crash leaves the
+poll idle and the stored observations keep their order.
+
+A tracked item moves through `downloading`, `failed`, `import_pending`,
+`import_blocked`, `importing`, `imported` or `ignored`. A member whose admission is
+still pending does not block an admitted sibling: the sibling can import while the
+pending member's outcome stays pending. The item becomes `imported` only after every
+retained member has a final outcome (`imported` or an authorized skip). A failed or
+removed client item is visible with its reason and never fabricates a completion.
+The queue records the completion and import-start instants so a healthy delay is
+reported, and an unhealthy one names its cause.
+
+| Operation | Route |
+| --- | --- |
+| tracked queue | `GET /api/v1/activity/queue` |
+| history | `GET /api/v1/activity/history` |
+| active blocklist | `GET /api/v1/activity/blocklist` |
+
+All three are `library:manage` keyset reads: `after` and `limit` page the queue and
+blocklist, and history also accepts `titleId`, `beforeTime` and `beforeId`. History
+keeps an imported event with its complete release and download detail, its plural
+file/episode mappings and its source profile binding. An event decoded twice with a
+different observation time is the same row; a genuine material, profile or mapping
+difference is a conflict, never a rewrite.
+
 ## Media roots, the recycle bin and naming
 
 One media root is configured with `BOXSET_MEDIA_ROOT` (an absolute path) and

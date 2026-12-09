@@ -28,6 +28,34 @@ var movieAuthzRoutes = []struct {
 	{http.MethodPatch, "/settings/metadata", `{"key":"0123456789abcdef"}`, auth.RightProvidersManage},
 }
 
+// TestActivityRoutesRequireManage proves every activity read needs the manage
+// right: the Member and Viewer role sets are refused, and a principal holding
+// only that right reaches the owning handler.
+func TestActivityRoutesRequireManage(t *testing.T) {
+	mux := http.NewServeMux()
+	New(mux, &movieFake{})
+	for _, target := range []string{"/activity/queue", "/activity/history", "/activity/blocklist"} {
+		request := func(rights []string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(http.MethodGet, Prefix+target, nil)
+			if rights != nil {
+				r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: rights}))
+			}
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			return w
+		}
+		for _, role := range []string{auth.RoleMember, auth.RoleViewer} {
+			if got := request(auth.Policy{}.Rights(role, "read")).Code; got != http.StatusForbidden {
+				t.Errorf("%s as %s = %d, want 403", target, role, got)
+			}
+		}
+		switch got := request([]string{auth.RightLibraryManage}).Code; got {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			t.Errorf("%s with library:manage = %d, want the owning handler", target, got)
+		}
+	}
+}
+
 func TestMovieRoutesRequireTheirOwnRight(t *testing.T) {
 	mux := http.NewServeMux()
 	New(mux, &movieFake{detail: library.MovieDetail{MovieSummary: library.MovieSummary{ID: 1, Name: "The Matrix"}}})

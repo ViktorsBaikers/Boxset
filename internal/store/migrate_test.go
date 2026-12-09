@@ -1001,8 +1001,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 18 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 17", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 19 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 19", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -1128,8 +1128,8 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 	ctx := t.Context()
 	src := mustSub(t)
 	names, err := fs.Glob(src, "*.sql")
-	if err != nil || len(names) != 18 {
-		t.Fatalf("migration chain = %v, %v; want eighteen files", names, err)
+	if err != nil || len(names) != 19 {
+		t.Fatalf("migration chain = %v, %v; want nineteen files", names, err)
 	}
 	set, prior := fstest.MapFS{}, fstest.MapFS{}
 	for _, name := range names[:10] {
@@ -1280,8 +1280,8 @@ END;
 
 	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
 	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
-		if p.From != 10 || p.To != 18 {
-			t.Fatalf("retry pending = %+v, want 10 to 17", p)
+		if p.From != 10 || p.To != 19 {
+			t.Fatalf("retry pending = %+v, want 10 to 19", p)
 		}
 		return p.SnapshotInto(c, snapshot)
 	}})
@@ -1323,7 +1323,7 @@ END;
 		}
 	}
 	rawExec(t, path, `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`)
-	if got := storedHashes(t, path); len(got) != 18 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
+	if got := storedHashes(t, path); len(got) != 19 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
 		t.Fatalf("retry migration hashes = %v", got)
 	}
 	if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {
@@ -3201,5 +3201,90 @@ func TestMoviePolicySchema(t *testing.T) {
 	t.Cleanup(func() { _ = reopened.Close() })
 	if got := rawRows(t, path, `SELECT revision FROM file_naming_config WHERE id = 1`); len(got) != 1 || got[0] != "1" {
 		t.Fatalf("naming revision after reopen = %v", got)
+	}
+}
+
+// TestDownloadSchema proves the 00019 poll, tracked-item, outcome, history and
+// removal objects apply over the current tail, keep their immutable keys and
+// reopen with the same rows.
+func TestDownloadSchema(t *testing.T) {
+	db, path := openMigrated(t)
+	ctx := t.Context()
+	tables := []string{"download_item", "download_observation", "download_poll", "download_poll_config",
+		"download_outcome", "download_stage", "download_history", "download_history_mapping", "download_removal"}
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		for _, table := range tables {
+			var present int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?`, table).Scan(&present); err != nil {
+				return err
+			}
+			if present != 1 {
+				t.Fatalf("migration 00019 did not create %s", table)
+			}
+		}
+		var triggers int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' AND name = 'download_outcome_immutable_keys'`).Scan(&triggers); err != nil {
+			return err
+		}
+		if triggers != 1 {
+			t.Fatalf("immutable outcome trigger = %d", triggers)
+		}
+		var interval int64
+		if err := tx.QueryRowContext(ctx, `SELECT interval_seconds FROM download_poll_config WHERE id = 1`).Scan(&interval); err != nil {
+			return err
+		}
+		if interval != 60 {
+			t.Fatalf("default poll interval = %d, want 60", interval)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		// A real title seeds every history row below, so a refusal names the
+		// intended constraint instead of the title FK.
+		var titleID int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO title (metadata_id, kind, name)
+			VALUES ('tmdb:603','movie','The Matrix') RETURNING id`).Scan(&titleID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE download_poll_config SET interval_seconds = 30 WHERE id = 1`); err == nil {
+			t.Fatal("a sub-minute poll interval was accepted")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO download_history
+			(kind, title_id, event_key, event_time, observed_at, detail, created_at)
+			VALUES ('imported_source', ?, 'k', 1, 1, '{}', 1)`, titleID); err == nil {
+			t.Fatal("an imported history row without identity was accepted")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO download_history
+			(kind, title_id, imported_identity, imported_material, event_key, event_time, observed_at, detail, created_at)
+			VALUES ('imported_source', ?, 'event-1', 'material-1', 'imported:event-1', 10, 10, '{}', 10)`, titleID); err != nil {
+			return err
+		}
+		// The canonical event identity is unique; a second spelling with another
+		// key but the same source identity is refused.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO download_history
+			(kind, title_id, imported_identity, imported_material, event_key, event_time, observed_at, detail, created_at)
+			VALUES ('imported_source', ?, 'event-1', 'material-1', 'imported:event-1-again', 11, 11, '{}', 11)`, titleID); err == nil {
+			t.Fatal("a duplicate imported history identity was accepted")
+		}
+		// An outcome names a real selected member through the composite FK.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO download_outcome
+			(selected_work_id, slot_id, ordinal, state, revision, created_at, updated_at)
+			VALUES (1, 1, 1, 'pending', 1, 1, 1)`); err == nil {
+			t.Fatal("an outcome for an absent selected member was accepted")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, db)
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if got := rawRows(t, path, `SELECT COUNT(*) FROM download_poll_config`); len(got) != 1 || got[0] != "1" {
+		t.Fatalf("poll config after reopen = %v", got)
 	}
 }

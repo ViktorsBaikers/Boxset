@@ -42,6 +42,12 @@ export type GrabResult = components['schemas']['GrabResult'];
 export type MovieManagement = components['schemas']['MovieManagement'];
 export type RenamePreview = components['schemas']['RenamePreview'];
 export type NamingView = components['schemas']['NamingView'];
+export type QueueItem = components['schemas']['QueueItem'];
+export type QueuePage = components['schemas']['QueuePage'];
+export type HistoryEntry = components['schemas']['HistoryEntry'];
+export type HistoryPage = components['schemas']['HistoryPage'];
+export type BlocklistEntry = components['schemas']['BlocklistEntry'];
+export type BlocklistPage = components['schemas']['BlocklistPage'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -753,6 +759,68 @@ export async function testClientConfig(id: string): Promise<ClientTest> {
 	try {
 		result = await client.POST('/api/v1/settings/clients/{id}/test', {
 			params: { path: { id } }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function activityQueue(
+	after = 0,
+	limit = 50,
+	signal?: AbortSignal
+): Promise<QueuePage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/activity/queue', {
+			params: { query: { after, limit } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function activityHistory(
+	options: {
+		titleId?: number;
+		after?: number;
+		beforeTime?: number;
+		beforeId?: number;
+		limit?: number;
+	} = {},
+	signal?: AbortSignal
+): Promise<HistoryPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/activity/history', {
+			params: { query: options },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function activityBlocklist(
+	after = 0,
+	limit = 50,
+	signal?: AbortSignal
+): Promise<BlocklistPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/activity/blocklist', {
+			params: { query: { after, limit } },
+			cache: 'no-store',
+			signal
 		});
 	} catch {
 		throw new ApiError(0, 'offline');
