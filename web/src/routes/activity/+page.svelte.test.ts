@@ -40,7 +40,7 @@ function session(rights: string[]): Session {
 	};
 }
 
-function fixture(rights: string[]) {
+function fixture(rights: string[], queue?: (url: URL) => Response | Promise<Response>) {
 	http.fixture.requests = [];
 	http.fixture.handle = async (input, init) => {
 		const request =
@@ -51,6 +51,7 @@ function fixture(rights: string[]) {
 			case '/api/v1/session':
 				return Response.json(session(rights));
 			case '/api/v1/activity/queue':
+				if (queue) return queue(url);
 				return Response.json({
 					items: [
 						{
@@ -62,6 +63,17 @@ function fixture(rights: string[]) {
 							sizeBytes: 10,
 							state: 'importing',
 							updatedAt: 1
+						}
+					],
+					review: [
+						{
+							clientId: 'cinema',
+							itemId: 'restored-item-9',
+							state: 'completed',
+							code: 'unknown_after_restore',
+							reason: 'no_tracked_work',
+							review: true,
+							reconcile: true
 						}
 					],
 					total: 1,
@@ -127,6 +139,8 @@ test('a manager sees the queue, history and blocklist from the generated reads',
 	fixture(['library:read', 'library:manage']);
 	await renderPage();
 	await expect.element(page.getByText('Dune 2021 1080p')).toBeVisible();
+	await expect.element(page.getByRole('heading', { name: 'Unknown after restore' })).toBeVisible();
+	await expect.element(page.getByText('restored-item-9')).toBeVisible();
 	await expect.element(page.getByText('The Matrix')).toBeVisible();
 	await expect.element(page.getByText(/checksum/)).toBeVisible();
 	const paths = http.fixture.requests.map((url) => url.pathname);
@@ -136,6 +150,39 @@ test('a manager sees the queue, history and blocklist from the generated reads',
 		'/api/v1/activity/blocklist'
 	])
 		expect(paths).toContain(path);
+});
+
+test('a manager pages beyond fifty restored reviews through reviewNext', async () => {
+	fixture(['library:read', 'library:manage'], (url) => {
+		const after = Number(url.searchParams.get('reviewAfter') ?? '0');
+		const all = Array.from({ length: 52 }, (_, index) => ({
+			clientId: 'cinema',
+			itemId: `restored-${index + 1}`,
+			state: 'completed',
+			code: 'unknown_after_restore',
+			review: true,
+			reconcile: true
+		}));
+		const page = all.slice(after, after + 50);
+		return Response.json({
+			items: [],
+			review: page,
+			total: 0,
+			more: false,
+			reviewTotal: all.length,
+			reviewMore: after + page.length < all.length,
+			reviewNext: after + page.length
+		});
+	});
+	await renderPage();
+	await expect.element(page.getByText('restored-50')).toBeVisible();
+	await expect.element(page.getByText('restored-51')).not.toBeInTheDocument();
+	await page.getByRole('button', { name: 'Load more' }).click();
+	await expect.element(page.getByText('restored-52')).toBeVisible();
+	const cursors = http.fixture.requests
+		.filter((url) => url.pathname === '/api/v1/activity/queue')
+		.map((url) => url.searchParams.get('reviewAfter'));
+	expect(cursors).toEqual(['0', '50']);
 });
 
 test('a member without manage sees the denial and no activity read', async () => {

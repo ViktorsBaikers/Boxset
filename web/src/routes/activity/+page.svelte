@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { createQuery } from '@tanstack/svelte-query';
+	import { createInfiniteQuery, createQuery } from '@tanstack/svelte-query';
 	import {
 		ApiError,
 		activityBlocklist,
@@ -26,15 +26,21 @@
 	// Activity is an operator surface: the same manage right the three reads
 	// declare. A Member or Viewer sees the denial instead of private rows.
 	const canManage = $derived(rights.includes('library:manage'));
-	const queue = createQuery(() => ({
+	const queue = createInfiniteQuery(() => ({
 		queryKey: pageKey('activity/queue', { after: 0, limit: 50 }),
-		queryFn: ({ signal }) => activityQueue(0, 50, signal),
+		queryFn: ({ pageParam, signal }) => activityQueue(0, 50, pageParam, 50, signal),
+		initialPageParam: 0,
+		getNextPageParam: (last) => (last.reviewMore ? last.reviewNext : undefined),
 		enabled: canManage,
 		networkMode: 'always',
 		retry: false,
 		gcTime: 0,
 		staleTime: 0
 	}));
+	const queueRows = $derived(queue.data?.pages[0]?.items ?? []);
+	const queueTotal = $derived(queue.data?.pages[0]?.total ?? 0);
+	const queueReview = $derived(queue.data?.pages.flatMap((page) => page.review ?? []) ?? []);
+	const reviewMore = $derived(queue.data?.pages.at(-1)?.reviewMore ?? false);
 	const history = createQuery(() => ({
 		queryKey: pageKey('activity/history', { titleId: 0, after: 0, limit: 50 }),
 		queryFn: ({ signal }) => activityHistory({ limit: 50 }, signal),
@@ -81,10 +87,14 @@
 		<Status tone="fault">{failure}</Status>
 	{:else}
 		<Queue
-			rows={queue.data?.items ?? []}
-			total={queue.data?.total ?? 0}
+			rows={queueRows}
+			review={queueReview}
+			total={queueTotal}
+			{reviewMore}
+			reviewLoading={queue.isFetchingNextPage}
 			loading={queue.isPending}
 			onretry={retry}
+			onreviewmore={() => void queue.fetchNextPage()}
 		/>
 		<History
 			rows={history.data?.items ?? []}

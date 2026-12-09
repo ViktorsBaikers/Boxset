@@ -1614,8 +1614,23 @@ export interface components {
         QueuePage: {
             items: components["schemas"]["QueueItem"][] | null;
             more: boolean;
+            review?: components["schemas"]["QueueReview"][] | null;
+            reviewMore: boolean;
+            /** Format: int64 */
+            reviewNext?: number;
+            /** Format: int64 */
+            reviewTotal: number;
             /** Format: int64 */
             total: number;
+        };
+        QueueReview: {
+            clientId: string;
+            code: string;
+            itemId: string;
+            reason?: string;
+            reconcile: boolean;
+            review: boolean;
+            state: string;
         };
         Receipt: {
             clientId: string;
@@ -2122,6 +2137,8 @@ export interface operations {
             query?: {
                 after?: number;
                 limit?: number;
+                reviewAfter?: number;
+                reviewLimit?: number;
             };
             header?: never;
             path?: never;

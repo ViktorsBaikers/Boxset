@@ -90,6 +90,12 @@ What a restore preserves and what it ends:
   need new API keys.
 - Separately encrypted provider credentials stay in the database and keep their keys.
   A restore never regenerates a key.
+- Imported blocklist removals follow the pinned current copy, not the older snapshot:
+  every removed source row is captured with its exact identity, material, result,
+  profile header and fragments before the replacement, and reconciled after it. A
+  snapshot row that was still active becomes removed; a removed row never reactivates.
+  A capture that cannot be reconciled keeps the installation recovering and the
+  journal in place.
 - An interrupted restore resumes at the next start: before the replacement, the staged
   copy and the journal are discarded; after it, the reconciliation is repeated before
   anything is ready.

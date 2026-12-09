@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +53,25 @@ var (
 	// errProbePending stops the store's migration inspection at the first pending
 	// migration, so a probe never changes the file it reads.
 	errProbePending = errors.New("install: probe stopped at a pending migration")
+
+	// ErrImportedRemovalMissing: the pinned current copy retains removed imported
+	// blocklist evidence but no participant is composed, so the restore must not
+	// replace the database.
+	ErrImportedRemovalMissing = errors.New("install: imported_removal_capture_missing: the current policy needs its imported removal participant")
+	// ErrImportedRemovalInvalid: the pinned capture does not match its manifest.
+	ErrImportedRemovalInvalid = errors.New("install: imported_removal_capture_invalid: the pinned imported removal capture is unusable")
+	// ErrImportedRemovalIncomplete: reconciliation stopped before every captured
+	// record was proven; the journal and pinned copy stay as the fence.
+	ErrImportedRemovalIncomplete = errors.New("install: imported_removal_reconcile_incomplete: the imported removal capture is not fully reconciled")
+	// ErrImportedRemovalIdentityConflict: the target row under the same identity
+	// retains different accepted evidence, so neither input may overwrite it.
+	ErrImportedRemovalIdentityConflict = errors.New("install: imported_removal_identity_conflict: the target row retains different accepted evidence")
+
+	// Capture bounds: one pinned current copy never accumulates unbounded rows,
+	// fragments or bytes before it is refused.
+	maxImportedRemovalRows   = 1000000
+	maxImportedRemovalChunks = 4096
+	maxImportedRemovalBytes  = 268435456
 )
 
 // SecretSyncError: a key file's platform barrier did not complete. Stage names
@@ -87,7 +107,9 @@ const recoverystamp = snapshotStamp
 // Recovery is the durable record of one restore, written before the recovery
 // copy exists and kept until reconciliation committed. Kind is empty for the
 // unchanged legacy restore journal; "source-copy" selects the typed source-copy
-// arm and is never passed to the legacy restore or auth callback.
+// arm and is never passed to the legacy restore or auth callback. The imported
+// removal fields bind the generation-fenced current-policy capture that must be
+// reconciled from the pinned current copy, never recaptured from the replacement.
 type Recovery struct {
 	Phase          Phase               `json:"phase"`
 	SnapshotSHA256 string              `json:"snapshot_sha256"`
@@ -96,6 +118,41 @@ type Recovery struct {
 	Epoch          int64               `json:"epoch"`
 	Kind           string              `json:"kind,omitempty"`
 	SourceCopy     *SourceCopyRecovery `json:"source_copy,omitempty"`
+
+	ImportedRemovals *ImportedRemovalManifest `json:"imported_removals,omitempty"`
+	ImportedProgress *ImportedRemovalProgress `json:"imported_progress,omitempty"`
+}
+
+// ImportedRemovalManifest is the bounded generation-fenced capture description.
+// It carries identities, counts and digests; the complete accepted rows stay in
+// the pinned current-policy copy and are never recaptured from the replacement.
+type ImportedRemovalManifest struct {
+	Version        string `json:"version"`
+	InstallationID string `json:"installationId"`
+	Epoch          int64  `json:"epoch"`
+	RowCount       int64  `json:"rowCount"`
+	EncodedBytes   int64  `json:"encodedBytes"`
+	Chunks         int64  `json:"chunks"`
+	SHA256         string `json:"sha256"`
+}
+
+// ImportedRemovalProgress is one bounded reconciliation cursor. AfterID is the
+// last committed record; Done is only true after the whole manifest verified.
+type ImportedRemovalProgress struct {
+	ManifestSHA256 string `json:"manifestSha256"`
+	Epoch          int64  `json:"epoch"`
+	AfterID        int64  `json:"afterId"`
+	Done           bool   `json:"done"`
+}
+
+// ImportedRemovalParticipant restores the current-policy removed imported
+// blocklist evidence. Source is the install-opened read-only pinned current
+// copy; destination is the restored store so reconciliation uses its admitted
+// writer. The concrete implementation lives in the queue owner.
+type ImportedRemovalParticipant interface {
+	Capture(ctx context.Context, src *sql.DB, r Recovery) (ImportedRemovalManifest, error)
+	Verify(ctx context.Context, src *sql.DB, r Recovery, m ImportedRemovalManifest) error
+	Reconcile(ctx context.Context, src *sql.DB, dest *store.DB, r Recovery, m ImportedRemovalManifest, p ImportedRemovalProgress) (ImportedRemovalProgress, bool, error)
 }
 
 // Journal record kinds. The zero value is the unchanged legacy restore.
@@ -374,6 +431,14 @@ type RestoreOptions struct {
 	// mapped refusal ErrSourceCopyUnavailable: a source-copy record is never
 	// handed to the legacy replacement machine.
 	SourceCopy func(ctx context.Context, l Layout, r Recovery) error
+	// ImportedRemovals captures and reconciles the current-policy removed
+	// imported blocklist evidence from the pinned current copy. Nil is allowed
+	// only for a proven empty capture; retained removed rows refuse the restore.
+	ImportedRemovals ImportedRemovalParticipant
+	// RestoredFiles adopts unknown bin entries from the restored roots. Nil
+	// leaves the roots untouched; a composed installation supplies the fileplace
+	// owner so recovery never invents a second inventory.
+	RestoredFiles func(ctx context.Context, db *store.DB) error
 	// Log receives the fixed restore observations; it must be a redacting logger.
 	Log *slog.Logger
 
@@ -403,6 +468,7 @@ type restoreFS struct {
 	rename            func(oldpath, newpath string) error
 	lstat             func(path string) (os.FileInfo, error)
 	readFile          func(path string, max int64) ([]byte, error)
+	writeFile         func(name string, data []byte, perm fs.FileMode) error
 	now               func() time.Time
 	beforeReplacement func() error // test seam: after the recovery copy, before the committed replacement
 	afterReplacement  func() error // test seam: after the replacement, before the pre-ready Write
@@ -416,6 +482,7 @@ var osRestoreFS = restoreFS{
 	rename:           os.Rename,
 	lstat:            os.Lstat,
 	readFile:         readBoundedFile,
+	writeFile:        os.WriteFile,
 	now:              time.Now,
 }
 
@@ -561,6 +628,12 @@ func Restore(ctx context.Context, l Layout, snapshot string, opts RestoreOptions
 		return out, ErrInstallationMismatch
 	}
 	if _, err := probeSnapshot(ctx, out.RecoveryPath); err != nil {
+		return out, err
+	}
+	// The current-policy removal overlay is captured from the pinned current copy
+	// and durably published with the reconcile-phase journal before replacement.
+	// A refused or incomplete capture leaves the current database authoritative.
+	if err := captureImportedRemovals(ctx, opts, &out); err != nil {
 		return out, err
 	}
 
@@ -718,6 +791,470 @@ func FinishSourceCopy(ctx context.Context, l Layout, r Recovery) error {
 	return nil
 }
 
+// openPinned opens the journal-pinned current copy read-only. The copy is
+// complete and checkpointed before it is pinned; nothing opens a writer.
+func openPinned(ctx context.Context, path string) (*sql.DB, error) {
+	if _, err := os.Lstat(path); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	db, err := sql.Open("sqlite", u.String()+"?mode=ro&_pragma=query_only(1)")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	if err := db.PingContext(ctx); err != nil {
+		return nil, errors.Join(fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err), db.Close())
+	}
+	return db, nil
+}
+
+// verifyEmptyImportedRemovals proves a source without the imported removal
+// tables, or with them but no retained removed row, needs no participant.
+func verifyEmptyImportedRemovals(ctx context.Context, src *sql.DB) error {
+	var tables int
+	if err := src.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'blocklist'`).Scan(&tables); err != nil {
+		return fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	if tables == 0 {
+		return nil
+	}
+	var removed int
+	if err := src.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM blocklist WHERE origin = 'imported' AND state = 'removed'`).Scan(&removed); err != nil {
+		return fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	if removed > 0 {
+		return ErrImportedRemovalMissing
+	}
+	return nil
+}
+
+// validateImportedRemovalManifest bounds the capture one participant publishes.
+// The same limits apply before replacement and on resume, so an over-bound
+// manifest is refused instead of being reconciled in part.
+func validateImportedRemovalManifest(m ImportedRemovalManifest) error {
+	if m.Version != "imported_removal_1" {
+		return fmt.Errorf("%w: manifest version", ErrImportedRemovalInvalid)
+	}
+	if m.RowCount < 0 || m.RowCount > int64(maxImportedRemovalRows) {
+		return fmt.Errorf("%w: capture row bound", ErrImportedRemovalInvalid)
+	}
+	if m.Chunks < 0 || m.Chunks > int64(maxImportedRemovalRows)*int64(maxImportedRemovalChunks) {
+		return fmt.Errorf("%w: capture fragment bound", ErrImportedRemovalInvalid)
+	}
+	if m.EncodedBytes < 0 || m.EncodedBytes > int64(maxImportedRemovalBytes) {
+		return fmt.Errorf("%w: capture byte bound", ErrImportedRemovalInvalid)
+	}
+	return nil
+}
+
+// captureImportedRemovals reads the pinned current copy before replacement and
+// publishes its bounded manifest in the reconcile journal.
+func captureImportedRemovals(ctx context.Context, opts RestoreOptions, r *Recovery) error {
+	src, err := openPinned(ctx, r.RecoveryPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+	if opts.ImportedRemovals == nil {
+		return verifyEmptyImportedRemovals(ctx, src)
+	}
+	manifest, err := opts.ImportedRemovals.Capture(ctx, src, *r)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	if err := validateImportedRemovalManifest(manifest); err != nil {
+		return err
+	}
+	if manifest.Epoch != r.Epoch {
+		return fmt.Errorf("%w: manifest generation", ErrImportedRemovalInvalid)
+	}
+	if err := opts.ImportedRemovals.Verify(ctx, src, *r, manifest); err != nil {
+		return fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	r.ImportedRemovals = &manifest
+	r.ImportedProgress = &ImportedRemovalProgress{ManifestSHA256: manifest.SHA256, Epoch: manifest.Epoch}
+	return nil
+}
+
+// finishImportedRemovals reconciles the captured overlay from the same pinned
+// copy after replacement. It never reads the replacement as current deletion
+// authority; a source without a captured manifest must prove itself empty.
+func finishImportedRemovals(ctx context.Context, opts RestoreOptions, r Recovery, dest *store.DB) error {
+	src, err := openPinned(ctx, r.RecoveryPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+	if r.ImportedRemovals == nil {
+		return verifyEmptyImportedRemovals(ctx, src)
+	}
+	if opts.ImportedRemovals == nil {
+		return ErrImportedRemovalMissing
+	}
+	manifest := *r.ImportedRemovals
+	if err := validateImportedRemovalManifest(manifest); err != nil {
+		return err
+	}
+	if manifest.Epoch != r.Epoch {
+		return fmt.Errorf("%w: manifest generation", ErrImportedRemovalInvalid)
+	}
+	if err := opts.ImportedRemovals.Verify(ctx, src, r, manifest); err != nil {
+		return fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	// An empty capture names no removed row, so the pinned copy needs no overlay
+	// and a source that predates the blocklist tables is resumed unchanged.
+	if manifest.RowCount == 0 {
+		return nil
+	}
+	progress := ImportedRemovalProgress{ManifestSHA256: manifest.SHA256, Epoch: manifest.Epoch}
+	if r.ImportedProgress != nil {
+		progress = *r.ImportedProgress
+	}
+	for attempt := int64(0); attempt <= manifest.RowCount; attempt++ {
+		next, done, err := opts.ImportedRemovals.Reconcile(ctx, src, dest, r, manifest, progress)
+		if err != nil {
+			// A target row that already owns different accepted evidence is its
+			// own refusal: the command names the conflict, not a generic stop.
+			if errors.Is(err, ErrImportedRemovalIdentityConflict) {
+				return err
+			}
+			return fmt.Errorf("%w: %v", ErrImportedRemovalIncomplete, err)
+		}
+		if done {
+			return nil
+		}
+		if next.AfterID <= progress.AfterID {
+			return fmt.Errorf("%w: reconciliation made no progress after %d", ErrImportedRemovalIncomplete, progress.AfterID)
+		}
+		progress = next
+	}
+	return fmt.Errorf("%w: reconciliation exceeded its record bound", ErrImportedRemovalIncomplete)
+}
+
+// OriginalImportedRemovalRecovery is the production scalar participant over the
+// existing 00014 rows. It reads the original explicit columns and fragments; it
+// imports no domain or server code and never recaptures from the replacement.
+type OriginalImportedRemovalRecovery struct{}
+
+type importedRemovalRecord struct {
+	ID                   int64    `json:"id"`
+	TitleID              *int64   `json:"titleId,omitempty"`
+	ReleaseKey           string   `json:"releaseKey"`
+	Title                string   `json:"title"`
+	Protocol             string   `json:"protocol"`
+	Indexer              string   `json:"indexer"`
+	Infohash             string   `json:"infohash"`
+	Reason               string   `json:"reason"`
+	Origin               string   `json:"origin"`
+	State                string   `json:"state"`
+	ImportedIdentity     string   `json:"importedIdentity"`
+	ImportedMaterial     string   `json:"importedMaterial"`
+	ImportedResult       string   `json:"importedResult"`
+	ImportedRelationship string   `json:"importedRelationship"`
+	SourceHeader         string   `json:"sourceHeader"`
+	SealedAt             *int64   `json:"sealedAt,omitempty"`
+	CreatedAt            int64    `json:"createdAt"`
+	RemovedAt            *int64   `json:"removedAt,omitempty"`
+	Chunks               []string `json:"chunks"`
+}
+
+const removalColumns = `id, title_id, release_key, title, protocol, indexer, infohash, reason, origin, state,
+	imported_identity, imported_material, imported_result, imported_relationship, source_header,
+	sealed_at, created_at, removed_at`
+
+func readInstallRemoval(ctx context.Context, src *sql.DB, id int64) (importedRemovalRecord, [][]byte, error) {
+	var (
+		record        importedRemovalRecord
+		title, sealed sql.NullInt64
+		removed       sql.NullInt64
+	)
+	err := src.QueryRowContext(ctx, `SELECT `+removalColumns+` FROM blocklist
+		WHERE id = ? AND origin = 'imported' AND state = 'removed'`, id).Scan(
+		&record.ID, &title, &record.ReleaseKey, &record.Title, &record.Protocol, &record.Indexer,
+		&record.Infohash, &record.Reason, &record.Origin, &record.State, &record.ImportedIdentity,
+		&record.ImportedMaterial, &record.ImportedResult, &record.ImportedRelationship,
+		&record.SourceHeader, &sealed, &record.CreatedAt, &removed)
+	if err != nil {
+		return record, nil, err
+	}
+	if title.Valid {
+		value := title.Int64
+		record.TitleID = &value
+	}
+	if sealed.Valid {
+		value := sealed.Int64
+		record.SealedAt = &value
+	}
+	if removed.Valid {
+		value := removed.Int64
+		record.RemovedAt = &value
+	}
+	rows, err := src.QueryContext(ctx, `SELECT payload FROM blocklist_imported_chunk
+		WHERE blocklist_id = ? ORDER BY ordinal`, id)
+	if err != nil {
+		return record, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var chunks [][]byte
+	var chunkBytes int64
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return record, nil, err
+		}
+		if len(payload) == 0 || len(payload) > 65536 {
+			return record, nil, ErrImportedRemovalInvalid
+		}
+		chunkBytes += int64(len(payload))
+		if len(chunks) >= maxImportedRemovalChunks || chunkBytes > int64(maxImportedRemovalBytes) {
+			return record, nil, fmt.Errorf("%w: fragment bound", ErrImportedRemovalInvalid)
+		}
+		chunks = append(chunks, payload)
+	}
+	return record, chunks, rows.Err()
+}
+
+func canonicalInstallRemoval(record importedRemovalRecord) ([]byte, error) {
+	return json.Marshal(record)
+}
+
+// Capture summarizes every removed imported row of the pinned current copy.
+func (OriginalImportedRemovalRecovery) Capture(ctx context.Context, src *sql.DB, r Recovery) (ImportedRemovalManifest, error) {
+	return captureRemovedImported(ctx, src, r)
+}
+
+// Verify recomputes the manifest over the same pinned source.
+func (OriginalImportedRemovalRecovery) Verify(ctx context.Context, src *sql.DB, r Recovery, m ImportedRemovalManifest) error {
+	again, err := captureRemovedImported(ctx, src, r)
+	if err != nil {
+		return err
+	}
+	if again != m {
+		return fmt.Errorf("%w: manifest does not match the pinned copy", ErrImportedRemovalInvalid)
+	}
+	return nil
+}
+
+// Reconcile restores one bounded batch of removed imported rows.
+func (OriginalImportedRemovalRecovery) Reconcile(ctx context.Context, src *sql.DB, dest *store.DB, r Recovery, m ImportedRemovalManifest, p ImportedRemovalProgress) (ImportedRemovalProgress, bool, error) {
+	if p.Epoch != m.Epoch || p.ManifestSHA256 != m.SHA256 {
+		return p, false, fmt.Errorf("%w: progress generation", ErrImportedRemovalInvalid)
+	}
+	var id int64
+	err := src.QueryRowContext(ctx, `SELECT id FROM blocklist
+		WHERE origin = 'imported' AND state = 'removed' AND id > ? ORDER BY id LIMIT 1`, p.AfterID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		p.Done = true
+		return p, true, nil
+	}
+	if err != nil {
+		return p, false, err
+	}
+	record, chunks, err := readInstallRemoval(ctx, src, id)
+	if err != nil {
+		return p, false, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	if err := dest.Write(ctx, func(tx *sql.Tx) error {
+		return reconcileInstallRemoval(ctx, tx, record, chunks)
+	}); err != nil {
+		return p, false, err
+	}
+	p.AfterID = id
+	return p, false, nil
+}
+
+func captureRemovedImported(ctx context.Context, src *sql.DB, r Recovery) (ImportedRemovalManifest, error) {
+	m := ImportedRemovalManifest{Version: "imported_removal_1", Epoch: r.Epoch}
+	if err := src.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&m.InstallationID); err != nil {
+		return m, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	var tables int
+	if err := src.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'blocklist'`).Scan(&tables); err != nil {
+		return m, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	if tables == 0 {
+		return m, nil
+	}
+	rows, err := src.QueryContext(ctx, `SELECT id FROM blocklist
+		WHERE origin = 'imported' AND state = 'removed' ORDER BY id`)
+	if err != nil {
+		return m, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return m, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+		}
+		if len(ids) >= maxImportedRemovalRows {
+			_ = rows.Close()
+			return m, fmt.Errorf("%w: capture row bound", ErrImportedRemovalInvalid)
+		}
+		ids = append(ids, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return m, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+	}
+	whole := sha256.New()
+	for _, id := range ids {
+		record, chunks, err := readInstallRemoval(ctx, src, id)
+		if err != nil {
+			return m, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+		}
+		record.Chunks = make([]string, 0, len(chunks))
+		for _, chunk := range chunks {
+			sum := sha256.Sum256(chunk)
+			record.Chunks = append(record.Chunks, hex.EncodeToString(sum[:]))
+		}
+		body, err := canonicalInstallRemoval(record)
+		if err != nil {
+			return m, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+		}
+		m.RowCount++
+		m.EncodedBytes += int64(len(body))
+		if m.EncodedBytes > int64(maxImportedRemovalBytes) {
+			return m, fmt.Errorf("%w: capture bound", ErrImportedRemovalInvalid)
+		}
+		whole.Write(body)
+		m.Chunks += int64(len(chunks))
+	}
+	m.SHA256 = hex.EncodeToString(whole.Sum(nil))
+	return m, nil
+}
+
+func reconcileInstallRemoval(ctx context.Context, tx *sql.Tx, record importedRemovalRecord, chunks [][]byte) error {
+	var aliases int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist
+		WHERE id = ? OR imported_identity = ?`, record.ID, record.ImportedIdentity).Scan(&aliases); err != nil {
+		return err
+	}
+	if aliases > 1 {
+		// The source id and identity each name a different target row: neither
+		// row may absorb the other's evidence.
+		return fmt.Errorf("%w: removed imported identity %s aliases %d rows",
+			ErrImportedRemovalIdentityConflict, record.ImportedIdentity, aliases)
+	}
+	var existing importedRemovalRecord
+	var title, sealedM, removed sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT `+removalColumns+` FROM blocklist
+		WHERE id = ? OR imported_identity = ? LIMIT 1`, record.ID, record.ImportedIdentity).Scan(
+		&existing.ID, &title, &existing.ReleaseKey, &existing.Title, &existing.Protocol, &existing.Indexer,
+		&existing.Infohash, &existing.Reason, &existing.Origin, &existing.State, &existing.ImportedIdentity,
+		&existing.ImportedMaterial, &existing.ImportedResult, &existing.ImportedRelationship,
+		&existing.SourceHeader, &sealedM, &existing.CreatedAt, &removed)
+	switch {
+	case err == nil:
+		if existing.ID != record.ID || existing.ImportedIdentity != record.ImportedIdentity ||
+			existing.ImportedMaterial != record.ImportedMaterial || existing.ImportedResult != record.ImportedResult ||
+			existing.ImportedRelationship != record.ImportedRelationship || existing.SourceHeader != record.SourceHeader ||
+			existing.ReleaseKey != record.ReleaseKey || existing.Title != record.Title || existing.Protocol != record.Protocol ||
+			existing.Indexer != record.Indexer || existing.Infohash != record.Infohash || existing.Reason != record.Reason ||
+			existing.CreatedAt != record.CreatedAt {
+			return fmt.Errorf("%w: removed imported identity %s changed", ErrImportedRemovalIdentityConflict, record.ImportedIdentity)
+		}
+		if err := reconcileInstallChunks(ctx, tx, record.ID, chunks); err != nil {
+			return err
+		}
+		if err := reconcileInstallSeal(ctx, tx, record, sealedM); err != nil {
+			return err
+		}
+		if existing.State == "removed" {
+			return nil
+		}
+		removedAt := record.RemovedAt
+		if removedAt == nil {
+			value := record.CreatedAt
+			removedAt = &value
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE blocklist SET state = 'removed', removed_at = ?
+			WHERE id = ? AND state = 'active'`, *removedAt, record.ID)
+		return err
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
+	var titleID sql.NullInt64
+	if record.TitleID != nil {
+		var present int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM title WHERE id = ?`, *record.TitleID).Scan(&present); err != nil {
+			return err
+		}
+		if present == 1 {
+			titleID = sql.NullInt64{Int64: *record.TitleID, Valid: true}
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO blocklist
+		(id, title_id, release_key, title, protocol, indexer, infohash, reason, origin, state,
+		 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+		 sealed_at, created_at, removed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'imported', 'removed', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		record.ID, titleID, record.ReleaseKey, record.Title, record.Protocol, record.Indexer, record.Infohash,
+		record.Reason, record.ImportedIdentity, record.ImportedMaterial, record.ImportedResult,
+		record.ImportedRelationship, record.SourceHeader, nil, record.CreatedAt, record.RemovedAt)
+	if err != nil {
+		return err
+	}
+	if err := reconcileInstallChunks(ctx, tx, record.ID, chunks); err != nil {
+		return err
+	}
+	if record.SealedAt != nil {
+		_, err := tx.ExecContext(ctx, `UPDATE blocklist SET sealed_at = ? WHERE id = ? AND sealed_at IS NULL`,
+			*record.SealedAt, record.ID)
+		return err
+	}
+	return nil
+}
+
+// reconcileInstallSeal restores the pinned seal onto an existing row. Two
+// recorded seals must agree: a differing seal is a changed removal, not an
+// overwrite.
+func reconcileInstallSeal(ctx context.Context, tx *sql.Tx, record importedRemovalRecord, existing sql.NullInt64) error {
+	if record.SealedAt == nil {
+		return nil
+	}
+	if existing.Valid {
+		if existing.Int64 != *record.SealedAt {
+			return fmt.Errorf("%w: removed imported identity %s sealed at %d, not %d",
+				ErrImportedRemovalIdentityConflict, record.ImportedIdentity, existing.Int64, *record.SealedAt)
+		}
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE blocklist SET sealed_at = ? WHERE id = ? AND sealed_at IS NULL`,
+		*record.SealedAt, record.ID)
+	return err
+}
+
+func reconcileInstallChunks(ctx context.Context, tx *sql.Tx, blocklistID int64, chunks [][]byte) error {
+	for ordinal, payload := range chunks {
+		var stored []byte
+		err := tx.QueryRowContext(ctx, `SELECT payload FROM blocklist_imported_chunk
+			WHERE blocklist_id = ? AND ordinal = ?`, blocklistID, ordinal).Scan(&stored)
+		switch {
+		case err == nil:
+			if string(stored) != string(payload) {
+				return fmt.Errorf("%w: removed imported fragment %d changed", ErrImportedRemovalIdentityConflict, ordinal)
+			}
+			continue
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		var sealed sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT sealed_at FROM blocklist WHERE id = ?`, blocklistID).Scan(&sealed); err != nil {
+			return err
+		}
+		if sealed.Valid {
+			return fmt.Errorf("%w: sealed row %d lacks fragment %d", ErrImportedRemovalIdentityConflict, blocklistID, ordinal)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist_imported_chunk (blocklist_id, ordinal, payload)
+			VALUES (?, ?, ?)`, blocklistID, ordinal, payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // clearJournal removes the journal the caller's operation completed.
 func clearJournal(fsys restoreFS, l Layout) error {
 	if err := removeIfPresent(l.Journal()); err != nil {
@@ -854,6 +1391,19 @@ func finish(ctx context.Context, l Layout, r Recovery, pinned Authority, opts Re
 	if err := opts.Reconcile(ctx, db, pinned, r); err != nil {
 		return err
 	}
+	// The recovered file is not exposed until the generation-fenced removed
+	// imported blocklist evidence has been completly reconciled from the pinned
+	// current copy. The journal stays as the fence when this refuses.
+	if err := finishImportedRemovals(ctx, opts, r, db); err != nil {
+		return err
+	}
+	// Unknown bin files the restored database never tracked gain durable
+	// adoption before the recovered installation is exposed.
+	if opts.RestoredFiles != nil {
+		if err := opts.RestoredFiles(ctx, db); err != nil {
+			return err
+		}
+	}
 	// A restored file is exposed only when every retained client.config receipt
 	// decodes as one complete config.1 record: a malformed receipt is damaged
 	// key inventory, never silently dropped or treated as absent.
@@ -980,7 +1530,7 @@ func writeJournal(fsys restoreFS, l Layout, r Recovery) error {
 		return fmt.Errorf("%w: journal record exceeds %d bytes", ErrJournalInvalid, MaxJournalBytes)
 	}
 	tmp := l.Journal() + ".tmp"
-	if err := os.WriteFile(tmp, append(body, '\n'), 0o600); err != nil {
+	if err := fsys.writeFile(tmp, append(body, '\n'), 0o600); err != nil {
 		return err
 	}
 	if err := fsys.syncFile(tmp); err != nil {

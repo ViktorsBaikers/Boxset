@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/client"
@@ -34,11 +35,12 @@ var ErrPollBusy = errors.New("queue: poll already running")
 
 // PollReport is one poll's bounded result.
 type PollReport struct {
-	Coalesced  bool  `json:"coalesced"`
-	Generation int64 `json:"generation"`
-	Observed   int   `json:"observed"`
-	Completed  int   `json:"completed"`
-	Failed     int   `json:"failed"`
+	Coalesced  bool            `json:"coalesced"`
+	Generation int64           `json:"generation"`
+	Observed   int             `json:"observed"`
+	Completed  int             `json:"completed"`
+	Failed     int             `json:"failed"`
+	Failures   []FailureResult `json:"failures,omitempty"`
 }
 
 // Machine is the queue over one installation store. Now is the one clock the
@@ -46,6 +48,11 @@ type PollReport struct {
 type Machine struct {
 	DB  *store.DB
 	Now func() time.Time
+	// Search is the one bounded re-search the failed-download policy may run.
+	// Nil means a configured failure records its strike without a send.
+	Search SearchFunc
+	// Failure is the configured failed-download policy.
+	Failure FailurePolicy
 }
 
 // NewMachine returns the queue over one store.
@@ -152,9 +159,13 @@ func (m *Machine) Poll(ctx context.Context, clientID string, poller client.Polle
 			}
 			sequence++
 			report.Observed++
-			completing, err := applyObservation(ctx, tx, clientID, observation, now)
+			var failure FailureResult
+			completing, err := applyObservation(ctx, tx, clientID, observation, now, m.Failure, &failure)
 			if err != nil {
 				return err
+			}
+			if failure.ClientID != "" {
+				report.Failures = append(report.Failures, failure)
 			}
 			if completing {
 				report.Completed++
@@ -169,6 +180,11 @@ func (m *Machine) Poll(ctx context.Context, clientID string, poller client.Polle
 	})
 	if err != nil {
 		return report, err
+	}
+	for i := range report.Failures {
+		if err := m.runResearch(ctx, &report.Failures[i]); err != nil {
+			return report, err
+		}
 	}
 	return report, nil
 }
@@ -252,7 +268,7 @@ func trackItem(ctx context.Context, tx *sql.Tx, clientID string, workID int64, i
 // applyObservation derives the tracked item's state and freezes the pending
 // outcomes a completion now owns. It reports whether this observation first
 // completed the item.
-func applyObservation(ctx context.Context, tx *sql.Tx, clientID string, observation client.ItemObservation, now int64) (bool, error) {
+func applyObservation(ctx context.Context, tx *sql.Tx, clientID string, observation client.ItemObservation, now int64, policy FailurePolicy, failure *FailureResult) (bool, error) {
 	item, err := getItem(ctx, tx, clientID, observation.ItemID)
 	if errors.Is(err, sql.ErrNoRows) {
 		workID, err := resolveWork(ctx, tx, clientID, observation.ItemID, now)
@@ -332,6 +348,17 @@ func applyObservation(ctx context.Context, tx *sql.Tx, clientID string, observat
 			revision = revision + 1, updated_at = ? WHERE id = ? AND state NOT IN ('imported','ignored')`,
 			boundedReason(observation.Reason, "client_failed"), now, item.ID); err != nil {
 			return false, err
+		}
+		if failure != nil {
+			strike, err := strikeFailure(ctx, tx, clientID, observation.ItemID, observation.Reason, now, policy, false)
+			if err != nil {
+				return false, err
+			}
+			if item.State == "failed" {
+				// A repeated failure observation never sends another search.
+				strike.ReSearch = false
+			}
+			*failure = strike
 		}
 		if item.SelectedWorkID.Valid {
 			// A client failure before any member completion still freezes one
@@ -483,6 +510,7 @@ func sessionLoss(err error) bool {
 }
 
 func boundedReason(value, fallback string) string {
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return fallback
 	}

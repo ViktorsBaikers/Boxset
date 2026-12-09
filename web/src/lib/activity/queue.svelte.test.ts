@@ -47,6 +47,57 @@ test('queue shows the completion-to-import delay when both instants exist', asyn
 	await expect.element(page.getByText('4 s from completion to import')).toBeVisible();
 });
 
+test('queue surfaces an unknown restored item without inventing a title', async () => {
+	await render(Queue, {
+		props: {
+			rows: [],
+			review: [
+				{
+					clientId: 'cinema',
+					itemId: 'restored-item-9',
+					state: 'completed',
+					code: 'unknown_after_restore',
+					reason: 'no_tracked_work',
+					review: true,
+					reconcile: true
+				}
+			]
+		}
+	});
+	await expect.element(page.getByRole('heading', { name: 'Unknown after restore' })).toBeVisible();
+	await expect.element(page.getByText('restored-item-9')).toBeVisible();
+	await expect.element(page.getByText('Reason: no_tracked_work')).toBeVisible();
+	await expect
+		.element(page.getByText('Reconciles through the client before automation resumes.'))
+		.toBeVisible();
+	await expect
+		.element(page.getByText('Nothing is downloading or waiting to import.'))
+		.not.toBeInTheDocument();
+});
+
+test('queue offers the next restored page while more remain', async () => {
+	let requested = 0;
+	await render(Queue, {
+		props: {
+			rows: [],
+			review: [
+				{
+					clientId: 'cinema',
+					itemId: 'restored-item-9',
+					state: 'completed',
+					code: 'unknown_after_restore',
+					review: true,
+					reconcile: true
+				}
+			],
+			reviewMore: true,
+			onreviewmore: () => (requested += 1)
+		}
+	});
+	await page.getByRole('button', { name: 'Load more' }).click();
+	expect(requested).toBe(1);
+});
+
 test('queue distinguishes empty, loading, denied and a retryable error', async () => {
 	await render(Queue, { props: { rows: [] } });
 	await expect

@@ -23,7 +23,7 @@ type historyService struct {
 	machine *queue.Machine
 }
 
-func (s historyService) Queue(ctx context.Context, after int64, limit int) (queue.QueuePage, error) {
+func (s historyService) Queue(ctx context.Context, after int64, limit int, reviewAfter int64, reviewLimit int) (queue.QueuePage, error) {
 	return s.machine.Queue(ctx, after, limit)
 }
 func (s historyService) History(ctx context.Context, q queue.HistoryQuery) (queue.HistoryPage, error) {
@@ -162,7 +162,7 @@ type activityFake struct {
 	err error
 }
 
-func (f *activityFake) Queue(context.Context, int64, int) (queue.QueuePage, error) {
+func (f *activityFake) Queue(context.Context, int64, int, int64, int) (queue.QueuePage, error) {
 	return queue.QueuePage{}, f.err
 }
 func (f *activityFake) History(context.Context, queue.HistoryQuery) (queue.HistoryPage, error) {

@@ -135,7 +135,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 			}
 			_, err := startImport(ctx, clientID)
 			return err
-		})})
+		}), queue.ResearchHandler(machine)})
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +158,11 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	}
 	secrets := secret.New(db, cfg.DataDir)
 	source = indexer.New(db, httpClient, secrets, indexer.Config{Now: cfg.Now, Log: log})
+	machine.Search = func(ctx context.Context, sourceID int64, query string) error {
+		_, err := source.Search(ctx, indexer.SourceID(sourceID), query)
+		return err
+	}
+	machine.Failure = queue.FailurePolicy{ReSearch: true}
 	configs := client.NewConfigService(db, secrets)
 	drivers := &clientDrivers{
 		configs: configs, http: httpClient, cfg: outbound.Config{
@@ -471,6 +476,67 @@ func recoverPolls(ctx context.Context, machine *queue.Machine) error {
 		}
 	}
 	return nil
+}
+
+// restoredObservationPage is one bounded read of the restored observations;
+// maxRestoredObservations bounds the whole reconcile loop.
+const (
+	restoredObservationPage = 50
+	maxRestoredObservations = 1000
+)
+
+// reconcileRestored resolves the client items a restored queue never tracked
+// before automation resumes. Only enabled clients are reconciled: a disabled
+// client has no driver to ask, so its review row waits for re-enable. The loop
+// drains every cursor page under one bound instead of stopping at the first
+// page. Beyond the bound the remainder stays the retained unknown review: those
+// rows own no queue work, so a boot converges instead of failing forever. An
+// item the client no longer holds stays the retained unknown review; a
+// transport refusal is returned so the caller does not claim reconciliation
+// succeeded.
+func reconcileRestored(ctx context.Context, machine *queue.Machine, drivers grab.DriverSource) error {
+	if machine == nil || drivers == nil {
+		return nil
+	}
+	var afterID int64
+	for seen := 0; ; {
+		observations, cursor, err := machine.EnabledUntrackedObservations(ctx, afterID, restoredObservationPage)
+		if err != nil {
+			return err
+		}
+		if len(observations) == 0 {
+			return nil
+		}
+		seen += len(observations)
+		if seen > maxRestoredObservations {
+			return nil
+		}
+		restored := make([]identify.RestoredObservation, 0, len(observations))
+		for _, observation := range observations {
+			restored = append(restored, identify.RestoredObservation{
+				ClientID: observation.ClientID, ItemID: observation.ItemID, Name: observation.Name,
+				State: observation.State, Reason: observation.Reason,
+			})
+		}
+		_, _, err = identify.ReconcileRestored(ctx, identify.ReviewRestored(restored, nil),
+			func(ctx context.Context, clientID, itemID string) (client.SelectedMember, error) {
+				driver, err := drivers.Driver(ctx, clientID)
+				if err != nil {
+					return client.SelectedMember{}, err
+				}
+				return driver.Locate(ctx, client.ItemRef{ClientID: clientID, ItemID: itemID})
+			})
+		if err != nil {
+			return err
+		}
+		if len(observations) < restoredObservationPage {
+			return nil
+		}
+		if cursor <= afterID {
+			return fmt.Errorf("server: restored observation cursor stalled at %d", cursor)
+		}
+		afterID = cursor
+	}
 }
 
 // retryPendingImports starts the bounded import pass for every enabled client.

@@ -13,9 +13,11 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/install"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -111,6 +113,24 @@ type ServeConfig struct {
 	// MetadataEnvKey is BOXSET_TMDB_API_KEY, read once by the command. A stored
 	// key wins; this is only the development fallback when nothing is stored.
 	MetadataEnvKey string
+}
+
+// RestoreOptions is the one receiver-free restore composition. The stopped
+// command and pre-Server startup call this same factory; it constructs the
+// current-authority reconciliation and the concrete imported-removal participant
+// without a Server, Backend, Effects or any I/O.
+func RestoreOptions(log *slog.Logger, snapshot func(context.Context, install.Layout, store.Pending) error) install.RestoreOptions {
+	return install.RestoreOptions{
+		Reconcile:        auth.ReconcileRestore,
+		Snapshot:         snapshot,
+		SourceCopy:       install.FinishSourceCopy,
+		ImportedRemovals: queue.NewImportedRemovalParticipant(),
+		RestoredFiles: func(ctx context.Context, db *store.DB) error {
+			_, err := fileplace.AdoptRestoredBins(ctx, db, time.Now())
+			return err
+		},
+		Log: log,
+	}
 }
 
 // defaults fills the steps a caller did not supply with the landed ones.
@@ -216,7 +236,10 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	case present:
 		// A journal an interrupted restore left is finished or discarded before
 		// the shell, the listener and the store exist.
-		opts := install.RestoreOptions{Reconcile: auth.ReconcileRestore, Snapshot: cfg.PublishSnapshot, SourceCopy: cfg.SourceCopy, Log: log}
+		opts := RestoreOptions(log, cfg.PublishSnapshot)
+		if cfg.SourceCopy != nil {
+			opts.SourceCopy = cfg.SourceCopy
+		}
 		if _, err := cfg.ResumeRestore(ctx, layout, opts); err != nil {
 			if errors.Is(err, install.ErrRestoreUnsupported) {
 				return fail("restore_unsupported", err)
@@ -337,6 +360,13 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 		}
 		s.State = Recovering
 		return s, nil
+	}
+	// Restored items the queue never tracked are reconciled through their client
+	// before any automation claim resumes. A client refusal keeps the
+	// installation from reporting that reconciliation completed, so automation
+	// does not start over unknown queued work.
+	if err := reconcileRestored(ctx, effects.Queue, effects.Drivers); err != nil {
+		return fail("restored_reconcile_unavailable", err)
 	}
 	// The ready transition starts the runtime: recovery, reconciliation, then
 	// claims. The state says ready only after that call completed: a start that

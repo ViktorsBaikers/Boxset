@@ -17,14 +17,16 @@ import (
 
 // ActivityService is the queue read capability the composition attaches.
 type ActivityService interface {
-	Queue(context.Context, int64, int) (queue.QueuePage, error)
+	Queue(context.Context, int64, int, int64, int) (queue.QueuePage, error)
 	History(context.Context, queue.HistoryQuery) (queue.HistoryPage, error)
 	Blocklist(context.Context, int64, int) (queue.BlocklistPage, error)
 }
 
 type QueueListInput struct {
-	After int64 `query:"after" minimum:"0" default:"0"`
-	Limit int   `query:"limit" minimum:"1" maximum:"500" default:"50"`
+	After       int64 `query:"after" minimum:"0" default:"0"`
+	Limit       int   `query:"limit" minimum:"1" maximum:"500" default:"50"`
+	ReviewAfter int64 `query:"reviewAfter" minimum:"0" default:"0"`
+	ReviewLimit int   `query:"reviewLimit" minimum:"1" maximum:"500" default:"50"`
 }
 
 type QueueListOutput struct {
@@ -68,7 +70,7 @@ func (h *handlers) listQueue(ctx context.Context, in *QueueListInput) (*QueueLis
 	if !ok {
 		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
 	}
-	page, err := svc.Queue(ctx, in.After, in.Limit)
+	page, err := svc.Queue(ctx, in.After, in.Limit, in.ReviewAfter, in.ReviewLimit)
 	if err != nil {
 		if problem := queueProblem(err); problem != nil {
 			return nil, problem

@@ -584,12 +584,9 @@ func journalPresent(l install.Layout) (bool, error) {
 
 // restoreOptions is what a restore and a journal resume need from this binary.
 func restoreOptions(log *slog.Logger) install.RestoreOptions {
-	return install.RestoreOptions{
-		Reconcile:  auth.ReconcileRestore,
-		Snapshot:   func(ctx context.Context, l install.Layout, p store.Pending) error { return publishSnapshot(ctx, l, p) },
-		SourceCopy: install.FinishSourceCopy,
-		Log:        log,
-	}
+	return server.RestoreOptions(log, func(ctx context.Context, l install.Layout, p store.Pending) error {
+		return publishSnapshot(ctx, l, p)
+	})
 }
 
 // restore runs `boxset restore --from FILE`: the stopped installation keeps a
@@ -638,6 +635,14 @@ func restoreRefusal(stderr io.Writer, err error) int {
 		return refuseCode(stderr, exitUsage, "authorization_state_unavailable", err)
 	case errors.Is(err, install.ErrLockHeld):
 		return refuse(stderr, "lock_held", err)
+	case errors.Is(err, install.ErrImportedRemovalMissing):
+		return refuse(stderr, "imported_removal_capture_missing", err)
+	case errors.Is(err, install.ErrImportedRemovalInvalid):
+		return refuse(stderr, "imported_removal_capture_invalid", err)
+	case errors.Is(err, install.ErrImportedRemovalIdentityConflict):
+		return refuse(stderr, "imported_removal_identity_conflict", err)
+	case errors.Is(err, install.ErrImportedRemovalIncomplete):
+		return refuse(stderr, "imported_removal_reconcile_incomplete", err)
 	}
 	return refuse(stderr, "restore_failed", err)
 }

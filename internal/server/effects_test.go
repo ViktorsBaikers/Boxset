@@ -36,6 +36,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
+	"github.com/ViktorsBaikers/Boxset/internal/identify"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
@@ -2289,6 +2290,311 @@ func TestMovieManagementComposition(t *testing.T) {
 			t.Fatalf("round %d Stop: %v", round, err)
 		}
 		cancel()
+	}
+}
+
+// restoredLocatingDriver resolves the client identity it is asked about and
+// reports every other item as no longer held.
+type restoredLocatingDriver struct {
+	completedDriver
+	located *[]string
+}
+
+func (d restoredLocatingDriver) Locate(_ context.Context, ref client.ItemRef) (client.SelectedMember, error) {
+	*d.located = append(*d.located, ref.ClientID+"/"+ref.ItemID)
+	if ref.ItemID != "restored-9" {
+		return client.SelectedMember{}, client.ErrItemNotFound
+	}
+	return client.SelectedMember{ItemRef: ref, Name: "Restored"}, nil
+}
+
+// TestRestoredItemsReconcileBeforeAutomation proves the restored unknown items
+// are resolved through their client before any automation start, that a
+// missing item stays review-only, and that a transport refusal is returned.
+func TestRestoredItemsReconcileBeforeAutomation(t *testing.T) {
+	ctx := t.Context()
+	w := newManagementWorld(t)
+	if err := w.in.db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config
+			(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			 origin_scheme, origin_host, origin_port, scope_revision, settings, created_at, updated_at)
+			VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+			 'http', '127.0.0.1', 8080, 1, '{}', 1, 1)`); err != nil {
+			return err
+		}
+		for sequence, item := range []string{"restored-9", "gone-9"} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO download_observation
+				(client_id, item_id, generation, sequence, state, reason, observed_at)
+				VALUES ('cinema', ?, 1, ?, 'completed', '', 1)`, item, sequence+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	machine := queue.NewMachine(w.in.db)
+	machine.Now = func() time.Time { return time.Unix(1000, 0) }
+	var located []string
+	source := grab.DriverFunc(func(_ context.Context, clientID string) (client.Driver, error) {
+		if clientID != "cinema" {
+			return nil, client.ErrConfigNotFound
+		}
+		return restoredLocatingDriver{located: &located}, nil
+	})
+	if err := reconcileRestored(ctx, machine, source); err != nil {
+		t.Fatalf("restored reconcile: %v", err)
+	}
+	if !slices.Equal(located, []string{"cinema/restored-9", "cinema/gone-9"}) {
+		t.Fatalf("located = %v", located)
+	}
+
+	// A transport failure is not a missing item: automation must not start over
+	// an unresolved restore.
+	sentinel := errors.New("client unavailable")
+	source = grab.DriverFunc(func(context.Context, string) (client.Driver, error) {
+		return nil, sentinel
+	})
+	if err := reconcileRestored(ctx, machine, source); !errors.Is(err, sentinel) {
+		t.Fatalf("transport refusal = %v", err)
+	}
+}
+
+// TestReconcileRestoredSkipsDisabledClientsAndPagesObservations proves the
+// startup reconcile never builds a driver for a disabled client and drains
+// every observation page past the first bounded read.
+func TestReconcileRestoredSkipsDisabledClientsAndPagesObservations(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		for _, client := range []struct {
+			id      string
+			name    string
+			enabled int
+		}{{"online", "Online", 1}, {"paused", "Paused", 0}} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO client_config
+				(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+				 origin_scheme, origin_host, origin_port, scope_revision, settings, created_at, updated_at)
+				VALUES (?, 1, 'qbittorrent', ?, ?, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+				 'http', '127.0.0.1', 8080, 1, '{}', 1, 1)`, client.id, client.name, client.enabled); err != nil {
+				return err
+			}
+		}
+		for sequence := range 60 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO download_observation
+				(client_id, item_id, generation, sequence, state, reason, observed_at)
+				VALUES ('online', ?, 1, ?, 'completed', '', 1)`, fmt.Sprintf("item-%03d", sequence), sequence); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO download_observation
+			(client_id, item_id, generation, sequence, state, reason, observed_at)
+			VALUES ('paused', 'paused-item', 1, 0, 'completed', '', 1)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	machine := queue.NewMachine(db)
+	machine.Now = func() time.Time { return time.Unix(1000, 0) }
+	var located []string
+	source := grab.DriverFunc(func(_ context.Context, clientID string) (client.Driver, error) {
+		if clientID != "online" {
+			t.Fatalf("driver built for client %q", clientID)
+		}
+		return restoredLocatingDriver{located: &located}, nil
+	})
+	if err := reconcileRestored(ctx, machine, source); err != nil {
+		t.Fatalf("restored reconcile: %v", err)
+	}
+	if len(located) != 60 {
+		t.Fatalf("located %d observations, want 60", len(located))
+	}
+	for _, ref := range located {
+		if !strings.HasPrefix(ref, "online/") {
+			t.Fatalf("disabled client item reached its driver: %q", ref)
+		}
+	}
+}
+
+// TestReconcileRestoredOverBoundConverges proves a restored population past the
+// reconcile bound no longer fails startup: the reconciled prefix runs, the
+// remainder stays the retained unknown review, and every later boot repeats the
+// same bounded pass instead of refusing.
+func TestReconcileRestoredOverBoundConverges(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config
+			(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			 origin_scheme, origin_host, origin_port, scope_revision, settings, created_at, updated_at)
+			VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+			 'http', '127.0.0.1', 8080, 1, '{}', 1, 1)`); err != nil {
+			return err
+		}
+		for sequence := range maxRestoredObservations + 1 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO download_observation
+				(client_id, item_id, generation, sequence, state, reason, observed_at)
+				VALUES ('cinema', ?, 1, ?, 'completed', 'no_tracked_work', 1)`,
+				fmt.Sprintf("item-%04d", sequence), sequence); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	machine := queue.NewMachine(db)
+	machine.Now = func() time.Time { return time.Unix(1000, 0) }
+	var located []string
+	source := grab.DriverFunc(func(_ context.Context, clientID string) (client.Driver, error) {
+		if clientID != "cinema" {
+			return nil, client.ErrConfigNotFound
+		}
+		return restoredLocatingDriver{located: &located}, nil
+	})
+	for boot := range 2 {
+		if err := reconcileRestored(ctx, machine, source); err != nil {
+			t.Fatalf("boot %d reconcile = %v, want the over-bound remainder left as review", boot, err)
+		}
+	}
+	// Only the bounded prefix reached its driver; the remainder still surfaces
+	// as the retained unknown review instead of disappearing.
+	if len(located) != maxRestoredObservations*2 {
+		t.Fatalf("located %d observations over two boots, want %d", len(located), maxRestoredObservations*2)
+	}
+	observations, err := machine.UntrackedObservations(ctx, 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observations.Total != maxRestoredObservations+1 || !observations.More ||
+		len(observations.Observations) != 500 {
+		t.Fatalf("retained review = %d rows of %d total, more %v",
+			len(observations.Observations), observations.Total, observations.More)
+	}
+}
+
+// TestRestoreQueueReviewRowsOverHTTP proves the activity queue HTTP surface
+// carries the restored unknown items as review rows with no invented title,
+// slot or client assignment.
+func TestRestoreQueueReviewRowsOverHTTP(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	ctx := t.Context()
+	if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config
+			(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			 origin_scheme, origin_host, origin_port, scope_revision, settings, created_at, updated_at)
+			VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+			 'http', '127.0.0.1', 8080, 1, '{}', 1, 1)`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO download_observation
+			(client_id, item_id, generation, sequence, state, reason, observed_at)
+			VALUES ('cinema', 'restored-9', 1, 1, 'completed', 'no_tracked_work', 1)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	backend := *in.s.backend.Load()
+	backend.Queue = queue.NewMachine(in.db)
+	in.s.Attach(backend)
+
+	w := request(in.h, "GET", "/api/v1/activity/queue", "", "Cookie", cookie.Name+"="+cookie.Value)
+	if w.Code != http.StatusOK {
+		t.Fatalf("queue status = %d: %s", w.Code, w.Body.String())
+	}
+	var page struct {
+		Review []struct {
+			ClientID  string `json:"clientId"`
+			ItemID    string `json:"itemId"`
+			State     string `json:"state"`
+			Code      string `json:"code"`
+			Review    bool   `json:"review"`
+			Reconcile bool   `json:"reconcile"`
+		} `json:"review"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Review) != 1 {
+		t.Fatalf("review rows = %+v", page.Review)
+	}
+	row := page.Review[0]
+	if row.ClientID != "cinema" || row.ItemID != "restored-9" || row.State != "completed" ||
+		row.Code != identify.CodeUnknownAfterRestore || !row.Review || !row.Reconcile {
+		t.Fatalf("review row = %+v", row)
+	}
+}
+
+// TestRestoreQueueReviewRowsPageOverHTTP proves the review rows page through
+// their own cursor: items past the first bounded read reach the activity surface
+// with the full total and a more flag.
+func TestRestoreQueueReviewRowsPageOverHTTP(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	ctx := t.Context()
+	if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config
+			(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			 origin_scheme, origin_host, origin_port, scope_revision, settings, created_at, updated_at)
+			VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+			 'http', '127.0.0.1', 8080, 1, '{}', 1, 1)`); err != nil {
+			return err
+		}
+		for sequence := range 60 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO download_observation
+				(client_id, item_id, generation, sequence, state, reason, observed_at)
+				VALUES ('cinema', ?, 1, ?, 'completed', 'no_tracked_work', 1)`,
+				fmt.Sprintf("restored-%02d", sequence), sequence); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	backend := *in.s.backend.Load()
+	backend.Queue = queue.NewMachine(in.db)
+	in.s.Attach(backend)
+
+	type reviewPage struct {
+		Review []struct {
+			ItemID string `json:"itemId"`
+		} `json:"review"`
+		ReviewTotal int64 `json:"reviewTotal"`
+		ReviewMore  bool  `json:"reviewMore"`
+		ReviewNext  int64 `json:"reviewNext"`
+	}
+	get := func(query string) reviewPage {
+		t.Helper()
+		w := request(in.h, "GET", "/api/v1/activity/queue"+query, "", "Cookie", cookie.Name+"="+cookie.Value)
+		if w.Code != http.StatusOK {
+			t.Fatalf("queue status = %d: %s", w.Code, w.Body.String())
+		}
+		var page reviewPage
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	first := get("?reviewLimit=50")
+	if len(first.Review) != 50 || first.ReviewTotal != 60 || !first.ReviewMore || first.ReviewNext == 0 {
+		t.Fatalf("first review page = %d rows, total %d, more %v, next %d",
+			len(first.Review), first.ReviewTotal, first.ReviewMore, first.ReviewNext)
+	}
+	second := get(fmt.Sprintf("?reviewLimit=50&reviewAfter=%d", first.ReviewNext))
+	if len(second.Review) != 10 || second.ReviewTotal != 60 || second.ReviewMore {
+		t.Fatalf("second review page = %d rows, total %d, more %v",
+			len(second.Review), second.ReviewTotal, second.ReviewMore)
+	}
+	if second.Review[0].ItemID == first.Review[0].ItemID {
+		t.Fatalf("review pages overlap at %q", second.Review[0].ItemID)
 	}
 }
 

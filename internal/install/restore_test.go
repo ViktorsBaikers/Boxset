@@ -16,9 +16,11 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pressly/goose/v3"
 
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
@@ -1431,6 +1433,1022 @@ func TestRestoreImportedHistory(t *testing.T) {
 			if !strings.Contains(detail, want) {
 				t.Fatalf("restored detail lacks %s: %s", want, detail)
 			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// removalOptions is the real imported-removal participant over the auth-neutral
+// recorder, so the install proof exercises the production capture and
+// reconciliation without importing a domain owner.
+func removalOptions(rec *recorder, seam restoreFS) RestoreOptions {
+	opts := rec.options()
+	opts.ImportedRemovals = OriginalImportedRemovalRecovery{}
+	opts.fs = seam
+	return opts
+}
+
+// insertImportedRemoval writes one owner-shaped removed imported row and its
+// oversized fragment body into the current installation.
+func insertImportedRemoval(t *testing.T, l Layout) {
+	t.Helper()
+	db, err := sql.Open("sqlite", l.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO blocklist
+		(title_id, release_key, title, protocol, indexer, infohash, reason, origin, state,
+		 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+		 sealed_at, created_at, removed_at)
+		VALUES (NULL, 'imported:old:1', 'The Matrix', 'usenet', '', '', 'imported_rejection', 'imported', 'removed',
+		 'old:1', 'material-bytes', 'accepted-result', 'relationship-bytes', '{"profile":"dictionary-1"}',
+		 NULL, 20, 30)`); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := db.QueryRowContext(t.Context(), `SELECT id FROM blocklist WHERE imported_identity = 'old:1'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	for ordinal := range 20 {
+		payload := bytes.Repeat([]byte{byte(ordinal)}, 65536)
+		if _, err := db.ExecContext(t.Context(), `INSERT INTO blocklist_imported_chunk (blocklist_id, ordinal, payload)
+			VALUES (?, ?, ?)`, id, ordinal, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE blocklist SET sealed_at = 30 WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRestoreImportedRemovals proves a loaded restore carries forward the
+// generation-bound current-policy removal overlay from the pinned current copy:
+// the older snapshot's active control survives, the later removed imported row is
+// restored with its exact material, result, relationship, header and every
+// fragment, and no second capture is taken from the replacement.
+func TestRestoreImportedRemovals(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	db, err := store.Open(ctx, l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+			(release_key, title, protocol, indexer, reason, origin, state, created_at)
+			VALUES ('native-control', 'Unrelated', 'torrent', '5', 'wrong_movie', 'native', 'active', 1)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := snapshotOf(t, l)
+	insertImportedRemoval(t, l)
+
+	rec := &recorder{}
+	if _, err := Restore(ctx, l, snapshot, removalOptions(rec, osRestoreFS)); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	restored, err := store.Open(ctx, l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restored.Close() })
+	if err := restored.Read(ctx, func(tx *sql.Tx) error {
+		var (
+			state, material, result, relationship, header string
+			sealedAt, removedAt, chunks                   int64
+		)
+		if err := tx.QueryRowContext(ctx, `SELECT state, imported_material, imported_result,
+			imported_relationship, source_header, sealed_at, removed_at FROM blocklist WHERE imported_identity = 'old:1'`).
+			Scan(&state, &material, &result, &relationship, &header, &sealedAt, &removedAt); err != nil {
+			return err
+		}
+		if state != "removed" || material != "material-bytes" || result != "accepted-result" ||
+			relationship != "relationship-bytes" || header != `{"profile":"dictionary-1"}` ||
+			sealedAt != 30 || removedAt != 30 {
+			t.Fatalf("restored removal = %q %q %q %q %q %d %d", state, material, result, relationship, header, sealedAt, removedAt)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist_imported_chunk`).Scan(&chunks); err != nil {
+			return err
+		}
+		if chunks != 20 {
+			t.Fatalf("restored chunks = %d", chunks)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT ordinal, payload FROM blocklist_imported_chunk ORDER BY ordinal`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var ordinal int
+			var payload []byte
+			if err := rows.Scan(&ordinal, &payload); err != nil {
+				return err
+			}
+			if !bytes.Equal(payload, bytes.Repeat([]byte{byte(ordinal)}, 65536)) {
+				t.Fatalf("fragment %d changed", ordinal)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		var active, native int
+		if err := tx.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM blocklist WHERE imported_identity = 'old:1' AND state = 'active'),
+			(SELECT COUNT(*) FROM blocklist WHERE release_key = 'native-control' AND state = 'active')`).
+			Scan(&active, &native); err != nil {
+			return err
+		}
+		if active != 0 || native != 1 {
+			t.Fatalf("lifecycle control = active removed %d, active native %d", active, native)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRecoveryImportedRemovalsResume kills the restore after the replacement and
+// before reconciliation, then resumes from the same pinned capture.
+func TestRecoveryImportedRemovalsResume(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	snapshot := snapshotOf(t, l)
+	insertImportedRemoval(t, l)
+
+	crash := errors.New("killed after replacement")
+	seam := osRestoreFS
+	seam.afterReplacement = func() error { return crash }
+	rec := &recorder{}
+	if _, err := Restore(ctx, l, snapshot, removalOptions(rec, seam)); !errors.Is(err, crash) {
+		t.Fatalf("restore = %v, want the injected kill", err)
+	}
+	// The journal and pinned copy are the fence; the removed row is not yet in
+	// the replaced file and an ordinary start must resume, not expose.
+	if _, err := Resume(ctx, l, removalOptions(&recorder{}, osRestoreFS)); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	restored, err := store.Open(ctx, l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restored.Close() })
+	if err := restored.Read(ctx, func(tx *sql.Tx) error {
+		var rows, chunks int
+		if err := tx.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM blocklist WHERE imported_identity = 'old:1' AND state = 'removed'),
+			(SELECT COUNT(*) FROM blocklist_imported_chunk)`).Scan(&rows, &chunks); err != nil {
+			return err
+		}
+		if rows != 1 || chunks != 20 {
+			t.Fatalf("resumed rows = %d chunks = %d", rows, chunks)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("journal after resume = %v", err)
+	}
+}
+
+// TestRestoreImportedRemovalsNeedsParticipant proves a current-policy removal
+// overlay without a composed participant refuses before replacement.
+func TestRestoreImportedRemovalsNeedsParticipant(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	snapshot := snapshotOf(t, l)
+	insertImportedRemoval(t, l)
+	rec := &recorder{}
+	if _, err := Restore(ctx, l, snapshot, rec.options()); !errors.Is(err, ErrImportedRemovalMissing) {
+		t.Fatalf("restore without participant = %v", err)
+	}
+	// A refusal before the replacement leaves the current database authoritative;
+	// a before-replace journal is discarded by the next start, never resumed.
+	if _, err := os.Lstat(l.Journal()); err == nil {
+		raw, err := sql.Open("sqlite", l.DB())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows int
+		if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist WHERE imported_identity = 'old:1'`).Scan(&rows); err != nil {
+			_ = raw.Close()
+			t.Fatal(err)
+		}
+		_ = raw.Close()
+		if rows != 1 {
+			t.Fatalf("a refused restore changed the current rows to %d", rows)
+		}
+	}
+	// The current database still owns the removed row.
+	raw, err := sql.Open("sqlite", l.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	var rows int
+	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist WHERE imported_identity = 'old:1'`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("current rows = %d", rows)
+	}
+}
+
+// TestRestoreImportedRemovalsRefusesIdentityConflict proves a target row that
+// already owns different accepted evidence under the same imported identity is
+// refused as its own conflict, never overwritten or reported as a generic stop.
+func TestRestoreImportedRemovalsRefusesIdentityConflict(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	snapshot := snapshotOf(t, l)
+	insertImportedRemoval(t, l)
+	raw, err := sql.Open("sqlite", snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `INSERT INTO blocklist
+		(release_key, title, protocol, indexer, reason, origin, state,
+		 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+		 sealed_at, created_at, removed_at)
+		VALUES ('imported:old:1', 'Snapshot Title', 'usenet', '', 'imported_rejection', 'imported', 'active',
+		 'old:1', 'snapshot-material', 'accepted-result', 'relationship-bytes', '{"profile":"dictionary-1"}',
+		 NULL, 20, NULL)`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(ctx, l, snapshot, removalOptions(&recorder{}, osRestoreFS)); !errors.Is(err, ErrImportedRemovalIdentityConflict) {
+		t.Fatalf("conflicting target row = %v, want ErrImportedRemovalIdentityConflict", err)
+	}
+	if _, err := os.Lstat(l.Journal()); err != nil {
+		t.Fatalf("a refused identity conflict removed its journal: %v", err)
+	}
+}
+
+// TestRestoreImportedRemovalsRefusesIncompleteReconcile proves a reconcile that
+// cannot write the captured evidence stops with reconcile_incomplete and keeps
+// the journal and pinned copy as its fence.
+func TestRestoreImportedRemovalsRefusesIncompleteReconcile(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	snapshot := snapshotOf(t, l)
+	insertImportedRemoval(t, l)
+	raw, err := sql.Open("sqlite", snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `CREATE TRIGGER synthetic_reconcile_refusal
+		BEFORE INSERT ON blocklist_imported_chunk
+		BEGIN SELECT RAISE(ABORT, 'synthetic reconcile refusal'); END`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(ctx, l, snapshot, removalOptions(&recorder{}, osRestoreFS)); !errors.Is(err, ErrImportedRemovalIncomplete) {
+		t.Fatalf("refused reconcile = %v, want ErrImportedRemovalIncomplete", err)
+	}
+	if _, err := os.Lstat(l.Journal()); err != nil {
+		t.Fatalf("an incomplete reconcile removed its journal: %v", err)
+	}
+}
+
+// TestRestoreImportedRemovalsWithoutBlocklistTables proves a pinned copy that
+// predates the blocklist tables captures an empty manifest and skips the
+// reconcile pass instead of re-probing a table the copy never had.
+func TestRestoreImportedRemovalsWithoutBlocklistTables(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	raw, err := sql.Open("sqlite", l.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{`DROP TABLE blocklist_imported_chunk`, `DROP TABLE blocklist`} {
+		if _, err := raw.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := snapshotOf(t, l)
+	rec := &recorder{}
+	if _, err := Restore(ctx, l, snapshot, removalOptions(rec, osRestoreFS)); err != nil {
+		t.Fatalf("restore from a pre-blocklist copy: %v", err)
+	}
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("journal after an empty capture = %v", err)
+	}
+}
+
+// TestRestoreImportedRemovalsResumesAfterCancel proves a cancelled reconcile
+// keeps the journal and pinned copy, and the real resume finishes the same
+// capture without a second source.
+func TestRestoreImportedRemovalsResumesAfterCancel(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	snapshot := snapshotOf(t, l)
+	insertImportedRemoval(t, l)
+	seam := osRestoreFS
+	seam.afterReplacement = func() error { return context.Canceled }
+	rec := &recorder{}
+	if _, err := Restore(ctx, l, snapshot, removalOptions(rec, seam)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled restore = %v", err)
+	}
+	if _, err := os.Lstat(l.Journal()); err != nil {
+		t.Fatalf("cancelled restore removed its journal: %v", err)
+	}
+	journal, ok, err := readJournal(osRestoreFS, l)
+	if err != nil || !ok || journal.ImportedRemovals == nil || journal.ImportedRemovals.RowCount != 1 {
+		t.Fatalf("journal capture = %+v, %v", journal.ImportedRemovals, err)
+	}
+	if _, err := Resume(ctx, l, removalOptions(&recorder{}, osRestoreFS)); err != nil {
+		t.Fatalf("resume after cancel: %v", err)
+	}
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("journal after resume = %v", err)
+	}
+}
+
+// TestRestoreImportedRemovalsRefusesChangedMiddleFragment corrupts one middle
+// fragment of the pinned capture after it was journaled. The manifest no longer
+// verifies, so the collision is refused and the journal stays as the fence.
+func TestRestoreImportedRemovalsRefusesChangedMiddleFragment(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	snapshot := snapshotOf(t, l)
+	insertImportedRemoval(t, l)
+	seam := osRestoreFS
+	seam.afterReplacement = func() error {
+		journal, ok, err := readJournal(osRestoreFS, l)
+		if err != nil || !ok {
+			return err
+		}
+		raw, err := sql.Open("sqlite", journal.RecoveryPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = raw.Close() }()
+		_, err = raw.ExecContext(ctx, `UPDATE blocklist_imported_chunk SET payload = x'00' WHERE ordinal = 10`)
+		return err
+	}
+	rec := &recorder{}
+	if _, err := Restore(ctx, l, snapshot, removalOptions(rec, seam)); !errors.Is(err, ErrImportedRemovalInvalid) {
+		t.Fatalf("changed middle fragment = %v", err)
+	}
+	if _, err := os.Lstat(l.Journal()); err != nil {
+		t.Fatalf("refused fragment collision removed its journal: %v", err)
+	}
+	journal, ok, err := readJournal(osRestoreFS, l)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(journal.RecoveryPath); err != nil {
+		t.Fatalf("pinned copy after a fragment collision: %v", err)
+	}
+}
+
+// TestRestoreImportedRemovalsSealsExistingRow proves the existing-row branch
+// restores the pinned seal onto a row the snapshot left active and unsealed,
+// then accepts an equal seal on a later restore.
+func TestRestoreImportedRemovalsSealsExistingRow(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	db, err := store.Open(ctx, l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+			(release_key, title, protocol, indexer, reason, origin, state,
+			 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+			 sealed_at, created_at, removed_at)
+			VALUES ('imported:old:1', 'The Matrix', 'usenet', '', 'imported_rejection', 'imported', 'active',
+			 'old:1', 'material-bytes', 'accepted-result', 'relationship-bytes', '{"profile":"dictionary-1"}',
+			 NULL, 20, NULL)`)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The backup holds the row active and unsealed.
+	snapshot := snapshotOf(t, l)
+
+	// The current installation sealed then removed it.
+	db, err = store.Open(ctx, l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE blocklist SET sealed_at = 30 WHERE id = ?`, id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE blocklist SET state = 'removed', removed_at = 40
+			WHERE id = ? AND state = 'active'`, id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Restore(ctx, l, snapshot, removalOptions(&recorder{}, osRestoreFS)); err != nil {
+		t.Fatalf("restore over an active backup row: %v", err)
+	}
+	assertRemovalSealed(t, l, id, 30)
+
+	// A second restore over the already removed, sealed result must agree.
+	sealedSnapshot := snapshotOf(t, l)
+	if _, err := Restore(ctx, l, sealedSnapshot, removalOptions(&recorder{}, osRestoreFS)); err != nil {
+		t.Fatalf("restore over an equal removed row: %v", err)
+	}
+	assertRemovalSealed(t, l, id, 30)
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("journal after the equal-restore pass = %v", err)
+	}
+}
+
+func assertRemovalSealed(t *testing.T, l Layout, id, want int64) {
+	t.Helper()
+	db, err := store.Open(t.Context(), l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		var state string
+		var sealed, removed sql.NullInt64
+		if err := tx.QueryRowContext(t.Context(), `SELECT state, sealed_at, removed_at FROM blocklist WHERE id = ?`, id).
+			Scan(&state, &sealed, &removed); err != nil {
+			return err
+		}
+		if state != "removed" || !sealed.Valid || sealed.Int64 != want || !removed.Valid {
+			t.Fatalf("existing-row removal = %s sealed=%v removed=%v", state, sealed, removed)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRestoreLeafFaultsKeepDurablePrefix injects each filesystem leaf the
+// restore journal crosses. A fault leaves either a complete journal naming the
+// durable prefix or no journal, never a fabricated acknowledgement.
+func TestRestoreLeafFaultsKeepDurablePrefix(t *testing.T) {
+	ctx := t.Context()
+	injected := errors.New("injected restore leaf fault")
+	cases := []struct {
+		name        string
+		wantJournal bool
+		inject      func(l Layout, seam *restoreFS)
+	}{
+		{"copy file sync", true, func(l Layout, seam *restoreFS) {
+			base := seam.syncFile
+			seam.syncFile = func(path string) error {
+				if strings.HasPrefix(path, l.RecoveryDir()) {
+					return injected
+				}
+				return base(path)
+			}
+		}},
+		{"copy dir sync", true, func(l Layout, seam *restoreFS) {
+			base := seam.syncDir
+			seam.syncDir = func(path string) error {
+				if path == l.RecoveryDir() {
+					return injected
+				}
+				return base(path)
+			}
+		}},
+		{"journal file sync", false, func(l Layout, seam *restoreFS) {
+			base := seam.syncFile
+			seam.syncFile = func(path string) error {
+				if path == l.Journal()+".tmp" {
+					return injected
+				}
+				return base(path)
+			}
+		}},
+		{"journal write before recovery", false, func(l Layout, seam *restoreFS) {
+			base := seam.writeFile
+			seam.writeFile = func(name string, data []byte, perm fs.FileMode) error {
+				if name == l.Journal()+".tmp" {
+					return injected
+				}
+				return base(name, data, perm)
+			}
+		}},
+		{"journal write after recovery", true, func(l Layout, seam *restoreFS) {
+			base := seam.writeFile
+			writes := 0
+			seam.writeFile = func(name string, data []byte, perm fs.FileMode) error {
+				if name == l.Journal()+".tmp" {
+					writes++
+					if writes == 2 {
+						return injected
+					}
+				}
+				return base(name, data, perm)
+			}
+		}},
+		{"journal rename", false, func(l Layout, seam *restoreFS) {
+			base := seam.rename
+			seam.rename = func(oldpath, newpath string) error {
+				if oldpath == l.Journal()+".tmp" {
+					return injected
+				}
+				return base(oldpath, newpath)
+			}
+		}},
+		{"journal dir sync", true, func(l Layout, seam *restoreFS) {
+			base := seam.syncDir
+			fired := false
+			seam.syncDir = func(path string) error {
+				if path == l.Dir && !fired {
+					fired = true
+					return injected
+				}
+				return base(path)
+			}
+		}},
+		{"replacement rename", true, func(l Layout, seam *restoreFS) {
+			base := seam.rename
+			seam.rename = func(oldpath, newpath string) error {
+				if oldpath == l.RestoreStaged() && newpath == l.DB() {
+					return injected
+				}
+				return base(oldpath, newpath)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := installFixture(t)
+			snapshot := snapshotOf(t, l)
+			seam := osRestoreFS
+			tc.inject(l, &seam)
+			opts := (&recorder{}).options()
+			opts.fs = seam
+			if _, err := Restore(ctx, l, snapshot, opts); !errors.Is(err, injected) {
+				t.Fatalf("restore = %v, want the injected fault", err)
+			}
+			if _, ok, err := readJournal(osRestoreFS, l); err != nil || ok != tc.wantJournal {
+				t.Fatalf("journal after %s = %v, %v", tc.name, ok, err)
+			}
+			// The current installation is still the authority after a fault.
+			if names := users(t, l.DB()); len(names) != 2 {
+				t.Fatalf("current accounts after %s = %v", tc.name, names)
+			}
+			if _, err := Resume(ctx, l, (&recorder{}).options()); err != nil {
+				t.Fatalf("resume after %s: %v", tc.name, err)
+			}
+			if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("journal after resuming %s = %v", tc.name, err)
+			}
+		})
+	}
+}
+
+// overBoundRemovals publishes one manifest past the recorded capture limits so
+// the install gate can refuse it before any production row is captured.
+type overBoundRemovals struct {
+	manifest ImportedRemovalManifest
+}
+
+func (o overBoundRemovals) Capture(context.Context, *sql.DB, Recovery) (ImportedRemovalManifest, error) {
+	return o.manifest, nil
+}
+
+func (o overBoundRemovals) Verify(context.Context, *sql.DB, Recovery, ImportedRemovalManifest) error {
+	return nil
+}
+
+func (o overBoundRemovals) Reconcile(context.Context, *sql.DB, *store.DB, Recovery, ImportedRemovalManifest, ImportedRemovalProgress) (ImportedRemovalProgress, bool, error) {
+	return ImportedRemovalProgress{}, true, nil
+}
+
+// TestRestoreImportedRemovalsRefusesOverBoundCapture injects a manifest past
+// the row, fragment or byte limit. Each refusal happens before the replacement,
+// leaving the current database authoritative and a resumable before-replace
+// journal that the next start discards.
+func TestRestoreImportedRemovalsRefusesOverBoundCapture(t *testing.T) {
+	ctx := t.Context()
+	cases := []struct {
+		name     string
+		manifest ImportedRemovalManifest
+	}{
+		{"rows", ImportedRemovalManifest{
+			Version: "imported_removal_1", Epoch: 1, RowCount: int64(maxImportedRemovalRows) + 1,
+		}},
+		{"fragments", ImportedRemovalManifest{
+			Version: "imported_removal_1", Epoch: 1, RowCount: 1,
+			Chunks: int64(maxImportedRemovalRows)*int64(maxImportedRemovalChunks) + 1,
+		}},
+		{"bytes", ImportedRemovalManifest{
+			Version: "imported_removal_1", Epoch: 1, RowCount: 1,
+			EncodedBytes: int64(maxImportedRemovalBytes) + 1,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := installFixture(t)
+			snapshot := snapshotOf(t, l)
+			rec := &recorder{}
+			opts := rec.options()
+			opts.ImportedRemovals = overBoundRemovals{manifest: tc.manifest}
+			if _, err := Restore(ctx, l, snapshot, opts); !errors.Is(err, ErrImportedRemovalInvalid) {
+				t.Fatalf("over-bound capture = %v, want ErrImportedRemovalInvalid", err)
+			}
+			if names := users(t, l.DB()); len(names) != 2 {
+				t.Fatalf("current accounts after an over-bound capture = %v", names)
+			}
+			if _, err := Resume(ctx, l, rec.options()); err != nil {
+				t.Fatalf("resume after an over-bound capture: %v", err)
+			}
+			if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("journal after resuming an over-bound capture = %v", err)
+			}
+		})
+	}
+}
+
+// TestImportedRemovalCaptureRefusesOverBoundFragments proves the production
+// capture refuses one row whose fragment count passes the bound instead of
+// reconciling a truncated record.
+func TestImportedRemovalCaptureRefusesOverBoundFragments(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	raw, err := sql.Open("sqlite", l.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `INSERT INTO blocklist
+		(release_key, title, protocol, indexer, reason, origin, state,
+		 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+		 created_at, removed_at)
+		VALUES ('imported:over-bound', 'Over Bound', 'usenet', '', 'imported_rejection', 'imported', 'removed',
+		 'over-bound', 'material', 'result', 'relationship', '', 20, 30)`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	var id int64
+	if err := raw.QueryRowContext(ctx, `SELECT id FROM blocklist WHERE imported_identity = 'over-bound'`).Scan(&id); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	tx, err := raw.BeginTx(ctx, nil)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	for ordinal := 0; ordinal <= maxImportedRemovalChunks; ordinal++ {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist_imported_chunk (blocklist_id, ordinal, payload)
+			VALUES (?, ?, x'00')`, id, ordinal); err != nil {
+			_ = tx.Rollback()
+			_ = raw.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	src, err := openPinned(ctx, l.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = src.Close() }()
+	if _, err := (OriginalImportedRemovalRecovery{}).Capture(ctx, src, Recovery{Epoch: 1}); !errors.Is(err, ErrImportedRemovalInvalid) {
+		t.Fatalf("over-bound fragment capture = %v, want ErrImportedRemovalInvalid", err)
+	}
+}
+
+// interruptedRemoval restores until after the replacement, so the reconcile
+// journal and pinned current copy are the durable fence a resume reads.
+func interruptedRemoval(t *testing.T) (Layout, Recovery) {
+	t.Helper()
+	l := installFixture(t)
+	snapshot := snapshotOf(t, l)
+	insertImportedRemoval(t, l)
+	crash := errors.New("killed after replacement")
+	seam := osRestoreFS
+	seam.afterReplacement = func() error { return crash }
+	if _, err := Restore(t.Context(), l, snapshot, removalOptions(&recorder{}, seam)); !errors.Is(err, crash) {
+		t.Fatalf("restore = %v, want the injected kill", err)
+	}
+	journal, ok, err := readJournal(osRestoreFS, l)
+	if err != nil || !ok || journal.Phase != PhaseReconcile {
+		t.Fatalf("journal after the kill = %+v, %v, %v", journal, ok, err)
+	}
+	return l, journal
+}
+
+// TestResumeRefusesTamperedPinnedCapture proves a resume refuses a pinned copy
+// whose bytes no longer match the journal, and a journal whose capture
+// generation was altered, keeping both as the fence.
+func TestResumeRefusesTamperedPinnedCapture(t *testing.T) {
+	ctx := t.Context()
+	t.Run("pinned copy hash", func(t *testing.T) {
+		l, journal := interruptedRemoval(t)
+		file, err := os.OpenFile(journal.RecoveryPath, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.Write([]byte{0}); err != nil {
+			_ = file.Close()
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Resume(ctx, l, removalOptions(&recorder{}, osRestoreFS)); err == nil {
+			t.Fatal("resume accepted a tampered pinned copy")
+		}
+		if _, err := os.Lstat(l.Journal()); err != nil {
+			t.Fatalf("journal after a refused pinned copy: %v", err)
+		}
+	})
+	t.Run("capture generation", func(t *testing.T) {
+		l, journal := interruptedRemoval(t)
+		journal.ImportedRemovals.Epoch++
+		if err := writeJournal(osRestoreFS, l, journal); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Resume(ctx, l, removalOptions(&recorder{}, osRestoreFS)); !errors.Is(err, ErrImportedRemovalInvalid) {
+			t.Fatalf("resume with an altered generation = %v, want ErrImportedRemovalInvalid", err)
+		}
+		if _, err := os.Lstat(l.Journal()); err != nil {
+			t.Fatalf("journal after a refused generation: %v", err)
+		}
+	})
+}
+
+// TestRestoreRefusesSourceHeaderWriterFault makes the restored file refuse the
+// header column write. The reconcile stops with its own incomplete refusal and
+// keeps the journal and pinned copy instead of exposing a partial overlay.
+func TestRestoreRefusesSourceHeaderWriterFault(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	snapshot := snapshotOf(t, l)
+	insertImportedRemoval(t, l)
+	raw, err := sql.Open("sqlite", snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `CREATE TRIGGER refuse_imported_header
+		BEFORE INSERT ON blocklist
+		WHEN NEW.origin = 'imported' AND NEW.source_header <> ''
+		BEGIN SELECT RAISE(ABORT, 'source header writer fault'); END`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(ctx, l, snapshot, removalOptions(&recorder{}, osRestoreFS)); !errors.Is(err, ErrImportedRemovalIncomplete) {
+		t.Fatalf("header writer fault = %v, want ErrImportedRemovalIncomplete", err)
+	}
+	if _, err := os.Lstat(l.Journal()); err != nil {
+		t.Fatalf("header writer fault removed its journal: %v", err)
+	}
+}
+
+// TestRestoreRefusesRemovalIdentityAliases proves two alias shapes are refused:
+// a source id and identity that name different target rows, and a sealed target
+// row that lacks a captured fragment.
+func TestRestoreRefusesRemovalIdentityAliases(t *testing.T) {
+	ctx := t.Context()
+	t.Run("two-row id and identity", func(t *testing.T) {
+		l := installFixture(t)
+		db, err := store.Open(ctx, l.DB(), store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+				(release_key, title, protocol, indexer, reason, origin, state, created_at)
+				VALUES ('native-control', 'Unrelated', 'torrent', '', 'wrong_movie', 'native', 'active', 1)`)
+			return err
+		}); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := snapshotOf(t, l)
+		insertImportedRemoval(t, l)
+		raw, err := sql.Open("sqlite", snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, statement := range []string{
+			`INSERT INTO blocklist
+				(id, release_key, title, protocol, indexer, reason, origin, state,
+				 imported_identity, imported_material, imported_result, imported_relationship, source_header, created_at, removed_at)
+				VALUES (2, 'imported:snapshot-alias', 'Snapshot Alias', 'usenet', '', 'imported_rejection', 'imported', 'removed',
+				 'snapshot-alias', 'material', 'result', 'relationship', '', 20, 30)`,
+			`INSERT INTO blocklist
+				(id, release_key, title, protocol, indexer, reason, origin, state,
+				 imported_identity, imported_material, imported_result, imported_relationship, source_header, created_at, removed_at)
+				VALUES (3, 'imported:old-alias', 'Old Alias', 'usenet', '', 'imported_rejection', 'imported', 'removed',
+				 'old:1', 'material', 'result', 'relationship', '', 20, 30)`,
+		} {
+			if _, err := raw.ExecContext(ctx, statement); err != nil {
+				_ = raw.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Restore(ctx, l, snapshot, removalOptions(&recorder{}, osRestoreFS)); !errors.Is(err, ErrImportedRemovalIdentityConflict) {
+			t.Fatalf("two-row alias = %v, want ErrImportedRemovalIdentityConflict", err)
+		}
+		if _, err := os.Lstat(l.Journal()); err != nil {
+			t.Fatalf("two-row alias removed its journal: %v", err)
+		}
+	})
+	t.Run("sealed row lacks fragment", func(t *testing.T) {
+		l := installFixture(t)
+		db, err := store.Open(ctx, l.DB(), store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+				(release_key, title, protocol, indexer, reason, origin, state, created_at)
+				VALUES ('native-control', 'Unrelated', 'torrent', '', 'wrong_movie', 'native', 'active', 1)`)
+			return err
+		}); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := snapshotOf(t, l)
+		insertImportedRemoval(t, l)
+		raw, err := sql.Open("sqlite", snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.ExecContext(ctx, `INSERT INTO blocklist
+			(id, release_key, title, protocol, indexer, infohash, reason, origin, state,
+			 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+			 sealed_at, created_at, removed_at)
+			VALUES (2, 'imported:old:1', 'The Matrix', 'usenet', '', '', 'imported_rejection', 'imported', 'removed',
+			 'old:1', 'material-bytes', 'accepted-result', 'relationship-bytes', '{"profile":"dictionary-1"}',
+			 30, 20, 30)`); err != nil {
+			_ = raw.Close()
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Restore(ctx, l, snapshot, removalOptions(&recorder{}, osRestoreFS)); !errors.Is(err, ErrImportedRemovalIdentityConflict) {
+			t.Fatalf("sealed row without its fragment = %v, want ErrImportedRemovalIdentityConflict", err)
+		}
+		if _, err := os.Lstat(l.Journal()); err != nil {
+			t.Fatalf("sealed fragment collision removed its journal: %v", err)
+		}
+	})
+}
+
+// TestRestoreReconcileDeadlineRetainsJournal proves a deadline after the real
+// replacement keeps the pinned fence, and the next start finishes the same
+// restore instead of exposing a half-reconciled installation.
+func TestRestoreReconcileDeadlineRetainsJournal(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	snapshot := snapshotOf(t, l)
+	seam := osRestoreFS
+	seam.afterReplacement = func() error { return context.DeadlineExceeded }
+	opts := (&recorder{}).options()
+	opts.fs = seam
+	if _, err := Restore(ctx, l, snapshot, opts); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("restore = %v, want the deadline", err)
+	}
+	journal, ok, err := readJournal(osRestoreFS, l)
+	if err != nil || !ok || journal.Phase != PhaseReconcile {
+		t.Fatalf("journal after the deadline = %+v, %v, %v", journal, ok, err)
+	}
+	if _, err := Resume(ctx, l, (&recorder{}).options()); err != nil {
+		t.Fatalf("resume after the deadline: %v", err)
+	}
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("journal after resuming the deadline = %v", err)
+	}
+}
+
+// TestRestoreAdoptsRestoredBinThroughFinish composes the production adoption
+// hook, proves the row lands during finish, and proves a resume after the
+// reconcile seam converges on the same adopted row.
+func TestRestoreAdoptsRestoredBinThroughFinish(t *testing.T) {
+	l := installFixture(t)
+	ctx := t.Context()
+	now := time.Unix(5_000_000, 0)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, fileplace.BinDirectory), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, fileplace.BinDirectory, "restored.mkv"), []byte("bin bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(ctx, l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO fileplace_root (id, path, revision, state, created_at, updated_at)
+			VALUES ('media', ?, 1, 'available', 1, 1)`, root)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := snapshotOf(t, l)
+
+	adopt := func(ctx context.Context, db *store.DB) error {
+		_, err := fileplace.AdoptRestoredBins(ctx, db, now)
+		return err
+	}
+	seam := osRestoreFS
+	crash := errors.New("stopped after reconcile")
+	seam.afterReconcile = func() error { return crash }
+	opts := (&recorder{}).options()
+	opts.fs = seam
+	opts.RestoredFiles = adopt
+	if _, err := Restore(ctx, l, snapshot, opts); !errors.Is(err, crash) {
+		t.Fatalf("restore = %v, want the reconcile stop", err)
+	}
+	assertAdoptedBin(t, l, now.Unix())
+
+	// The next start re-runs finish over the same restored database.
+	resumeOpts := (&recorder{}).options()
+	resumeOpts.RestoredFiles = adopt
+	if _, err := Resume(ctx, l, resumeOpts); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	assertAdoptedBin(t, l, now.Unix())
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("journal after adoption resume = %v", err)
+	}
+	// A second resume has nothing left to finish and never duplicates the row.
+	if _, err := Resume(ctx, l, resumeOpts); err != nil {
+		t.Fatalf("second resume: %v", err)
+	}
+	assertAdoptedBin(t, l, now.Unix())
+}
+
+func assertAdoptedBin(t *testing.T, l Layout, adoptedAt int64) {
+	t.Helper()
+	db, err := store.Open(t.Context(), l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		var count int
+		var rootID, relative, origin, state string
+		var storedAt int64
+		if err := tx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM fileplace_bin_entry`).Scan(&count); err != nil {
+			return err
+		}
+		if count != 1 {
+			t.Fatalf("adopted rows = %d", count)
+		}
+		if err := tx.QueryRowContext(t.Context(), `SELECT root_id, relative_path, origin, state, adopted_at
+			FROM fileplace_bin_entry`).Scan(&rootID, &relative, &origin, &state, &storedAt); err != nil {
+			return err
+		}
+		if rootID != "media" || relative != fileplace.BinDirectory+"/restored.mkv" ||
+			origin != "adopted" || state != "adopted" || storedAt != adoptedAt {
+			t.Fatalf("adopted row = %s %s %s %s %d", rootID, relative, origin, state, storedAt)
 		}
 		return nil
 	}); err != nil {

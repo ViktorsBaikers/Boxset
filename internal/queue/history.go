@@ -7,10 +7,16 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/ViktorsBaikers/Boxset/internal/client"
 )
 
 // Blocklist origins and lifecycle states.
@@ -344,8 +350,178 @@ func RemoveBlocklistImported(ctx context.Context, tx *sql.Tx, blocklistID int64)
 	return nil
 }
 
-// ReadBlocklistChunks reads the sealed fragments of one imported entry in
-// ordinal order, each within the chunk bound.
+// ErrBlocklistConflict refuses a replay whose material or mapping changed.
+var ErrBlocklistConflict = errors.New("queue: blocklist conflict")
+
+// ImportedBlocklistObservation is one source-only prohibition. The profile is
+// the exact retained dictionary; a configured native indexer and release key are
+// not requirements and are never fabricated from source row identities.
+type ImportedBlocklistObservation struct {
+	Origin        ImportedOrigin         `json:"origin"`
+	Profile       *HistoryProfileBinding `json:"profile,omitempty"`
+	TitleSourceID string                 `json:"titleSourceId,omitempty"`
+	Reason        string                 `json:"reason"`
+	Facts         ImportedReleaseFacts   `json:"facts"`
+}
+
+// ImportBlocklistInput is one trusted composition import. Recheck is the
+// caller's current authority/source admission check in this same transaction.
+type ImportBlocklistInput struct {
+	Observation ImportedBlocklistObservation
+	TitleID     *int64
+	Recheck     func(ctx context.Context, tx *sql.Tx) error
+}
+
+type importedBlocklistMaterial struct {
+	Version       string                 `json:"version"`
+	Origin        ImportedOrigin         `json:"origin"`
+	Profile       *HistoryProfileBinding `json:"profile,omitempty"`
+	TitleSourceID string                 `json:"titleSourceId,omitempty"`
+	Reason        string                 `json:"reason"`
+	Facts         ImportedReleaseFacts   `json:"facts"`
+}
+
+// ImportedBlocklistIdentity is the stable source-event identity of one imported
+// row. The source length prefixes the pair, so two different (source, sourceId)
+// pairs can never encode to the same identity.
+func ImportedBlocklistIdentity(o ImportedOrigin) (string, error) {
+	if o.Source == "" || o.SourceID == "" {
+		return "", fmt.Errorf("%w: source identity missing", ErrBlocklistInvalid)
+	}
+	if len(o.Source) > 64 || len(o.SourceID) > 128 {
+		return "", fmt.Errorf("%w: source identity overbound", ErrBlocklistInvalid)
+	}
+	return strconv.Itoa(len(o.Source)) + ":" + o.Source + o.SourceID, nil
+}
+
+// ImportBlocklist writes one source-only prohibition or returns the identical
+// retained row. A changed material, profile or title mapping under the same
+// identity is a conflict; a removed row stays removed on replay.
+func ImportBlocklist(ctx context.Context, tx *sql.Tx, in ImportBlocklistInput) (BlocklistEntry, error) {
+	if in.Recheck == nil {
+		return BlocklistEntry{}, fmt.Errorf("%w: import needs its current authority check", ErrBlocklistInvalid)
+	}
+	if err := in.Recheck(ctx, tx); err != nil {
+		return BlocklistEntry{}, err
+	}
+	obs := in.Observation
+	identity, err := ImportedBlocklistIdentity(obs.Origin)
+	if err != nil {
+		return BlocklistEntry{}, err
+	}
+	if obs.Reason == "" || len(obs.Reason) > 64 {
+		return BlocklistEntry{}, fmt.Errorf("%w: imported reason", ErrBlocklistInvalid)
+	}
+	if obs.Facts.Protocol != "torrent" && obs.Facts.Protocol != "usenet" {
+		// An unknown protocol is retained only by the owning source import; the
+		// ordinary row cannot be active without one.
+		return BlocklistEntry{}, fmt.Errorf("%w: imported protocol", ErrBlocklistInvalid)
+	}
+	title := strings.TrimSpace(obs.Facts.Title)
+	if title == "" || len(title) > 512 {
+		return BlocklistEntry{}, fmt.Errorf("%w: imported title", ErrBlocklistInvalid)
+	}
+	material, err := json.Marshal(importedBlocklistMaterial{
+		Version: "imported_material_1", Origin: obs.Origin, Profile: obs.Profile,
+		TitleSourceID: obs.TitleSourceID, Reason: obs.Reason, Facts: obs.Facts,
+	})
+	if err != nil || len(material) > maxBlocklistEntryBytes {
+		return BlocklistEntry{}, fmt.Errorf("%w: imported material bound", ErrBlocklistInvalid)
+	}
+	header, err := json.Marshal(struct {
+		Profile       *HistoryProfileBinding `json:"profile,omitempty"`
+		Source        ImportedOrigin         `json:"source"`
+		TitleSourceID string                 `json:"titleSourceId,omitempty"`
+	}{Profile: obs.Profile, Source: obs.Origin, TitleSourceID: obs.TitleSourceID})
+	if err != nil || len(header) > 65536 {
+		return BlocklistEntry{}, fmt.Errorf("%w: imported header bound", ErrBlocklistInvalid)
+	}
+	result, err := json.Marshal(struct {
+		Status        string `json:"status"`
+		TitleSourceID string `json:"titleSourceId,omitempty"`
+	}{Status: "accepted", TitleSourceID: obs.TitleSourceID})
+	if err != nil {
+		return BlocklistEntry{}, err
+	}
+	relationship := ""
+	if in.TitleID != nil {
+		body, err := json.Marshal(struct {
+			TitleID int64 `json:"titleId"`
+		}{TitleID: *in.TitleID})
+		if err != nil {
+			return BlocklistEntry{}, err
+		}
+		relationship = string(body)
+	}
+
+	if existing, err := ReadImportedBlocklist(ctx, tx, identity); err == nil {
+		if err := compareImportedReplay(existing, in.TitleID, string(material), string(result), relationship, string(header)); err != nil {
+			return BlocklistEntry{}, err
+		}
+		return existing, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return BlocklistEntry{}, err
+	}
+	var titleID sql.NullInt64
+	if in.TitleID != nil {
+		if *in.TitleID < 1 {
+			return BlocklistEntry{}, fmt.Errorf("%w: title identity", ErrBlocklistInvalid)
+		}
+		titleID = sql.NullInt64{Int64: *in.TitleID, Valid: true}
+	}
+	releaseKey := "imported:" + identity
+	if len(releaseKey) > 512 {
+		sum := sha256.Sum256(material)
+		releaseKey = "imported:" + hex.EncodeToString(sum[:])
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+		(title_id, release_key, title, protocol, indexer, infohash, reason, origin, state,
+		 imported_identity, imported_material, imported_result, imported_relationship, source_header, created_at)
+		VALUES (?, ?, ?, ?, '', '', ?, 'imported', 'active', ?, ?, ?, ?, ?, strftime('%s','now'))`,
+		titleID, releaseKey, title, obs.Facts.Protocol, obs.Reason, identity,
+		string(material), string(result), relationship, string(header))
+	if err != nil {
+		if existing, lookup := ReadImportedBlocklist(ctx, tx, identity); lookup == nil {
+			if conflict := compareImportedReplay(existing, in.TitleID, string(material), string(result), relationship, string(header)); conflict != nil {
+				return BlocklistEntry{}, conflict
+			}
+			return existing, nil
+		}
+		return BlocklistEntry{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return BlocklistEntry{}, err
+	}
+	row := tx.QueryRowContext(ctx, `SELECT `+blocklistColumns+` FROM blocklist WHERE id = ?`, id)
+	return scanBlocklist(row)
+}
+
+// compareImportedReplay refuses a replay whose complete accepted closure under
+// the same identity changed: the title relationship, material, result and
+// source header are all part of what the source event accepted.
+func compareImportedReplay(existing BlocklistEntry, titleID *int64, material, result, relationship, header string) error {
+	if existing.ImportedMaterial != material || existing.ImportedResult != result ||
+		existing.ImportedRelationship != relationship || existing.SourceHeader != header {
+		return fmt.Errorf("%w: imported acceptance changed", ErrBlocklistConflict)
+	}
+	switch {
+	case existing.TitleID == nil && titleID != nil:
+		return fmt.Errorf("%w: imported title relationship changed", ErrBlocklistConflict)
+	case existing.TitleID != nil && titleID == nil:
+		return fmt.Errorf("%w: imported title relationship changed", ErrBlocklistConflict)
+	case existing.TitleID != nil && *existing.TitleID != *titleID:
+		return fmt.Errorf("%w: imported title relationship changed", ErrBlocklistConflict)
+	}
+	return nil
+}
+
+// ImportedRemovalIdentity reports whether one retained row is an imported row
+// whose current lifecycle is removed.
+func ImportedRemovalIdentity(e BlocklistEntry) bool {
+	return e.Origin == BlocklistImported && e.State == BlocklistRemoved
+}
+
 func ReadBlocklistChunks(ctx context.Context, tx *sql.Tx, blocklistID int64) ([][]byte, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT payload FROM blocklist_imported_chunk WHERE blocklist_id = ? ORDER BY ordinal`, blocklistID)
 	if err != nil {
@@ -951,11 +1127,111 @@ func (m *Machine) Blocklist(ctx context.Context, after int64, limit int) (Blockl
 	return page, err
 }
 
-// QueuePage is one tracked item page.
+// QueuePage is one tracked item page plus the restored items no tracked row
+// owns. The review rows carry no title or slot: the client's own observation is
+// all that is known until an operator resolves it.
 type QueuePage struct {
-	Items []QueueItem `json:"items"`
-	Total int64       `json:"total"`
-	More  bool        `json:"more"`
+	Items       []QueueItem   `json:"items"`
+	Review      []QueueReview `json:"review,omitempty"`
+	Total       int64         `json:"total"`
+	More        bool          `json:"more"`
+	ReviewTotal int64         `json:"reviewTotal"`
+	ReviewMore  bool          `json:"reviewMore"`
+	ReviewNext  int64         `json:"reviewNext,omitempty"`
+}
+
+// QueueReview is one restored client item surfaced for review.
+type QueueReview struct {
+	ClientID  string `json:"clientId"`
+	ItemID    string `json:"itemId"`
+	State     string `json:"state"`
+	Code      string `json:"code"`
+	Reason    string `json:"reason,omitempty"`
+	Review    bool   `json:"review"`
+	Reconcile bool   `json:"reconcile"`
+}
+
+// UntrackedObservationPage is one cursor page of the restored review population
+// plus its full total, so a caller surfaces rows past the first bounded read.
+type UntrackedObservationPage struct {
+	Observations []client.ItemObservation
+	Cursor       int64
+	Total        int64
+	More         bool
+}
+
+// UntrackedObservations reads one cursor page of the latest observation of every
+// client item the restored queue never tracked. A removed client item is not a
+// review task. Cursor names the last observation of the page for the next read.
+func (m *Machine) UntrackedObservations(ctx context.Context, afterID int64, limit int) (UntrackedObservationPage, error) {
+	return m.untrackedObservations(ctx, afterID, limit, false)
+}
+
+// EnabledUntrackedObservations reads one cursor page of latest observations for
+// client items the restored queue never tracked, restricted to configured
+// clients that are enabled. Reconciliation never builds a driver for a disabled
+// client. The returned cursor is the last observation id of the page, so a
+// caller drains every page instead of stopping at the first bounded read.
+func (m *Machine) EnabledUntrackedObservations(ctx context.Context, afterID int64, limit int) ([]client.ItemObservation, int64, error) {
+	page, err := m.untrackedObservations(ctx, afterID, limit, true)
+	return page.Observations, page.Cursor, err
+}
+
+func (m *Machine) untrackedObservations(ctx context.Context, afterID int64, limit int, enabledOnly bool) (UntrackedObservationPage, error) {
+	var page UntrackedObservationPage
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > maxBlocklistPage {
+		limit = maxBlocklistPage
+	}
+	if afterID < 0 {
+		afterID = 0
+	}
+	enabled := ""
+	if enabledOnly {
+		enabled = " AND EXISTS (SELECT 1 FROM client_config c WHERE c.id = o.client_id AND c.enabled = 1)"
+	}
+	const from = `FROM download_observation o
+		JOIN (SELECT client_id, item_id, MAX(id) AS id FROM download_observation GROUP BY client_id, item_id) latest
+			ON latest.id = o.id
+		WHERE o.state <> 'removed'
+		  AND NOT EXISTS (SELECT 1 FROM download_item d WHERE d.client_id = o.client_id AND d.item_id = o.item_id)`
+	err := m.DB.Read(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) `+from+enabled).Scan(&page.Total); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT o.id, o.client_id, o.item_id, o.state, o.reason `+
+			from+enabled+` AND o.id > ? ORDER BY o.id LIMIT ?`, afterID, limit+1)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			var observation client.ItemObservation
+			var state string
+			if err := rows.Scan(&id, &observation.ClientID, &observation.ItemID, &state, &observation.Reason); err != nil {
+				return err
+			}
+			observation.State = client.ItemState(state)
+			ids = append(ids, id)
+			page.Observations = append(page.Observations, observation)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(page.Observations) > limit {
+			page.Observations = page.Observations[:limit]
+			page.More = true
+		}
+		if len(page.Observations) > 0 {
+			page.Cursor = ids[len(page.Observations)-1]
+		}
+		return nil
+	})
+	return page, err
 }
 
 // Queue is the queue service read of one tracked item page.

@@ -1690,3 +1690,71 @@ func TestSourceCopyInspectRefusedAtStartup(t *testing.T) {
 		t.Fatalf("a refused start wrote run state: %v", err)
 	}
 }
+
+// TestRestoreReconcileRefusalBeforeAutomation proves the ready transition
+// reconciles the restored observations before the jobs runtime starts: a
+// driver refusal refuses the start with restored_reconcile_unavailable and
+// leaves accepted automation unclaimed.
+func TestRestoreReconcileRefusalBeforeAutomation(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	layout := install.Layout{Dir: dir}
+	db, err := store.Open(ctx, layout.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobID int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config
+			(id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			 origin_scheme, origin_host, origin_port, scope_revision, settings, created_at, updated_at)
+			VALUES ('ghost', 1, 'qbittorrent', 'Ghost', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+			 'http', '127.0.0.1', 8080, 1, '{}', 1, 1)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO download_observation
+			(client_id, item_id, generation, sequence, state, reason, observed_at)
+			VALUES ('ghost', 'restored-9', 1, 1, 'completed', '', 1)`); err != nil {
+			return err
+		}
+		var err error
+		jobID, _, err = store.EnqueueJob(ctx, tx, store.JobIntent{
+			Kind: "alias.purge", Class: store.JobRequired, Lane: store.JobBackground,
+			DedupeKey: "alias-generation:1", ConcurrencyKey: "alias-generation:1",
+			Params: map[string]string{"generation": "1"}, MaxAttempts: 5, DueAt: time.Now().Unix(),
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The client has no admitted schema or credential, so building its driver
+	// refuses through the production composition.
+	_, err = Start(ctx, ServeConfig{
+		DataDir:      dir,
+		Port:         "0",
+		Version:      "test",
+		SetupHint:    "boxset setup-token",
+		Log:          testLog,
+		CrashMonitor: func(string) (func(), error) { return func() {}, nil },
+		Boot:         "this-boot",
+	})
+	var refused *RefusedError
+	if !errors.As(err, &refused) || refused.Reason != "restored_reconcile_unavailable" {
+		t.Fatalf("start over a refused restored driver = %v, want restored_reconcile_unavailable", err)
+	}
+	reopened, err := store.Open(ctx, layout.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	row, err := reopened.ReadJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.State != store.JobQueued || row.Attempts != 0 {
+		t.Fatalf("automation started before restore reconcile: %+v", row)
+	}
+}

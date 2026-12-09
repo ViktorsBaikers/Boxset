@@ -34,6 +34,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
+	"github.com/ViktorsBaikers/Boxset/internal/identify"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
@@ -600,13 +601,45 @@ func (s *Server) Correction(ctx context.Context, namespace string, id int64) (gr
 	return b.Grab.Correction(ctx, namespace, id)
 }
 
-// Queue reads one tracked activity page.
-func (s *Server) Queue(ctx context.Context, after int64, limit int) (queue.QueuePage, error) {
+// Queue reads one tracked activity page plus one cursor page of the restored
+// items the queue never tracked, so the activity surface can show "unknown after
+// restore" without inventing a title, slot or client assignment.
+func (s *Server) Queue(ctx context.Context, after int64, limit int, reviewAfter int64, reviewLimit int) (queue.QueuePage, error) {
 	b := s.backend.Load()
 	if b == nil || b.Queue == nil {
 		return queue.QueuePage{}, api.NewProblem(503, "recovering")
 	}
-	return b.Queue.Queue(ctx, after, limit)
+	page, err := b.Queue.Queue(ctx, after, limit)
+	if err != nil {
+		return page, err
+	}
+	review, err := b.Queue.UntrackedObservations(ctx, reviewAfter, reviewLimit)
+	if err != nil {
+		return page, err
+	}
+	page.ReviewTotal = review.Total
+	page.ReviewMore = review.More
+	if review.More {
+		page.ReviewNext = review.Cursor
+	}
+	restored := make([]identify.RestoredObservation, 0, len(review.Observations))
+	for _, observation := range review.Observations {
+		restored = append(restored, identify.RestoredObservation{
+			ClientID: observation.ClientID, ItemID: observation.ItemID, Name: observation.Name,
+			State: observation.State, Reason: observation.Reason,
+		})
+	}
+	items := identify.ReviewRestored(restored, nil)
+	for _, item := range items {
+		if !item.Review {
+			continue
+		}
+		page.Review = append(page.Review, queue.QueueReview{
+			ClientID: item.ClientID, ItemID: item.ItemID, State: item.State,
+			Code: item.Code, Reason: item.Reason, Review: item.Review, Reconcile: item.Reconcile,
+		})
+	}
+	return page, nil
 }
 
 // History reads one durable activity history page.

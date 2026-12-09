@@ -25,6 +25,7 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/install"
+	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -457,6 +458,17 @@ func restoreCLI(t *testing.T, dir, snapshot string) (string, int) {
 	cmd.Stdout, cmd.Stderr = &output, &output
 	err := cmd.Run()
 	return output.String(), exitCodeOf(t, err)
+}
+
+// restoredCommandDir is one stopped installation with a current admin.
+func restoredCommandDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	s := start(t, dir)
+	s.waitReady(t)
+	setupAdmin(t, s, "user-u")
+	terminate(t, s)
+	return dir
 }
 
 // terminate stops a running server and requires a clean exit.
@@ -1429,4 +1441,356 @@ func TestSourceCopyJournalCommand(t *testing.T) {
 	if _, err := os.Lstat(layout.DB()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("the refused command created a database")
 	}
+}
+
+// TestRestoreImportedRemovalsCommand drives the same production restore and
+// participant from the stopped command: the backup was taken while the imported
+// prohibition was active, the current installation removed it afterwards, the
+// restore process is killed after the real replacement but before reconcile, and
+// the actual command startup finishes from the same pinned capture. The removed
+// identity, exact material, profile header and every fragment survive, and a
+// same-K replay returns the removed row without reactivating it.
+func TestRestoreImportedRemovalsCommand(t *testing.T) {
+	dir := t.TempDir()
+	s := start(t, dir)
+	s.waitReady(t)
+	setupAdmin(t, s, "user-u")
+	terminate(t, s)
+	created, code := keyCLI(t, dir, "create --user user-u --name restored-revoked --scope admin")
+	if code != 0 {
+		t.Fatalf("create a key: %d %s", code, created)
+	}
+	revokedKey := keyToken(t, created)
+
+	layout := install.Layout{Dir: dir}
+	db, err := store.Open(t.Context(), layout.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := queue.ImportBlocklistInput{
+		Observation: queue.ImportedBlocklistObservation{
+			Origin:        queue.ImportedOrigin{Source: "old-installation", SourceID: "event-7"},
+			Profile:       &queue.HistoryProfileBinding{ID: "dictionary-1", Revision: 2, Family: "movie", Representation: "newznab", ContractDigest: strings.Repeat("d", 64)},
+			TitleSourceID: "title-7", Reason: "imported_rejection",
+			Facts: queue.ImportedReleaseFacts{Title: "The Matrix", Protocol: "usenet", IndexerName: "Old Indexer"},
+		},
+		TitleID: new(int64(1)),
+		Recheck: func(context.Context, *sql.Tx) error { return nil },
+	}
+	profileJSON, err := json.Marshal(input.Observation.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedHeader, err := json.Marshal(struct {
+		Profile       *queue.HistoryProfileBinding `json:"profile,omitempty"`
+		Source        queue.ImportedOrigin         `json:"source"`
+		TitleSourceID string                       `json:"titleSourceId,omitempty"`
+	}{Profile: input.Observation.Profile, Source: input.Observation.Origin, TitleSourceID: input.Observation.TitleSourceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocklistID int64
+	var retained queue.BlocklistEntry
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:603', 'movie', 'The Matrix')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO blocklist
+			(release_key, title, protocol, indexer, reason, origin, state, created_at)
+			VALUES ('native-control', 'Unrelated', 'torrent', '5', 'wrong_movie', 'native', 'active', 1)`); err != nil {
+			return err
+		}
+		entry, err := queue.ImportBlocklist(t.Context(), tx, input)
+		if err != nil {
+			return err
+		}
+		retained = entry
+		blocklistID = entry.ID
+		for ordinal := range 1024 {
+			if err := queue.PutBlocklistChunk(t.Context(), tx, blocklistID, ordinal, bytes.Repeat([]byte{byte(ordinal % 251)}, 65536)); err != nil {
+				return err
+			}
+		}
+		return queue.SealBlocklist(t.Context(), tx, blocklistID, 1024)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if retained.SourceHeader != string(expectedHeader) {
+		t.Fatalf("source header = %s, want the exact profile bytes %s", retained.SourceHeader, expectedHeader)
+	}
+	if !strings.Contains(retained.ImportedMaterial, string(profileJSON)) {
+		t.Fatalf("imported material lost the exact profile bytes: %s", retained.ImportedMaterial)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := publishFixture(t, dir)
+	// The installation revokes the key after the backup: the restore must not
+	// revive it from the snapshot.
+	if id := keyIDFrom(t, dir, "restored-revoked"); id != "" {
+		if _, code := keyCLI(t, dir, "revoke --id "+id); code != 0 {
+			t.Fatalf("revoke the key: %d", code)
+		}
+	} else {
+		t.Fatal("the created key is missing")
+	}
+
+	// The installation moves on after the backup: the accepted imported row is
+	// removed under the current policy.
+	db, err = store.Open(t.Context(), layout.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		return queue.RemoveBlocklistImported(t.Context(), tx, blocklistID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run the actual stopped restore and kill it after the real replacement:
+	// the reconcile journal is written before the staged file is renamed, so the
+	// staged file disappearing is what proves the replacement happened.
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	cmd := execCommand(ctx, "restore", "--from", snapshot)
+	cmd.Env = []string{"BOXSET_DATA_DIR=" + dir, "PATH=/usr/bin:/bin"}
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	killed := false
+	deadline := time.Now().Add(90 * time.Second)
+probe:
+	for time.Now().Before(deadline) {
+		body, err := os.ReadFile(layout.Journal())
+		if err == nil && strings.Contains(string(body), `"phase":"reconcile"`) {
+			if _, stagedErr := os.Lstat(layout.RestoreStaged()); errors.Is(stagedErr, os.ErrNotExist) {
+				if err := cmd.Process.Kill(); err != nil {
+					t.Fatal(err)
+				}
+				killed = true
+				break probe
+			}
+		}
+		select {
+		case <-time.After(2 * time.Millisecond):
+		case <-ctx.Done():
+			break probe
+		}
+	}
+	waitErr := cmd.Wait()
+	if !killed {
+		t.Fatalf("the restore finished before the reconcile window: %v\n%s", waitErr, output.String())
+	}
+	if _, err := os.Lstat(layout.Journal()); err != nil {
+		t.Fatalf("the killed restore left no journal to resume: %v", err)
+	}
+
+	// The actual command startup resumes the same pinned capture before serving.
+	s = start(t, dir)
+	s.waitReady(t)
+	if _, status := signIn(t, s.port, "user-u"); status != http.StatusCreated {
+		t.Fatalf("current admin after resumed removal restore: %d", status)
+	}
+	if status, _ := get(t, client(t), s.port, "/api/v1/system/status", revokedKey); status != http.StatusUnauthorized {
+		t.Fatalf("the restore revived a revoked key: %d", status)
+	}
+	terminate(t, s)
+
+	db, err = store.Open(t.Context(), layout.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		identity, err := queue.ImportedBlocklistIdentity(queue.ImportedOrigin{Source: "old-installation", SourceID: "event-7"})
+		if err != nil {
+			return err
+		}
+		entry, err := queue.ReadImportedBlocklist(t.Context(), tx, identity)
+		if err != nil {
+			return err
+		}
+		if entry.ID != blocklistID || entry.State != queue.BlocklistRemoved ||
+			entry.ImportedMaterial != retained.ImportedMaterial ||
+			entry.ImportedResult != retained.ImportedResult ||
+			entry.ImportedRelationship != retained.ImportedRelationship ||
+			entry.SourceHeader != retained.SourceHeader ||
+			entry.SourceHeader != string(expectedHeader) ||
+			entry.SealedAt == nil || *entry.SealedAt <= 0 {
+			t.Fatalf("resumed removal = %+v\nretained = %+v", entry, retained)
+		}
+		chunks, err := queue.ReadBlocklistChunks(t.Context(), tx, blocklistID)
+		if err != nil {
+			return err
+		}
+		if len(chunks) != 1024 {
+			t.Fatalf("resumed fragments = %d", len(chunks))
+		}
+		for ordinal, payload := range chunks {
+			if !bytes.Equal(payload, bytes.Repeat([]byte{byte(ordinal % 251)}, 65536)) {
+				t.Fatalf("resumed fragment %d changed", ordinal)
+			}
+		}
+		var activeNative int
+		if err := tx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM blocklist
+			WHERE release_key = 'native-control' AND state = 'active'`).Scan(&activeNative); err != nil {
+			return err
+		}
+		if activeNative != 1 {
+			t.Fatal("an unrelated active prohibition was dropped")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		replayed, err := queue.ImportBlocklist(t.Context(), tx, input)
+		if err != nil {
+			return err
+		}
+		if replayed.ID != blocklistID || replayed.State != queue.BlocklistRemoved {
+			t.Fatalf("same-K replay = %+v", replayed)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("capture missing names its reason", func(t *testing.T) {
+		var stderr bytes.Buffer
+		if code := restoreRefusal(&stderr, fmt.Errorf("%w: synthetic", install.ErrImportedRemovalMissing)); code != 3 {
+			t.Fatalf("capture-missing refusal exit = %d", code)
+		}
+		if !strings.Contains(stderr.String(), "imported_removal_capture_missing") {
+			t.Fatalf("capture-missing refusal = %s", stderr.String())
+		}
+	})
+
+	t.Run("capture invalid refuses before replacement", func(t *testing.T) {
+		dir := restoredCommandDir(t)
+		snapshot := publishFixture(t, dir)
+		raw := direct(t, dir)
+		if _, err := raw.ExecContext(t.Context(), `INSERT INTO blocklist
+			(release_key, title, protocol, indexer, infohash, reason, origin, state,
+			 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+			 sealed_at, created_at, removed_at)
+			VALUES ('imported:bad:1', 'The Matrix', 'usenet', '', '', 'imported_rejection', 'imported', 'removed',
+			 'bad:1', 'material-bytes', 'accepted-result', 'relationship-bytes', '{"profile":"dictionary-1"}',
+			 NULL, 20, 30)`); err != nil {
+			t.Fatal(err)
+		}
+		var id int64
+		if err := raw.QueryRowContext(t.Context(), `SELECT id FROM blocklist WHERE imported_identity = 'bad:1'`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.ExecContext(t.Context(), `INSERT INTO blocklist_imported_chunk (blocklist_id, ordinal, payload)
+			VALUES (?, 0, x'')`, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.ExecContext(t.Context(), `UPDATE blocklist SET sealed_at = 30 WHERE id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		out, code := restoreCLI(t, dir, snapshot)
+		if code != 3 || !strings.Contains(out, "imported_removal_capture_invalid") {
+			t.Fatalf("capture-invalid restore = %d %s", code, out)
+		}
+		// The current removal is still authoritative after a pre-replacement refusal.
+		raw = direct(t, dir)
+		var rows int
+		if err := raw.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM blocklist
+			WHERE imported_identity = 'bad:1' AND state = 'removed'`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if rows != 1 {
+			t.Fatalf("current removed rows = %d after the refusal", rows)
+		}
+	})
+
+	t.Run("identity conflict refuses after replacement", func(t *testing.T) {
+		dir := restoredCommandDir(t)
+		raw := direct(t, dir)
+		if _, err := raw.ExecContext(t.Context(), `INSERT INTO blocklist
+			(release_key, title, protocol, indexer, infohash, reason, origin, state,
+			 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+			 sealed_at, created_at, removed_at)
+			VALUES ('imported:event-1', 'Snapshot Title', 'usenet', '', '', 'imported_rejection', 'imported', 'active',
+			 'event-1', 'snapshot-material', 'accepted-result', 'relationship-bytes', '{"profile":"dictionary-1"}',
+			 30, 20, NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := publishFixture(t, dir)
+		raw = direct(t, dir)
+		if _, err := raw.ExecContext(t.Context(), `UPDATE blocklist
+			SET title = 'Current Title', imported_material = 'current-material', state = 'removed', removed_at = 40
+			WHERE imported_identity = 'event-1'`); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		out, code := restoreCLI(t, dir, snapshot)
+		if code != 3 || !strings.Contains(out, "imported_removal_identity_conflict") {
+			t.Fatalf("conflicting restore = %d %s", code, out)
+		}
+	})
+
+	t.Run("reconcile incomplete refuses", func(t *testing.T) {
+		dir := restoredCommandDir(t)
+		raw := direct(t, dir)
+		if _, err := raw.ExecContext(t.Context(), `INSERT INTO blocklist
+			(release_key, title, protocol, indexer, infohash, reason, origin, state,
+			 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+			 sealed_at, created_at, removed_at)
+			VALUES ('imported:event-1', 'The Matrix', 'usenet', '', '', 'imported_rejection', 'imported', 'active',
+			 'event-1', 'material-bytes', 'accepted-result', 'relationship-bytes', '{"profile":"dictionary-1"}',
+			 NULL, 20, NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := publishFixture(t, dir)
+		raw, err := sql.Open("sqlite", snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.ExecContext(t.Context(), `CREATE TRIGGER synthetic_reconcile_refusal
+			BEFORE INSERT ON blocklist_imported_chunk
+			BEGIN SELECT RAISE(ABORT, 'synthetic reconcile refusal'); END`); err != nil {
+			_ = raw.Close()
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw = direct(t, dir)
+		if _, err := raw.ExecContext(t.Context(), `INSERT INTO blocklist_imported_chunk (blocklist_id, ordinal, payload)
+			SELECT id, 0, x'01' FROM blocklist WHERE imported_identity = 'event-1'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.ExecContext(t.Context(), `UPDATE blocklist SET state = 'removed', removed_at = 40
+			WHERE imported_identity = 'event-1'`); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		out, code := restoreCLI(t, dir, snapshot)
+		if code != 3 || !strings.Contains(out, "imported_removal_reconcile_incomplete") {
+			t.Fatalf("incomplete restore = %d %s", code, out)
+		}
+	})
 }

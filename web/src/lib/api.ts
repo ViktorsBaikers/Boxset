@@ -817,12 +817,14 @@ export async function testClientConfig(id: string): Promise<ClientTest> {
 export async function activityQueue(
 	after = 0,
 	limit = 50,
+	reviewAfter = 0,
+	reviewLimit = 50,
 	signal?: AbortSignal
 ): Promise<QueuePage> {
 	let result;
 	try {
 		result = await client.GET('/api/v1/activity/queue', {
-			params: { query: { after, limit } },
+			params: { query: { after, limit, reviewAfter, reviewLimit } },
 			cache: 'no-store',
 			signal
 		});
