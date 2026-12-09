@@ -42,6 +42,7 @@
 
 	const fields = $derived<IndexerField[]>(settings?.fields ?? []);
 	const editName = $derived(items.find((item) => item.id === editing)?.name ?? '');
+	const torrentKind = $derived(String(form.kind ?? '') === 'torznab');
 
 	// Every blank form starts from the same provider default, so the kind select
 	// always holds a valid value after add, save, cancel or a reload.
@@ -629,6 +630,9 @@
 						{/if}
 					{/each}
 				</div>
+				{#if torrentKind}
+					<p class="text-data text-ink-muted">{m.settings_indexers_torznab_note()}</p>
+				{/if}
 				<div class="flex flex-wrap gap-3">
 					<Button type="submit" variant="primary" disabled={saving}>
 						{editing ? m.settings_indexers_save() : m.settings_indexers_add()}

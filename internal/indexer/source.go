@@ -153,12 +153,20 @@ type Capabilities struct {
 	PageLimit      *uint16  `json:"pageLimit,omitempty"`
 	PageDefault    *uint16  `json:"pageDefault,omitempty"`
 	Categories     []int    `json:"categories,omitempty"`
+	// CategoryNames is the advertised category name at the same position as
+	// Categories. A name is provider text, never a local catalogue.
+	CategoryNames []string `json:"categoryNames,omitempty"`
+	// AnimeCategories names the advertised categories whose provider label
+	// carries the anime token. It is derived from that label, never a default.
+	AnimeCategories []int `json:"animeCategories,omitempty"`
 }
 
-// Mode is one search mode the source answered about.
+// Mode is one search mode the source answered about. Params is the advertised
+// supported parameter vocabulary; an absent element stays unknown.
 type Mode struct {
-	Mode  string `json:"mode"`
-	State string `json:"state"`
+	Mode   string   `json:"mode"`
+	State  string   `json:"state"`
+	Params []string `json:"params,omitempty"`
 }
 
 // Config is the source owner's injected environment.
@@ -739,9 +747,21 @@ type Release struct {
 	Published          int64                   `json:"published,omitempty"`
 	Seeders            Fact[int64]             `json:"seeders"`
 	Peers              Fact[int64]             `json:"peers"`
+	Torrent            *TorrentFacts           `json:"torrent,omitempty"`
 	IndexerPriority    int                     `json:"indexerPriority"`
 	AgeDays            int64                   `json:"ageDays,omitempty"`
 	Artifact           *ArtifactRef            `json:"artifact,omitempty"`
+}
+
+// TorrentFacts is the torrent-only evidence one Torznab release carries. A
+// missing attribute stays unknown and never becomes zero; the seed time is the
+// wire value in seconds and the ratio is exact thousandths, so neither is
+// reinterpreted as a configured minute or a rounded float.
+type TorrentFacts struct {
+	Hash            Fact[string] `json:"hash"`
+	Category        Fact[int]    `json:"category"`
+	MinimumRatio    Fact[int64]  `json:"minimumRatioMilli"`
+	MinimumSeedTime Fact[int64]  `json:"minimumSeedTimeSeconds"`
 }
 
 // RetainedIndexerName returns the exact name the source reported, or the empty

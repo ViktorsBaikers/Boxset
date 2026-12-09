@@ -319,6 +319,35 @@ func TestIndexerCapabilityViewNamesUnsupportedModes(t *testing.T) {
 	}
 }
 
+// TestIndexerCapabilityViewTorrentFacts proves advertised torrent categories,
+// their anime labels and the supported parameter vocabulary reach the API view
+// without inventing a local category catalogue.
+func TestIndexerCapabilityViewTorrentFacts(t *testing.T) {
+	view := IndexerCapabilityView(indexer.Capabilities{
+		Protocol: "torrent", Representation: "torznab",
+		Categories:      []int{2000, 5070},
+		CategoryNames:   []string{"Movies", "TV/Anime"},
+		AnimeCategories: []int{5070},
+		SearchModes: []indexer.Mode{
+			{Mode: "text", State: "supported", Params: []string{"q"}},
+			{Mode: "movie", State: "unsupported", Params: []string{"q", "imdbid"}},
+		},
+	})
+	if view.Protocol != "torrent" || view.Representation != "torznab" {
+		t.Fatalf("protocol = %+v", view)
+	}
+	if len(view.AnimeCategories) != 1 || view.AnimeCategories[0] != 5070 ||
+		len(view.CategoryNames) != 2 || view.CategoryNames[1] != "TV/Anime" {
+		t.Fatalf("categories = %+v", view)
+	}
+	if len(view.ModeParams["text"]) != 1 || view.ModeParams["text"][0] != "q" {
+		t.Fatalf("text params = %+v", view.ModeParams)
+	}
+	if _, ok := view.ModeParams["movie"]; ok {
+		t.Fatalf("an unsupported mode kept params: %+v", view.ModeParams)
+	}
+}
+
 func searchRoute(t *testing.T, ts *httptest.Server) (*http.Response, Problem) {
 	t.Helper()
 	request, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/releases/search", strings.NewReader(`{"indexerId":1,"query":"Dune"}`))

@@ -428,6 +428,8 @@ type feedItem struct {
 	TVDBID       string
 	Protocol     string
 	Channel      string
+	Magnet       string
+	Torrent      TorrentFacts
 }
 
 // oneItem is the item shape decoded from its own item element.
@@ -597,6 +599,9 @@ func admitItem(item oneItem, channel string) (feedItem, string) {
 	if link == "" {
 		link = strings.TrimSpace(item.Enclosure.URL)
 	}
+	if link == "" {
+		link = torrentMagnet(item)
+	}
 	switch {
 	case title == "" || link == "":
 		return feedItem{}, "item_incomplete"
@@ -606,6 +611,8 @@ func admitItem(item oneItem, channel string) (feedItem, string) {
 		return feedItem{}, "item_link_too_long"
 	}
 	out := feedItem{Title: item.Title, Link: link, GUID: item.GUID, PubDate: item.PubDate, Channel: channel}
+	out.Magnet = torrentMagnet(item)
+	out.Torrent = torrentItemFacts(item)
 	if size, err := strconv.ParseInt(item.Enclosure.Length, 10, 64); err == nil && size > 0 {
 		out.Size = size
 	}
@@ -672,16 +679,18 @@ func (s *Source) persistReleases(ctx context.Context, row storedb.IndexerConfig,
 			if exists {
 				artifact = existing.ArtifactID
 			}
-			artifactKind := "nzb"
+			artifactKind, locator := "nzb", item.Link
 			switch {
+			case item.Magnet != "":
+				artifactKind, locator = "magnet", item.Magnet
 			case strings.HasPrefix(strings.ToLower(strings.TrimSpace(item.Link)), "magnet:"):
 				artifactKind = "magnet"
 			case item.Protocol == "torrent" || row.Kind == "torznab":
 				artifactKind = "torrent"
 			}
-			if !artifact.Valid && item.Link != "" {
+			if !artifact.Valid && locator != "" {
 				artifactID, err := q.InsertReleaseArtifact(ctx, storedb.InsertReleaseArtifactParams{
-					Kind: artifactKind, Staging: "unknown", Locator: artifactLocator(item.Link), CreatedAt: now,
+					Kind: artifactKind, Staging: "unknown", Locator: artifactLocator(locator), CreatedAt: now,
 				})
 				if err != nil {
 					return err
@@ -820,12 +829,17 @@ func (s *Source) buildRelease(ctx context.Context, q *storedb.Queries, row store
 	if item.PeersKnown {
 		peers = KnownFact(item.Peers, identities.Source)
 	}
+	var torrent *TorrentFacts
+	if protocol == "torrent" {
+		facts := item.Torrent.withSource(identities.Source)
+		torrent = &facts
+	}
 	return Release{
 		Key: key, Title: item.Title, Protocol: protocol,
 		IndexerName: indexerName, Binding: binding, ProviderIdentities: identities,
 		IndexerFlags: item.Flags, Languages: item.Languages,
 		SizeBytes: item.Size, Published: published,
-		Seeders: seeders, Peers: peers, IndexerPriority: priority, AgeDays: age,
+		Seeders: seeders, Peers: peers, Torrent: torrent, IndexerPriority: priority, AgeDays: age,
 	}, nil
 }
 
@@ -931,8 +945,14 @@ func (s *Source) Search(ctx context.Context, id SourceID, text string) (RSSResul
 		return RSSResult{}, ErrSourceDisabled
 	}
 	// The requested mode is dispatched only when the stored capability answer did
-	// not declare it unavailable. A missing or stale answer stays unknown.
-	state, err := s.storedModeState(ctx, row, "movie")
+	// not declare it unavailable. A Torznab query is a torrent text search, so it
+	// is gated by the advertised text mode, never inherited Usenet movie semantics
+	// (or the reverse). A missing or stale answer stays unknown.
+	mode := "movie"
+	if row.Kind == "torznab" {
+		mode = "text"
+	}
+	state, err := s.storedModeState(ctx, row, mode)
 	if err != nil {
 		return RSSResult{}, err
 	}

@@ -155,6 +155,13 @@ func newznabCapabilities(row storedb.IndexerConfig, body string) (Capabilities, 
 			continue
 		}
 		caps.Categories = append(caps.Categories, category.ID)
+		if row.Kind == "torznab" {
+			name := strings.TrimSpace(category.Name)
+			caps.CategoryNames = append(caps.CategoryNames, name)
+			if animeCategory(name) {
+				caps.AnimeCategories = append(caps.AnimeCategories, category.ID)
+			}
+		}
 	}
 	return caps, nil
 }
@@ -178,7 +185,7 @@ func newznabModes(searching capsSearching) []Mode {
 	var modes []Mode
 	for _, item := range declared {
 		if state := item.element.state(); state != "" {
-			modes = append(modes, Mode{Mode: item.mode, State: state})
+			modes = append(modes, Mode{Mode: item.mode, State: state, Params: splitTokens(item.element.SupportedParams)})
 		}
 	}
 	return modes

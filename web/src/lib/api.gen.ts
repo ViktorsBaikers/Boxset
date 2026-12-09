@@ -1016,6 +1016,12 @@ export interface components {
             kind: "user" | "local_bypass";
             userId?: string;
         };
+        FactInt: {
+            source?: string;
+            state: string;
+            /** Format: int64 */
+            value?: number;
+        };
         FactInt64: {
             source?: string;
             state: string;
@@ -1233,7 +1239,12 @@ export interface components {
             unreadable?: boolean;
         };
         IndexerCapability: {
+            animeCategories?: number[] | null;
             categories?: number[] | null;
+            categoryNames?: string[] | null;
+            modeParams?: {
+                [key: string]: string[] | null;
+            };
             /** Format: int32 */
             pageDefault?: number;
             /** Format: int32 */
@@ -1733,6 +1744,7 @@ export interface components {
             /** Format: int64 */
             sizeBytes?: number;
             title: string;
+            torrent?: components["schemas"]["TorrentFacts"];
         };
         ReleaseRef: {
             /** Format: int64 */
@@ -1898,6 +1910,12 @@ export interface components {
              * @description Setup-token preparation; only while setup is open.
              */
             setupMs?: number;
+        };
+        TorrentFacts: {
+            category: components["schemas"]["FactInt"];
+            hash: components["schemas"]["FactString"];
+            minimumRatioMilli: components["schemas"]["FactInt64"];
+            minimumSeedTimeSeconds: components["schemas"]["FactInt64"];
         };
         User: {
             /** Format: date-time */

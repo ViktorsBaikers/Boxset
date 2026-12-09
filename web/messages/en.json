@@ -119,6 +119,7 @@
 	"settings_indexers_key": "Key",
 	"settings_indexers_name": "Name",
 	"settings_indexers_kind": "Kind",
+	"settings_indexers_torznab_note": "Torznab results carry torrent seeders, peers, infohash and seed goals only when the provider reports them. A missing value stays unknown, and this form sets no seed policy.",
 	"settings_indexers_base_url": "Base URL",
 	"settings_indexers_api_path": "API path",
 	"settings_indexers_api_key": "API key",

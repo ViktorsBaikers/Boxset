@@ -450,3 +450,142 @@ func TestM06IndexerSettingsHTTP(t *testing.T) {
 func jsonDecode(body string, target any) error {
 	return json.Unmarshal([]byte(body), target)
 }
+
+const m06TorznabCaps = `<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <server version="2.0" title="Neutral Torznab"/>
+  <limits max="100" default="50"/>
+  <searching><search available="yes" supportedParams="q"/><movie-search available="no"/></searching>
+  <categories><category id="2000" name="Movies"/><category id="5070" name="TV/Anime"/></categories>
+</caps>`
+
+const m06TorznabFeed = `<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+<title>Neutral Torznab</title>
+<item><title>M06.Torrent.2024.1080p</title><link>https://peer.test/get/10.torrent</link><guid>m06-10</guid>
+<enclosure url="https://peer.test/get/10.torrent" length="1183105773" type="application/x-bittorrent"/>
+<torznab:attr name="infohash" value="0123456789abcdef0123456789abcdef01234567"/>
+<torznab:attr name="seeders" value="7"/><torznab:attr name="peers" value="7"/>
+<torznab:attr name="category" value="5070"/><torznab:attr name="minimumratio" value="1.5"/>
+<torznab:attr name="minimumseedtime" value="3600"/></item>
+<item><title>M06.Torrent.Unknown</title><link>https://peer.test/get/11.torrent</link><guid>m06-11</guid>
+<enclosure url="https://peer.test/get/11.torrent" length="1000" type="application/x-bittorrent"/></item>
+</channel></rss>`
+
+// TestM06TorznabHTTP proves the mounted settings and query route carry the
+// same Torznab caps and torrent release facts the source recorded: advertised
+// anime category, mode parameters, hash, exact ratio and wire seconds, with a
+// missing item staying unknown.
+func TestM06TorznabHTTP(t *testing.T) {
+	queries := &m06Queries{}
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries.record(r)
+		if r.URL.Query().Get("t") == "caps" {
+			_, _ = fmt.Fprint(w, m06TorznabCaps)
+			return
+		}
+		_, _ = fmt.Fprint(w, m06TorznabFeed)
+	}))
+	defer provider.Close()
+	ts, _ := m06HTTPServer(t, auth.RightProvidersManage, auth.RightLibraryManage)
+
+	create := IndexerInput{
+		Key: "torrents", Name: "Torrents", Kind: "torznab", BaseURL: provider.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}
+	createdBody, err := json.Marshal(create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(ts.URL+"/api/v1/indexers", "application/json", strings.NewReader(string(createdBody)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := m06Body(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create = %d %s", resp.StatusCode, body)
+	}
+	var created Indexer
+	if err := jsonDecode(body, &created); err != nil {
+		t.Fatal(err)
+	}
+
+	testResp, err := http.Post(fmt.Sprintf("%s/api/v1/indexers/%d/test", ts.URL, created.ID), "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testBody := m06Body(t, testResp)
+	if testResp.StatusCode != http.StatusOK {
+		t.Fatalf("test = %d %s", testResp.StatusCode, testBody)
+	}
+	var tested IndexerTest
+	if err := jsonDecode(testBody, &tested); err != nil {
+		t.Fatal(err)
+	}
+	if tested.Capabilities.Protocol != "torrent" || tested.Capabilities.Representation != "torznab" {
+		t.Fatalf("capabilities = %+v", tested.Capabilities)
+	}
+	if len(tested.Capabilities.AnimeCategories) != 1 || tested.Capabilities.AnimeCategories[0] != 5070 {
+		t.Fatalf("anime categories = %+v", tested.Capabilities)
+	}
+	if len(tested.Capabilities.ModeParams["text"]) != 1 || tested.Capabilities.ModeParams["text"][0] != "q" {
+		t.Fatalf("mode params = %+v", tested.Capabilities.ModeParams)
+	}
+	if len(tested.Capabilities.CategoryNames) != 2 || tested.Capabilities.CategoryNames[1] != "TV/Anime" {
+		t.Fatalf("category names = %+v", tested.Capabilities.CategoryNames)
+	}
+
+	enable := fmt.Sprintf(`{"key":"torrents","name":"Torrents","kind":"torznab","baseUrl":"%s","apiPath":"/api",
+		"enabled":true,"apiLimit":10,"apiWindowSeconds":60,"grabLimit":5,"grabWindowSeconds":60,"expectedRevision":1}`, provider.URL)
+	patch, err := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/v1/indexers/%d", ts.URL, created.ID), strings.NewReader(enable))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch.Header.Set("Content-Type", "application/json")
+	patchResp, err := http.DefaultClient.Do(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := m06Body(t, patchResp); patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("enable = %d %s", patchResp.StatusCode, body)
+	}
+
+	search, err := http.Post(ts.URL+"/api/v1/releases/search", "application/json",
+		strings.NewReader(fmt.Sprintf(`{"indexerId":%d,"query":"torrent"}`, created.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	searchBody := m06Body(t, search)
+	if search.StatusCode != http.StatusOK {
+		t.Fatalf("search = %d %s", search.StatusCode, searchBody)
+	}
+	for _, want := range []string{
+		`"protocol":"torrent"`,
+		`"hash":{"state":"known","value":"0123456789abcdef0123456789abcdef01234567"`,
+		`"minimumRatioMilli":{"state":"known","value":1500`,
+		`"minimumSeedTimeSeconds":{"state":"known","value":3600`,
+		`"seeders":{"state":"known","value":7`,
+		`"category":{"state":"known","value":5070`,
+	} {
+		if !strings.Contains(searchBody, want) {
+			t.Fatalf("search body lacks %s: %s", want, searchBody)
+		}
+	}
+	if strings.Contains(searchBody, `"usenet"`) {
+		t.Fatalf("torrent result inherited usenet semantics: %s", searchBody)
+	}
+	var result struct {
+		Releases []indexer.Release `json:"releases"`
+	}
+	if err := jsonDecode(searchBody, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Releases) != 2 || result.Releases[1].Torrent == nil ||
+		result.Releases[1].Torrent.Hash.State != indexer.FactUnknown ||
+		result.Releases[1].Seeders.State != indexer.FactUnknown {
+		t.Fatalf("unknown release = %+v", result.Releases)
+	}
+	if got := queries.last()["t"]; len(got) == 0 || got[0] != "search" {
+		t.Fatalf("provider query = %v, want t=search", queries.last())
+	}
+}

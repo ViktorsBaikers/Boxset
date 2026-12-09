@@ -238,6 +238,18 @@ test('removing a configured row asks first and then deletes it', async () => {
 	});
 });
 
+test('a torznab source explains torrent-only evidence and unknown seed state', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue(structuredClone(settings));
+	await render(Settings, { props: { editable: true } });
+	const note =
+		'Torznab results carry torrent seeders, peers, infohash and seed goals only when the provider reports them. A missing value stays unknown, and this form sets no seed policy.';
+	await userEvent.selectOptions(page.getByRole('combobox', { name: 'Kind' }), 'torznab');
+	await expect.element(page.getByText(note)).toBeVisible();
+	await userEvent.selectOptions(page.getByRole('combobox', { name: 'Kind' }), 'newznab');
+	expect(page.getByText(note).query()).toBeNull();
+});
+
 test('removing a row focuses the next row remove action', async () => {
 	const second = { ...structuredClone(configured), id: 2, key: 'other', name: 'Other' };
 	api.indexers.mockResolvedValue([structuredClone(configured), second]);

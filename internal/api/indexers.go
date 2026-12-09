@@ -63,9 +63,15 @@ type IndexerCapability struct {
 	SearchModes    []string `json:"searchModes"`
 	// UnsupportedModes lists only modes the provider declared unavailable.
 	UnsupportedModes []string `json:"unsupportedModes,omitempty"`
-	PageLimit        *uint16  `json:"pageLimit,omitempty"`
-	PageDefault      *uint16  `json:"pageDefault,omitempty"`
-	Categories       []int    `json:"categories,omitempty"`
+	// ModeParams is the advertised parameter vocabulary of each admitted mode.
+	ModeParams  map[string][]string `json:"modeParams,omitempty"`
+	PageLimit   *uint16             `json:"pageLimit,omitempty"`
+	PageDefault *uint16             `json:"pageDefault,omitempty"`
+	Categories  []int               `json:"categories,omitempty"`
+	// CategoryNames is the provider label at the same position as Categories.
+	CategoryNames []string `json:"categoryNames,omitempty"`
+	// AnimeCategories are advertised categories whose own label names anime.
+	AnimeCategories []int `json:"animeCategories,omitempty"`
 }
 
 // IndexerStatus is one source's recorded health.
@@ -429,11 +435,18 @@ func IndexerCapabilityView(caps indexer.Capabilities) IndexerCapability {
 	out := IndexerCapability{
 		Protocol: caps.Protocol, Representation: caps.Representation, Version: caps.Version,
 		PageLimit: caps.PageLimit, PageDefault: caps.PageDefault, Categories: caps.Categories,
+		CategoryNames: caps.CategoryNames, AnimeCategories: caps.AnimeCategories,
 	}
 	for _, mode := range caps.SearchModes {
 		switch mode.State {
 		case "supported":
 			out.SearchModes = append(out.SearchModes, mode.Mode)
+			if len(mode.Params) > 0 {
+				if out.ModeParams == nil {
+					out.ModeParams = make(map[string][]string, len(caps.SearchModes))
+				}
+				out.ModeParams[mode.Mode] = mode.Params
+			}
 		case "unsupported":
 			out.UnsupportedModes = append(out.UnsupportedModes, mode.Mode)
 		}
