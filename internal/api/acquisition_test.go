@@ -2,12 +2,25 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
+	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/secret"
+	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
 type acquisitionFake struct {
@@ -74,4 +87,366 @@ func TestMemberAdmission(t *testing.T) {
 	if !errors.As(err, &problem) || problem.Status != http.StatusNotFound || problem.Code != "member_not_found" {
 		t.Fatalf("missing custody member = %v", err)
 	}
+}
+
+// composedIndexers is the API-side adapter over the real configured source
+// owner. It maps the documented views exactly as the production composition
+// does, so the HTTP test reads the same rows and schema.
+type composedIndexers struct {
+	fakeService
+	source *indexer.Source
+}
+
+func (c composedIndexers) ListIndexers(ctx context.Context) ([]Indexer, error) {
+	list, err := c.source.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Indexer, 0, len(list))
+	for _, item := range list {
+		out = append(out, IndexerView(item))
+	}
+	return out, nil
+}
+
+func (c composedIndexers) SaveIndexer(ctx context.Context, in IndexerInput, id int64) (Indexer, error) {
+	saved, err := c.source.Save(ctx, indexer.SaveInput{
+		ID: indexer.SourceID(id), Key: in.Key, Name: in.Name, Kind: in.Kind, BaseURL: in.BaseURL,
+		APIPath: in.APIPath, APIKey: in.APIKey, Enabled: in.Enabled,
+		APILimit: in.APILimit, APIWindowSeconds: in.APIWindowSeconds,
+		GrabLimit: in.GrabLimit, GrabWindowSeconds: in.GrabWindowSeconds, ExpectedRevision: in.ExpectedRevision,
+	})
+	if err != nil {
+		return Indexer{}, err
+	}
+	return IndexerView(saved), nil
+}
+
+func (c composedIndexers) DeleteIndexer(ctx context.Context, id int64) error {
+	return c.source.Delete(ctx, indexer.SourceID(id))
+}
+
+func (c composedIndexers) TestIndexer(ctx context.Context, id int64) (IndexerCapability, IndexerStatus, error) {
+	caps, status, err := c.source.Test(ctx, indexer.SourceID(id))
+	if err != nil {
+		return IndexerCapability{}, IndexerStatus{}, err
+	}
+	return IndexerCapabilityView(caps), IndexerStatusView(status), nil
+}
+
+func (c composedIndexers) SearchIndexer(ctx context.Context, id int64, query string) (indexer.RSSResult, error) {
+	return c.source.Search(ctx, indexer.SourceID(id), query)
+}
+
+func (c composedIndexers) PullIndexers(context.Context, IndexerPull) (IndexerPullResult, error) {
+	return IndexerPullResult{}, indexer.ErrPullFailed
+}
+
+func (c composedIndexers) IndexerSettings(ctx context.Context) (IndexerSettings, error) {
+	setting, err := c.source.Settings(ctx)
+	if err != nil {
+		return IndexerSettings{}, err
+	}
+	return IndexerSettingsOf(setting), nil
+}
+
+func (c composedIndexers) SaveIndexerSettings(ctx context.Context, minutes, expected int64) (IndexerSettings, error) {
+	setting, err := c.source.SaveSettings(ctx, int(minutes), expected)
+	if err != nil {
+		return IndexerSettings{}, err
+	}
+	return IndexerSettingsOf(setting), nil
+}
+
+const m06Caps = `<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <server version="0.1" title="Neutral Newznab"/>
+  <limits max="60" default="25"/>
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <movie-search available="yes" supportedParams="q,imdbid"/>
+    <audio-search available="no"/>
+  </searching>
+  <categories><category id="2000" name="Movies"/><category id="5070" name="Anime"/></categories>
+</caps>`
+
+const m06Feed = `<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<title>Neutral Newznab</title>
+<item><title>M06.Movie.2024.1080p</title><link>https://peer.test/get/9</link><guid>m06-9</guid>
+<enclosure url="https://peer.test/get/9" length="1183105773" type="application/x-nzb"/>
+<newznab:attr name="size" value="1183105773"/><newznab:attr name="tmdbid" value="603"/></item>
+</channel></rss>`
+
+func m06HTTPServer(t *testing.T, rights ...string) (*httptest.Server, *composedIndexers) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(t.Context(), dir+"/store.db", store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	svc := &composedIndexers{source: source}
+	mux := http.NewServeMux()
+	New(mux, svc)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: rights})))
+	}))
+	t.Cleanup(ts.Close)
+	return ts, svc
+}
+
+// m06Queries is the provider request shape the HTTP test last observed.
+type m06Queries struct {
+	mu     sync.Mutex
+	values []map[string][]string
+}
+
+func (q *m06Queries) record(r *http.Request) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.values = append(q.values, r.URL.Query())
+}
+
+func (q *m06Queries) last() map[string][]string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.values) == 0 {
+		return nil
+	}
+	return q.values[len(q.values)-1]
+}
+
+func m06Provider(t *testing.T) (*httptest.Server, *atomic.Int64, *atomic.Int64, *m06Queries) {
+	t.Helper()
+	var capsCalls, searchCalls atomic.Int64
+	queries := &m06Queries{}
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries.record(r)
+		if r.URL.Query().Get("t") == "caps" {
+			capsCalls.Add(1)
+			_, _ = fmt.Fprint(w, m06Caps)
+			return
+		}
+		searchCalls.Add(1)
+		_, _ = fmt.Fprint(w, m06Feed)
+	}))
+	t.Cleanup(provider.Close)
+	return provider, &capsCalls, &searchCalls, queries
+}
+
+func m06Body(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// TestM06IndexerHTTP proves the authorized HTTP surface saves a real Newznab
+// source, runs its caps Test and query through the configured owner, and that a
+// distinct actor without the right learns nothing.
+func TestM06IndexerHTTP(t *testing.T) {
+	provider, capsCalls, searchCalls, queries := m06Provider(t)
+	ts, _ := m06HTTPServer(t, auth.RightProvidersManage, auth.RightLibraryManage)
+
+	create := IndexerInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: provider.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}
+	create.BaseURL = provider.URL
+	createBody, err := json.Marshal(create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(ts.URL+"/api/v1/indexers", "application/json", strings.NewReader(string(createBody)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdBody := m06Body(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create = %d %s", resp.StatusCode, createdBody)
+	}
+	if strings.Contains(createdBody, "secret-key") {
+		t.Fatalf("create response leaked the key: %s", createdBody)
+	}
+	var created Indexer
+	if err := jsonDecode(createdBody, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ID == 0 || created.Masked != "••••-key" || created.ConfigRevision != 1 {
+		t.Fatalf("created = %+v", created)
+	}
+	_ = create
+
+	testResp, err := http.Post(fmt.Sprintf("%s/api/v1/indexers/%d/test", ts.URL, created.ID), "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testBody := m06Body(t, testResp)
+	if testResp.StatusCode != http.StatusOK {
+		t.Fatalf("test = %d %s", testResp.StatusCode, testBody)
+	}
+	var tested IndexerTest
+	if err := jsonDecode(testBody, &tested); err != nil {
+		t.Fatal(err)
+	}
+	if tested.Capabilities.Version != "0.1" || tested.Capabilities.PageLimit == nil || *tested.Capabilities.PageLimit != 60 ||
+		tested.Capabilities.PageDefault == nil || *tested.Capabilities.PageDefault != 25 {
+		t.Fatalf("capabilities = %+v", tested.Capabilities)
+	}
+	if len(tested.Capabilities.Categories) != 2 || tested.Capabilities.Categories[1] != 5070 {
+		t.Fatalf("categories = %v", tested.Capabilities.Categories)
+	}
+	if len(tested.Capabilities.SearchModes) != 2 || tested.Capabilities.SearchModes[0] != "text" || tested.Capabilities.SearchModes[1] != "movie" {
+		t.Fatalf("modes = %v", tested.Capabilities.SearchModes)
+	}
+	if capsCalls.Load() != 1 {
+		t.Fatalf("caps calls = %d", capsCalls.Load())
+	}
+	if strings.Contains(testBody, "secret-key") {
+		t.Fatalf("test response leaked the key: %s", testBody)
+	}
+
+	enable := fmt.Sprintf(`{"key":"news","name":"News","kind":"newznab","baseUrl":"%s","apiPath":"/api",
+		"enabled":true,"apiLimit":10,"apiWindowSeconds":60,"grabLimit":5,"grabWindowSeconds":60,"expectedRevision":1}`, provider.URL)
+	patch, err := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/v1/indexers/%d", ts.URL, created.ID), strings.NewReader(enable))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch.Header.Set("Content-Type", "application/json")
+	patchResp, err := http.DefaultClient.Do(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := m06Body(t, patchResp); patchResp.StatusCode != http.StatusOK || strings.Contains(body, "secret-key") {
+		t.Fatalf("enable = %d %s", patchResp.StatusCode, body)
+	}
+
+	search, err := http.Post(ts.URL+"/api/v1/releases/search", "application/json",
+		strings.NewReader(fmt.Sprintf(`{"indexerId":%d,"query":"movie"}`, created.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	searchBody := m06Body(t, search)
+	if search.StatusCode != http.StatusOK {
+		t.Fatalf("search = %d %s", search.StatusCode, searchBody)
+	}
+	if !strings.Contains(searchBody, "M06.Movie.2024.1080p") || strings.Contains(searchBody, "secret-key") {
+		t.Fatalf("search body = %s", searchBody)
+	}
+	if searchCalls.Load() != 1 {
+		t.Fatalf("search calls = %d", searchCalls.Load())
+	}
+	query := queries.last()
+	for name, want := range map[string]string{"t": "search", "q": "movie", "extended": "1", "apikey": "secret-key"} {
+		if values, ok := query[name]; !ok || len(values) == 0 || values[0] != want {
+			t.Fatalf("provider query %q = %v, want %q (all %v)", name, values, want, query)
+		}
+	}
+	if values, ok := query["limit"]; ok {
+		t.Fatalf("search carried limit = %v", values)
+	}
+
+	// The same rows are live to a permitted actor and absent to a denied one.
+	listResp, err := http.Get(ts.URL + "/api/v1/indexers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listBody := m06Body(t, listResp)
+	if listResp.StatusCode != http.StatusOK || !strings.Contains(listBody, `"key":"news"`) || strings.Contains(listBody, "secret-key") {
+		t.Fatalf("list = %d %s", listResp.StatusCode, listBody)
+	}
+
+	denied, _ := m06HTTPServer(t, auth.RightLibraryRead)
+	deniedList, err := http.Get(denied.URL + "/api/v1/indexers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deniedBody := m06Body(t, deniedList)
+	if deniedList.StatusCode != http.StatusForbidden || strings.Contains(deniedBody, "News") {
+		t.Fatalf("denied list = %d %s", deniedList.StatusCode, deniedBody)
+	}
+	testDenied, err := http.Post(denied.URL+fmt.Sprintf("/api/v1/indexers/%d/test", created.ID), "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := m06Body(t, testDenied); testDenied.StatusCode != http.StatusForbidden {
+		t.Fatalf("denied test = %d %s", testDenied.StatusCode, body)
+	}
+}
+
+// TestM06IndexerSettingsHTTP proves the generated settings schema is rendered
+// from the backend inventory and the RSS compare-and-swap refuses a stale edit.
+func TestM06IndexerSettingsHTTP(t *testing.T) {
+	ts, _ := m06HTTPServer(t, auth.RightProvidersManage)
+	resp, err := http.Get(ts.URL + "/api/v1/settings/indexers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := m06Body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("settings = %d %s", resp.StatusCode, body)
+	}
+	var settings IndexerSettings
+	if err := jsonDecode(body, &settings); err != nil {
+		t.Fatal(err)
+	}
+	if len(settings.Fields) != 11 {
+		t.Fatalf("fields = %+v", settings.Fields)
+	}
+	names := make(map[string]IndexerField, len(settings.Fields))
+	for _, field := range settings.Fields {
+		names[field.Name] = field
+	}
+	if names["apiKey"].Kind != "secret" || names["baseUrl"].Kind != "text" || names["apiLimit"].Kind != "number" {
+		t.Fatalf("field inventory = %+v", settings.Fields)
+	}
+	if len(names["kind"].Options) != 2 || names["kind"].Options[0] != "newznab" || names["kind"].Options[1] != "torznab" {
+		t.Fatalf("kind options = %+v", names["kind"].Options)
+	}
+	if settings.RSS.Minutes != 30 || settings.RSS.Clamped != 30 || !settings.RSS.Enabled || settings.RSS.Revision != 1 {
+		t.Fatalf("rss = %+v", settings.RSS)
+	}
+
+	save := func(minutes, revision int) (*http.Response, string) {
+		request, err := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/settings/indexers",
+			strings.NewReader(fmt.Sprintf(`{"rssMinutes":%d,"expectedRevision":%d}`, minutes, revision)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response, m06Body(t, response)
+	}
+	saved, savedBody := save(5, 1)
+	if saved.StatusCode != http.StatusOK || !strings.Contains(savedBody, `"clamped":10`) {
+		t.Fatalf("save = %d %s", saved.StatusCode, savedBody)
+	}
+	stale, staleBody := save(6, 1)
+	if stale.StatusCode != http.StatusConflict || !strings.Contains(staleBody, "revision_conflict") {
+		t.Fatalf("stale save = %d %s", stale.StatusCode, staleBody)
+	}
+	denied, _ := m06HTTPServer(t, auth.RightLibraryRead)
+	deniedResp, err := http.Get(denied.URL + "/api/v1/settings/indexers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m06Body(t, deniedResp); deniedResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("denied settings = %d %s", deniedResp.StatusCode, got)
+	}
+}
+
+func jsonDecode(body string, target any) error {
+	return json.Unmarshal([]byte(body), target)
 }

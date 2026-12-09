@@ -148,8 +148,11 @@ type Capabilities struct {
 	Revision       int64    `json:"revision"`
 	Protocol       string   `json:"protocol"`
 	Representation string   `json:"representation"`
+	Version        string   `json:"version,omitempty"`
 	SearchModes    []Mode   `json:"searchModes"`
 	PageLimit      *uint16  `json:"pageLimit,omitempty"`
+	PageDefault    *uint16  `json:"pageDefault,omitempty"`
+	Categories     []int    `json:"categories,omitempty"`
 }
 
 // Mode is one search mode the source answered about.

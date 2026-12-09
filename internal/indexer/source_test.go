@@ -256,14 +256,15 @@ func TestReadUnreadableKey(t *testing.T) {
 // unauthenticated answer are failed Tests with a recorded status.
 func TestCapsRefusals(t *testing.T) {
 	cases := []struct {
-		name string
-		body string
-		code int
+		name   string
+		body   string
+		code   int
+		reason string
 	}{
-		{name: "error document", body: `<error code="100" description="bad key"/>`, code: 200},
-		{name: "missing limits", body: `<caps><server version="1.0"/></caps>`, code: 200},
-		{name: "malformed", body: `<caps`, code: 200},
-		{name: "unauthorized", body: `no`, code: 401},
+		{name: "error document", body: `<error code="100" description="bad key"/>`, code: 200, reason: "provider_auth"},
+		{name: "missing limits", body: `<caps><server version="1.0"/></caps>`, code: 200, reason: "provider_partial"},
+		{name: "malformed", body: `<caps`, code: 200, reason: "provider_body"},
+		{name: "unauthorized", body: `no`, code: 401, reason: "test_failed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -284,8 +285,8 @@ func TestCapsRefusals(t *testing.T) {
 			if err != nil || status.State != "failed" {
 				t.Fatalf("status = %+v, %v, want failed", status, err)
 			}
-			if status.Reason != "test_failed" {
-				t.Fatalf("failed reason = %q, want the documented test_failed", status.Reason)
+			if status.Reason != tc.reason {
+				t.Fatalf("failed reason = %q, want %q", status.Reason, tc.reason)
 			}
 		})
 	}

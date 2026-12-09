@@ -53,12 +53,19 @@ type IndexerID struct {
 	ID int64 `path:"id" minimum:"1"`
 }
 
-// IndexerCapability is the admitted knowledge of one source.
+// IndexerCapability is the admitted knowledge of one source. A supported mode is
+// advertised; a declared-unsupported one is named separately so it stays
+// explicit rather than reading as an unmentioned capability.
 type IndexerCapability struct {
 	Protocol       string   `json:"protocol" enum:"torrent,usenet"`
 	Representation string   `json:"representation" enum:"newznab,torznab,rss"`
+	Version        string   `json:"version,omitempty"`
 	SearchModes    []string `json:"searchModes"`
-	PageLimit      *uint16  `json:"pageLimit,omitempty"`
+	// UnsupportedModes lists only modes the provider declared unavailable.
+	UnsupportedModes []string `json:"unsupportedModes,omitempty"`
+	PageLimit        *uint16  `json:"pageLimit,omitempty"`
+	PageDefault      *uint16  `json:"pageDefault,omitempty"`
+	Categories       []int    `json:"categories,omitempty"`
 }
 
 // IndexerStatus is one source's recorded health.
@@ -92,10 +99,11 @@ type IndexerPullResult struct {
 
 // IndexerField is one generated form field the settings surface renders.
 type IndexerField struct {
-	Name     string `json:"name" minLength:"1" maxLength:"64"`
-	Label    string `json:"label" minLength:"1" maxLength:"200"`
-	Kind     string `json:"kind" enum:"text,secret,number,boolean"`
-	Required bool   `json:"required"`
+	Name     string   `json:"name" minLength:"1" maxLength:"64"`
+	Label    string   `json:"label" minLength:"1" maxLength:"200"`
+	Kind     string   `json:"kind" enum:"text,secret,number,boolean"`
+	Required bool     `json:"required"`
+	Options  []string `json:"options,omitempty" maxItems:"16"`
 }
 
 // IndexerRSS is the clamped RSS sync interval in minutes.
@@ -302,6 +310,12 @@ func indexerProblem(err error) error {
 		return NewProblem(http.StatusConflict, "indexer_in_use")
 	case errors.Is(err, indexer.ErrSourceExists):
 		return NewProblem(http.StatusConflict, "indexer_exists")
+	case errors.Is(err, indexer.ErrProviderAuth):
+		return NewProblem(http.StatusUnprocessableEntity, "provider_auth_failed")
+	case errors.Is(err, indexer.ErrProviderBody):
+		return NewProblem(http.StatusUnprocessableEntity, "provider_body_rejected")
+	case errors.Is(err, indexer.ErrProviderPartial):
+		return NewProblem(http.StatusUnprocessableEntity, "provider_caps_incomplete")
 	case errors.Is(err, indexer.ErrTestFailed):
 		return NewProblem(http.StatusUnprocessableEntity, "indexer_test_failed")
 	case errors.Is(err, indexer.ErrPullFailed):
@@ -323,12 +337,12 @@ func indexerOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "createIndexer", Method: http.MethodPost, Path: Prefix + "/indexers", Summary: "Add a configured indexer", Tags: []string{"settings"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.createIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
-			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"indexer_exists"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"indexer_exists"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "updateIndexer", Method: http.MethodPatch, Path: Prefix + "/indexers/{id}", Summary: "Edit a configured indexer", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.updateIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
-			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 409: {"revision_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 409: {"revision_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "deleteIndexer", Method: http.MethodDelete, Path: Prefix + "/indexers/{id}", Summary: "Remove a configured indexer", Tags: []string{"settings"}, DefaultStatus: http.StatusNoContent},
@@ -338,7 +352,7 @@ func indexerOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "testIndexer", Method: http.MethodPost, Path: Prefix + "/indexers/{id}/test", Summary: "Test a configured indexer", Tags: []string{"settings"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.testIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
-			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 422: {"indexer_test_failed"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 422: {"indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "pullIndexers", Method: http.MethodPost, Path: Prefix + "/indexers/pull", Summary: "Pull indexers from Prowlarr", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
@@ -356,4 +370,73 @@ func indexerOperations(h *handlers) []operation {
 			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"revision_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
 		},
 	}
+}
+
+// IndexerFieldSchema is the admitted provider form inventory. The settings form
+// renders these fields; the source owner validates the submitted values.
+func IndexerFieldSchema() []IndexerField {
+	return []IndexerField{
+		{Name: "key", Label: "Key", Kind: "text", Required: true},
+		{Name: "name", Label: "Name", Kind: "text", Required: true},
+		{Name: "kind", Label: "Kind", Kind: "text", Required: true, Options: []string{"newznab", "torznab"}},
+		{Name: "baseUrl", Label: "Base URL", Kind: "text", Required: true},
+		{Name: "apiPath", Label: "API path", Kind: "text"},
+		{Name: "apiKey", Label: "API key", Kind: "secret"},
+		{Name: "enabled", Label: "Enabled", Kind: "boolean"},
+		{Name: "apiLimit", Label: "API limit", Kind: "number", Required: true},
+		{Name: "apiWindowSeconds", Label: "API window", Kind: "number", Required: true},
+		{Name: "grabLimit", Label: "Grab limit", Kind: "number", Required: true},
+		{Name: "grabWindowSeconds", Label: "Grab window", Kind: "number", Required: true},
+	}
+}
+
+// IndexerSettingsOf builds the settings surface from the stored interval. The
+// clamp is the same one the RSS pass serves, so the form and the schedule agree.
+func IndexerSettingsOf(setting indexer.RSSSetting) IndexerSettings {
+	clamped, enabled := indexer.RSSMinutes(setting.Minutes)
+	return IndexerSettings{
+		Fields: IndexerFieldSchema(),
+		RSS:    IndexerRSS{Minutes: setting.Minutes, Clamped: clamped, Enabled: enabled, Revision: setting.Revision},
+	}
+}
+
+// IndexerView maps one configured source to its public view. The credential is
+// masked by the owner before it reaches this value.
+func IndexerView(item indexer.Indexer) Indexer {
+	return Indexer{
+		ID: int64(item.ID), Key: item.Key, Name: item.Name, Kind: item.Kind,
+		BaseURL: item.BaseURL, APIPath: item.APIPath, Masked: item.Masked, Unreadable: item.Unreadable,
+		Enabled: item.Enabled, Priority: item.Priority, ConfigRevision: item.ConfigRevision,
+		CapabilityRevision: item.CapabilityRevision, APILimit: item.APILimit,
+		APIWindowSeconds: item.APIWindowSeconds, GrabLimit: item.GrabLimit,
+		GrabWindowSeconds: item.GrabWindowSeconds,
+	}
+}
+
+// IndexerStatusView maps one stored health to its public view.
+func IndexerStatusView(status indexer.Status) IndexerStatus {
+	return IndexerStatus{
+		State: status.State, Reason: status.Reason, ConfigRevision: status.ConfigRevision,
+		CapabilityRevision: status.CapabilityRevision, LastTestAt: status.LastTestAt, Revision: status.Revision,
+	}
+}
+
+// IndexerCapabilityView maps the admitted knowledge to the public view. Only a
+// supported mode is advertised as available; a declared-unsupported one is
+// named in its own list, and an unknown mode stays out of both and is never
+// inferred from a default.
+func IndexerCapabilityView(caps indexer.Capabilities) IndexerCapability {
+	out := IndexerCapability{
+		Protocol: caps.Protocol, Representation: caps.Representation, Version: caps.Version,
+		PageLimit: caps.PageLimit, PageDefault: caps.PageDefault, Categories: caps.Categories,
+	}
+	for _, mode := range caps.SearchModes {
+		switch mode.State {
+		case "supported":
+			out.SearchModes = append(out.SearchModes, mode.Mode)
+		case "unsupported":
+			out.UnsupportedModes = append(out.UnsupportedModes, mode.Mode)
+		}
+	}
+	return out
 }

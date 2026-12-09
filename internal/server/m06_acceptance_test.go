@@ -1,0 +1,135 @@
+//go:build e2e && unix
+
+package server
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ViktorsBaikers/Boxset/internal/api"
+	"github.com/ViktorsBaikers/Boxset/internal/indexer"
+	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/secret"
+	"github.com/ViktorsBaikers/Boxset/internal/store"
+)
+
+// m06Caps and m06Feed are one neutral recorded Newznab pair. No live provider
+// is contacted and no credential appears in either body.
+const m06Caps = `<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <server version="0.1" title="Neutral Newznab"/>
+  <limits max="60" default="25"/>
+  <searching><search available="yes" supportedParams="q"/><movie-search available="yes" supportedParams="q,imdbid"/></searching>
+  <categories><category id="2000" name="Movies"/></categories>
+</caps>`
+
+const m06Feed = `<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<title>Neutral Newznab</title>
+<item><title>M06.Reach.2024.1080p</title><link>https://peer.test/get/11</link><guid>m06-11</guid>
+<enclosure url="https://peer.test/get/11" length="1183105773" type="application/x-nzb"/>
+<newznab:attr name="size" value="1183105773"/><newznab:attr name="tmdbid" value="603"/></item>
+</channel></rss>`
+
+// TestM06SourceReach drives the real configured source through the actual
+// Server: save, caps Test, authorized query, then a reopened installation that
+// still holds the accepted configuration and credential. The query result is
+// the Source's own retained release, not an eligibility or grab claim.
+func TestM06SourceReach(t *testing.T) {
+	dir := t.TempDir()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The reopened configuration must still present the sealed credential;
+		// an empty or wrong key is refused here rather than served.
+		if r.URL.Query().Get("apikey") != "secret-key" {
+			http.Error(w, "wrong key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get("t") == "caps" {
+			_, _ = fmt.Fprint(w, m06Caps)
+			return
+		}
+		_, _ = fmt.Fprint(w, m06Feed)
+	}))
+	defer provider.Close()
+
+	db, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	srv.Attach(Backend{DB: db, Indexer: source, SchemaVersion: 4, Version: "test"})
+
+	input := api.IndexerInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: provider.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}
+	saved, err := srv.SaveIndexer(t.Context(), input, 0)
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if strings.Contains(saved.Masked, "secret-key") || !strings.HasPrefix(saved.Masked, "••••") {
+		t.Fatalf("masked = %q", saved.Masked)
+	}
+	caps, status, err := srv.TestIndexer(t.Context(), saved.ID)
+	if err != nil || status.State != "ok" {
+		t.Fatalf("test = %+v %+v %v", caps, status, err)
+	}
+	if caps.Version != "0.1" || caps.PageDefault == nil || *caps.PageDefault != 25 || len(caps.SearchModes) == 0 {
+		t.Fatalf("caps = %+v", caps)
+	}
+	input.Key, input.ExpectedRevision, input.Enabled = saved.Key, saved.ConfigRevision, true
+	// The enable edit keeps the tested values; the API key is omitted so the
+	// sealed credential stays in place.
+	input.APIKey = ""
+	enabled, err := srv.SaveIndexer(t.Context(), input, saved.ID)
+	if err != nil || !enabled.Enabled {
+		t.Fatalf("enable = %+v %v", enabled, err)
+	}
+	result, err := srv.SearchIndexer(t.Context(), saved.ID, "reach")
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if result.State != "complete" || len(result.Releases) != 1 || result.Releases[0].SizeBytes != 1183105773 {
+		t.Fatalf("search = %+v", result)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	restarted, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenedSource := indexer.New(reopened, client, secret.New(reopened, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	restarted.Attach(Backend{DB: reopened, Indexer: reopenedSource, SchemaVersion: 4, Version: "test"})
+	list, err := restarted.ListIndexers(t.Context())
+	if err != nil || len(list) != 1 || list[0].Key != "news" || !list[0].Enabled || strings.Contains(list[0].Masked, "secret-key") {
+		t.Fatalf("reopened list = %+v %v", list, err)
+	}
+	afterRestart, err := restarted.SearchIndexer(t.Context(), list[0].ID, "reach")
+	if err != nil || afterRestart.State != "complete" || len(afterRestart.Releases) != 1 {
+		t.Fatalf("reopened search = %+v %v", afterRestart, err)
+	}
+	if afterRestart.Releases[0].Ref.SourceID != indexer.SourceID(list[0].ID) {
+		t.Fatalf("reopened release source = %+v", afterRestart.Releases[0].Ref)
+	}
+}

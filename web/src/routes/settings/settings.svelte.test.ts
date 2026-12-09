@@ -407,7 +407,9 @@ test('a refused indexer test keeps its own reason and a zero RSS interval stays 
 		.element(page.getByText('RSS is disabled while the interval is zero or below.'))
 		.toBeVisible();
 	await page.getByRole('button', { name: 'Test News' }).click();
-	await expect.element(page.getByText('News failed: indexer_test_failed.')).toBeVisible();
+	await expect
+		.element(page.getByText('News could not be tested. Check the connection and test again.'))
+		.toBeVisible();
 });
 
 test('an account without provider management sees the indexer refusal, never the form', async () => {

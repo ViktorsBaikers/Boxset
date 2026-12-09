@@ -1,9 +1,11 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import {
 		indexers,
 		createIndexer,
 		updateIndexer,
+		deleteIndexer,
 		testIndexer,
 		pullIndexers,
 		indexerSettings,
@@ -25,13 +27,39 @@
 	let testing = $state(0);
 	let enabling = $state(0);
 	let saving = $state(false);
+	let editing = $state(0);
+	let editRevision = $state(0);
+	let confirming = $state(0);
+	let removing = $state(0);
 	let pulling = $state(false);
 	let pullUrl = $state('');
 	let pullKey = $state('');
 	let rssDraft = $state(30);
 	let form = $state<Record<string, string | number | boolean>>({});
+	let editEnabled = $state(false);
+	let formHeading = $state<HTMLHeadingElement>();
+	let list = $state<HTMLUListElement>();
 
 	const fields = $derived<IndexerField[]>(settings?.fields ?? []);
+	const editName = $derived(items.find((item) => item.id === editing)?.name ?? '');
+
+	// Every blank form starts from the same provider default, so the kind select
+	// always holds a valid value after add, save, cancel or a reload.
+	function defaultForm(): Record<string, string | number | boolean> {
+		return {
+			key: '',
+			name: '',
+			kind: 'newznab',
+			baseUrl: '',
+			apiPath: '/api',
+			apiKey: '',
+			enabled: false,
+			apiLimit: 1,
+			apiWindowSeconds: 60,
+			grabLimit: 1,
+			grabWindowSeconds: 60
+		};
+	}
 
 	function label(field: IndexerField): string {
 		switch (field.name) {
@@ -89,6 +117,22 @@
 		return error instanceof ApiError && error.code === 'indexer_test_failed';
 	}
 
+	// A provider refusal names a plain cause and the next action, never the raw
+	// protocol token.
+	function refusal(error: unknown, name: string): string {
+		const code = error instanceof ApiError ? error.code : 'offline';
+		switch (code) {
+			case 'provider_auth_failed':
+				return m.settings_indexers_failed_auth({ name });
+			case 'provider_body_rejected':
+				return m.settings_indexers_failed_body({ name });
+			case 'provider_caps_incomplete':
+				return m.settings_indexers_failed_partial({ name });
+			default:
+				return m.settings_indexers_failed_generic({ name });
+		}
+	}
+
 	async function load() {
 		phase = 'loading';
 		status = '';
@@ -98,19 +142,7 @@
 			settings = loaded;
 			rssDraft = loaded.rss.minutes;
 			if (Object.keys(form).length === 0) {
-				form = {
-					key: '',
-					name: '',
-					kind: 'newznab',
-					baseUrl: '',
-					apiPath: '/api',
-					apiKey: '',
-					enabled: false,
-					apiLimit: 1,
-					apiWindowSeconds: 60,
-					grabLimit: 1,
-					grabWindowSeconds: 60
-				};
+				form = defaultForm();
 			}
 			phase = list.length === 0 ? 'empty' : 'ready';
 		} catch (error) {
@@ -139,15 +171,141 @@
 		};
 	}
 
+	async function submit() {
+		if (editing) {
+			await saveEdit();
+			return;
+		}
+		await add();
+	}
+
+	function startEdit(item: Indexer) {
+		editing = item.id;
+		editRevision = item.configRevision;
+		editEnabled = item.enabled;
+		confirming = 0;
+		status = '';
+		form = {
+			key: item.key,
+			name: item.name,
+			kind: item.kind,
+			baseUrl: item.baseUrl,
+			apiPath: item.apiPath,
+			apiKey: '',
+			enabled: item.enabled,
+			apiLimit: item.apiLimit,
+			apiWindowSeconds: item.apiWindowSeconds,
+			grabLimit: item.grabLimit,
+			grabWindowSeconds: item.grabWindowSeconds
+		};
+		void tick().then(() => formHeading?.focus());
+	}
+
+	function cancelEdit() {
+		editing = 0;
+		editRevision = 0;
+		editEnabled = false;
+		form = defaultForm();
+		status = '';
+	}
+
+	// testedConfigChanged reports whether the edit would move the row off the
+	// provider configuration its Test admitted, using the same comparison the
+	// source owner applies before it lets an enabled row stay enabled.
+	function testedConfigChanged(): boolean {
+		const item = items.find((current) => current.id === editing);
+		if (!item) return true;
+		const value = (name: string) => String(form[name] ?? '');
+		const baseUrl = value('baseUrl').replace(/\/+$/, '');
+		const apiPath = value('apiPath') === '' ? '/api' : value('apiPath');
+		return (
+			value('name') !== item.name ||
+			(value('kind') === 'torznab' ? 'torznab' : 'newznab') !== item.kind ||
+			baseUrl !== item.baseUrl ||
+			(apiPath.startsWith('/') ? apiPath : `/${apiPath}`) !== item.apiPath ||
+			value('apiKey') !== '' ||
+			Number(value('apiLimit')) !== item.apiLimit ||
+			Number(value('apiWindowSeconds')) !== item.apiWindowSeconds ||
+			Number(value('grabLimit')) !== item.grabLimit ||
+			Number(value('grabWindowSeconds')) !== item.grabWindowSeconds
+		);
+	}
+
+	async function saveEdit() {
+		saving = true;
+		status = m.settings_indexers_saving();
+		try {
+			// The tested configuration is what the stored row holds. A changed
+			// one cannot stay enabled, so the save disables it and the answer
+			// says so instead of pretending nothing changed.
+			const changed = testedConfigChanged();
+			const updated = await updateIndexer(editing, {
+				...input(),
+				enabled: editEnabled && !changed,
+				expectedRevision: editRevision
+			});
+			items = items.map((current) => (current.id === updated.id ? updated : current));
+			status =
+				editEnabled && !updated.enabled
+					? m.settings_indexers_saved_disabled({ name: updated.name })
+					: m.settings_indexers_saved({ name: updated.name });
+			editing = 0;
+			editRevision = 0;
+			editEnabled = false;
+			form = defaultForm();
+		} catch (error) {
+			status = denied(error)
+				? m.settings_indexers_denied()
+				: conflict(error)
+					? m.settings_indexers_stale()
+					: invalid(error)
+						? m.settings_indexers_invalid()
+						: m.settings_indexers_error();
+		} finally {
+			saving = false;
+		}
+	}
+
+	async function remove(item: Indexer) {
+		removing = item.id;
+		status = m.settings_indexers_removing({ name: item.name });
+		try {
+			await deleteIndexer(item.id);
+			const index = items.findIndex((current) => current.id === item.id);
+			items = items.filter((current) => current.id !== item.id);
+			phase = items.length === 0 ? 'empty' : 'ready';
+			confirming = 0;
+			if (editing === item.id) cancelEdit();
+			status = m.settings_indexers_removed({ name: item.name });
+			void tick().then(() => {
+				// Focus the row that took the removed one's place; a last row
+				// hands focus back to the form heading.
+				const next = items[index === -1 ? 0 : index];
+				const target = next
+					? list?.querySelector<HTMLButtonElement>(`[data-remove="${next.id}"]`)
+					: undefined;
+				(target ?? formHeading)?.focus();
+			});
+		} catch (error) {
+			status = denied(error)
+				? m.settings_indexers_denied()
+				: error instanceof ApiError && error.code === 'indexer_in_use'
+					? m.settings_indexers_in_use()
+					: m.settings_indexers_error();
+		} finally {
+			removing = 0;
+		}
+	}
+
 	async function add() {
 		saving = true;
-		status = '';
+		status = m.settings_indexers_saving();
 		try {
 			const created = await createIndexer(input());
 			items = [...items, created];
 			phase = 'ready';
 			status = m.settings_indexers_saved({ name: created.name });
-			form = {};
+			form = defaultForm();
 		} catch (error) {
 			status = denied(error)
 				? m.settings_indexers_denied()
@@ -166,14 +324,22 @@
 		status = m.settings_indexers_testing({ name: item.name });
 		try {
 			const result = await testIndexer(item.id);
-			status = m.settings_indexers_ok({
-				name: item.name,
-				protocol: result.capabilities.protocol,
-				representation: result.capabilities.representation
-			});
+			const unsupported = result.capabilities.unsupportedModes ?? [];
+			status =
+				unsupported.length > 0
+					? m.settings_indexers_unsupported({
+							name: item.name,
+							protocol: result.capabilities.protocol,
+							representation: result.capabilities.representation,
+							modes: unsupported.join(', ')
+						})
+					: m.settings_indexers_ok({
+							name: item.name,
+							protocol: result.capabilities.protocol,
+							representation: result.capabilities.representation
+						});
 		} catch (error) {
-			const code = error instanceof ApiError ? error.code : 'offline';
-			status = m.settings_indexers_failed({ name: item.name, reason: code });
+			status = refusal(error, item.name);
 		} finally {
 			testing = 0;
 		}
@@ -203,7 +369,7 @@
 			status = denied(error)
 				? m.settings_indexers_denied()
 				: testFailed(error)
-					? m.settings_indexers_failed({ name: item.name, reason: 'indexer_test_failed' })
+					? m.settings_indexers_failed_generic({ name: item.name })
 					: conflict(error)
 						? m.settings_indexers_stale()
 						: invalid(error)
@@ -310,7 +476,7 @@
 		{#if phase === 'empty'}
 			<p role="status" class="text-body text-ink-muted">{m.settings_indexers_empty()}</p>
 		{:else}
-			<ul class="flex flex-col gap-3">
+			<ul class="flex flex-col gap-3" bind:this={list}>
 				{#each items as item (item.id)}
 					<li class="rounded-board border border-rule bg-board p-4">
 						<div class="flex flex-wrap items-center gap-3">
@@ -335,6 +501,45 @@
 									onclick={() => enable(item)}
 								>
 									{m.settings_indexers_enable({ name: item.name })}
+								</Button>
+							{/if}
+							<Button
+								variant="ghost"
+								disabled={!editable || saving}
+								aria-label={m.settings_indexers_edit({ name: item.name })}
+								onclick={() => startEdit(item)}
+							>
+								{m.settings_indexers_edit({ name: item.name })}
+							</Button>
+							{#if confirming === item.id}
+								<Button
+									variant="ghost"
+									disabled={!editable || removing === item.id}
+									aria-label={m.settings_indexers_confirm_remove({ name: item.name })}
+									onclick={() => remove(item)}
+								>
+									{m.settings_indexers_confirm_remove({ name: item.name })}
+								</Button>
+								<Button
+									variant="ghost"
+									disabled={!editable || removing === item.id}
+									onclick={() => {
+										confirming = 0;
+									}}
+								>
+									{m.settings_indexers_cancel()}
+								</Button>
+							{:else}
+								<Button
+									variant="ghost"
+									disabled={!editable || removing === item.id}
+									aria-label={m.settings_indexers_remove({ name: item.name })}
+									data-remove={item.id}
+									onclick={() => {
+										confirming = item.id;
+									}}
+								>
+									{m.settings_indexers_remove({ name: item.name })}
 								</Button>
 							{/if}
 						</div>
@@ -375,10 +580,14 @@
 				class="flex flex-col gap-3 rounded-board border border-rule bg-board p-4"
 				onsubmit={(event) => {
 					event.preventDefault();
-					void add();
+					void submit();
 				}}
 			>
-				<h3 class="text-control text-ink">{m.settings_indexers_add()}</h3>
+				<h3 class="text-control text-ink" tabindex="-1" bind:this={formHeading}>
+					{editing
+						? m.settings_indexers_edit_title_name({ name: editName })
+						: m.settings_indexers_add()}
+				</h3>
 				<div class="flex flex-wrap gap-3">
 					{#each fields as field (field.name)}
 						{#if field.name === 'enabled'}
@@ -394,6 +603,16 @@
 											form[field.name] = event.currentTarget.checked;
 										}}
 									/>
+								{:else if field.options?.length}
+									<select
+										class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
+										bind:value={form[field.name]}
+										required={field.required}
+									>
+										{#each field.options as option (option)}
+											<option value={option}>{option}</option>
+										{/each}
+									</select>
 								{:else}
 									<input
 										type={field.kind === 'secret'
@@ -410,9 +629,16 @@
 						{/if}
 					{/each}
 				</div>
-				<Button type="submit" variant="primary" disabled={saving}>
-					{m.settings_indexers_add()}
-				</Button>
+				<div class="flex flex-wrap gap-3">
+					<Button type="submit" variant="primary" disabled={saving}>
+						{editing ? m.settings_indexers_save() : m.settings_indexers_add()}
+					</Button>
+					{#if editing}
+						<Button variant="ghost" disabled={saving} onclick={cancelEdit}>
+							{m.settings_indexers_cancel()}
+						</Button>
+					{/if}
+				</div>
 			</form>
 		{/if}
 	{/if}

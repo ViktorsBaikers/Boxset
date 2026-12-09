@@ -83,26 +83,6 @@ type PullResult struct {
 	Sources []Indexer `json:"sources"`
 }
 
-// capsDocument is the Newznab/Torznab caps answer.
-type capsDocument struct {
-	Error struct {
-		Code        string `xml:"code,attr"`
-		Description string `xml:"description,attr"`
-	} `xml:"error"`
-	Server struct {
-		Version string `xml:"version,attr"`
-	} `xml:"server"`
-	Limits struct {
-		Max int `xml:"max,attr"`
-	} `xml:"limits"`
-	Categories struct {
-		Category []struct {
-			ID   int    `xml:"id,attr"`
-			Name string `xml:"name,attr"`
-		} `xml:"category"`
-	} `xml:"categories"`
-}
-
 // Test performs one caps exchange and records exactly what the source answered.
 // A failed Test records failed and never changes the configuration to enabled.
 func (s *Source) Test(ctx context.Context, id SourceID) (Capabilities, Status, error) {
@@ -154,39 +134,7 @@ func (s *Source) test(ctx context.Context, row storedb.IndexerConfig) (Capabilit
 	if err != nil {
 		return Capabilities{}, fmt.Errorf("%w: %v", ErrTestFailed, err)
 	}
-	var document capsDocument
-	if err := xml.Unmarshal([]byte(response.Body), &document); err != nil {
-		return Capabilities{}, fmt.Errorf("%w: caps malformed", ErrTestFailed)
-	}
-	if document.Error.Code != "" || document.Error.Description != "" {
-		return Capabilities{}, fmt.Errorf("%w: caps error_document", ErrTestFailed)
-	}
-	if document.Server.Version == "" || document.Limits.Max < 1 {
-		return Capabilities{}, fmt.Errorf("%w: caps incomplete", ErrTestFailed)
-	}
-	return capabilityOf(row, document), nil
-}
-
-// capabilityOf turns one admitted caps answer into the stored value.
-func capabilityOf(row storedb.IndexerConfig, document capsDocument) Capabilities {
-	protocol := "usenet"
-	if row.Kind == "torznab" {
-		protocol = "torrent"
-	}
-	modes := []Mode{
-		{Mode: "movie", State: "supported"},
-		{Mode: "text", State: "supported"},
-		{Mode: "rss", State: "supported"},
-	}
-	var page *uint16
-	if document.Limits.Max > 0 && document.Limits.Max <= 1000 {
-		value := uint16(document.Limits.Max)
-		page = &value
-	}
-	return Capabilities{
-		SourceID: SourceID(row.ID), ConfigRevision: row.ConfigRevision,
-		Protocol: protocol, Representation: row.Kind, SearchModes: modes, PageLimit: page,
-	}
+	return newznabCapabilities(row, response.Body)
 }
 
 // recordTest persists the capability and status atomically. A failed test
@@ -244,6 +192,12 @@ func (s *Source) recordTest(ctx context.Context, row storedb.IndexerConfig, caps
 // peer's text, a URL or a credential.
 func reasonWord(err error) string {
 	switch {
+	case errors.Is(err, ErrProviderAuth):
+		return "provider_auth"
+	case errors.Is(err, ErrProviderBody):
+		return "provider_body"
+	case errors.Is(err, ErrProviderPartial):
+		return "provider_partial"
 	case errors.Is(err, ErrTestFailed):
 		return "test_failed"
 	case errors.Is(err, context.Canceled):
@@ -302,12 +256,7 @@ func (s *Source) RSS(ctx context.Context, id SourceID, storedMinutes int, park f
 	if err != nil {
 		return RSSResult{}, err
 	}
-	endpoint := apiURL(base, row.ApiPath)
-	query := endpoint.Query()
-	query.Set("t", "search")
-	query.Set("extended", "1")
-	query.Set("limit", strconv.Itoa(rssFeedPage))
-	endpoint.RawQuery = query.Encode()
+	endpoint := newznabSearchQuery(apiURL(base, row.ApiPath), "", rssFeedPage)
 	return s.runRead(ctx, row, origin, endpoint, "indexer.rss", park, false, func() (SearchID, QueryID, error) {
 		return s.openSearch(ctx, row, "rss", "rss")
 	})
@@ -341,6 +290,12 @@ func (s *Source) runRead(ctx context.Context, row storedb.IndexerConfig, origin 
 	if err != nil {
 		_ = s.closeRSSSearch(ctx, searchID, queryID, "unavailable", "", 0)
 		return RSSResult{SearchID: searchID, State: "unavailable"}, err
+	}
+	if refusal := newznabFeedRefusal(response.Body); refusal != nil {
+		reason := reasonWord(refusal)
+		s.RecordFailure(ctx, SourceID(row.ID), reason)
+		_ = s.closeRSSSearch(ctx, searchID, queryID, "unavailable", reason, 0)
+		return RSSResult{SearchID: searchID, State: "unavailable"}, refusal
 	}
 	items, skipped, err := parseFeed(response.Body)
 	if err != nil {
@@ -975,21 +930,57 @@ func (s *Source) Search(ctx context.Context, id SourceID, text string) (RSSResul
 		}
 		return RSSResult{}, ErrSourceDisabled
 	}
+	// The requested mode is dispatched only when the stored capability answer did
+	// not declare it unavailable. A missing or stale answer stays unknown.
+	state, err := s.storedModeState(ctx, row, "movie")
+	if err != nil {
+		return RSSResult{}, err
+	}
+	if state == "unsupported" {
+		return RSSResult{}, ErrCapabilityUnsupported
+	}
 	origin, _, base, err := originOf(row)
 	if err != nil {
 		return RSSResult{}, err
 	}
-	endpoint := apiURL(base, row.ApiPath)
-	query := endpoint.Query()
-	query.Set("t", "search")
-	query.Set("q", text)
-	query.Set("extended", "1")
-	endpoint.RawQuery = query.Encode()
+	endpoint := newznabSearchQuery(apiURL(base, row.ApiPath), text, 0)
 	// A finite search runs its send directly: only a caller that owns an attempt
 	// can hand a slot back while the send waits.
 	return s.runRead(ctx, row, origin, endpoint, "indexer.search", nil, true, func() (SearchID, QueryID, error) {
 		return s.openSearch(ctx, row, "interactive", text)
 	})
+}
+
+// storedModeState returns the declared state of one search mode from the stored
+// capability snapshot. An absent snapshot, a snapshot of another configuration
+// and a mode the provider did not mention are all unknown.
+func (s *Source) storedModeState(ctx context.Context, row storedb.IndexerConfig, mode string) (string, error) {
+	var payload string
+	var configRevision int64
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		caps, err := storedb.New(tx).GetIndexerCapability(ctx, row.ID)
+		payload, configRevision = caps.Payload, caps.ConfigRevision
+		return err
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if configRevision != row.ConfigRevision {
+		return "", nil
+	}
+	var caps Capabilities
+	if err := json.Unmarshal([]byte(payload), &caps); err != nil {
+		return "", nil
+	}
+	for _, candidate := range caps.SearchModes {
+		if candidate.Mode == mode {
+			return candidate.State, nil
+		}
+	}
+	return "", nil
 }
 
 // Pull imports indexer definitions from one Prowlarr instance. It is one-shot:

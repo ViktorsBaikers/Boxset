@@ -149,6 +149,19 @@ func TestIndexerAPI(t *testing.T) {
 	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &problem); code != 422 || problem.Code != "indexer_test_failed" {
 		t.Fatalf("failed test = %d %+v", code, problem)
 	}
+	for _, refusal := range []struct {
+		err  error
+		code string
+	}{
+		{indexer.ErrProviderAuth, "provider_auth_failed"},
+		{indexer.ErrProviderBody, "provider_body_rejected"},
+		{indexer.ErrProviderPartial, "provider_caps_incomplete"},
+	} {
+		fake.testErr = refusal.err
+		if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &problem); code != 422 || problem.Code != refusal.code {
+			t.Fatalf("refused test = %d %+v, want 422 %s", code, problem, refusal.code)
+		}
+	}
 
 	fake.pullErr = indexer.ErrPullFailed
 	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull", IndexerPull{BaseURL: "http://prowlarr.test", APIKey: "k"}, &problem); code != 502 || problem.Code != "indexer_pull_failed" {
@@ -272,6 +285,37 @@ func TestSearchQueueFull(t *testing.T) {
 	resp, problem := searchRoute(t, ts)
 	if resp.StatusCode != http.StatusServiceUnavailable || problem.Code != "queue_full" {
 		t.Fatalf("search = %d %+v, want 503 queue_full", resp.StatusCode, problem)
+	}
+}
+
+// TestSearchCapabilityUnsupported proves a declared-unsupported mode answers the
+// mounted route as an explicit refusal, not an empty success.
+func TestSearchCapabilityUnsupported(t *testing.T) {
+	fake := &indexerFake{searchErr: NewProblem(http.StatusUnprocessableEntity, "capability_unsupported")}
+	ts := indexerServer(t, fake, auth.RightLibraryManage)
+	resp, problem := searchRoute(t, ts)
+	if resp.StatusCode != http.StatusUnprocessableEntity || problem.Code != "capability_unsupported" {
+		t.Fatalf("search = %d %+v, want 422 capability_unsupported", resp.StatusCode, problem)
+	}
+}
+
+// TestIndexerCapabilityViewNamesUnsupportedModes proves a declared-unsupported
+// mode is explicit in the view and is never listed as available.
+func TestIndexerCapabilityViewNamesUnsupportedModes(t *testing.T) {
+	view := IndexerCapabilityView(indexer.Capabilities{
+		Protocol: "usenet", Representation: "newznab",
+		SearchModes: []indexer.Mode{
+			{Mode: "text", State: "supported"},
+			{Mode: "tv", State: "unknown"},
+			{Mode: "audio", State: "unsupported"},
+			{Mode: "book", State: "unsupported"},
+		},
+	})
+	if len(view.SearchModes) != 1 || view.SearchModes[0] != "text" {
+		t.Fatalf("search modes = %v, want the supported text mode only", view.SearchModes)
+	}
+	if len(view.UnsupportedModes) != 2 || view.UnsupportedModes[0] != "audio" || view.UnsupportedModes[1] != "book" {
+		t.Fatalf("unsupported modes = %v, want audio and book", view.UnsupportedModes)
 	}
 }
 

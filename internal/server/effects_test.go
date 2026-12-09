@@ -1931,6 +1931,74 @@ func TestSearchBudgetIsRefused(t *testing.T) {
 	}
 }
 
+// TestSearchCapabilityUnsupported proves a mode the stored caps declare
+// unavailable is refused as the documented 422 before any provider send.
+func TestSearchCapabilityUnsupported(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var searches atomic.Int64
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		searches.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer peer.Close()
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: peer.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(indexer.Capabilities{
+		Protocol: "usenet", Representation: "newznab",
+		SearchModes: []indexer.Mode{{Mode: "movie", State: "unsupported"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		if err := q.UpsertIndexerCapability(ctx, storedb.UpsertIndexerCapabilityParams{
+			SourceID: int64(saved.ID), Revision: 1, ConfigRevision: saved.ConfigRevision,
+			Protocol: "usenet", Representation: "newznab", Payload: string(payload), TestedAt: 1000,
+		}); err != nil {
+			return err
+		}
+		if err := q.UpsertIndexerStatus(ctx, storedb.UpsertIndexerStatusParams{
+			SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision, CapabilityRevision: 1,
+		}); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE indexer_config SET enabled = 1 WHERE id = ?`, int64(saved.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Attach(Backend{Indexer: source})
+	_, err = srv.SearchIndexer(ctx, int64(saved.ID), "Dune")
+	var problem *api.Problem
+	if !errors.As(err, &problem) || problem.Status != http.StatusUnprocessableEntity || problem.Code != "capability_unsupported" {
+		t.Fatalf("search = %v, want 422 capability_unsupported", err)
+	}
+	if searches.Load() != 0 {
+		t.Fatalf("provider got %d calls, want none", searches.Load())
+	}
+}
+
 // repeatBytes yields one unit repeatedly for a fixed byte count.
 type repeatBytes struct {
 	unit []byte

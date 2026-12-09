@@ -4,6 +4,7 @@ import { cleanup, render } from 'vitest-browser-svelte';
 import Profiles from './profiles.svelte';
 import Indexers from './indexers.svelte';
 import Clients from './clients.svelte';
+import AcquisitionSettings from '../acquisition/Settings.svelte';
 import { ApiError } from '../api';
 
 const nav = vi.hoisted(() => ({
@@ -263,7 +264,28 @@ test('an indexer test shows pending, success and the source failure reason', asy
 	api.testIndexer.mockRejectedValue(new ApiError(422, 'indexer_test_failed'));
 	await render(Indexers, { props: { editable: true } });
 	await userEvent.click(page.getByRole('button', { name: 'Test News' }));
-	await expect.element(page.getByText('News failed: indexer_test_failed.')).toBeVisible();
+	await expect
+		.element(page.getByText('News could not be tested. Check the connection and test again.'))
+		.toBeVisible();
+});
+
+test('a test names the search modes the source does not offer', async () => {
+	api.indexers.mockResolvedValue([structuredClone(configuredIndexer)]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.testIndexer.mockResolvedValue({
+		capabilities: {
+			protocol: 'usenet',
+			representation: 'newznab',
+			searchModes: ['movie'],
+			unsupportedModes: ['audio', 'book']
+		},
+		status: { state: 'ok', reason: '', configRevision: 2, capabilityRevision: 1, revision: 2 }
+	});
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.click(page.getByRole('button', { name: 'Test News' }));
+	await expect
+		.element(page.getByText('News answered: usenet newznab. Not offered: audio, book.'))
+		.toBeVisible();
 });
 
 test('enabling a failed indexer names the test failure', async () => {
@@ -272,7 +294,9 @@ test('enabling a failed indexer names the test failure', async () => {
 	api.updateIndexer.mockRejectedValue(new ApiError(422, 'indexer_test_failed'));
 	await render(Indexers, { props: { editable: true } });
 	await userEvent.click(page.getByRole('button', { name: 'Enable News' }));
-	await expect.element(page.getByText('News failed: indexer_test_failed.')).toBeVisible();
+	await expect
+		.element(page.getByText('News could not be tested. Check the connection and test again.'))
+		.toBeVisible();
 });
 
 test('a stale RSS save names the revision conflict', async () => {
@@ -760,4 +784,15 @@ test('unsaved client edits keep the form or leave only on the explicit discard',
 	await userEvent.click(page.getByRole('button', { name: 'Discard and leave' }));
 	expect(nav.goto).toHaveBeenCalledTimes(1);
 	expect(nav.goto).toHaveBeenCalledWith('/library');
+});
+
+test('the acquisition composition mounts the same indexer schema and save path', async () => {
+	api.indexers.mockResolvedValue([structuredClone(configuredIndexer)]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	await render(AcquisitionSettings, { props: { editable: true } });
+	await expect.element(page.getByRole('heading', { name: 'News' })).toBeVisible();
+	await expect.element(page.getByText('••••-key')).toBeVisible();
+	expect(api.indexers).toHaveBeenCalledTimes(1);
+	expect(api.indexerSettings).toHaveBeenCalledTimes(1);
+	await cleanup();
 });

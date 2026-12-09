@@ -262,7 +262,7 @@ func grabOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "searchReleases", Method: http.MethodPost, Path: Prefix + "/releases/search", Summary: "Search one indexer for releases", Tags: []string{"releases"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.searchReleases) }, class: ClassPrincipal, right: auth.RightLibraryManage,
-			errors: refusals,
+			errors: operationErrors(refusals, map[int][]string{http.StatusUnprocessableEntity: {"capability_unsupported"}}),
 		},
 		{
 			op:       huma.Operation{OperationID: "grabRelease", Method: http.MethodPost, Path: Prefix + "/grabs", Summary: "Grab one release", Tags: []string{"releases"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},

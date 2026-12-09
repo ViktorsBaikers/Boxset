@@ -872,6 +872,9 @@ export interface components {
             unreadable?: boolean;
         };
         IndexerCapability: {
+            categories?: number[] | null;
+            /** Format: int32 */
+            pageDefault?: number;
             /** Format: int32 */
             pageLimit?: number;
             /** @enum {string} */
@@ -879,12 +882,15 @@ export interface components {
             /** @enum {string} */
             representation: "newznab" | "torznab" | "rss";
             searchModes: string[] | null;
+            unsupportedModes?: string[] | null;
+            version?: string;
         };
         IndexerField: {
             /** @enum {string} */
             kind: "text" | "secret" | "number" | "boolean";
             label: string;
             name: string;
+            options?: string[] | null;
             required: boolean;
         };
         IndexerInput: {

@@ -523,6 +523,11 @@ func (s *Server) SearchIndexer(ctx context.Context, id int64, query string) (ind
 			return indexer.RSSResult{}, api.NewProblem(http.StatusServiceUnavailable, refused.Reason)
 		}
 	}
+	// A mode the provider declared unavailable is an explicit refusal, never an
+	// empty successful answer.
+	if errors.Is(err, indexer.ErrCapabilityUnsupported) {
+		return indexer.RSSResult{}, api.NewProblem(http.StatusUnprocessableEntity, "capability_unsupported")
+	}
 	return result, err
 }
 
@@ -956,13 +961,7 @@ func (s *Server) TestIndexer(ctx context.Context, id int64) (api.IndexerCapabili
 	if err != nil {
 		return api.IndexerCapability{}, api.IndexerStatus{}, err
 	}
-	out := api.IndexerCapability{Protocol: caps.Protocol, Representation: caps.Representation, PageLimit: caps.PageLimit}
-	for _, mode := range caps.SearchModes {
-		if mode.State == "supported" {
-			out.SearchModes = append(out.SearchModes, mode.Mode)
-		}
-	}
-	return out, apiIndexerStatus(status), nil
+	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
 }
 
 // PullIndexers imports one Prowlarr answer.
@@ -1020,39 +1019,10 @@ func (b *Backend) publishIndexers(id int64, change string) {
 	b.Hub.Publish(events.Event{Name: events.NameIndexers, Payload: api.EventIndexers{IndexerID: id, Change: change}})
 }
 
-func apiIndexer(item indexer.Indexer) api.Indexer {
-	return api.Indexer{
-		ID: int64(item.ID), Key: item.Key, Name: item.Name, Kind: item.Kind, BaseURL: item.BaseURL,
-		APIPath: item.APIPath, Masked: item.Masked, Unreadable: item.Unreadable, Enabled: item.Enabled, Priority: item.Priority,
-		ConfigRevision: item.ConfigRevision, CapabilityRevision: item.CapabilityRevision,
-		APILimit: item.APILimit, APIWindowSeconds: item.APIWindowSeconds,
-		GrabLimit: item.GrabLimit, GrabWindowSeconds: item.GrabWindowSeconds,
-	}
-}
+func apiIndexer(item indexer.Indexer) api.Indexer { return api.IndexerView(item) }
 
-func apiIndexerStatus(status indexer.Status) api.IndexerStatus {
-	return api.IndexerStatus{
-		State: status.State, Reason: status.Reason, ConfigRevision: status.ConfigRevision,
-		CapabilityRevision: status.CapabilityRevision, LastTestAt: status.LastTestAt, Revision: status.Revision,
-	}
-}
+func apiIndexerStatus(status indexer.Status) api.IndexerStatus { return api.IndexerStatusView(status) }
 
 func apiIndexerSettings(setting indexer.RSSSetting) api.IndexerSettings {
-	clamped, enabled := indexer.RSSMinutes(setting.Minutes)
-	return api.IndexerSettings{
-		Fields: []api.IndexerField{
-			{Name: "key", Label: "Key", Kind: "text", Required: true},
-			{Name: "name", Label: "Name", Kind: "text", Required: true},
-			{Name: "kind", Label: "Kind", Kind: "text", Required: true},
-			{Name: "baseUrl", Label: "Base URL", Kind: "text", Required: true},
-			{Name: "apiPath", Label: "API path", Kind: "text"},
-			{Name: "apiKey", Label: "API key", Kind: "secret"},
-			{Name: "enabled", Label: "Enabled", Kind: "boolean"},
-			{Name: "apiLimit", Label: "API limit", Kind: "number", Required: true},
-			{Name: "apiWindowSeconds", Label: "API window", Kind: "number", Required: true},
-			{Name: "grabLimit", Label: "Grab limit", Kind: "number", Required: true},
-			{Name: "grabWindowSeconds", Label: "Grab window", Kind: "number", Required: true},
-		},
-		RSS: api.IndexerRSS{Minutes: setting.Minutes, Clamped: clamped, Enabled: enabled, Revision: setting.Revision},
-	}
+	return api.IndexerSettingsOf(setting)
 }
