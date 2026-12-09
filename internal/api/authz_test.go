@@ -19,6 +19,7 @@ var movieAuthzRoutes = []struct {
 	{http.MethodGet, "/libraries", "", auth.RightLibraryRead},
 	{http.MethodGet, "/movies", "", auth.RightLibraryRead},
 	{http.MethodGet, "/movies/1", "", auth.RightLibraryRead},
+	{http.MethodGet, "/movies/wanted?libraryId=1&kind=missing", "", auth.RightLibraryRead},
 	{http.MethodPost, "/movies/1/refresh", "", auth.RightLibraryManage},
 	{http.MethodGet, "/metadata/search?q=matrix", "", auth.RightLibraryRead},
 	{http.MethodPost, "/movies", `{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","monitored":true}`, auth.RightLibraryManage},

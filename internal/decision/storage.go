@@ -16,24 +16,27 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
+	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
 // MovieState is one authorized movie read: the canonical identity, its primary
 // slot's policy and media state, and the stored rollup. A missing file and an
 // unknown technical fact stay distinguishable; no reader invents either.
 type MovieState struct {
-	TitleID       int64
-	SlotID        int64
-	Name          string
-	Year          *int
-	Monitored     bool
-	Profile       string
-	MediaState    string
-	MetadataState string
-	SizeBytes     int64
-	OnDisk        int64
-	Missing       int64
-	FileFacts     []FileFacts
+	TitleID               int64
+	SlotID                int64
+	Name                  string
+	NameUnavailableReason string
+	Year                  *int
+	Revision              int64
+	Monitored             bool
+	Profile               string
+	MediaState            string
+	MetadataState         string
+	SizeBytes             int64
+	OnDisk                int64
+	Missing               int64
+	FileFacts             []FileFacts
 }
 
 // FileFacts are one stored file's material facts. An empty quality means the
@@ -91,6 +94,103 @@ func ReadMovieStates(ctx context.Context, tx *sql.Tx, targets []int64) ([]MovieS
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// MovieWantedKind selects one canonical wanted fact. The enum is closed: an
+// unknown kind is refused, never treated as missing or cutoff.
+type MovieWantedKind string
+
+const (
+	MovieWantedMissing     MovieWantedKind = "missing"
+	MovieWantedCutoffUnmet MovieWantedKind = "cutoff_unmet"
+)
+
+// MovieWantedTarget is one lower (title, slot) key: the last emitted tuple of a
+// page, or the bound continuation of the next page.
+type MovieWantedTarget struct {
+	TitleID int64
+	SlotID  int64
+}
+
+// MovieWantedQuery selects one keyset page of one Wanted kind. LibraryID is the
+// addressed library; Limit is 1..500; After is nil on the first page.
+type MovieWantedQuery struct {
+	LibraryID int64
+	Kind      MovieWantedKind
+	Limit     uint16
+	After     *MovieWantedTarget
+}
+
+// MovieWantedPage is one Wanted page: the rows, the full filtered total before
+// pagination, the collection revision and the next tuple when more rows match.
+type MovieWantedPage struct {
+	Items              []MovieState
+	Total              int64
+	CollectionRevision int64
+	Next               *MovieWantedTarget
+}
+
+// ReadWantedMovieStates reads one keyset page of movies whose selected primary
+// slot is monitored and whose stored media state is exactly the requested
+// known fact. Unknown states, unmonitored rows and other libraries never become
+// wanted rows; the count and the page share one predicate in the query source.
+func ReadWantedMovieStates(ctx context.Context, tx *sql.Tx, q MovieWantedQuery) (MovieWantedPage, error) {
+	if q.LibraryID <= 0 {
+		return MovieWantedPage{}, errors.New("decision: positive library id")
+	}
+	if q.Kind != MovieWantedMissing && q.Kind != MovieWantedCutoffUnmet {
+		return MovieWantedPage{}, errors.New("decision: unknown wanted kind")
+	}
+	if q.Limit == 0 || q.Limit > 500 {
+		return MovieWantedPage{}, errors.New("decision: 1-500 wanted rows")
+	}
+	var after MovieWantedTarget
+	if q.After != nil {
+		if q.After.TitleID <= 0 || q.After.SlotID <= 0 {
+			return MovieWantedPage{}, errors.New("decision: positive after tuple")
+		}
+		after = *q.After
+	}
+	queries := storedb.New(tx)
+	count, err := queries.CountWantedMovieStates(ctx, q.LibraryID, string(q.Kind))
+	if err != nil {
+		return MovieWantedPage{}, err
+	}
+	rows, err := queries.ListWantedMovieStates(ctx, storedb.ListWantedMovieStatesParams{
+		LibraryID: q.LibraryID, Kind: string(q.Kind), Kind_2: string(q.Kind),
+		AfterTitleID: after.TitleID, AfterTitleID_2: after.TitleID, AfterSlotID: after.SlotID,
+		Limit: int64(q.Limit) + 1,
+	})
+	if err != nil {
+		return MovieWantedPage{}, err
+	}
+	page := MovieWantedPage{
+		Items: make([]MovieState, 0, min(len(rows), int(q.Limit))),
+		Total: count.Total, CollectionRevision: count.CollectionRevision,
+	}
+	if page.CollectionRevision < 1 {
+		page.CollectionRevision = 1
+	}
+	for _, row := range rows {
+		state := MovieState{
+			TitleID: row.TitleID, SlotID: row.SlotID, Name: row.Name.String,
+			NameUnavailableReason: row.NameUnavailableReason, MetadataState: row.MetadataState,
+			Revision: row.Revision, Monitored: row.Monitored == 1, Profile: row.Profile,
+			MediaState: row.MediaState, SizeBytes: row.SizeBytes, OnDisk: row.OnDisk,
+			Missing: row.Missing,
+		}
+		if row.Year.Valid {
+			year := int(row.Year.Int64)
+			state.Year = &year
+		}
+		if len(page.Items) == int(q.Limit) {
+			last := page.Items[len(page.Items)-1]
+			page.Next = &MovieWantedTarget{TitleID: last.TitleID, SlotID: last.SlotID}
+			break
+		}
+		page.Items = append(page.Items, state)
+	}
+	return page, nil
 }
 
 // ReadFileFacts reads the persisted material facts of one slot's files. It

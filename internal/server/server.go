@@ -866,6 +866,43 @@ func (s *Server) ListMovies(ctx context.Context, q library.MovieQuery) ([]librar
 	return b.Library.ListMovies(ctx, q)
 }
 
+// ListWantedMovies pages one wanted kind from the canonical lower reader. An
+// unattached database refuses instead of answering an empty page.
+func (s *Server) ListWantedMovies(ctx context.Context, _ auth.Actor, q api.MovieWantedQuery) (api.MoviePage, error) {
+	b := s.backend.Load()
+	if b == nil || b.DB == nil {
+		return api.MoviePage{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	var page decision.MovieWantedPage
+	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		page, err = decision.ReadWantedMovieStates(ctx, tx, decision.MovieWantedQuery{
+			LibraryID: q.LibraryID, Kind: decision.MovieWantedKind(q.Kind), Limit: uint16(q.Limit), After: q.After,
+		})
+		return err
+	})
+	if err != nil {
+		return api.MoviePage{}, err
+	}
+	out := api.MoviePage{
+		Items: make([]api.Movie, 0, len(page.Items)), Total: page.Total,
+		CollectionRevision: page.CollectionRevision, Changed: true,
+	}
+	for _, state := range page.Items {
+		out.Items = append(out.Items, api.Movie{
+			ID: state.TitleID, Name: state.Name, NameUnavailableReason: state.NameUnavailableReason,
+			Year: state.Year, MetadataState: state.MetadataState, Revision: state.Revision,
+			SlotID: state.SlotID, Profile: state.Profile, Monitored: state.Monitored,
+			MediaState: state.MediaState, SizeBytes: state.SizeBytes, OnDisk: state.OnDisk, Missing: state.Missing,
+		})
+	}
+	if page.Next != nil {
+		cursor := api.EncodeWantedCursor(q.LibraryID, q.Kind, q.Limit, *page.Next)
+		out.NextCursor = &cursor
+	}
+	return out, nil
+}
+
 // AddMovie adds one canonical movie and publishes its committed change.
 func (s *Server) AddMovie(ctx context.Context, req library.AddMovieRequest) (library.MovieDetail, error) {
 	b := s.backend.Load()

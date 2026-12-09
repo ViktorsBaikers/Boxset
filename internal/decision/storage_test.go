@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -290,5 +291,155 @@ func TestReleaseIdentityConsumer(t *testing.T) {
 	}
 	if first.TitleID != matrix || second.TitleID != matrix || first.Reason != "" {
 		t.Fatalf("equal duplicate observations = %+v / %+v, want the one title", first, second)
+	}
+}
+
+// seedWantedMovie writes one canonical movie membership with an explicit id so
+// ordering and large numeric keys are independently chosen by the test.
+func seedWantedMovie(t *testing.T, db *store.DB, id, libraryID int64, name, profile string, mediaState sql.NullString, slotMonitored, policyMonitored bool) int64 {
+	t.Helper()
+	var slotID int64
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name) VALUES (?, ?, 'movie', ?)`,
+			id, "tmdb:"+strconv.FormatInt(id, 10), name); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(t.Context(), `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (?, 'movie', 'movie', ?, 1, 'local', ?, 'en', 'en', ?, 0)`,
+			id, profile, slotMonitored, mediaState)
+		if err != nil {
+			return err
+		}
+		if slotID, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO library_title (library_id, title_id) VALUES (?, ?)`, libraryID, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO movie_membership (library_id, title_id, added_at) VALUES (?, ?, 0)`, libraryID, id); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(t.Context(), `INSERT INTO movie_policy (title_id, profile, monitored, minimum_availability, revision, created_at)
+			VALUES (?, ?, ?, 'released', 1, 0)`, id, profile, policyMonitored)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return slotID
+}
+
+func TestWantedMovieState(t *testing.T) {
+	db := openStore(t)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO library (id, name, default_monitored, default_naming_language, default_search_language, default_profile)
+			VALUES (1, 'Movies', 1, 'en', 'en', 'HD-1080p')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	missing := sql.NullString{String: "missing", Valid: true}
+	upgrade := sql.NullString{String: "upgrade", Valid: true}
+	unknown := sql.NullString{}
+	first := seedWantedMovie(t, db, 1, 1, "The Matrix", "HD-1080p", missing, true, true)
+	second := seedWantedMovie(t, db, 2, 1, "The Matrix Reloaded", "HD-1080p", upgrade, true, true)
+	seedWantedMovie(t, db, 3, 1, "Unmonitored", "HD-1080p", missing, true, false)
+	seedWantedMovie(t, db, 4, 1, "Unknown state", "HD-1080p", unknown, true, true)
+	huge := seedWantedMovie(t, db, int64(1)<<53, 1, "Large id", "HD-1080p", missing, true, true)
+	var secondSlot int64
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(t.Context(), `INSERT INTO slot (title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (1, '4k', '4K', 'HD-1080p', 0, 'local', 1, 'en', 'en', 'upgrade', 0)`)
+		if err != nil {
+			return err
+		}
+		if secondSlot, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(t.Context(), `INSERT INTO file (slot_id, root_key, relative_path, size_bytes, quality)
+			VALUES (?, 'movies', 'upgrade.mkv', 10, 'web-dl-720p')`, secondSlot)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(kind MovieWantedKind, limit uint16, after *MovieWantedTarget) MovieWantedPage {
+		t.Helper()
+		var out MovieWantedPage
+		if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+			var err error
+			out, err = ReadWantedMovieStates(t.Context(), tx, MovieWantedQuery{LibraryID: 1, Kind: kind, Limit: limit, After: after})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	missingPage := read(MovieWantedMissing, 50, nil)
+	if missingPage.Total != 2 || len(missingPage.Items) != 2 || missingPage.CollectionRevision <= 0 {
+		t.Fatalf("missing page = %+v, want the two monitored missing movies", missingPage)
+	}
+	if missingPage.Items[0].TitleID != 1 || missingPage.Items[1].TitleID != int64(1)<<53 {
+		t.Fatalf("missing ids = %d, %d, want ascending canonical ids", missingPage.Items[0].TitleID, missingPage.Items[1].TitleID)
+	}
+	if missingPage.Items[0].SlotID != first || missingPage.Items[0].Profile != "HD-1080p" || missingPage.Items[0].MediaState != "missing" {
+		t.Fatalf("missing state = %+v", missingPage.Items[0])
+	}
+	cutoffPage := read(MovieWantedCutoffUnmet, 50, nil)
+	if cutoffPage.Total != 2 || len(cutoffPage.Items) != 2 ||
+		cutoffPage.Items[0].TitleID != 1 || cutoffPage.Items[0].SlotID != secondSlot ||
+		cutoffPage.Items[1].TitleID != 2 || cutoffPage.Items[1].SlotID != second {
+		t.Fatalf("cutoff page = %+v, want both distinct upgrade slots in tuple order", cutoffPage)
+	}
+	for _, state := range append(missingPage.Items, cutoffPage.Items...) {
+		if state.TitleID == 3 || state.TitleID == 4 {
+			t.Fatalf("unmonitored or unknown state became wanted: %+v", state)
+		}
+	}
+
+	one := read(MovieWantedMissing, 1, nil)
+	if len(one.Items) != 1 || one.Next == nil || one.Next.TitleID != 1 || one.Next.SlotID != first {
+		t.Fatalf("first page = %+v, want a continuation from the emitted tuple", one)
+	}
+	rest := read(MovieWantedMissing, 1, one.Next)
+	if len(rest.Items) != 1 || rest.Items[0].TitleID != int64(1)<<53 || rest.Next != nil || rest.Total != 2 {
+		t.Fatalf("continuation = %+v, want the remaining row and the same total", rest)
+	}
+	empty := read(MovieWantedMissing, 50, &MovieWantedTarget{TitleID: int64(1) << 53, SlotID: huge})
+	if empty.Total != 2 || len(empty.Items) != 0 || empty.Next != nil || empty.CollectionRevision <= 0 {
+		t.Fatalf("terminal page = %+v, want empty rows with the full total and revision", empty)
+	}
+
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `UPDATE slot SET profile = 'HD-720p/SD' WHERE title_id = 1`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `UPDATE movie_policy SET revision = revision + 1 WHERE title_id = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	edited := read(MovieWantedMissing, 50, nil)
+	if edited.Items[0].Profile != "HD-720p/SD" || edited.CollectionRevision == missingPage.CollectionRevision {
+		t.Fatalf("profile edit = %+v, want the edited profile and a moved collection revision", edited)
+	}
+}
+
+func TestWantedMovieStateRefusesBadQuery(t *testing.T) {
+	db := openStore(t)
+	bad := []MovieWantedQuery{
+		{LibraryID: 0, Kind: MovieWantedMissing, Limit: 50},
+		{LibraryID: 1, Kind: "other", Limit: 50},
+		{LibraryID: 1, Kind: MovieWantedMissing, Limit: 0},
+		{LibraryID: 1, Kind: MovieWantedMissing, Limit: 501},
+		{LibraryID: 1, Kind: MovieWantedMissing, Limit: 50, After: &MovieWantedTarget{}},
+	}
+	for _, q := range bad {
+		if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+			_, err := ReadWantedMovieStates(t.Context(), tx, q)
+			return err
+		}); err == nil {
+			t.Fatalf("query %+v was admitted", q)
+		}
 	}
 }

@@ -38,6 +38,8 @@ type movieFake struct {
 	eligErr     error
 	eligNil     bool
 	addErr      error
+	wantedPage  MoviePage
+	wantedQuery MovieWantedQuery
 }
 
 func (f *movieFake) ListLibraries(context.Context) ([]library.LibraryInfo, error) {
@@ -47,6 +49,11 @@ func (f *movieFake) ListLibraries(context.Context) ([]library.LibraryInfo, error
 func (f *movieFake) ListMovies(_ context.Context, q library.MovieQuery) ([]library.MovieSummary, int64, bool, error) {
 	f.query = q
 	return f.list, int64(len(f.list)), f.more, nil
+}
+
+func (f *movieFake) ListWantedMovies(_ context.Context, _ auth.Actor, q MovieWantedQuery) (MoviePage, error) {
+	f.wantedQuery = q
+	return f.wantedPage, nil
 }
 
 func (f *movieFake) AddMovie(_ context.Context, req library.AddMovieRequest) (library.MovieDetail, error) {
@@ -315,6 +322,81 @@ func TestMovieListAndAddWire(t *testing.T) {
 	}
 	if f.added.Facts.TMDBID != 603 || f.added.Profile != "HD-1080p" || !f.added.Monitored {
 		t.Fatalf("add request = %+v", f.added)
+	}
+}
+
+// TestWanted proves the registered Wanted operation is a typed page: exact
+// lower query, full total, collection revision, opaque continuation and the
+// route's own refusals. The literal route must answer before /movies/{id}.
+func TestWanted(t *testing.T) {
+	next := EncodeWantedCursor(1, MovieWantedMissing, 1, decision.MovieWantedTarget{TitleID: 7, SlotID: 9})
+	f := &movieFake{wantedPage: MoviePage{
+		Items: []Movie{{ID: 7, Name: "The Matrix", MetadataState: "known", Revision: 1, SlotID: 9,
+			Profile: "HD-1080p", Monitored: true, MediaState: "missing"}},
+		Total: 2, CollectionRevision: 4, Changed: true, NextCursor: &next,
+	}}
+	ts := movieServer(t, f, auth.RightLibraryRead)
+
+	var page MoviePage
+	if code := getJSON(t, ts.URL+"/api/v1/movies/wanted?libraryId=1&kind=missing&limit=1", &page); code != http.StatusOK {
+		t.Fatalf("wanted status = %d", code)
+	}
+	if f.wantedQuery.LibraryID != 1 || f.wantedQuery.Kind != MovieWantedMissing || f.wantedQuery.Limit != 1 || f.wantedQuery.After != nil {
+		t.Fatalf("wanted query = %+v", f.wantedQuery)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != 7 || page.Total != 2 || page.CollectionRevision != 4 || !page.Changed || page.NextCursor == nil {
+		t.Fatalf("wanted page = %+v", page)
+	}
+
+	if code := getJSON(t, ts.URL+"/api/v1/movies/wanted?libraryId=1&kind=missing&limit=1&cursor="+*page.NextCursor, &page); code != http.StatusOK {
+		t.Fatalf("continuation status = %d", code)
+	}
+	if f.wantedQuery.After == nil || f.wantedQuery.After.TitleID != 7 || f.wantedQuery.After.SlotID != 9 {
+		t.Fatalf("continuation after = %+v", f.wantedQuery.After)
+	}
+
+	for _, target := range []string{
+		"/api/v1/movies/wanted?libraryId=1&kind=missing&cursor=not-base64",
+	} {
+		resp, err := http.Get(ts.URL + target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s = %d, want 400", target, resp.StatusCode)
+		}
+	}
+	resp, err := http.Get(ts.URL + "/api/v1/movies/wanted?libraryId=1&kind=cutoff_unmet&limit=1&cursor=" + *page.NextCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("query-mismatched cursor = %d, want 409", resp.StatusCode)
+	}
+	for _, target := range []string{
+		"/api/v1/movies/wanted?kind=missing",
+		"/api/v1/movies/wanted?libraryId=1&kind=other",
+	} {
+		resp, err := http.Get(ts.URL + target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("%s = %d, want 422", target, resp.StatusCode)
+		}
+	}
+
+	denied := movieServer(t, f, auth.RightStatusRead)
+	resp, err = http.Get(denied.URL + "/api/v1/movies/wanted?libraryId=1&kind=missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wanted without library:read = %d, want 403", resp.StatusCode)
 	}
 }
 

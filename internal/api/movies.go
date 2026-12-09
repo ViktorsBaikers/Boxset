@@ -2,8 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -41,6 +44,30 @@ type MetadataService interface {
 // A composition that does not attach it simply serves no decision block.
 type DecisionService interface {
 	MovieDecision(context.Context, int64) (decision.MovieDecision, error)
+}
+
+// MovieWantedService pages monitored movies whose selected slot is missing or
+// below its quality cutoff. The concrete Server answers it from the canonical
+// lower reader; a composition without it refuses, never returns an empty page.
+type MovieWantedService interface {
+	ListWantedMovies(context.Context, auth.Actor, MovieWantedQuery) (MoviePage, error)
+}
+
+// MovieWantedKind selects one canonical wanted fact.
+type MovieWantedKind string
+
+const (
+	MovieWantedMissing     MovieWantedKind = "missing"
+	MovieWantedCutoffUnmet MovieWantedKind = "cutoff_unmet"
+)
+
+// MovieWantedQuery is one requested Wanted page. After binds the last emitted
+// tuple of the previous page; nil starts at the first row.
+type MovieWantedQuery struct {
+	LibraryID int64
+	Kind      MovieWantedKind
+	Limit     int
+	After     *decision.MovieWantedTarget
 }
 
 // Movie is one Library row.
@@ -151,11 +178,16 @@ type LibraryListOutput struct {
 	Body []Library `nullable:"false"`
 }
 
-// MoviePage is one page of the Library.
+// MoviePage is one page of the Library or of one Wanted kind. The Wanted
+// operations fill CollectionRevision and NextCursor; the plain Library list
+// keeps Next and reports a zero revision.
 type MoviePage struct {
-	Items []Movie `json:"items" nullable:"false"`
-	Total int64   `json:"total" minimum:"0"`
-	Next  *int64  `json:"next,omitempty"`
+	Items              []Movie `json:"items" nullable:"false"`
+	Total              int64   `json:"total" minimum:"0"`
+	CollectionRevision int64   `json:"collectionRevision" minimum:"0"`
+	Changed            bool    `json:"changed"`
+	Next               *int64  `json:"next,omitempty"`
+	NextCursor         *string `json:"nextCursor,omitempty"`
 }
 
 // MetadataStatus is the masked provider credential state. Unreadable marks a
@@ -202,6 +234,66 @@ type MovieListInput struct {
 
 type MovieListOutput struct {
 	Body MoviePage
+}
+
+type WantedMoviesInput struct {
+	LibraryID int64  `query:"libraryId" minimum:"1" required:"true"`
+	Kind      string `query:"kind" enum:"missing,cutoff_unmet" required:"true"`
+	Limit     int    `query:"limit" minimum:"1" maximum:"500" default:"50"`
+	Cursor    string `query:"cursor" maxLength:"8192"`
+}
+
+type WantedMoviesOutput struct {
+	Body MoviePage
+}
+
+// wantedCursor binds the exact query a continuation belongs to. It carries no
+// secret and no management predicate: only the addressed query and the last
+// emitted numeric tuple.
+type wantedCursor struct {
+	V         int    `json:"v"`
+	LibraryID int64  `json:"l"`
+	Kind      string `json:"k"`
+	Limit     int    `json:"n"`
+	TitleID   int64  `json:"t"`
+	SlotID    int64  `json:"s"`
+}
+
+// EncodeWantedCursor is the opaque continuation of one Wanted page.
+func EncodeWantedCursor(libraryID int64, kind MovieWantedKind, limit int, target decision.MovieWantedTarget) string {
+	raw, _ := json.Marshal(wantedCursor{
+		V: 1, LibraryID: libraryID, Kind: string(kind), Limit: limit,
+		TitleID: target.TitleID, SlotID: target.SlotID,
+	})
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// decodeWantedCursor parses a continuation and refuses a cursor that belongs to
+// another query. Malformed and mismatched cursors stay distinguishable.
+func decodeWantedCursor(raw string, q MovieWantedQuery) (*decision.MovieWantedTarget, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) > 8192 {
+		return nil, errors.New("cursor_invalid")
+	}
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, errors.New("cursor_invalid")
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	var cursor wantedCursor
+	if err := decoder.Decode(&cursor); err != nil {
+		return nil, errors.New("cursor_invalid")
+	}
+	if cursor.V != 1 || cursor.TitleID <= 0 || cursor.SlotID <= 0 {
+		return nil, errors.New("cursor_invalid")
+	}
+	if cursor.LibraryID != q.LibraryID || cursor.Kind != string(q.Kind) || cursor.Limit != q.Limit {
+		return nil, errors.New("cursor_stale")
+	}
+	return &decision.MovieWantedTarget{TitleID: cursor.TitleID, SlotID: cursor.SlotID}, nil
 }
 
 type MovieOutput struct {
@@ -326,6 +418,37 @@ func (h *handlers) listMovies(ctx context.Context, in *MovieListInput) (*MovieLi
 		out.Body.Next = &last
 	}
 	return &out, nil
+}
+
+func (h *handlers) getWantedMovies(ctx context.Context, in *WantedMoviesInput) (*WantedMoviesOutput, error) {
+	if _, err := movieReader(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieWantedService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	kind := MovieWantedKind(in.Kind)
+	if kind != MovieWantedMissing && kind != MovieWantedCutoffUnmet {
+		return nil, NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	query := MovieWantedQuery{LibraryID: in.LibraryID, Kind: kind, Limit: in.Limit}
+	after, err := decodeWantedCursor(in.Cursor, query)
+	if err != nil {
+		if err.Error() == "cursor_stale" {
+			return nil, NewProblem(http.StatusConflict, "cursor_stale")
+		}
+		return nil, NewProblem(http.StatusBadRequest, "cursor_invalid")
+	}
+	query.After = after
+	page, err := svc.ListWantedMovies(ctx, auth.Actor{}, query)
+	if err != nil {
+		return nil, movieProblem(err)
+	}
+	if err := h.withholdExpired(ctx, page.Items); err != nil {
+		return nil, err
+	}
+	return &WantedMoviesOutput{Body: page}, nil
 }
 
 func (h *handlers) addMovie(ctx context.Context, in *AddMovieInput) (*MovieOutput, error) {
@@ -746,6 +869,11 @@ func movieOperations(h *handlers) []operation {
 			op:       huma.Operation{OperationID: "refreshMovie", Method: http.MethodPost, Path: Prefix + "/movies/{id}/refresh", Summary: "Refresh a movie's provider facts", Tags: []string{"movies"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.refreshMovie) }, class: ClassPrincipal, right: auth.RightLibraryManage,
 			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"movie_not_found"}, 409: {"refresh_stale", "metadata_key_missing", "metadata_key_unreadable"}, 410: {"rights_unavailable"}, 413: {"body_too_large"}, 422: {"validation_failed", "metadata_key_invalid"}, 502: {"upstream_unavailable"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "getWantedMovies", Method: http.MethodGet, Path: Prefix + "/movies/wanted", Summary: "Page wanted movies", Tags: []string{"movies"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getWantedMovies) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: map[int][]string{400: {"cursor_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 409: {"cursor_stale"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "getMovie", Method: http.MethodGet, Path: Prefix + "/movies/{id}", Summary: "Read a movie", Tags: []string{"movies"}},

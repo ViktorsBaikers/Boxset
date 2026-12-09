@@ -3432,6 +3432,64 @@ func serveWithoutCookie(in *installation, header ...string) *httptest.ResponseRe
 	return request(in.h, "GET", "/img/1?size=342", "", header...)
 }
 
+// TestWantedComposition proves the mounted Wanted operation answers from the
+// concrete Server and the canonical store, and that losing the database refuses
+// instead of serving an empty success.
+func TestWantedComposition(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	const libraryID int64 = 1
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO library (id, name, default_monitored, default_naming_language, default_search_language, default_profile)
+			VALUES (?, 'Movies', 1, 'en', 'en', 'HD-1080p')`, libraryID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:603', 'movie', 'The Matrix')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (9, 1, 'movie', 'movie', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', 0)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO library_title (library_id, title_id) VALUES (?, 1)`, libraryID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO movie_membership (library_id, title_id, added_at) VALUES (?, 1, 0)`, libraryID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO movie_policy (title_id, profile, monitored, minimum_availability, revision, created_at)
+			VALUES (1, 'HD-1080p', 1, 'released', 1, 0)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	backend := *in.s.backend.Load()
+	backend.Metadata = metadata.NewClient(in.db, nil, secret.New(in.db, t.TempDir()), metadata.Config{})
+	in.s.Attach(backend)
+	resp := request(in.h, "GET", "/api/v1/movies/wanted?libraryId=1&kind=missing", "", "Cookie", cookie.Name+"="+cookie.Value)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("wanted composition = %d %s", resp.Code, resp.Body.String())
+	}
+	var page struct {
+		Items              []struct{ ID, SlotID int64 } `json:"items"`
+		Total              int64                        `json:"total"`
+		CollectionRevision int64                        `json:"collectionRevision"`
+		NextCursor         string                       `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != 1 || page.Items[0].SlotID != 9 || page.Total != 1 || page.CollectionRevision <= 0 || page.NextCursor != "" {
+		t.Fatalf("wanted composition page = %+v", page)
+	}
+
+	backend = *in.s.backend.Load()
+	backend.DB = nil
+	in.s.Attach(backend)
+	if resp := request(in.h, "GET", "/api/v1/movies/wanted?libraryId=1&kind=missing", "", "Cookie", cookie.Name+"="+cookie.Value); resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("wanted without its database = %d, want 503", resp.Code)
+	}
+}
+
 // TestMetadataRefreshDueSet proves the due sweep renews a current window before
 // its boundary, selects stale rows, and never retries expired, terminated,
 // unavailable or far-future observations.

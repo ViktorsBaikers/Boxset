@@ -214,6 +214,29 @@ export async function movies(
 	throw failure(result.response, result.error);
 }
 
+export type MovieWantedKind = 'missing' | 'cutoff_unmet';
+
+export async function wantedMovies(
+	libraryId: number,
+	kind: MovieWantedKind,
+	limit = 50,
+	cursor?: string,
+	signal?: AbortSignal
+): Promise<MoviePage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/movies/wanted', {
+			params: { query: { libraryId, kind, limit, cursor } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export async function movie(id: number, signal?: AbortSignal): Promise<MovieDetail> {
 	let result;
 	try {

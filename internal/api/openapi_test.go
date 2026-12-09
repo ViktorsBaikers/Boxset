@@ -199,6 +199,10 @@ var expected = map[string]struct {
 		"409": {"metadata_key_missing", "metadata_key_unreadable"}, "410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "movie_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"GET /api/v1/movies/wanted": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"409": {"cursor_stale"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"GET /api/v1/movies/{id}": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"404": {"movie_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"recovering"},

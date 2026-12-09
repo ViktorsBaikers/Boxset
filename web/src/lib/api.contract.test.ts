@@ -11,7 +11,8 @@ import type {
 	ClientSchema,
 	movieManagement,
 	renamePreview,
-	namingSettings
+	namingSettings,
+	wantedMovies
 } from './api';
 
 type Equals<A, B> =
@@ -54,6 +55,12 @@ export const contract: [
 	Equals<Awaited<ReturnType<typeof movieManagement>>, Schemas['MovieManagement']>,
 	Equals<Awaited<ReturnType<typeof renamePreview>>, Schemas['RenamePreview']>,
 	Equals<Awaited<ReturnType<typeof namingSettings>>, Schemas['NamingView']>,
+	// The Wanted page is the same generated MoviePage, and its kind is the
+	// closed lower enum rather than a free string.
+	Equals<Awaited<ReturnType<typeof wantedMovies>>, Schemas['MoviePage']>,
+	Equals<Parameters<typeof wantedMovies>[1], 'missing' | 'cutoff_unmet'>,
+	Equals<Schemas['MoviePage']['collectionRevision'], number>,
+	Equals<Schemas['MoviePage']['changed'], boolean>,
 	Equals<Schemas['NamingExample']['basis'], 'synthetic' | 'current'>,
 	// The import review and its accepted correction projection are generated from
 	// the same production document the review component consumes.
@@ -67,6 +74,10 @@ export const contract: [
 		'succeeded' | 'failed' | 'remaining_fault' | 'reconciling'
 	>
 ] = [
+	true,
+	true,
+	true,
+	true,
 	true,
 	true,
 	true,
