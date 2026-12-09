@@ -588,13 +588,18 @@ func TestServeOutboundDrain(t *testing.T) {
 
 	// The store's close is the last step: by then the client has ended its flight
 	// and the runtime has stopped.
-	var clientClosed, runtimeStopped atomic.Bool
+	var stages []string
+	serving.drainStage = func(stage string) { stages = append(stages, stage) }
+	var clientClosed, runtimeStopped, clientsDrained, spoolDrained atomic.Bool
 	serving.cfg.CloseStore = func(db *store.DB) error {
 		_, err := serving.Effects.Outbound.Do(context.Background(), outbound.Op{}, nil)
 		var refused *outbound.Error
 		clientClosed.Store(errors.As(err, &refused) && refused.Reason == outbound.ReasonClientClosed)
 		_, slotErr := serving.Effects.Jobs.Slot(context.Background())
 		runtimeStopped.Store(errors.Is(slotErr, jobs.ErrStopped))
+		clientsDrained.Store(serving.Effects.Drivers.pinned == nil)
+		_, spoolErr := serving.Effects.Spool.Begin("nzb")
+		spoolDrained.Store(errors.Is(spoolErr, os.ErrClosed))
 		return db.Close()
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), DrainTimeout)
@@ -619,6 +624,70 @@ func TestServeOutboundDrain(t *testing.T) {
 	if !runtimeStopped.Load() {
 		t.Fatal("the store closed before the jobs runtime stopped")
 	}
+	if !clientsDrained.Load() {
+		t.Fatal("the store closed before the pin-scoped clients drained")
+	}
+	if !spoolDrained.Load() {
+		t.Fatal("the store closed before the artifact spool did")
+	}
+	want := []string{"outbound", "clients", "jobs", "spool", "store"}
+	if len(stages) != len(want) {
+		t.Fatalf("drain stages = %v, want %v", stages, want)
+	}
+	for i := range want {
+		if stages[i] != want[i] {
+			t.Fatalf("drain stages = %v, want %v", stages, want)
+		}
+	}
+}
+
+// TestServeClientDrainAbortsStop proves a pinned-client drain failure aborts the
+// stop before the spool or store are closed, so no reader is torn down under a
+// live client.
+func TestServeClientDrainAbortsStop(t *testing.T) {
+	dir := t.TempDir()
+	serving, err := Start(t.Context(), ServeConfig{
+		DataDir:      dir,
+		Port:         compositionPort(t),
+		Version:      "test",
+		SetupHint:    "boxset setup-token",
+		Log:          testLog,
+		CrashMonitor: func(string) (func(), error) { return func() {}, nil },
+		Boot:         "this-boot",
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	var storeClosed bool
+	serving.cfg.CloseStore = func(db *store.DB) error {
+		storeClosed = true
+		return db.Close()
+	}
+	serving.closeDrivers = func(context.Context) error {
+		return errors.New("pinned client did not close")
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), DrainTimeout)
+	defer cancel()
+	err = serving.Stop(stopCtx)
+	var stopped *StopError
+	if !errors.As(err, &stopped) || stopped.Reason != ReasonClientDrain {
+		t.Fatalf("Stop = %v, want the client drain refusal", err)
+	}
+	if storeClosed {
+		t.Fatal("the store closed after a failed client drain")
+	}
+	writer, spoolErr := serving.Effects.Spool.Begin("nzb")
+	if spoolErr != nil {
+		t.Fatalf("spool closed after a failed client drain: %v", spoolErr)
+	}
+	writer.Cleanup()
+	_ = serving.Effects.Spool.Close()
+	if serving.db != nil {
+		_ = serving.db.Close()
+		serving.db = nil
+	}
+	serving.releaseLock()
+	serving.closeTail()
 }
 
 // roundTripFunc is the transport seam as one function: the drain proof wraps the
@@ -754,10 +823,13 @@ func TestServeDrainClosesStreams(t *testing.T) {
 	// ended already, and it must have seen the drain's system frame.
 	var endedBeforeClose atomic.Bool
 	serving.cfg.CloseStore = func(db *store.DB) error {
+		// The client's read of EOF is scheduled separately from the handler
+		// return; wait a bounded moment so the assertion tests order, not
+		// goroutine scheduling.
 		select {
 		case <-ended:
 			endedBeforeClose.Store(true)
-		default:
+		case <-time.After(2 * time.Second):
 		}
 		return db.Close()
 	}

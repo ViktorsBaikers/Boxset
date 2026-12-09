@@ -54,6 +54,8 @@ const (
 	ReasonDrain              = "drain"
 	ReasonMetadataDrain      = "metadata_drain_failed"
 	ReasonOutboundDrain      = "outbound_drain_failed"
+	ReasonClientDrain        = "client_drain_failed"
+	ReasonSpoolClose         = "spool_close_failed"
 	ReasonStoreClose         = "store_close_failed"
 	ReasonStoreCloseDeadline = "store_close_deadline"
 	ReasonAttemptsLive       = "attempts_live"
@@ -152,6 +154,11 @@ type Serving struct {
 	workerStopReason func(error) string
 	done             chan struct{}
 	closeErr         error
+
+	// closeDrivers and drainStage are test seams for the stop order: nil in
+	// production, where Drivers.Close and the real sequence run.
+	closeDrivers func(context.Context) error
+	drainStage   func(string)
 }
 
 // Served reports the listener's own error, if it failed while it was serving.
@@ -340,10 +347,11 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 }
 
 // Stop drains the installation in the landed order: run state, streams, the
-// credential worker, the listener, then the jobs runtime (claims stop, attempts
-// are cancelled and joined) and only then the store, with the lock released
-// last. A stop that could not join every attempt leaves the store open and
-// returns the reason, so the command can exit without an early close.
+// credential worker, the listener, outbound and pin-scoped clients, the jobs
+// runtime (claims stop, attempts are cancelled and joined), the spool, and only
+// then the store, with the lock released last. A stop that could not join every
+// attempt leaves the store open and returns the reason, so the command can exit
+// without an early close.
 func (s *Serving) Stop(ctx context.Context) error {
 	select {
 	case <-s.done:
@@ -355,6 +363,11 @@ func (s *Serving) Stop(ctx context.Context) error {
 	stop := func(err error) error {
 		s.closeErr = err
 		return err
+	}
+	stage := func(name string) {
+		if s.drainStage != nil {
+			s.drainStage(name)
+		}
 	}
 	var failures []error
 	if s.srv != nil {
@@ -418,7 +431,17 @@ func (s *Serving) Stop(ctx context.Context) error {
 			return stop(&StopError{Reason: ReasonAttemptsLive, Err: err})
 		}
 	}
+	stage("jobs")
+	// The spool closes only after every HTTP drain and the runtime stopped: no
+	// reader of a spooled artifact survives its close.
+	if s.Effects != nil && s.Effects.Spool != nil {
+		if err := s.Effects.Spool.Close(); err != nil {
+			return stop(&StopError{Reason: ReasonSpoolClose, Err: err})
+		}
+	}
+	stage("spool")
 	if s.db != nil {
+		stage("store")
 		closed := make(chan error, 1)
 		// Close has no context of its own: own the one call here and join it under
 		// the same deadline, so a stuck close never outlives the stop.

@@ -5,6 +5,32 @@ import Profiles from './profiles.svelte';
 import Indexers from './indexers.svelte';
 import { ApiError } from '../api';
 
+const nav = vi.hoisted(() => ({
+	beforeNavigate: vi.fn(),
+	goto: vi.fn(),
+	callback: null as
+		| ((navigation: {
+				cancel: () => void;
+				willUnload?: boolean;
+				to?: { url: URL; route?: { id: string | null } | null } | null;
+		  }) => void)
+		| null
+}));
+
+vi.mock('$app/navigation', () => ({
+	beforeNavigate: (
+		callback: (navigation: {
+			cancel: () => void;
+			willUnload?: boolean;
+			to?: { url: URL; route?: { id: string | null } | null } | null;
+		}) => void
+	) => {
+		nav.callback = callback;
+		nav.beforeNavigate(callback);
+	},
+	goto: nav.goto
+}));
+
 const api = vi.hoisted(() => ({
 	profiles: vi.fn(),
 	updateProfile: vi.fn(),
@@ -43,6 +69,9 @@ afterEach(async () => {
 	api.pullIndexers.mockReset();
 	api.indexerSettings.mockReset();
 	api.saveIndexerSettings.mockReset();
+	nav.beforeNavigate.mockReset();
+	nav.goto.mockReset();
+	nav.callback = null;
 	await cleanup();
 });
 
@@ -348,4 +377,72 @@ test('a denied indexer load names the permission and hides edit controls', async
 	await render(Indexers, { props: { editable: false } });
 	await expect.element(page.getByText('This account cannot manage indexers.')).toBeVisible();
 	expect(page.getByRole('button', { name: 'Add indexer' }).query()).toBeNull();
+});
+
+	const created = api.createClientConfig.mock.calls[0]?.[0] as { requestId?: string };
+	expect(created.requestId).toMatch(/^[0-9a-f]{32}$/);
+test('client Test failures never echo problem codes and the secret hint names the action', async () => {
+	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
+	api.clientConfig.mockResolvedValue(structuredClone(clientViewFixture));
+	api.testClientConfig.mockRejectedValue(new ApiError(422, 'client_test_failed'));
+	await render(Clients, { props: { clientId: 'cinema' } });
+	await expect
+		.element(page.getByText('Leave blank to keep the stored credential.').first())
+		.toBeVisible();
+	await userEvent.click(page.getByRole('button', { name: 'Test Cinema' }));
+	await expect
+		.element(
+			page.getByText(
+				'Cinema failed: The client refused the test. Check its address and credentials.'
+			)
+		)
+		.toBeVisible();
+	expect(document.body.textContent).not.toContain('client_test_failed');
+
+	await cleanup();
+	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
+	await render(Clients, {});
+	await expect.element(page.getByText('Enter the required credential.').first()).toBeVisible();
+});
+
+test('a client kind switch with unsaved edits keeps the draft', async () => {
+	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
+	await render(Clients, {});
+	const host = page.getByRole('textbox', { name: 'Host' });
+	await userEvent.fill(host, '127.0.0.1');
+	const select = page.getByRole('combobox', { name: 'Client type' });
+	await userEvent.selectOptions(select, 'sabnzbd');
+	await expect
+		.element(page.getByText('You have unsaved changes to this download client.'))
+		.toBeVisible();
+	expect(api.clientSchema).toHaveBeenCalledTimes(1);
+	expect((select.element() as HTMLSelectElement).value).toBe('qbittorrent');
+	await expect.element(host).toHaveValue('127.0.0.1');
+});
+
+test('unsaved client edits keep the form or leave only on the explicit discard', async () => {
+	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
+	api.clientConfig.mockResolvedValue(structuredClone(clientViewFixture));
+	await render(Clients, { props: { clientId: 'cinema' } });
+	await userEvent.fill(page.getByLabelText(/Password/), 'secret-2');
+	const cancel = vi.fn();
+	const navigation = {
+		cancel,
+		willUnload: false,
+		to: { url: new URL('http://localhost/library'), route: { id: '/library' } }
+	};
+	nav.callback?.(navigation);
+	expect(cancel).toHaveBeenCalledOnce();
+	await expect
+		.element(page.getByText('You have unsaved changes to this download client.'))
+		.toBeVisible();
+	expect(nav.goto).not.toHaveBeenCalled();
+	await userEvent.click(page.getByRole('button', { name: 'Keep editing' }));
+	expect(page.getByText('You have unsaved changes to this download client.').query()).toBeNull();
+	expect(nav.goto).not.toHaveBeenCalled();
+
+	nav.callback?.(navigation);
+	await userEvent.click(page.getByRole('button', { name: 'Discard and leave' }));
+	expect(nav.goto).toHaveBeenCalledTimes(1);
+	expect(nav.goto).toHaveBeenCalledWith('/library');
 });

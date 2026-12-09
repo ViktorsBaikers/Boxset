@@ -388,9 +388,10 @@ func (s *Service) Grab(ctx context.Context, actor auth.Actor, req Request) (Rece
 }
 
 // Reconcile resolves an unknown submission with the client's own presence. It
-// never calls Add again; a missing item stays unknown for a later explicit
-// decision.
-func (s *Service) Reconcile(ctx context.Context, selectedWorkID int64) (Receipt, error) {
+// rechecks the caller's principal against the intent's durable execution, so a
+// recovery read is not an executionless mutation. It never calls Add again; a
+// missing item stays unknown for a later explicit decision.
+func (s *Service) Reconcile(ctx context.Context, actor auth.Actor, selectedWorkID int64) (Receipt, error) {
 	var work storedb.SelectedWork
 	var intent storedb.GrabIntent
 	var submission storedb.GrabSubmission
@@ -411,6 +412,9 @@ func (s *Service) Reconcile(ctx context.Context, selectedWorkID int64) (Receipt,
 		if errors.Is(err, sql.ErrNoRows) {
 			return Receipt{}, ErrIntentConflict
 		}
+		return Receipt{}, err
+	}
+	if _, err := s.authorizeExecution(ctx, actor, intent.ExecutionID, nil); err != nil {
 		return Receipt{}, err
 	}
 	receipt := receiptOf(work, intent, submission)

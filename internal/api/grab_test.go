@@ -29,7 +29,7 @@ func (f *grabFake) Grab(_ context.Context, _ auth.Actor, req grab.Request) (grab
 	f.request = req
 	return f.receipt, f.err
 }
-func (f *grabFake) Reconcile(context.Context, int64) (grab.Receipt, error) {
+func (f *grabFake) Reconcile(context.Context, auth.Actor, int64) (grab.Receipt, error) {
 	return f.receipt, f.err
 }
 func (f *grabFake) SelectedWork(context.Context, int64) (grab.WorkView, error) {
@@ -137,6 +137,11 @@ func TestGrab(t *testing.T) {
 			ID int64 `path:"id" minimum:"1"`
 		}{ID: 7}); !errors.As(err, &problem) || problem.Status != http.StatusConflict || problem.Code != "grab_conflict" {
 			t.Fatalf("reconcile conflict = %v", err)
+		}
+		if _, err := h.reconcileGrab(context.Background(), &struct {
+			ID int64 `path:"id" minimum:"1"`
+		}{ID: 7}); !errors.As(err, &problem) || problem.Status != http.StatusUnauthorized || problem.Code != "credential_invalid" {
+			t.Fatalf("reconcile without an actor = %v", err)
 		}
 		fake.err = nil
 		removed, err := h.removeSelected(ctx, &struct{ Body RemovalInput }{Body: RemovalInput{

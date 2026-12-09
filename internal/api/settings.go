@@ -127,3 +127,6 @@ func profileOperations(h *handlers) []operation {
 		},
 	}
 }
+
+		http.StatusConflict:            {"client_schema_conflict"},
+			errors: read,

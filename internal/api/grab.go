@@ -86,7 +86,7 @@ type GrabOutput struct {
 // GrabService is the grab capability the composition attaches.
 type GrabService interface {
 	Grab(context.Context, auth.Actor, grab.Request) (grab.Receipt, error)
-	Reconcile(context.Context, int64) (grab.Receipt, error)
+	Reconcile(context.Context, auth.Actor, int64) (grab.Receipt, error)
 	SelectedWork(context.Context, int64) (grab.WorkView, error)
 	Remove(context.Context, auth.Actor, grab.RemovalRequest) (grab.Receipt, error)
 	RecordCorrection(context.Context, auth.Actor, grab.CorrectionBinding, []grab.CorrectionMember) (int64, error)
@@ -157,7 +157,11 @@ func (h *handlers) reconcileGrab(ctx context.Context, in *struct {
 	if !ok {
 		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
 	}
-	receipt, err := svc.Reconcile(ctx, in.ID)
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "credential_invalid")
+	}
+	receipt, err := svc.Reconcile(ctx, actor, in.ID)
 	if err != nil {
 		return nil, grabProblem(err)
 	}

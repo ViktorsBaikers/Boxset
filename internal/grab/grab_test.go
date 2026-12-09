@@ -246,6 +246,8 @@ type fakeDriver struct {
 	mu       sync.Mutex
 	adds     int
 	removes  int
+	locates  int
+	syncs    int
 	addErr   error
 	ref      client.ItemRef
 	members  []client.SelectedMember
@@ -281,6 +283,9 @@ func (d *fakeDriver) Add(_ context.Context, submission client.Submission, artifa
 }
 
 func (d *fakeDriver) Locate(ctx context.Context, ref client.ItemRef) (client.SelectedMember, error) {
+	d.mu.Lock()
+	d.locates++
+	d.mu.Unlock()
 	for _, member := range d.members {
 		if member.ItemID == ref.ItemID {
 			return member, nil
@@ -289,7 +294,12 @@ func (d *fakeDriver) Locate(ctx context.Context, ref client.ItemRef) (client.Sel
 	return client.SelectedMember{}, client.ErrItemNotFound
 }
 
-func (d *fakeDriver) Sync(context.Context) ([]client.SelectedMember, error) { return d.members, nil }
+func (d *fakeDriver) Sync(context.Context) ([]client.SelectedMember, error) {
+	d.mu.Lock()
+	d.syncs++
+	d.mu.Unlock()
+	return d.members, nil
+}
 
 func (d *fakeDriver) Remove(context.Context, client.ItemRef) error {
 	d.mu.Lock()
@@ -308,6 +318,12 @@ func (d *fakeDriver) removeCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.removes
+}
+
+func (d *fakeDriver) lookupCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.locates + d.syncs
 }
 
 type fakeMagnetDriver struct {
@@ -682,12 +698,42 @@ func TestGrab(t *testing.T) {
 		driver.members = []client.SelectedMember{{
 			ItemRef: client.ItemRef{ClientID: "cinema", ItemID: "nzo-1"}, Name: "Dune 2021 1080p", SizeBytes: 10,
 		}}
-		reconciled, err := svc.Reconcile(t.Context(), receipt.SelectedWorkID)
+		reconciled, err := svc.Reconcile(t.Context(), fx.actor, receipt.SelectedWorkID)
 		if err != nil || reconciled.State != "submitted" || reconciled.ItemID != "nzo-1" {
 			t.Fatalf("reconcile = %+v, %v", reconciled, err)
 		}
 		if driver.addCount() != 1 {
 			t.Fatalf("reconcile resent the add: %d", driver.addCount())
+		}
+		if driver.lookupCount() != 1 {
+			t.Fatalf("reconcile locates = %d, want 1", driver.lookupCount())
+		}
+	})
+	t.Run("a reconciliation rechecks the intent execution before dialling", func(t *testing.T) {
+		fx := newGrabFixture(t)
+		driver := &fakeDriver{addErr: &outbound.Error{Reason: "mutation_timeout", Unknown: true}}
+		svc := fx.service(t, &fakeFetcher{body: []byte(validNZB)}, driverOf(driver))
+		receipt, err := svc.Grab(t.Context(), fx.actor, fx.request())
+		if !errors.Is(err, ErrUnknownOutcome) || receipt.State != "unknown" {
+			t.Fatalf("unknown grab = %+v, %v", receipt, err)
+		}
+		if _, err := svc.Reconcile(t.Context(), auth.Actor{}, receipt.SelectedWorkID); !errors.Is(err, auth.ErrSessionInvalid) {
+			t.Fatalf("reconcile without the intent's actor = %v, want ErrSessionInvalid", err)
+		}
+		if driver.lookupCount() != 0 {
+			t.Fatalf("a refused reconcile dialled the client: locates=%d", driver.lookupCount())
+		}
+		if err := fx.db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), `UPDATE auth_execution SET expires_at = 1 WHERE id = ?`, fx.execution.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Reconcile(t.Context(), fx.actor, receipt.SelectedWorkID); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("reconcile under an expired execution = %v, want ErrInvalidRequest", err)
+		}
+		if driver.lookupCount() != 0 {
+			t.Fatalf("an expired reconcile dialled the client: locates=%d", driver.lookupCount())
 		}
 	})
 	t.Run("an interactive search selection resolves a real grab", func(t *testing.T) {
