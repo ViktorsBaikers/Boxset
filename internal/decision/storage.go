@@ -491,6 +491,41 @@ type ReleaseTarget struct {
 	Reason  string
 }
 
+// ProviderIdentity is one namespaced fact of a retained release. It is the
+// neutral projection a consumer reads when it must not depend on the source
+// owner's value type; an absent fact stays absent.
+type ProviderIdentity struct {
+	Namespace string
+	State     string
+	Value     string
+	Source    string
+}
+
+// ProviderIdentities projects the retained facts in stable namespace order:
+// tmdb, imdb, tvdb. A missing fact is omitted, never synthesized.
+func (r RetainedRelease) ProviderIdentities() []ProviderIdentity {
+	out := make([]ProviderIdentity, 0, 3)
+	for _, candidate := range []struct {
+		namespace string
+		fact      *IdentityFact
+	}{
+		{namespace: "tmdb", fact: r.Movie},
+		{namespace: "imdb", fact: r.IMDB},
+		{namespace: "tvdb", fact: r.TVDB},
+	} {
+		if candidate.fact == nil {
+			continue
+		}
+		out = append(out, ProviderIdentity{
+			Namespace: candidate.namespace,
+			State:     candidate.fact.State,
+			Value:     candidate.fact.Value,
+			Source:    candidate.fact.Source,
+		})
+	}
+	return out
+}
+
 // releaseBody is the subset of the canonical Release JSON the decision owner
 // reads. The body is written by the source owner, so its field names are the
 // contract; a missing or malformed fact stays absent.
@@ -548,28 +583,26 @@ func ResolveReleaseTarget(ctx context.Context, tx *sql.Tx, parser *parse.Parser,
 		name    string
 	}
 	var found []resolved
-	for _, candidate := range []struct {
-		namespace string
-		fact      *IdentityFact
-		validate  func(string) (string, bool)
-	}{
-		{namespace: "tmdb", fact: release.Movie, validate: positiveInt},
-		{namespace: "imdb", fact: release.IMDB, validate: imdbID},
-		{namespace: "tvdb", fact: release.TVDB, validate: positiveInt},
-	} {
-		if candidate.fact == nil {
+	for _, candidate := range release.ProviderIdentities() {
+		var validate func(string) (string, bool)
+		switch candidate.Namespace {
+		case "tmdb", "tvdb":
+			validate = positiveInt
+		case "imdb":
+			validate = imdbID
+		default:
 			continue
 		}
-		switch candidate.fact.State {
+		switch candidate.State {
 		case "known":
-			value, ok := candidate.validate(candidate.fact.Value)
+			value, ok := validate(candidate.Value)
 			if !ok {
 				return ReleaseTarget{Reason: "identity_invalid"}, nil
 			}
 			var titleID int64
 			var name string
 			err := tx.QueryRowContext(ctx, `SELECT id, name FROM title WHERE metadata_id = ? AND kind = 'movie'`,
-				candidate.namespace+":"+value).Scan(&titleID, &name)
+				candidate.Namespace+":"+value).Scan(&titleID, &name)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}

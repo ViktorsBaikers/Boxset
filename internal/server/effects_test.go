@@ -4192,3 +4192,123 @@ func TestManualRefreshInvalidatesServedPoster(t *testing.T) {
 		t.Fatalf("invalidation left cached bytes: calls %d -> %d", afterRefresh, calls.Load())
 	}
 }
+
+// TestSeriesMappingProviderIdentities proves the server composition projects the
+// SAME retained canonical Release.ProviderIdentities into the reviewed mapping
+// input, keeping the namespace, value and provenance of each fact. A
+// namespace-inverted release cannot borrow another namespace's link.
+func TestSeriesMappingProviderIdentities(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name)
+			VALUES (1, 'tmdb:101', 'series', 'Night Court')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO series_authority
+			(title_id, revision, state, selected_provider, selected_order, mapping_revision, source_health)
+			VALUES (1, 1, 'active', 'tmdb', 'tmdb_default', 1, '{"state":"current"}')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO series_provider_link
+			(revision, title_id, provider, provider_id, verified_at, payload, origin,
+			 admission_ref, admission_revision, configuration_revision, eligibility, eligibility_revision)
+			VALUES (1, 1, 'tmdb', '101', 1700000000, '{}', 'source', 'fixture', 1, 7, 'current', 1)`); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	known := func(value int64) *indexer.Fact[int64] {
+		fact := indexer.KnownFact(value, "newznab")
+		return &fact
+	}
+	release := indexer.Release{
+		Ref:   indexer.ReleaseRef{ID: 16, SourceID: 2, SearchID: 3, QueryID: 4, Key: "release-16", Revision: 1},
+		Key:   "release-16",
+		Title: "Night.Court.S02.1080p",
+		ProviderIdentities: indexer.ProviderTitleIdentities{
+			Movie: known(101),
+			IMDB: &indexer.Fact[string]{
+				State: indexer.FactKnown, Value: "tt1234567", Source: "newznab",
+			},
+			TVDB:   known(900),
+			Source: "newznab",
+		},
+	}
+
+	projected, err := MappingRelease(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projected.Ref != "release-16" || projected.Title != release.Title {
+		t.Fatalf("projected release = %+v", projected)
+	}
+	values := make(map[string]string)
+	for _, identity := range projected.Identities {
+		if identity.Source != "newznab" {
+			t.Fatalf("%s lost provenance: %+v", identity.Namespace, identity)
+		}
+		values[identity.Namespace] = identity.Value
+	}
+	if values["tmdb"] != "101" || values["imdb"] != "tt1234567" || values["tvdb"] != "900" {
+		t.Fatalf("projected identities = %+v", values)
+	}
+
+	evidence := library.SourceEvidence{
+		Provider: "tmdb", APIVersion: "3", SourceRef: "fixture",
+		InputSHA256: strings.Repeat("a", 64), FetchedAt: 1700000000,
+		ConfigurationRevision: 7, Language: "en", Representation: "season_details",
+		CacheState: string(metadata.CacheNetwork),
+	}
+	observation := library.CatalogueObservation{
+		Series:         library.ProviderRef{Provider: "tmdb", ID: "101"},
+		RequestedOrder: "tmdb_default",
+		Enumeration:    library.EnumerationPartial,
+		Evidence:       evidence,
+		Episodes: []library.EpisodeObservation{{
+			ProviderID: "201", Season: 2, Number: 3,
+			Air: library.Air{Precision: library.AirUnknown, Evidence: evidence},
+		}},
+	}
+	libraryOwner := library.New(db)
+	prep, err := libraryOwner.PrepareMapping(t.Context(), library.PrepareMappingRequest{
+		TitleID: 1, Release: projected, Observation: observation, RequestID: "server-release",
+	})
+	if err != nil {
+		t.Fatalf("prepare from the projected release: %v", err)
+	}
+	if prep.Preview.New != 1 || len(prep.Preview.Items) != 1 || prep.Preview.Items[0].ProviderID != "201" {
+		t.Fatalf("preview = %+v", prep.Preview)
+	}
+
+	mixed := release
+	mixed.ProviderIdentities.TVDB = &indexer.Fact[int64]{State: indexer.FactUnknown}
+	mixedRelease, err := MappingRelease(mixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := libraryOwner.PrepareMapping(t.Context(), library.PrepareMappingRequest{
+		TitleID: 1, Release: mixedRelease, Observation: observation, RequestID: "server-mixed",
+	}); err != nil {
+		t.Fatalf("known with unknown namespace: %v", err)
+	}
+
+	inverted := release
+	inverted.ProviderIdentities.Movie = nil
+	inverted.ProviderIdentities.TVDB = known(101)
+	projected, err = MappingRelease(inverted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := libraryOwner.PrepareMapping(t.Context(), library.PrepareMappingRequest{
+		TitleID: 1, Release: projected, Observation: observation, RequestID: "server-inverted",
+	}); !errors.Is(err, library.ErrMappingConflict) {
+		t.Fatalf("namespace inversion error = %v", err)
+	}
+}

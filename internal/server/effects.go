@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -948,6 +949,29 @@ func decideRSS(ctx context.Context, db *store.DB, owner *indexer.Source, engine 
 		decided++
 	}
 	return decided, failed
+}
+
+// MappingRelease projects one retained canonical Release onto the reviewed
+// mapping owner's downward input. The same JSON body the decision owner reads
+// supplies the namespaced facts, so mapping never keeps a second provider
+// registry and never accepts a title-only fallback.
+func MappingRelease(release indexer.Release) (library.MappingRelease, error) {
+	body, err := json.Marshal(release)
+	if err != nil {
+		return library.MappingRelease{}, err
+	}
+	retained, err := decision.DecodeRetainedRelease(string(body))
+	if err != nil {
+		return library.MappingRelease{}, err
+	}
+	out := library.MappingRelease{Ref: retained.Ref, Title: retained.Title}
+	for _, identity := range retained.ProviderIdentities() {
+		out.Identities = append(out.Identities, library.MappingReleaseIdentity{
+			Namespace: identity.Namespace, State: identity.State,
+			Value: identity.Value, Source: identity.Source,
+		})
+	}
+	return out, nil
 }
 
 // identityFact carries one retained provider fact into the decision owner's

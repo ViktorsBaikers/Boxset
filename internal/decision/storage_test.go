@@ -292,6 +292,32 @@ func TestReleaseIdentityConsumer(t *testing.T) {
 	if first.TitleID != matrix || second.TitleID != matrix || first.Reason != "" {
 		t.Fatalf("equal duplicate observations = %+v / %+v, want the one title", first, second)
 	}
+
+	// The neutral projection keeps each fact's own namespace, state, exact value
+	// and provenance, in stable order. A missing fact is absent, never zero.
+	projected := RetainedRelease{
+		Ref:   "projected",
+		Title: "The.Matrix.1999.1080p",
+		Movie: &IdentityFact{State: "known", Value: "9007199254740993", Source: "newznab"},
+		IMDB:  &IdentityFact{State: "known", Value: "tt0133093", Source: "newznab"},
+		TVDB:  &IdentityFact{State: "unknown"},
+	}.ProviderIdentities()
+	if len(projected) != 3 {
+		t.Fatalf("projected identities = %+v", projected)
+	}
+	want := []ProviderIdentity{
+		{Namespace: "tmdb", State: "known", Value: "9007199254740993", Source: "newznab"},
+		{Namespace: "imdb", State: "known", Value: "tt0133093", Source: "newznab"},
+		{Namespace: "tvdb", State: "unknown"},
+	}
+	for i, identity := range want {
+		if projected[i] != identity {
+			t.Fatalf("identity %d = %+v, want %+v", i, projected[i], identity)
+		}
+	}
+	if got := (RetainedRelease{Ref: "empty"}).ProviderIdentities(); len(got) != 0 {
+		t.Fatalf("missing facts became identities: %+v", got)
+	}
 }
 
 // seedWantedMovie writes one canonical movie membership with an explicit id so
