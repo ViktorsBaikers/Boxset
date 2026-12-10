@@ -560,6 +560,8 @@ func (s *Server) SearchIndexer(ctx context.Context, id int64, query string) (ind
 		result, err = b.Indexer.FileListQuery(ctx, indexer.SourceID(id), indexer.FileListFilter{Text: query})
 	case "hdbit":
 		result, err = b.Indexer.HDBitsQuery(ctx, indexer.SourceID(id), indexer.HDBitsFilter{Text: query})
+	case "ptp":
+		result, err = b.Indexer.PTPQuery(ctx, indexer.SourceID(id), indexer.PTPFilter{Text: query})
 	default:
 		result, err = b.Indexer.Search(ctx, indexer.SourceID(id), query)
 	}

@@ -17,7 +17,7 @@ type Indexer struct {
 	ID                 int64  `json:"id" minimum:"1"`
 	Key                string `json:"key" minLength:"1" maxLength:"128"`
 	Name               string `json:"name" minLength:"1" maxLength:"256"`
-	Kind               string `json:"kind" enum:"newznab,torznab,btn,filelist,hdbit"`
+	Kind               string `json:"kind" enum:"newznab,torznab,btn,filelist,hdbit,ptp"`
 	BaseURL            string `json:"baseUrl" minLength:"1" maxLength:"2048"`
 	APIPath            string `json:"apiPath" minLength:"1" maxLength:"512"`
 	Masked             string `json:"masked" maxLength:"32"`
@@ -36,7 +36,7 @@ type Indexer struct {
 type IndexerInput struct {
 	Key               string `json:"key,omitempty" maxLength:"128"`
 	Name              string `json:"name" minLength:"1" maxLength:"256"`
-	Kind              string `json:"kind" enum:"newznab,torznab,btn,filelist,hdbit"`
+	Kind              string `json:"kind" enum:"newznab,torznab,btn,filelist,hdbit,ptp"`
 	BaseURL           string `json:"baseUrl" minLength:"1" maxLength:"2048"`
 	APIPath           string `json:"apiPath,omitempty" maxLength:"512"`
 	APIKey            string `json:"apiKey,omitempty" maxLength:"512"`
@@ -60,7 +60,7 @@ type IndexerID struct {
 // explicit rather than reading as an unmentioned capability.
 type IndexerCapability struct {
 	Protocol       string   `json:"protocol" enum:"torrent,usenet"`
-	Representation string   `json:"representation" enum:"newznab,torznab,rss,btn,filelist,hdbit"`
+	Representation string   `json:"representation" enum:"newznab,torznab,rss,btn,filelist,hdbit,ptp"`
 	Version        string   `json:"version,omitempty"`
 	SearchModes    []string `json:"searchModes"`
 	// UnsupportedModes lists only modes the provider declared unavailable.
@@ -304,6 +304,13 @@ type hdbitIndexerTester interface {
 	TestHDBitsIndexer(ctx context.Context, id int64) (IndexerCapability, IndexerStatus, error)
 }
 
+// ptpIndexerTester is the optional PassThePopcorn arm of TestIndexer. The
+// composition implements it beside the feed Test so a ptp source runs its
+// JSON exchange instead of the caps document it does not have.
+type ptpIndexerTester interface {
+	TestPTPIndexer(ctx context.Context, id int64) (IndexerCapability, IndexerStatus, error)
+}
+
 func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTestOutput, error) {
 	if _, err := indexerCaller(ctx); err != nil {
 		return nil, err
@@ -315,7 +322,9 @@ func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTest
 	var caps IndexerCapability
 	var status IndexerStatus
 	var err error
-	if hdbitSvc, ok := svc.(hdbitIndexerTester); ok {
+	if ptpSvc, ok := svc.(ptpIndexerTester); ok {
+		caps, status, err = ptpSvc.TestPTPIndexer(ctx, in.ID)
+	} else if hdbitSvc, ok := svc.(hdbitIndexerTester); ok {
 		caps, status, err = hdbitSvc.TestHDBitsIndexer(ctx, in.ID)
 	} else if filelistSvc, ok := svc.(filelistIndexerTester); ok {
 		caps, status, err = filelistSvc.TestFileListIndexer(ctx, in.ID)
@@ -433,6 +442,8 @@ func indexerProblem(err error) error {
 		return NewProblem(http.StatusTooManyRequests, "provider_quota_exceeded")
 	case errors.Is(err, indexer.ErrHDBitsQuota):
 		return NewProblem(http.StatusTooManyRequests, "provider_quota_exceeded")
+	case errors.Is(err, indexer.ErrPTPQuota):
+		return NewProblem(http.StatusTooManyRequests, "provider_quota_exceeded")
 	case errors.Is(err, indexer.ErrCapabilityUnsupported):
 		return NewProblem(http.StatusUnprocessableEntity, "capability_unsupported")
 	case errors.Is(err, indexer.ErrTestFailed):
@@ -504,7 +515,7 @@ func IndexerFieldSchema() []IndexerField {
 	return []IndexerField{
 		{Name: "key", Label: "Key", Kind: "text", Required: true},
 		{Name: "name", Label: "Name", Kind: "text", Required: true},
-		{Name: "kind", Label: "Kind", Kind: "text", Required: true, Options: []string{"newznab", "torznab", "btn", "filelist", "hdbit"}},
+		{Name: "kind", Label: "Kind", Kind: "text", Required: true, Options: []string{"newznab", "torznab", "btn", "filelist", "hdbit", "ptp"}},
 		{Name: "baseUrl", Label: "Base URL", Kind: "text", Required: true},
 		{Name: "apiPath", Label: "API path", Kind: "text"},
 		{Name: "apiKey", Label: "API key", Kind: "secret"},

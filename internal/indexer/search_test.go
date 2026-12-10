@@ -1178,6 +1178,69 @@ func TestSeriesFollowHDBitsKindSwapRefused(t *testing.T) {
 	}
 }
 
+// TestSeriesFollowPTPKindSwapRefused proves a retained follow accepted on a
+// feed source never sends once the source kind becomes ptp: RunFollow refuses
+// before any credential use or transport, and a fresh acceptance refuses too.
+func TestSeriesFollowPTPKindSwapRefused(t *testing.T) {
+	source, db := testSource(t)
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = fmt.Fprint(w, followIndexerFeed)
+	}))
+	defer srv.Close()
+	saved := saveSource(t, source, srv.URL, true)
+	seedFollowIndexer(t, db, saved.Key)
+	workID := seedIndexerFollow(t, db, 5, strings.Repeat("a", 32))
+	var searchID int64
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		searchID, err = source.AcceptFollow(t.Context(), tx, workID, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE indexer_config SET kind = ? WHERE id = ?`, ptpKind, int64(saved.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := source.RunFollow(t.Context(), workID, allowFollow)
+	if !errors.Is(err, ErrCapabilityUnsupported) {
+		t.Fatalf("kind-swapped RunFollow = %+v, %v, want capability unsupported", result, err)
+	}
+	if result.State != "unavailable" || result.SearchID != SearchID(searchID) {
+		t.Fatalf("kind-swapped RunFollow result = %+v, want unavailable on the retained search", result)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("kind-swapped RunFollow sent %d requests, want 0", calls.Load())
+	}
+	var workState, searchState string
+	var attempts int64
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(t.Context(), `SELECT state FROM series_follow_work WHERE id = ?`, workID).Scan(&workState); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(t.Context(), `SELECT state FROM indexer_search WHERE id = ?`, searchID).Scan(&searchState); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM indexer_physical_attempt`).Scan(&attempts)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if workState != "accepted" || searchState != "accepted" || attempts != 0 {
+		t.Fatalf("kind-swapped refusal advanced state: work=%s search=%s attempts=%d, want accepted/accepted/0", workState, searchState, attempts)
+	}
+	secondID := seedIndexerFollow(t, db, 6, strings.Repeat("b", 32))
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, secondID, 1)
+		return err
+	}); !errors.Is(err, ErrCapabilityUnsupported) {
+		t.Fatalf("ptp AcceptFollow = %v, want capability unsupported", err)
+	}
+}
+
 func TestSeriesFollowConcurrentRun(t *testing.T) {
 	source, db := testSource(t)
 	var calls atomic.Int64

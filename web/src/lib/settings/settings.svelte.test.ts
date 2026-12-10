@@ -356,6 +356,23 @@ test('an hdbit indexer keeps its kind on enable', async () => {
 	expect(input.kind).toBe('hdbit');
 });
 
+test('a ptp indexer keeps its kind on enable', async () => {
+	const ptpIndexer = {
+		...structuredClone(configuredIndexer),
+		kind: 'ptp',
+		name: 'PassThePopcorn',
+		enabled: false
+	};
+	api.indexers.mockResolvedValue([ptpIndexer]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.updateIndexer.mockResolvedValue({ ...ptpIndexer, enabled: true });
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.click(page.getByRole('button', { name: 'Enable PassThePopcorn' }));
+	await expect.element(page.getByText('Saved PassThePopcorn.')).toBeVisible();
+	const input = api.updateIndexer.mock.calls[0][1] as { kind: string };
+	expect(input.kind).toBe('ptp');
+});
+
 test('enabling a failed indexer names the test failure', async () => {
 	api.indexers.mockResolvedValue([{ ...structuredClone(configuredIndexer), enabled: false }]);
 	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));

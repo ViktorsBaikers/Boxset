@@ -133,3 +133,103 @@ func TestM06SourceReach(t *testing.T) {
 		t.Fatalf("reopened release source = %+v", afterRestart.Releases[0].Ref)
 	}
 }
+
+// TestM06PTPSourceReach drives the real ptp configured source through the
+// actual Server: save, ptp Test, authorized query, then a reopened
+// installation that still holds the accepted configuration, credential and
+// the SAME emitted flag facts. The flag state is computed over the reloaded
+// release's own IndexerFlags, never a numeric comparison.
+func TestM06PTPSourceReach(t *testing.T) {
+	dir := t.TempDir()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/torrents.php" || r.Header.Get("Authorization") == "" {
+			http.Error(w, "wrong credential", http.StatusUnauthorized)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"TotalResults":1,"Movies":[{"imdb":"tt0000100","Torrents":[{"id":11,"name":"M06.Reach.2024.1080p","size":1183105773,"seeders":7,"uploaded":"2024-01-02 03:04:05","golden":1,"approved":true,"freeleech":1,"scene":0}]}]}`)
+	}))
+	defer provider.Close()
+
+	db, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	srv.Attach(Backend{DB: db, Indexer: source, SchemaVersion: 4, Version: "test"})
+
+	input := api.IndexerInput{
+		Key: "ptp", Name: "PassThePopcorn", Kind: "ptp", BaseURL: provider.URL, APIPath: "/api",
+		Username: "ptp-user", Passkey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}
+	saved, err := srv.SaveIndexer(t.Context(), input, 0)
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if strings.Contains(saved.Masked, "secret-key") || !strings.HasPrefix(saved.Masked, "••••") {
+		t.Fatalf("masked = %q", saved.Masked)
+	}
+	caps, status, err := srv.TestIndexer(t.Context(), saved.ID)
+	if err != nil || status.State != "ok" || caps.Representation != "ptp" {
+		t.Fatalf("test = %+v %+v %v", caps, status, err)
+	}
+	input.Key, input.ExpectedRevision, input.Enabled = saved.Key, saved.ConfigRevision, true
+	input.Username, input.Passkey = "", ""
+	enabled, err := srv.SaveIndexer(t.Context(), input, saved.ID)
+	if err != nil || !enabled.Enabled {
+		t.Fatalf("enable = %+v %v", enabled, err)
+	}
+	result, err := srv.SearchIndexer(t.Context(), saved.ID, "reach")
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if result.State != "complete" || len(result.Releases) != 1 {
+		t.Fatalf("search = %+v", result)
+	}
+	flags := result.Releases[0].IndexerFlags
+	if fmt.Sprint(flags) != "[golden approved freeleech]" {
+		t.Fatalf("flags = %v, want golden/approved/freeleech", flags)
+	}
+	if got := indexer.PTPRequiredFlagState([]string{"golden"}, flags); got != "satisfied" {
+		t.Fatalf("golden over emitted flags = %s, want satisfied", got)
+	}
+	if got := indexer.PTPRequiredFlagState([]string{"scene"}, flags); got != "unsatisfied" {
+		t.Fatalf("scene over emitted flags = %s, want unsatisfied", got)
+	}
+	if got := indexer.PTPRequiredFlagState([]string{"internal"}, flags); got != "unknown" {
+		t.Fatalf("internal over emitted flags = %s, want unknown held", got)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	restarted, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenedSource := indexer.New(reopened, client, secret.New(reopened, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	restarted.Attach(Backend{DB: reopened, Indexer: reopenedSource, SchemaVersion: 4, Version: "test"})
+	list, err := restarted.ListIndexers(t.Context())
+	if err != nil || len(list) != 1 || list[0].Kind != "ptp" || !list[0].Enabled || strings.Contains(list[0].Masked, "secret-key") {
+		t.Fatalf("reopened list = %+v %v", list, err)
+	}
+	afterRestart, err := restarted.SearchIndexer(t.Context(), list[0].ID, "reach")
+	if err != nil || afterRestart.State != "complete" || len(afterRestart.Releases) != 1 {
+		t.Fatalf("reopened search = %+v %v", afterRestart, err)
+	}
+	if fmt.Sprint(afterRestart.Releases[0].IndexerFlags) != fmt.Sprint(flags) {
+		t.Fatalf("reloaded flags = %v, want the SAME emitted %v", afterRestart.Releases[0].IndexerFlags, flags)
+	}
+}

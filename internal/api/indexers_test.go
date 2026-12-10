@@ -85,6 +85,22 @@ func (f *hdbitIndexerFake) TestHDBitsIndexer(context.Context, int64) (IndexerCap
 	return IndexerCapability{Protocol: "torrent", Representation: "hdbit"}, IndexerStatus{State: "ok"}, nil
 }
 
+// ptpIndexerFake is the ptp arm of the route harness: it proves the test
+// route dispatches to TestPTPIndexer, not the feed Test.
+type ptpIndexerFake struct {
+	*indexerFake
+	err   error
+	calls int
+}
+
+func (f *ptpIndexerFake) TestPTPIndexer(context.Context, int64) (IndexerCapability, IndexerStatus, error) {
+	f.calls++
+	if f.err != nil {
+		return IndexerCapability{}, IndexerStatus{State: "failed"}, f.err
+	}
+	return IndexerCapability{Protocol: "torrent", Representation: "ptp"}, IndexerStatus{State: "ok"}, nil
+}
+
 func indexerServer(t *testing.T, svc *indexerFake, rights ...string) *httptest.Server {
 	t.Helper()
 	return indexerServerWith(t, svc, rights...)
@@ -397,7 +413,7 @@ func TestBTNFieldSchemaAndProblems(t *testing.T) {
 			apiKeyKind = field.Kind
 		}
 	}
-	if len(kindOptions) != 5 || kindOptions[2] != "btn" || kindOptions[3] != "filelist" || kindOptions[4] != "hdbit" {
+	if len(kindOptions) != 6 || kindOptions[2] != "btn" || kindOptions[3] != "filelist" || kindOptions[4] != "hdbit" || kindOptions[5] != "ptp" {
 		t.Fatalf("kind options = %v", kindOptions)
 	}
 	if apiKeyKind != "secret" {
@@ -455,8 +471,8 @@ func TestHDBitsFieldSchemaAndProblems(t *testing.T) {
 			kindOptions = field.Options
 		}
 	}
-	if len(kindOptions) != 5 || kindOptions[4] != "hdbit" {
-		t.Fatalf("kind options = %v, want hdbit offered", kindOptions)
+	if len(kindOptions) != 6 || kindOptions[5] != "ptp" {
+		t.Fatalf("kind options = %v, want ptp offered", kindOptions)
 	}
 	if kinds["username"] != "secret" || kinds["passkey"] != "secret" {
 		t.Fatalf("hdbit credential fields = username %q passkey %q, want both secret", kinds["username"], kinds["passkey"])
@@ -495,6 +511,30 @@ func TestHDBitsTestRoute(t *testing.T) {
 		var problem Problem
 		if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &problem); code != want.status || problem.Code != want.code {
 			t.Fatalf("refused hdbit test = %d %+v, want %d %s", code, problem, want.status, want.code)
+		}
+	}
+}
+
+// TestPTPTestRoute proves the live test route dispatches to the ptp arm
+// and maps its refusals to their typed problems.
+func TestPTPTestRoute(t *testing.T) {
+	fake := &ptpIndexerFake{indexerFake: &indexerFake{}}
+	ts := indexerServerWith(t, fake, auth.RightProvidersManage)
+	var test IndexerTest
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &test); code != 200 || test.Capabilities.Representation != "ptp" || fake.calls != 1 {
+		t.Fatalf("ptp test = %d %+v calls %d, want 200 ptp via the ptp arm", code, test, fake.calls)
+	}
+	for err, want := range map[error]struct {
+		status int
+		code   string
+	}{
+		indexer.ErrPTPAuth:  {http.StatusUnprocessableEntity, "provider_auth_failed"},
+		indexer.ErrPTPQuota: {http.StatusTooManyRequests, "provider_quota_exceeded"},
+	} {
+		fake.err = err
+		var problem Problem
+		if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &problem); code != want.status || problem.Code != want.code {
+			t.Fatalf("refused ptp test = %d %+v, want %d %s", code, problem, want.status, want.code)
 		}
 	}
 }

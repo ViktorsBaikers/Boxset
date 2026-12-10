@@ -1307,7 +1307,7 @@ export interface components {
             id: number;
             key: string;
             /** @enum {string} */
-            kind: "newznab" | "torznab" | "btn" | "filelist" | "hdbit";
+            kind: "newznab" | "torznab" | "btn" | "filelist" | "hdbit" | "ptp";
             masked: string;
             name: string;
             /** Format: int64 */
@@ -1328,7 +1328,7 @@ export interface components {
             /** @enum {string} */
             protocol: "torrent" | "usenet";
             /** @enum {string} */
-            representation: "newznab" | "torznab" | "rss" | "btn" | "filelist" | "hdbit";
+            representation: "newznab" | "torznab" | "rss" | "btn" | "filelist" | "hdbit" | "ptp";
             searchModes: string[] | null;
             unsupportedModes?: string[] | null;
             version?: string;
@@ -1358,7 +1358,7 @@ export interface components {
             grabWindowSeconds: number;
             key?: string;
             /** @enum {string} */
-            kind: "newznab" | "torznab" | "btn" | "filelist" | "hdbit";
+            kind: "newznab" | "torznab" | "btn" | "filelist" | "hdbit" | "ptp";
             name: string;
             passkey?: string;
             username?: string;

@@ -122,11 +122,17 @@ type SaveInput struct {
 	BaseURL string
 	APIPath string
 	APIKey  string
-	// Username and Passkey are the FileList Basic credential pair. They are
-	// write-only, sealed together as one credential, and only ever sent as
-	// an Authorization value to the configured origin.
-	Username          string
-	Passkey           string
+	// Username and Passkey are the sealed credential pair (the FileList
+	// Basic pair, and for ptp the apiUser/apiKey pair). They are write-only,
+	// sealed together as one credential, and only ever sent as an
+	// Authorization value to the configured origin.
+	Username string
+	Passkey  string
+	// RequiredFlags is the ptp-only configured flag list, bounded to 32
+	// entries from the admitted vocabulary. No column persists it yet (the
+	// HDBits codec precedent: validation ships, persistence waits for a
+	// migration slice), so it is validated here and never silently widened.
+	RequiredFlags     []string
 	Enabled           bool
 	APILimit          uint32
 	APIWindowSeconds  uint32
@@ -320,7 +326,7 @@ func (s *Source) saveTx(ctx context.Context, tx *sql.Tx, in SaveInput) (Indexer,
 		now := s.now().Unix()
 		if in.ID == 0 {
 			plain := in.APIKey
-			if in.Kind == filelistKind || in.Kind == hdbitKind {
+			if pairKind(in.Kind) {
 				if in.Username == "" || in.Passkey == "" {
 					return fmt.Errorf("%w: a username and passkey are required", ErrInvalidInput)
 				}
@@ -393,7 +399,7 @@ func (s *Source) saveTx(ctx context.Context, tx *sql.Tx, in SaveInput) (Indexer,
 			return fmt.Errorf("%w: kind change to a credential-pair kind needs a fresh username and passkey", ErrInvalidInput)
 		}
 		secretID := row.SecretID
-		if in.Kind == filelistKind || in.Kind == hdbitKind {
+		if pairKind(in.Kind) {
 			if in.Username != "" {
 				secretID, err = s.sealKey(ctx, tx, row.Key, in.Username+":"+in.Passkey)
 				if err != nil {
@@ -670,6 +676,10 @@ func validateSave(in SaveInput) error {
 		return errors.New("indexer: invalid credential")
 	case pairKind(in.Kind) && (in.Username == "") != (in.Passkey == ""):
 		return errors.New("indexer: username and passkey are required together")
+	case len(in.RequiredFlags) > 0 && in.Kind != ptpKind:
+		return errors.New("indexer: requiredFlags only apply to ptp")
+	case len(in.RequiredFlags) > maxPTPRequiredFlags:
+		return errors.New("indexer: requiredFlags over bound")
 	case in.BaseURL == "" || len(in.BaseURL) > 2048:
 		return errors.New("indexer: invalid base url")
 	case len(normalizePath(in.APIPath)) > 512:
@@ -683,6 +693,9 @@ func validateSave(in SaveInput) error {
 	case in.ID != 0 && in.ExpectedRevision < 1:
 		return errors.New("indexer: invalid expected revision")
 	}
+	if _, err := ValidatePTPRequiredFlags(in.RequiredFlags); err != nil {
+		return err
+	}
 	parsed, err := url.Parse(in.BaseURL)
 	if err != nil || parsed.User != nil || parsed.RawQuery != "" {
 		return errors.New("indexer: base url must not carry userinfo or a query")
@@ -693,7 +706,7 @@ func validateSave(in SaveInput) error {
 // pairKind reports whether a kind seals a username:passkey pair as one
 // credential instead of an api key.
 func pairKind(kind string) bool {
-	return kind == filelistKind || kind == hdbitKind
+	return kind == filelistKind || kind == hdbitKind || kind == ptpKind
 }
 
 func normalizePath(path string) string {

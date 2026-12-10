@@ -730,12 +730,14 @@ func rssHandler(source func() *indexer.Source, db *store.DB, engine *decision.En
 				}
 				var result indexer.RSSResult
 				var err error
-				if configured.Kind == "btn" || configured.Kind == "filelist" || configured.Kind == "hdbit" {
+				if configured.Kind == "btn" || configured.Kind == "filelist" || configured.Kind == "hdbit" || configured.Kind == "ptp" {
 					switch configured.Kind {
 					case "btn":
 						result, err = owner.BTNRSS(ctx, configured.ID, settings.Minutes, park)
 					case "hdbit":
 						result, err = owner.HDBitsRSS(ctx, configured.ID, settings.Minutes, park)
+					case "ptp":
+						result, err = owner.PTPRSS(ctx, configured.ID, settings.Minutes, park)
 					default:
 						result, err = owner.FileListRSS(ctx, configured.ID, settings.Minutes, park)
 					}
@@ -842,6 +844,27 @@ func (s *Server) TestHDBitsIndexer(ctx context.Context, id int64) (api.IndexerCa
 	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
 }
 
+// TestPTPIndexer is the PassThePopcorn arm of TestIndexer: a ptp source
+// runs its JSON exchange, every other kind keeps the caps Test beside it.
+func (s *Server) TestPTPIndexer(ctx context.Context, id int64) (api.IndexerCapability, api.IndexerStatus, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, api.NewProblem(503, "recovering")
+	}
+	configured, err := b.Indexer.Get(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	if configured.Kind != "ptp" {
+		return s.TestIndexer(ctx, id)
+	}
+	caps, status, err := b.Indexer.PTPTest(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
+}
+
 // indexerSearch is the queue machine's re-search arm: a btn source is
 // queried over its JSON-RPC arm, every other kind over the feed Search. A
 // failed configuration read refuses instead of falling through to either.
@@ -861,6 +884,10 @@ func indexerSearch(source *indexer.Source) func(ctx context.Context, sourceID in
 		}
 		if configured.Kind == "hdbit" {
 			_, err := source.HDBitsQuery(ctx, indexer.SourceID(sourceID), indexer.HDBitsFilter{Text: query})
+			return err
+		}
+		if configured.Kind == "ptp" {
+			_, err := source.PTPQuery(ctx, indexer.SourceID(sourceID), indexer.PTPFilter{Text: query})
 			return err
 		}
 		_, err = source.Search(ctx, indexer.SourceID(sourceID), query)

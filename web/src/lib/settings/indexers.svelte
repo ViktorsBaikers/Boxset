@@ -49,6 +49,7 @@
 	const btnKind = $derived(String(form.kind ?? '') === 'btn');
 	const filelistKind = $derived(String(form.kind ?? '') === 'filelist');
 	const hdbitKind = $derived(String(form.kind ?? '') === 'hdbit');
+	const ptpKind = $derived(String(form.kind ?? '') === 'ptp');
 	const torrentKind = $derived(String(form.kind ?? '') === 'torznab');
 	const kindOf = (value: string): IndexerInput['kind'] =>
 		value === 'torznab'
@@ -59,7 +60,9 @@
 					? 'filelist'
 					: value === 'hdbit'
 						? 'hdbit'
-						: 'newznab';
+						: value === 'ptp'
+							? 'ptp'
+							: 'newznab';
 
 	// Every blank form starts from the same provider default, so the kind select
 	// always holds a valid value after add, save, cancel or a reload.
@@ -834,6 +837,9 @@
 				{/if}
 				{#if hdbitKind}
 					<p class="text-data text-ink-muted">{m.settings_indexers_hdbit_note()}</p>
+				{/if}
+				{#if ptpKind}
+					<p class="text-data text-ink-muted">{m.settings_indexers_ptp_note()}</p>
 				{/if}
 				<div class="flex flex-wrap gap-3">
 					<Button type="submit" variant="primary" disabled={saving}>

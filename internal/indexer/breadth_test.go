@@ -317,4 +317,54 @@ func TestM06ProviderSchema(t *testing.T) {
 			t.Fatal("untested hdbit search was sent")
 		}
 	})
+
+	t.Run("ptp representation dispatch and stored capability", func(t *testing.T) {
+		captured := &ptpCaptured{}
+		srv := ptpServer(t, captured, func(q url.Values) (int, string) { return 0, ptpEnvelope(0) })
+		defer srv.Close()
+		source, db := ptpTestSource(t)
+		saved := savePTP(t, source, srv.URL)
+		caps, _, err := source.Test(t.Context(), saved.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enabled := enablePTP(t, source, saved)
+		result, err := source.Search(t.Context(), enabled.ID, "neutral")
+		if err != nil || result.State != "complete" {
+			t.Fatalf("dispatched ptp search = %+v err %v, want a complete PassThePopcorn answer", result, err)
+		}
+		if captured.method != "GET" || captured.path != "/torrents.php" || captured.query.Get("action") != "advanced" {
+			t.Fatalf("ptp search reached the feed path: %s %s %s", captured.method, captured.path, captured.raw)
+		}
+		if captured.auth != ptpWantAuth || strings.Contains(captured.raw, "apikey") || strings.Contains(captured.raw, ptpPass) {
+			t.Fatalf("ptp search credential placement wrong: auth %q query %q", captured.auth, captured.raw)
+		}
+		var capability storedb.IndexerCapability
+		if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+			row, err := storedb.New(tx).GetIndexerCapability(t.Context(), int64(saved.ID))
+			capability = row
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var storedCaps Capabilities
+		if err := json.Unmarshal([]byte(capability.Payload), &storedCaps); err != nil {
+			t.Fatal(err)
+		}
+		if storedCaps.Representation != "ptp" || caps.Representation != "ptp" || capability.Representation != "ptp" {
+			t.Fatalf("representation = %q %q", storedCaps.Representation, capability.Representation)
+		}
+		if storedCaps.Protocol != "torrent" {
+			t.Fatalf("stored caps = %+v", storedCaps)
+		}
+		rawSource, _ := ptpTestSource(t)
+		raw := savePTP(t, rawSource, srv.URL)
+		before := captured.count
+		if _, err := rawSource.Search(t.Context(), raw.ID, "neutral"); !errors.Is(err, ErrSourceDisabled) {
+			t.Fatalf("untested ptp search err = %v, want ErrSourceDisabled", err)
+		}
+		if captured.count != before {
+			t.Fatal("untested ptp search was sent")
+		}
+	})
 }

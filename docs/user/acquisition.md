@@ -87,6 +87,24 @@ is skipped rather than read as a zero-size release, and a missing seeder
 or peer count stays unknown. Zero matches in a successful body is a
 completed empty result.
 
+## PassThePopcorn
+
+A PassThePopcorn source is a movie torrent tracker reached by its JSON API.
+The username and passkey travel only as a credential to the configured
+origin — never in a URL, a log or a saved row — and the form never shows
+them again. Search sends free text on the production path; an IMDb search
+is preferred when given, and its exact wire key is unverified pending
+owner capture. Series and special searches refuse instead of returning an
+empty result.
+
+Only the admitted flag words — golden, approved, freeleech and scene —
+are kept as release flags. An unknown flag word is never treated as a
+known flag, and no numeric flag policy is invented. A result row without
+a size is skipped rather than read as a zero-size release, and a missing
+seeder count stays unknown. Zero matches in a successful body is a
+completed empty result. Downloading through this source refuses typed
+until its download credential placement is verified.
+
 ## Pull from Prowlarr
 
 A Prowlarr pull is a preview, not a write. Boxset reads the manager's configured
