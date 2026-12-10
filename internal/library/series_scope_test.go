@@ -806,3 +806,40 @@ func TestSeriesScopeDeleteTitlePurge(t *testing.T) {
 		t.Errorf("repeat DeleteTitle = %v, want ErrNotFound", err)
 	}
 }
+
+// Edge predicates the eight-preset fixture cannot reach: specials-only
+// series, a numbering whose first present season is not 1, and the
+// zone-ahead side of the future civil-date boundary.
+func TestSeriesScopePresetEdges(t *testing.T) {
+	w := newScopeWorld(t)
+	boundary := time.Date(2026, 5, 10, 2, 0, 0, 0, time.UTC).Unix()
+	w.episode(t, scopeEpisodeSeed{id: 700, season: 0, number: 1, precision: AirUnknown, state: stateMissing})
+	target := TargetScope{Kind: TargetSeries, MappingRevision: 1}
+	for _, preset := range []string{PresetAll, PresetFuture, PresetMissing, PresetExisting,
+		PresetFirstSeason, PresetLatestSeason, PresetPilot, PresetNone} {
+		preview := w.previewAt(t, w.hd, preset, target, 0, boundary, "req-specials-"+preset)
+		if got := scopeItemIDs(preview); len(got) != 0 {
+			t.Fatalf("specials-only %s = %v, want []", preset, got)
+		}
+	}
+
+	w.episode(t, scopeEpisodeSeed{id: 701, season: 2, number: 1, precision: AirUnknown, state: stateMissing})
+	w.episode(t, scopeEpisodeSeed{id: 702, season: 2, number: 2, precision: AirDate, date: "2026-05-11", state: stateMissing})
+	w.episode(t, scopeEpisodeSeed{id: 703, season: 2, number: 3, precision: AirDate, date: "2026-05-10", zone: "Pacific/Auckland", state: stateMissing})
+	w.episode(t, scopeEpisodeSeed{id: 704, season: 2, number: 4, precision: AirDate, date: "2026-05-11", zone: "Pacific/Auckland", state: stateMissing})
+	w.episode(t, scopeEpisodeSeed{id: 705, season: 5, number: 1, precision: AirInstant, utc: boundary - 1, state: stateMissing})
+	for _, tc := range []struct {
+		preset string
+		want   []int64
+	}{
+		{PresetFirstSeason, []int64{701, 702, 703, 704}},
+		{PresetLatestSeason, []int64{705}},
+		{PresetPilot, []int64{701}},
+		{PresetFuture, []int64{701, 702, 704}},
+	} {
+		preview := w.previewAt(t, w.hd, tc.preset, target, 0, boundary, "req-edge-"+tc.preset)
+		if got := scopeItemIDs(preview); !slices.Equal(got, tc.want) {
+			t.Fatalf("%s = %v, want %v", tc.preset, got, tc.want)
+		}
+	}
+}
