@@ -327,6 +327,7 @@ type dockerSeam interface {
 	Inspect(ctx context.Context, id string) (containerInfo, error)
 	Start(ctx context.Context, id string) error
 	Cp(ctx context.Context, id, hostSrc, dst string) error
+	CpOut(ctx context.Context, id, containerPath, hostDst string) error
 	Exec(ctx context.Context, id string, stdin []byte, args ...string) (string, int, error)
 	ExecSession(ctx context.Context, id string, env map[string]string, args ...string) (childSession, error)
 	Stop(ctx context.Context, id string, grace int) error
@@ -560,6 +561,11 @@ func (d *realDocker) Cp(ctx context.Context, id, hostSrc, dst string) error {
 	return err
 }
 
+func (d *realDocker) CpOut(ctx context.Context, id, containerPath, hostDst string) error {
+	_, err := d.out(ctx, "cp", id+":"+containerPath, hostDst)
+	return err
+}
+
 func (d *realDocker) Exec(ctx context.Context, id string, stdin []byte, args ...string) (string, int, error) {
 	cmd := exec.CommandContext(ctx, d.bin, append([]string{"exec", "-i", id}, args...)...)
 	cmd.Env = d.env()
@@ -778,6 +784,9 @@ type supConfig struct {
 	// publishHook, when set and returning true for a file name, fails that
 	// publish (test seam for terminal-publication failure).
 	publishHook func(name string) bool
+	// actual selects the wave-2b journey lifecycle (real child, actual
+	// origin) instead of the wave-2a fixture control lifecycle.
+	actual bool
 }
 
 type supFailure struct{ boundary, reason string }
@@ -807,7 +816,10 @@ type supervisor struct {
 	companionStarted          bool
 	session                   childSession
 	sessionCancel             context.CancelFunc
+	wireSeq                   int64
 	childSeq                  int64
+	childReport               *movieproof.ChildReport
+	bridged                   bool
 	finalOK                   bool
 	cleanupUnknown            bool
 	evidenceBad               bool
@@ -977,28 +989,36 @@ func (s *supervisor) createEvidence() *supFailure {
 	if err := syscall.Flock(int(lockF.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return s.fail("movie.evidence.root.lock", "lock_busy")
 	}
+	mode := movieproof.ModeFixture
+	if s.cfg.actual {
+		mode = movieproof.ModeActual
+	}
 	s.origin = movieproof.Origin{
-		Mode: movieproof.ModeFixture, RunID: id, Challenge: chal,
+		Mode: mode, RunID: id, Challenge: chal,
 		SourceSHA256: s.cfg.sourceSHA, HelperSHA256: s.cfg.helperSHA,
 		MapSHA256: movieproof.MapDigest(), FixtureSHA256: s.payloadSHA,
-		// Wave-2a semantics: identity is immutable and synced BEFORE any
+		// Fixture semantics: identity is immutable and synced BEFORE any
 		// container exists, so RunnerID/CompanionID here are pre-effect
 		// placeholder digests Digest(runID+role). The actual docker IDs
 		// are bound in the journal (runner.identity.full_id,
-		// client.create.command) and verified on every inspect.
+		// client.create.command) and verified on every inspect. Actual
+		// mode instead defers this publish until both real container IDs
+		// exist (publishActualIdentity), before any journey effect.
 		ToolSHA256: s.binarySHA, ImageRef: s.cfg.imageRef,
 		RunnerID:    movieproof.Digest([]byte(id + ":runner")),
 		CompanionID: movieproof.Digest([]byte(id + ":companion")),
 	}
-	ident := movieproof.Identity{Schema: movieproof.Schema, RunID: id, Mode: movieproof.ModeFixture, Challenge: chal, Origin: s.origin}
+	ident := movieproof.Identity{Schema: movieproof.Schema, RunID: id, Mode: mode, Challenge: chal, Origin: s.origin}
 	data, err := movieproof.Encode(ident)
 	if err != nil || len(data) > movieproof.MaxIdentity {
 		return s.fail("movie.evidence.identity.write", "encode_failed")
 	}
 	s.identityB = data
-	// Identity + empty journal synced BEFORE any docker effect.
-	if err := s.publishBytes("identity.json", data); err != nil {
-		return s.fail("movie.evidence.identity.sync", "sync_refused")
+	if !s.cfg.actual {
+		// Identity + empty journal synced BEFORE any docker effect.
+		if err := s.publishBytes("identity.json", data); err != nil {
+			return s.fail("movie.evidence.identity.sync", "sync_refused")
+		}
 	}
 	jf, err := os.OpenFile(filepath.Join(s.dir, "oneshot.jsonl"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
@@ -1019,6 +1039,37 @@ func (s *supervisor) createEvidence() *supFailure {
 		return s.fail("movie.evidence.journal.sync", "sync_refused")
 	}
 	s.markAt("evidence")
+	return nil
+}
+
+// publishActualIdentity binds the real container IDs into the origin and
+// publishes identity.json. Called once both containers exist and are
+// verified, before any journey effect (config copy, start, child frames).
+func (s *supervisor) publishActualIdentity() *supFailure {
+	if !s.cfg.actual {
+		return nil
+	}
+	if !movieproof.ValidDigest(s.runnerID) || !movieproof.ValidDigest(s.companionID) {
+		return s.fail("movie.evidence.identity.write", "container_ids_missing")
+	}
+	s.origin.RunnerID = s.runnerID
+	s.origin.CompanionID = s.companionID
+	ident := movieproof.Identity{Schema: movieproof.Schema, RunID: s.runID, Mode: s.origin.Mode, Challenge: s.challenge, Origin: s.origin}
+	data, err := movieproof.Encode(ident)
+	if err != nil || len(data) > movieproof.MaxIdentity {
+		return s.fail("movie.evidence.identity.write", "encode_failed")
+	}
+	s.identityB = data
+	if err := s.publishBytes("identity.json", data); err != nil {
+		return s.fail("movie.evidence.identity.sync", "sync_refused")
+	}
+	if err := s.journal("movie.evidence.identity.write", "observed", "write", 0); err != nil {
+		return s.fail("movie.evidence.journal.sync", "sync_refused")
+	}
+	if err := s.journal("movie.evidence.identity.publish", "observed", "write", 0); err != nil {
+		return s.fail("movie.evidence.journal.sync", "sync_refused")
+	}
+	s.markAt("identity")
 	return nil
 }
 
@@ -1157,12 +1208,43 @@ func (s *supervisor) verifyCompanionNow() string {
 }
 
 func (s *supervisor) frame(kind string, extra supFrame) supFrame {
-	s.childSeq++
-	f := supFrame{Challenge: s.challenge, Seq: s.childSeq, Kind: kind}
+	s.wireSeq++
+	s.childSeq = s.wireSeq
+	f := supFrame{Challenge: s.challenge, Seq: s.wireSeq, Kind: kind}
 	if extra.Name != "" {
 		f.Name, f.SHA256, f.Size = extra.Name, extra.SHA256, extra.Size
 	}
+	f.Component, f.Data = extra.Component, extra.Data
 	return f
+}
+
+// recvWire reads one child frame on the shared consecutive sequence
+// (journey protocol): every frame either direction advances wireSeq by one.
+func (s *supervisor) recvWire() (supFrame, *supFailure) {
+	ack, err := s.session.Recv()
+	if err != nil {
+		return ack, s.fail("movie.child.protocol.decode", "ack_unreadable")
+	}
+	if ack.Challenge != s.challenge {
+		return ack, s.fail("movie.child.protocol.decode", "challenge_mismatch")
+	}
+	if ack.Seq != s.wireSeq+1 {
+		return ack, s.fail("movie.child.protocol.sequence", "seq_mismatch")
+	}
+	s.wireSeq = ack.Seq
+	s.childSeq = ack.Seq
+	return ack, nil
+}
+
+func (s *supervisor) expectAckJourney(kind string) *supFailure {
+	ack, fail := s.recvWire()
+	if fail != nil {
+		return fail
+	}
+	if ack.Kind != supAckKind(kind) {
+		return s.fail("movie.child.protocol.ack", "kind_mismatch")
+	}
+	return nil
 }
 
 func (s *supervisor) expectAck(f supFrame) *supFailure {
@@ -1266,6 +1348,43 @@ func (s *supervisor) openChild() *supFailure {
 		return f
 	}
 	if f := s.expectAck(supFrame{Kind: "checkpoint", Seq: s.childSeq}); f != nil {
+		return f
+	}
+	if err := s.journal("movie.child.protocol.ack", "observed", "frame", 0); err != nil {
+		return s.fail("movie.evidence.journal.sync", "sync_refused")
+	}
+	s.markAt("childReady")
+	return nil
+}
+
+// openChildJourney opens the real journey child (same readiness/checkpoint
+// handshake, journey ack sequencing).
+func (s *supervisor) openChildJourney() *supFailure {
+	if leaf := s.verifyRunnerNow(); leaf != "" {
+		return s.fail(leaf, "verify_failed_before_exec")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Second)
+	s.sessionCancel = cancel
+	sess, err := s.cfg.docker.ExecSession(ctx, s.runnerID,
+		map[string]string{"BOXSET_PROOF_CHALLENGE": s.challenge},
+		"/movie-proof.test", "-test.run=^TestMovieProofChildJourney$")
+	if err != nil {
+		return s.fail("movie.runner.readiness.exec", "session_failed")
+	}
+	s.session = sess
+	if f := s.sendFrame("readiness", supFrame{}); f != nil {
+		return f
+	}
+	if f := s.expectAckJourney("readiness"); f != nil {
+		return f
+	}
+	if err := s.journal("movie.runner.readiness.frame", "observed", "frame", 0); err != nil {
+		return s.fail("movie.evidence.journal.sync", "sync_refused")
+	}
+	if f := s.sendFrame("checkpoint", supFrame{}); f != nil {
+		return f
+	}
+	if f := s.expectAckJourney("checkpoint"); f != nil {
 		return f
 	}
 	if err := s.journal("movie.child.protocol.ack", "observed", "frame", 0); err != nil {
@@ -1435,6 +1554,130 @@ func (s *supervisor) bridgePayload() *supFailure {
 		return s.fail("movie.evidence.journal.sync", "sync_refused")
 	}
 	return nil
+}
+
+// bridgeExport copies the completed payload out of the companion by exact
+// container ID, validates size/digest under the archive bounds, and copies
+// the identical bytes into the runner's rooted download directory.
+func (s *supervisor) bridgeExport(obsSize int64) *supFailure {
+	if leaf := s.verifyCompanionNow(); leaf != "" {
+		return s.fail(leaf, "verify_failed_before_export")
+	}
+	tmp, err := os.MkdirTemp("", "movieproof-bridge-*")
+	if err != nil {
+		return s.fail("movie.payload.export.command", "tmp_failed")
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	hostPayload := filepath.Join(tmp, movieproof.PayloadName)
+	ctx, cancel := s.ctx()
+	err = s.cfg.docker.CpOut(ctx, s.companionID, "/tmp/qb/downloads/"+movieproof.PayloadName, hostPayload)
+	cancel()
+	if err != nil {
+		return s.fail("movie.payload.export.command", "copy_failed")
+	}
+	if err := s.journal("movie.payload.export.command", "observed", "docker", 0); err != nil {
+		return s.fail("movie.evidence.journal.sync", "sync_refused")
+	}
+	data, err := readCappedFile(hostPayload, movieproof.MaxPayloadBytes)
+	if err != nil || len(data) == 0 {
+		return s.fail("movie.payload.validate.archive", "export_shape_failed")
+	}
+	sha := movieproof.Digest(data)
+	if int64(len(data)) != obsSize {
+		return s.fail("movie.payload.validate.digest", "export_size_mismatch")
+	}
+	if err := s.journal("movie.payload.validate.digest", "observed", "read", 0); err != nil {
+		return s.fail("movie.evidence.journal.sync", "sync_refused")
+	}
+	if leaf := s.verifyRunnerNow(); leaf != "" {
+		return s.fail(leaf, "verify_failed_before_bridge_copy")
+	}
+	ctx, cancel = s.ctx()
+	err = s.cfg.docker.Cp(ctx, s.runnerID, hostPayload, "/tmp/proof-root/downloads/"+movieproof.PayloadName)
+	cancel()
+	if err != nil {
+		return s.fail("movie.payload.import.command", "copy_failed")
+	}
+	if err := s.journal("movie.payload.import.command", "observed", "docker", 0); err != nil {
+		return s.fail("movie.evidence.journal.sync", "sync_refused")
+	}
+	s.bridged = true
+	s.markAt("payloadSent")
+	extra := supFrame{Name: movieproof.PayloadName, SHA256: sha, Size: int64(len(data))}
+	if f := s.sendFrame("payload", extra); f != nil {
+		return f
+	}
+	if f := s.expectAckJourney("payload"); f != nil {
+		return f
+	}
+	s.markAt("payloadAck")
+	if err := s.journal("movie.payload.import.receipt", "observed", "frame", 0); err != nil {
+		return s.fail("movie.evidence.journal.sync", "sync_refused")
+	}
+	return nil
+}
+
+// runJourney drives the actual child: journey-start, component checkpoints,
+// payload-ready bridge, done report. Host marks land on frame receipt.
+func (s *supervisor) runJourney() *supFailure {
+	creds, err := movieproof.Encode(map[string]string{"qbitUser": s.qbitUser, "qbitPass": s.qbitPass})
+	if err != nil {
+		return s.fail("movie.child.protocol.decode", "creds_encode_failed")
+	}
+	if f := s.sendFrame("journey-start", supFrame{Data: strings.TrimSpace(string(creds))}); f != nil {
+		return f
+	}
+	if f := s.expectAckJourney("journey-start"); f != nil {
+		return f
+	}
+	seen := map[string]bool{}
+	for {
+		f, fail := s.recvWire()
+		if fail != nil {
+			return fail
+		}
+		switch f.Kind {
+		case "component":
+			if seen[f.Component] || !validActiveComponent(f.Component) {
+				return s.fail("movie.child.protocol.sequence", "component_shape")
+			}
+			seen[f.Component] = true
+			s.markAt("comp:" + f.Component)
+			if err := s.journal("movie.child.protocol.ack", "observed", "frame", 0); err != nil {
+				return s.fail("movie.evidence.journal.sync", "sync_refused")
+			}
+		case "payload-ready":
+			if s.bridged || f.Name != movieproof.PayloadName || f.Size <= 0 || f.Size > movieproof.MaxPayloadBytes {
+				return s.fail("movie.payload.manifest.identity", "payload_ready_shape")
+			}
+			s.markAt("payloadReady")
+			if ff := s.bridgeExport(f.Size); ff != nil {
+				return ff
+			}
+		case "done":
+			if s.childReport != nil || !s.bridged {
+				return s.fail("movie.child.protocol.sequence", "done_before_bridge")
+			}
+			report, err := movieproof.DecodeChildReport([]byte(f.Data))
+			if err != nil {
+				return s.fail("movie.child.protocol.decode", "report_invalid")
+			}
+			s.childReport = &report
+			s.markAt("childDone")
+			return nil
+		default:
+			return s.fail("movie.child.protocol.ack", "unexpected_kind")
+		}
+	}
+}
+
+func validActiveComponent(name string) bool {
+	for _, id := range movieproof.ComponentIDs[:8] {
+		if name == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *supervisor) waitExited(id string, maxPolls int) bool {
@@ -1662,8 +1905,16 @@ func (s *supervisor) closeSession() {
 
 func (s *supervisor) buildJourney() []byte {
 	ev := s.mark["evidence"]
+	if s.cfg.actual {
+		if v := s.mark["identity"]; v > 0 {
+			ev = v
+		}
+	}
 	pa := s.mark["payloadAck"]
 	cu := s.mark["cleanupDone"]
+	if s.cfg.actual {
+		pa = s.mark["comp:explain"]
+	}
 	pe := s.mark["publishDone"]
 	failAt := s.elapsed()
 	if s.failBoundary != "" {
@@ -1689,6 +1940,9 @@ func (s *supervisor) buildJourney() []byte {
 	// Explicit per-component end mapping: component i ends at its named
 	// mark. reached = longest present prefix of this fixed list.
 	compMarkNames := []string{"runner", "childReady", "compVerified", "configCopied", "compStarted", "companionReady", "payloadSent", "payloadAck"}
+	if s.cfg.actual {
+		compMarkNames = []string{"comp:admin", "comp:root", "comp:client", "comp:indexer", "comp:key", "comp:profile", "comp:add", "comp:explain"}
+	}
 	ends := make([]int64, 8)
 	reached := 0
 	for i, name := range compMarkNames {
@@ -1777,15 +2031,20 @@ func (s *supervisor) buildJourney() []byte {
 	if s.failBoundary != "" && reached < 8 {
 		bridgeOutcome = "failed"
 	}
+	bridge := movieproof.BridgeReceipt{
+		ClockDomain: movieproof.ProofDomain, TCompleteNS: sent, TImportingNS: pa,
+		BridgeNS: pa - sent, PayloadSHA256: s.payloadSHA, PayloadSize: int64(len(s.payload)),
+		SampleCount: 1, Outcome: bridgeOutcome,
+	}
+	if s.childReport != nil {
+		stages = s.childReport.Stages
+		bridge = s.childReport.Bridge
+	}
 	j := movieproof.Journey{
 		Schema: movieproof.Schema, RunID: s.runID, Challenge: s.challenge,
 		Phases: phases, Components: comps, Gaps: gaps, TotalNS: pe,
-		ChildStages: stages,
-		Bridge: movieproof.BridgeReceipt{
-			ClockDomain: movieproof.ProofDomain, TCompleteNS: sent, TImportingNS: pa,
-			BridgeNS: pa - sent, PayloadSHA256: s.payloadSHA, PayloadSize: int64(len(s.payload)),
-			SampleCount: 1, Outcome: bridgeOutcome,
-		},
+		ChildStages:  stages,
+		Bridge:       bridge,
 		LoopReceipts: append([]string(nil), movieproof.RequiredLoopReceipts...),
 	}
 	raw, err := movieproof.Encode(j)
@@ -1797,7 +2056,7 @@ func (s *supervisor) buildJourney() []byte {
 
 func (s *supervisor) publishTerminal(state string, journeyRaw []byte, sinkOK bool) error {
 	term := movieproof.Terminal{
-		Schema: movieproof.Schema, RunID: s.runID, Mode: movieproof.ModeFixture,
+		Schema: movieproof.Schema, RunID: s.runID, Mode: s.origin.Mode,
 		State: state, Origin: s.origin,
 		IdentitySHA256: movieproof.Digest(s.identityB),
 		JournalSHA256:  movieproof.Digest(s.journalB),
@@ -1877,6 +2136,90 @@ func (s *supervisor) finishFailure() {
 				_ = s.fail("movie.evidence.terminal.publish", "publish_failed")
 			}
 		}
+	}
+}
+
+// lifecycleActual is the wave-2b path: same container lifecycle, real child
+// journey, actual origin, host component marks from child frames.
+func (s *supervisor) lifecycleActual() {
+	steps := []func() *supFailure{s.startRunner, s.openChildJourney, s.createCompanion, s.publishActualIdentity, s.configCompanion, s.startAndReadyCompanion, s.runJourney}
+	for _, step := range steps {
+		if f := step(); f != nil {
+			_ = s.journal(f.boundary, f.reason, "write", 0)
+			s.finishFailure()
+			return
+		}
+	}
+	if b := s.cleanupCompanion(0); b != "" {
+		_ = s.fail(b, "cleanup_failed")
+		_ = s.journal(b, "cleanup_failed", "write", 0)
+		s.closeSession()
+		_ = s.cleanupRunner(s.failSeq)
+		s.finishFailure()
+		return
+	}
+	if leaf := s.verifyRunnerNow(); leaf != "" {
+		_ = s.fail(leaf, "verify_failed_before_final")
+		_ = s.journal(leaf, "mismatch", "write", 0)
+		s.finishFailure()
+		return
+	}
+	if f := s.sendFrame("final", supFrame{}); f != nil {
+		_ = s.journal(f.boundary, f.reason, "write", 0)
+		s.finishFailure()
+		return
+	}
+	if f := s.expectAckJourney("final"); f != nil {
+		_ = s.journal(f.boundary, f.reason, "write", 0)
+		s.finishFailure()
+		return
+	}
+	if err := s.session.Wait(); err != nil {
+		s.session = nil
+		_ = s.fail("movie.runner.join.status", "child_exit_nonzero")
+		_ = s.journal("movie.runner.join.status", "failed", "write", 0)
+		_ = s.cleanupRunner(s.failSeq)
+		s.finishFailure()
+		return
+	}
+	s.closeSession()
+	s.finalOK = true
+	if err := s.journal("movie.runner.join.producer", "observed", "frame", 0); err != nil {
+		_ = s.fail("movie.evidence.journal.sync", "sync_refused")
+		s.finishFailure()
+		return
+	}
+	if b := s.cleanupRunner(0); b != "" {
+		_ = s.fail(b, "cleanup_failed")
+		_ = s.journal(b, "cleanup_failed", "write", 0)
+		s.finishFailure()
+		return
+	}
+	s.markAt("cleanupDone")
+	_ = s.journal("movie.evidence.journey.write", "observed", "write", 0)
+	s.markAt("publishDone")
+	journeyRaw := s.buildJourney()
+	if journeyRaw == nil {
+		_ = s.fail("movie.evidence.journey.write", "encode_failed")
+		s.finishFailure()
+		return
+	}
+	if _, err := movieproof.DecodeJourney(journeyRaw); err != nil {
+		_ = s.fail("movie.evidence.journey.write", "validate_failed")
+		s.finishFailure()
+		return
+	}
+	if err := s.publishBytes("journey.log", journeyRaw); err != nil {
+		_ = s.fail("movie.evidence.journey.sync", "sync_refused")
+		s.finishFailure()
+		return
+	}
+	_ = s.journal("movie.evidence.terminal.write", "observed", "write", 0)
+	if err := s.publishTerminal("completed", journeyRaw, true); err != nil {
+		_ = s.journal("movie.evidence.terminal.publish", "failed", "write", 0)
+		_ = s.fail("movie.evidence.terminal.publish", "publish_failed")
+		s.finishFailure()
+		return
 	}
 }
 
@@ -1996,12 +2339,16 @@ func movieSupervise(cfg supConfig, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "movieproof: supervisor_failed %s\n", f.boundary) // the exit status is the report
 		return movieExitSupervisor
 	}
-	s.lifecycle()
+	if s.cfg.actual {
+		s.lifecycleActual()
+	} else {
+		s.lifecycle()
+	}
 	if s.failBoundary != "" {
 		_, _ = fmt.Fprintf(stderr, "movieproof: supervisor_failed %s\n", s.failBoundary) // the exit status is the report
 		return movieExitSupervisor
 	}
-	_, _ = fmt.Fprintf(stdout, "movieproof: supervisor_ok origin=fixture run_id=%s\n", s.runID) // the exit status is the report
+	_, _ = fmt.Fprintf(stdout, "movieproof: supervisor_ok origin=%s run_id=%s\n", s.origin.Mode, s.runID) // the exit status is the report
 	return movieExitOK
 }
 
@@ -2062,6 +2409,7 @@ func movieRunSupervisor(root string, stdout, stderr io.Writer) int {
 		helperSHA: helperSHA, sourceSHA: sourceSHA, docker: docker,
 		runnerImageID: runnerImageID,
 		pollInterval:  1500 * time.Millisecond,
+		actual:        os.Getenv("BOXSET_MOVIEPROOF_ACTUAL") == "1",
 	}
 	return movieSupervise(cfg, stdout, stderr)
 }

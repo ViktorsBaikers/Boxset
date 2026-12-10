@@ -428,8 +428,10 @@ func (s *torrentReader) skipValue(depth int) error {
 				return normalize(err)
 			}
 			if next == 'e' {
-				_, err := s.readByte()
-				return normalize(err)
+				if _, err := s.readByte(); err != nil {
+					return normalize(err)
+				}
+				return nil
 			}
 			if keyed {
 				if _, err := s.readString(false); err != nil {

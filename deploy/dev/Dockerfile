@@ -365,10 +365,29 @@ COPY --from=binary-build /tmp/out/boxset /boxset
 # product binary and carries the control-only fixture child.
 FROM work AS proof-build
 WORKDIR /src
+USER boxset
+RUN set -eu; \
+    cd /src; \
+    HOME=/home/boxset bun --cwd=web run build; \
+    test -s internal/server/dist/200.html || { echo "proof-build: the web build produced no 200.html"; exit 1; }
+USER root
 RUN set -eu; \
     export GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/var/cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=off GOENV=off; \
     CGO_ENABLED=0 go test -tags=integration -c -o /movie-proof.test ./internal/proof; \
-    mkdir -p /tmp/inbox; touch /tmp/inbox/.keep
+    mkdir -p /tmp/inbox; touch /tmp/inbox/.keep; \
+    mkdir -p /tmp/proof-data /tmp/proof-root/downloads; \
+    chown -R 1000:1000 /tmp/proof-data /tmp/proof-root /tmp/inbox
 FROM scratch AS proof-export
 COPY --from=proof-build /movie-proof.test /movie-proof.test
-COPY --from=proof-build /tmp/inbox/ /tmp/inbox/
+COPY --chown=1000:1000 --from=proof-build /tmp/inbox/ /tmp/inbox/
+COPY --chown=1000:1000 --from=proof-build /tmp/proof-data/ /tmp/proof-data/
+COPY --chown=1000:1000 --from=proof-build /tmp/proof-root/ /tmp/proof-root/
+# The journey child imports the server/media graph, whose purego fakecgo
+# path external-links the test binary against glibc even with
+# CGO_ENABLED=0 (DT_NEEDED libc/libdl/libpthread). Scratch has no loader,
+# so the exec would fail ENOENT; carry the builder's runtime libraries at
+# their native paths (loader trusted dirs cover /lib/x86_64-linux-gnu).
+COPY --from=proof-build /lib64/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2
+COPY --from=proof-build /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libc.so.6
+COPY --from=proof-build /lib/x86_64-linux-gnu/libdl.so.2 /lib/x86_64-linux-gnu/libdl.so.2
+COPY --from=proof-build /lib/x86_64-linux-gnu/libpthread.so.0 /lib/x86_64-linux-gnu/libpthread.so.0

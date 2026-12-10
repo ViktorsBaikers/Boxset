@@ -44,6 +44,28 @@ func TestDecoder(t *testing.T) {
 			t.Fatalf("manifest %+v", manifest)
 		}
 	})
+	t.Run("a skipped url-list value validates", func(t *testing.T) {
+		doc := "d4:infod4:name4:test6:pieces0:e8:url-listl3:foo3:baree"
+		manifest, err := Torrent(strings.NewReader(doc), MaxTorrentBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if manifest.Name != "test" {
+			t.Fatalf("manifest %+v", manifest)
+		}
+	})
+	t.Run("a skipped nested dictionary in info validates", func(t *testing.T) {
+		doc := "d4:infod4:name4:test6:pieces0:1:xd1:ai1eeee"
+		if _, err := Torrent(strings.NewReader(doc), MaxTorrentBytes); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("a truncated url-list still refuses", func(t *testing.T) {
+		doc := "d4:infod4:name4:test6:pieces0:e8:url-listl3:fo"
+		if _, err := Torrent(strings.NewReader(doc), MaxTorrentBytes); reason(t, err) != ReasonInvalid {
+			t.Fatalf("truncated url-list: %v", err)
+		}
+	})
 	t.Run("nested value past the depth bound refuses", func(t *testing.T) {
 		bomb := "d1:a" + strings.Repeat("l", 100) + strings.Repeat("e", 100) + "e"
 		if _, err := Torrent(strings.NewReader(bomb), MaxTorrentBytes); reason(t, err) != ReasonTooLarge {

@@ -820,6 +820,20 @@ type fakeSession struct {
 
 func (s *fakeSession) Send(f supFrame) error {
 	s.docker.events = append(s.docker.events, "send:"+f.Kind+":"+fmt.Sprint(f.Seq))
+	if s.docker.scriptHead < len(s.docker.script) {
+		batch := s.docker.script[s.docker.scriptHead]
+		s.docker.scriptHead++
+		seq := f.Seq
+		for _, cf := range batch {
+			seq++
+			cf.Challenge, cf.Seq = f.Challenge, seq
+			if cf.Kind == "payload-receipt" {
+				cf.Name, cf.SHA256, cf.Size = f.Name, f.SHA256, f.Size
+			}
+			s.acks = append(s.acks, cf)
+		}
+		return nil
+	}
 	ack := supFrame{Challenge: f.Challenge, Seq: f.Seq, Kind: supAckKind(f.Kind)}
 	if f.Kind == "payload" {
 		ack.Name, ack.SHA256, ack.Size = f.Name, f.SHA256, f.Size
@@ -852,6 +866,9 @@ type fakeDocker struct {
 	inspectMutate func(info *containerInfo, spec runSpec)
 	ackMutate     func(sent supFrame, ack *supFrame)
 	forcePresent  map[string]bool
+	script        [][]supFrame
+	scriptHead    int
+	cpOutData     []byte
 }
 
 func newFakeDocker() *fakeDocker {
@@ -961,6 +978,15 @@ func (f *fakeDocker) Start(_ context.Context, id string) error {
 func (f *fakeDocker) Cp(_ context.Context, id, _, dst string) error {
 	f.events = append(f.events, "cp:"+id+":"+dst)
 	return nil
+}
+
+func (f *fakeDocker) CpOut(_ context.Context, id, containerPath, hostDst string) error {
+	f.events = append(f.events, "cpout:"+id+":"+containerPath)
+	data := f.cpOutData
+	if data == nil {
+		data = []byte("fake-proof-payload")
+	}
+	return os.WriteFile(hostDst, data, 0o600)
 }
 
 func (f *fakeDocker) Exec(_ context.Context, id string, _ []byte, args ...string) (string, int, error) {
@@ -1525,4 +1551,126 @@ func TestMovieSupervisorEvidenceBadStillCleansUp(t *testing.T) {
 	if eventIndex(fd.events, "stop:"+rid) < 0 {
 		t.Fatalf("runner stop not attempted under evidenceBad: %v", fd.events)
 	}
+}
+
+func TestMovieSupervisorRunsRunnerByImageID(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	cfg := supTestCfg(t, root, fd)
+	pinned := "sha256:" + strings.Repeat("f6", 32)
+	cfg.runnerImageID = pinned
+	code, _, errOut := supRun(t, cfg)
+	if code != movieExitOK {
+		t.Fatalf("code=%d err=%q events=%v", code, errOut, fd.events)
+	}
+	rid := fd.roleID("runner")
+	if got := fd.specs[rid].Image; got != pinned {
+		t.Fatalf("runner spec image=%q, want pinned ID %q (run-by-ID, not mutable tag)", got, pinned)
+	}
+}
+
+func TestCapWriterBoundsDockerOutput(t *testing.T) {
+	w := &capWriter{limit: 8}
+	if _, err := w.Write([]byte("12345678")); err != nil {
+		t.Fatal(err)
+	}
+	if w.over || w.buf.String() != "12345678" {
+		t.Fatalf("at-limit write: over=%v buf=%q", w.over, w.buf.String())
+	}
+	if _, err := w.Write([]byte("overflow")); err != nil {
+		t.Fatal(err)
+	}
+	if !w.over || w.buf.String() != "12345678" {
+		t.Fatalf("over-cap write: over=%v buf=%q", w.over, w.buf.String())
+	}
+	// Single oversize write keeps exactly the capped prefix (sentinel
+	// strings in the prefix remain matchable by Inspect).
+	w2 := &capWriter{limit: 8}
+	_, _ = w2.Write([]byte("no such object and more"))
+	if !w2.over || w2.buf.String() != "no such " {
+		t.Fatalf("oversize prefix: over=%v buf=%q", w2.over, w2.buf.String())
+	}
+}
+
+// --- Wave-2b actual journey supervisor -------------------------------------
+
+func TestMovieSupervisorActualJourney(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	payload := []byte("fake-proof-payload-actual")
+	fd.cpOutData = payload
+	var stages []movieproof.ChildStage
+	tt := int64(1000)
+	for _, st := range movieproof.ChildStages {
+		stages = append(stages, movieproof.ChildStage{Stage: st, ClockDomain: movieproof.ProofDomain, StartNS: tt, EndNS: tt + 100, ElapsedNS: 100, Outcome: movieproof.OutcomeDone, Assistance: "scripted"})
+		tt += 100
+	}
+	report := movieproof.ChildReport{
+		Stages: stages,
+		Bridge: movieproof.BridgeReceipt{
+			ClockDomain: movieproof.ProofDomain, TCompleteNS: 1000, TImportingNS: 1500, BridgeNS: 500,
+			PayloadSHA256: movieproof.Digest(payload), PayloadSize: int64(len(payload)), SampleCount: 1, Outcome: movieproof.OutcomeDone,
+		},
+		Absent: []string{"sse_correction"},
+	}
+	raw, err := movieproof.Encode(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var comps []supFrame
+	for _, id := range movieproof.ComponentIDs[:8] {
+		comps = append(comps, supFrame{Kind: "component", Component: id})
+	}
+	fd.script = [][]supFrame{
+		{{Kind: "readiness-ack"}},
+		{{Kind: "checkpoint-ack"}},
+		append([]supFrame{{Kind: "journey-start-ack"}}, append(comps, supFrame{Kind: "payload-ready", Name: movieproof.PayloadName, Size: int64(len(payload))})...),
+		{{Kind: "payload-receipt"}, {Kind: "done", Data: strings.TrimSpace(string(raw))}},
+		{{Kind: "final-ack"}},
+	}
+	cfg := supTestCfg(t, root, fd)
+	cfg.actual = true
+	code, out, errOut := supRun(t, cfg)
+	if code != movieExitOK || !strings.Contains(out, "supervisor_ok origin=actual") {
+		t.Fatalf("code=%d out=%q err=%q events=%v", code, out, errOut, fd.events)
+	}
+	dir, term, _ := supEvidence(t, root, out)
+	if term.Mode != movieproof.ModeActual || term.State != "completed" {
+		t.Fatalf("terminal=%+v", term)
+	}
+	if term.Origin.RunnerID != fd.roleID("runner") || term.Origin.CompanionID != fd.roleID("companion") {
+		t.Fatalf("origin ids runner=%q companion=%q want %q/%q", term.Origin.RunnerID, term.Origin.CompanionID, fd.roleID("runner"), fd.roleID("companion"))
+	}
+	if movieproof.IsFixtureOrigin(term.Origin) {
+		t.Fatalf("actual origin trips fixture barrier: %+v", term.Origin)
+	}
+	journey, err := movieproof.DecodeJourney(mustRead(t, filepath.Join(dir, "journey.log")))
+	if err != nil {
+		t.Fatalf("journey: %v", err)
+	}
+	if err := movieproof.Acceptance(journey); err != nil {
+		t.Fatalf("acceptance: %v", err)
+	}
+	if journey.Bridge.PayloadSHA256 != movieproof.Digest(payload) {
+		t.Fatalf("bridge sha = %s", journey.Bridge.PayloadSHA256)
+	}
+	mut := func(name string, fn func(j *movieproof.Journey)) {
+		j := journey
+		j.Components = append([]movieproof.ComponentTiming(nil), journey.Components...)
+		j.Gaps = append([]movieproof.GapTiming(nil), journey.Gaps...)
+		j.ChildStages = append([]movieproof.ChildStage(nil), journey.ChildStages...)
+		fn(&j)
+		if err := movieproof.Acceptance(j); err == nil {
+			t.Fatalf("mutant %s accepted", name)
+		}
+	}
+	mut("missing-component", func(j *movieproof.Journey) { j.Components[3].Outcome = "blocked" })
+	mut("overlap", func(j *movieproof.Journey) { j.Components[2].StartNS = j.Components[1].StartNS })
+	mut("gap-omission", func(j *movieproof.Journey) { j.Gaps = append(j.Gaps[:2], j.Gaps[3:]...) })
+	mut("wrong-domain", func(j *movieproof.Journey) { j.Components[0].ClockDomain = movieproof.ProofDomain })
+	mut("bridge-over-5s", func(j *movieproof.Journey) {
+		j.Bridge.TImportingNS += movieproof.MaxBridgeNS + 1
+		j.Bridge.BridgeNS = j.Bridge.TImportingNS - j.Bridge.TCompleteNS
+	})
+	mut("missing-report-stage", func(j *movieproof.Journey) { j.ChildStages = j.ChildStages[:4] })
 }

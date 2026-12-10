@@ -29,7 +29,7 @@ type QBittorrent struct {
 	creds   map[string][]byte
 	mu      sync.Mutex
 	loginMu sync.Mutex
-	cookie  string
+	cookie  string // the issued "name=value" pair, sent verbatim
 }
 
 // NewQBittorrent builds the driver from one loaded configuration and its
@@ -52,7 +52,7 @@ func (q *QBittorrent) cookieCredential() *outbound.Credential {
 		if q.cookie == "" {
 			return nil, ErrConfigField
 		}
-		return []byte("SID=" + q.cookie), nil
+		return []byte(q.cookie), nil
 	}}
 }
 
@@ -82,20 +82,18 @@ func (q *QBittorrent) login(ctx context.Context) error {
 		return fmt.Errorf("%w: qbittorrent login refused", ErrClientRejected)
 	}
 	for _, header := range response.Header.Values("Set-Cookie") {
-		for _, part := range strings.Split(header, ";") {
-			part = strings.TrimSpace(part)
-			if after, ok := strings.CutPrefix(part, "SID="); ok && after != "" {
-				q.mu.Lock()
-				q.cookie = after
-				q.mu.Unlock()
-				return nil
-			}
+		pair := strings.TrimSpace(strings.SplitN(header, ";", 2)[0])
+		if name, value, ok := strings.Cut(pair, "="); ok && name != "" && value != "" {
+			q.mu.Lock()
+			q.cookie = pair
+			q.mu.Unlock()
+			return nil
 		}
 	}
 	return errors.New("client: qbittorrent login returned no session")
 }
 
-// authenticated sends one cookie-bearing call. A cached SID the peer refuses
+// authenticated sends one cookie-bearing call. A cached session cookie the peer refuses
 // (HTTP 401/403) is dropped, one fresh login replaces it, and the call is
 // retried once; an auth refusal applied nothing, so the retry is safe.
 func (q *QBittorrent) authenticated(ctx context.Context, op outbound.Op) (outbound.Response, error) {
@@ -116,7 +114,7 @@ func (q *QBittorrent) authenticated(ctx context.Context, op outbound.Op) (outbou
 	return q.http.Do(ctx, op, nil)
 }
 
-// renew clears the refused SID and logs in once. loginMu serializes concurrent
+// renew clears the refused session cookie and logs in once. loginMu serializes concurrent
 // renewals into one physical login.
 func (q *QBittorrent) renew(ctx context.Context) error {
 	q.mu.Lock()

@@ -508,14 +508,16 @@ func scanValue(dec *json.Decoder) error {
 
 // IsFixtureOrigin reports whether o carries any fixture-constant value. The
 // retained-reader barrier is content-based, never mode-string-only: a
-// relabeled fixture set still trips on run/challenge/digests/image.
+// relabeled fixture set still trips on run/challenge/digests/container ids.
+// The pinned companion image ref is shared by fixture and actual origins by
+// design (the same pinned image), so it never trips the barrier alone.
 func IsFixtureOrigin(o Origin) bool {
 	f := FixtureOrigin()
 	if o.Mode == ModeFixture || o.RunID == f.RunID || o.Challenge == f.Challenge ||
 		o.SourceSHA256 == f.SourceSHA256 || o.HelperSHA256 == f.HelperSHA256 ||
 		o.MapSHA256 == f.MapSHA256 || o.FixtureSHA256 == f.FixtureSHA256 ||
 		o.ToolSHA256 == f.ToolSHA256 || o.RunnerID == f.RunnerID ||
-		o.CompanionID == f.CompanionID || o.ImageRef == f.ImageRef {
+		o.CompanionID == f.CompanionID {
 		return true
 	}
 	return false
@@ -782,6 +784,11 @@ type ControlFrame struct {
 	Name      string `json:"name,omitempty"`
 	SHA256    string `json:"sha256,omitempty"`
 	Size      int64  `json:"size,omitempty"`
+	// Component names the finished host component on a "component" frame.
+	Component string `json:"component,omitempty"`
+	// Data carries bounded JSON: journey-start credentials (supervisor to
+	// child) and the ChildReport (child to supervisor on "done").
+	Data string `json:"data,omitempty"`
 }
 
 // ControlAckKind maps a request kind to its ack kind, "" if not a request.
@@ -793,6 +800,8 @@ func ControlAckKind(kind string) string {
 		return "checkpoint-ack"
 	case "payload":
 		return "payload-receipt"
+	case "journey-start":
+		return "journey-start-ack"
 	case "final":
 		return "final-ack"
 	}
@@ -806,10 +815,59 @@ func (f ControlFrame) Validate(challenge string, lastSeq int64) error {
 		return ErrInvalid
 	}
 	switch f.Kind {
-	case "readiness", "checkpoint", "payload", "final",
-		"readiness-ack", "checkpoint-ack", "payload-receipt", "final-ack":
+	case "readiness", "checkpoint", "payload", "final", "journey-start",
+		"component", "payload-ready", "done",
+		"readiness-ack", "checkpoint-ack", "payload-receipt", "final-ack", "journey-start-ack":
 		return nil
 	default:
 		return ErrInvalid
 	}
+}
+
+// MaxChildReport bounds one "done" frame Data payload.
+const MaxChildReport = 4096
+
+// ChildReport is the proof_child receipt set carried on the child's "done"
+// frame: five stage timings, the bridge receipt, and named absences the
+// child could not observe through a real seam (never fabricated receipts).
+type ChildReport struct {
+	Stages []ChildStage  `json:"stages"`
+	Bridge BridgeReceipt `json:"bridge"`
+	Absent []string      `json:"absent,omitempty"`
+}
+
+// DecodeChildReport strict-decodes one bounded child report and checks its
+// stage/bridge shapes (domains, arithmetic, sample count). Acceptance of
+// outcomes is ValidateJourney's job once the report is embedded.
+func DecodeChildReport(data []byte) (ChildReport, error) {
+	var r ChildReport
+	if len(data) == 0 || len(data) > MaxChildReport {
+		return r, invalid("child report cap")
+	}
+	if err := DecodeStrict(data, &r); err != nil {
+		return r, err
+	}
+	if len(r.Stages) != len(ChildStages) {
+		return r, invalid("child report stages %d", len(r.Stages))
+	}
+	prev := int64(-1)
+	for i, s := range r.Stages {
+		if s.Stage != ChildStages[i] || s.ClockDomain != ProofDomain || !assistanceOK(s.Assistance) || !outcomeOK(s.Outcome) {
+			return r, invalid("child report stage %d", i)
+		}
+		d, err := checkedSub(s.EndNS, s.StartNS)
+		if err != nil || d != s.ElapsedNS || (prev >= 0 && s.StartNS < prev) {
+			return r, invalid("child report stage arithmetic %s", s.Stage)
+		}
+		prev = s.EndNS
+	}
+	b := r.Bridge
+	if b.ClockDomain != ProofDomain || !ValidDigest(b.PayloadSHA256) || b.PayloadSize <= 0 || b.PayloadSize > MaxPayloadBytes || b.SampleCount != 1 || !outcomeOK(b.Outcome) {
+		return r, invalid("child report bridge shape")
+	}
+	bd, err := checkedSub(b.TImportingNS, b.TCompleteNS)
+	if err != nil || bd != b.BridgeNS {
+		return r, invalid("child report bridge arithmetic")
+	}
+	return r, nil
 }

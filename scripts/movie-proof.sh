@@ -160,10 +160,18 @@ run)
 	trap - EXIT HUP INT TERM
 	BOXSET_MOVIEPROOF_ADMITTED=1
 	export BOXSET_MOVIEPROOF_ADMITTED
+case "${BOXSET_MOVIEPROOF_ACTUAL:-}" in
+1) export BOXSET_MOVIEPROOF_ACTUAL ;;
+*) unset BOXSET_MOVIEPROOF_ACTUAL ;;
+esac
 	sup_out=$(timeout 1200 "$HELPER" movie run "$ROOT" 2>&1); sup_st=$?
 	[ -n "$sup_out" ] && printf '%s\n' "$sup_out"
 	if [ "$sup_st" = 0 ]; then
-		printf 'movie-proof: supervisor_ok origin=fixture\n'
+		if [ "${BOXSET_MOVIEPROOF_ACTUAL:-}" = "1" ]; then
+			printf 'movie-proof: supervisor_ok origin=actual\n'
+		else
+			printf 'movie-proof: supervisor_ok origin=fixture\n'
+		fi
 	fi
 	exit "$sup_st"
 	;;

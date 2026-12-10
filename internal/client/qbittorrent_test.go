@@ -423,3 +423,32 @@ func TestQBittorrentAddContentType(t *testing.T) {
 		t.Fatalf("add body does not open with the Content-Type boundary %q: %q", boundary, add.body[:min(len(add.body), 64)])
 	}
 }
+
+func TestQBittorrentIssuedCookieName(t *testing.T) {
+	var mu sync.Mutex
+	var versionCookie string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "QBT_SID_18080", Value: "abc123"})
+			_, _ = io.WriteString(w, "Ok.")
+		case "/api/v2/app/version":
+			mu.Lock()
+			versionCookie = r.Header.Get("Cookie")
+			mu.Unlock()
+			_, _ = io.WriteString(w, "v5.3.0")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	driver := newQbitDriver(t, server, map[string][]byte{"username": []byte("admin"), "password": []byte("s3cret")})
+	if err := driver.Test(t.Context()); err != nil {
+		t.Fatalf("test with issued cookie name: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if versionCookie != "QBT_SID_18080=abc123" {
+		t.Fatalf("version Cookie = %q, want the issued pair verbatim", versionCookie)
+	}
+}
