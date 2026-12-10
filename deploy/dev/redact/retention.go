@@ -35,6 +35,7 @@ const (
 	retainChildLeaves    = 95
 	retainTotalLeaves    = 713
 	retainLibraryLeaves  = 30
+	retainWantedLeaves   = 45
 	retainMaxRecord      = 2048
 	retainMaxEvents      = 256
 	retainMaxEventsBytes = 262144
@@ -298,6 +299,54 @@ BC-LR	serialize	native_stdout	library_writer	bounded	record=encoded observation 
 BC-LR	serialize	native_stdout	library_writer	bounded	bytes=encoded output aggregate exceeds its byte cap	protocol
 BC-LR	serialize	native_stdout	library_writer	stream	write=actual stdout write fails or short-writes	transport`
 
+// The Series Wanted partition: the original fifteen leaves plus the thirty
+// additional Series-owned gates of the S11 annex, registered beside the
+// closure and Library partitions and never counted in the 618/95/713 census.
+const retentionWantedTSV = `BC-WANTED	seed	catalogue	initialize	identity	status=repair canonical seed admission	identity
+BC-WANTED	seed	scope	reconcile	population	identity=repair exact counts and digest	identity
+BC-WANTED	execution	query	invoke	page	status=diagnose actual query or admission failure	access
+BC-WANTED	execution	query	explain	index	identity=repair declared index or sorter plan	identity
+BC-WANTED	execution	oracle	compare	coverage	identity=repair projection or coverage not budget	identity
+BC-WANTED	execution	coverage	apply	batch	status=retain accepted checkpoint and reconcile batch	retain
+BC-WANTED	execution	samples	validate	inventory	identity=repair missing or mixed sample identity or count	identity
+BC-WANTED	execution	budget	judge	latency	bounds=real budget failure no threshold waiver	protocol
+BC-WANTED	serialize	samples	encode	wire	shape=repair encoding; bounds=repair sample cap or protocol	protocol
+BC-WANTED	publish	samples	create	staged_file	write=retain previous diagnostic or private work	retain
+BC-WANTED	publish	samples	copy	complete_bytes	write=retain incomplete staged bytes no eligible result	retain
+BC-WANTED	publish	samples	sync	staged_file	sync=retain incomplete publication	retain
+BC-WANTED	publish	samples	rename	published_leaf	status=retain staged hash or relation	retain
+BC-WANTED	publish	samples	sync	directory	sync=classify publication incomplete	publish
+BC-WANTED	execution	query	normalize	input	shape=repair exact supported selector scalar or cursor input	parser
+BC-WANTED	execution	query	admit	current_authority	denied=repair current scoped admission	identity
+BC-WANTED	execution	query	snapshot	open	status=repair read or admission availability	access
+BC-WANTED	execution	query	snapshot	identity	read=repair exact identity read	access
+BC-WANTED	execution	query	snapshot	revisions	identity=repair inconsistent owning revision relationship	identity
+BC-WANTED	execution	query	count	rows	status=repair count query or scan	access
+BC-WANTED	execution	query	rows	page	status=repair page query acquisition	access
+BC-WANTED	execution	query	rows	page	scan=repair row decoding or conversion	parser
+BC-WANTED	execution	query	rows	page	rows_error=repair row iteration or read failure	access
+BC-WANTED	execution	query	cursor	continuation	identity=repair original cursor binding	protocol
+BC-WANTED	execution	query	control	delay	status=preserve cancellation or deadline no fast controlled sample	terminal
+BC-WANTED	execution	oracle	read	base	status=repair oracle input acquisition	access
+BC-WANTED	execution	oracle	compare	desired	identity=repair actual slot membership projection	protocol
+BC-WANTED	execution	oracle	compare	available	identity=repair verified coverage projection	protocol
+BC-WANTED	execution	oracle	compare	remaining	identity=repair remaining predicate	protocol
+BC-WANTED	execution	oracle	compare	counts	identity=repair page count snapshot correspondence	protocol
+BC-WANTED	execution	coverage	validate	receipt	identity=repair exact original committed receipt linkage	identity
+BC-WANTED	execution	coverage	validate	member	identity=repair actual full member or target relationship	identity
+BC-WANTED	execution	coverage	validate	mapping	identity=repair actual fenced mapping relationship	identity
+BC-WANTED	execution	coverage	commit	projection	status=retain base and link facts reconcile actual commit	child
+BC-WANTED	execution	writer	admit	block	status=repair actual writer or control admission	child
+BC-WANTED	execution	writer	observe	progress	bounds=missing progress invalidates control	protocol
+BC-WANTED	execution	writer	observe	waits	identity=repair actual witness linkage	protocol
+BC-WANTED	execution	writer	control	block	bounds=control did not discriminate	protocol
+BC-WANTED	execution	query	control	bypass	identity=repair real hook or control placement	protocol
+BC-WANTED	execution	budget	judge	regression	bounds=real regression failure preserve absolute budget	protocol
+BC-WANTED	serialize	samples	validate	roundtrip	identity=repair wire correspondence	protocol
+BC-WANTED	publish	samples	mkdir	staging	write=preserve prior evidence repair stage creation	transport
+BC-WANTED	publish	samples	chmod	staged_file	status=withhold unsafe staged file	publish
+BC-WANTED	publish	samples	close	staged_file	status=preserve staged bytes and original primary	retain`
+
 const retentionOperationTSV = `BD-RETAIN-WRITE	retention	diagnostics	close	store_root	status=owned store directory release fails	retain
 BD-AUTHORITY	prepare	manifest,p,h,q,r,w1,w2,w3,w4,w5,w6,w7,runner	close	construction_handles	status=owned no-follow construction handle release fails	retain
 BD-AUTHORITY	prepare	manifest,p,h,q,r,w1,w2,w3,w4,w5,w6,w7,runner	close	held_object	status=owned admitted object release fails	retain
@@ -551,8 +600,9 @@ var (
 	retentionRows      = mustRetentionRows()
 	retentionTable     = mustRetentionLeaves(retentionRows)
 	retentionLibraryTable = mustRetentionLibraryLeaves()
-	retentionOperations = mustRetentionOperations()
-	retentionByID      = retentionIndex(retentionTable, retentionOperations, retentionLibraryTable)
+	retentionWantedTable  = mustRetentionWantedLeaves()
+	retentionOperations   = mustRetentionOperations()
+	retentionByID         = retentionIndex(retentionTable, retentionOperations, retentionLibraryTable, retentionWantedTable)
 	retentionDecisions = map[string]bool{
 		"prepare": true, "access": true, "parser": true, "identity": true, "eligibility": true,
 		"protocol": true, "child": true, "transport": true, "terminal": true, "cleanup": true,
@@ -565,7 +615,7 @@ var (
 	retentionOutcomes = map[string]bool{
 		"failed": true, "unavailable": true, "ineligible": true, "interrupted": true,
 	}
-	retentionStages = retentionStageSet(append(append([]retentionLeaf{}, retentionTable...), retentionLibraryTable...))
+	retentionStages = retentionStageSet(append(append(append([]retentionLeaf{}, retentionTable...), retentionLibraryTable...), retentionWantedTable...))
 )
 
 // observation_auto is a private input spelling; retained events use observation.
@@ -632,6 +682,24 @@ func mustRetentionLibraryLeaves() []retentionLeaf {
 	}
 	if len(leaves) != retainLibraryLeaves || countPrefix(leaves, "BC-LR") != retainLibraryLeaves {
 		panic("library native-provider leaf count drifted")
+	}
+	return leaves
+}
+
+// mustRetentionWantedLeaves expands the separately registered Series Wanted
+// table. It is indexed beside the closure table for lookup but never counted
+// in the closure 618/95/713 partition or the Library partition.
+func mustRetentionWantedLeaves() []retentionLeaf {
+	rows, err := parseRetentionRows(retentionWantedTSV)
+	if err != nil {
+		panic(err)
+	}
+	leaves, err := expandRetention(rows)
+	if err != nil {
+		panic(err)
+	}
+	if len(leaves) != retainWantedLeaves || countPrefix(leaves, "BC-WANTED") != retainWantedLeaves {
+		panic("series wanted leaf count drifted")
 	}
 	return leaves
 }
@@ -2532,6 +2600,9 @@ func runRetainWithOps(args []string, environ []string, stdin io.Reader, stdout i
 			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision) // the exit status is the report
 		}
 		for _, l := range retentionLibraryTable {
+			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision)
+		}
+		for _, l := range retentionWantedTable {
 			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision)
 		}
 		return exitOK

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // Host evidence of one benchmark run: three small files written by the host
@@ -1806,4 +1807,270 @@ func DecodeLibraryRecordSet(data []byte) (LibraryRecordSet, error) {
 		return rs, err
 	}
 	return rs, nil
+}
+
+// ---- Series Wanted diagnostic occurrence ---------------------------------
+//
+// The one producer-side codec for the canonical Wanted source occurrence the
+// sole retainer consumes. Field order mirrors the retainer's structs exactly,
+// so encoded bytes are byte-identical on both sides; golden-vector tests on
+// each side pin the bytes. The retainer (deploy/dev/redact) cannot import
+// this internal package, so its pre-existing validator stays the authority
+// there and the golden vectors cross-prove compatibility.
+
+const WantedProtocolSHA256 = "b54331361f743131a8da51da48a2e5a6d38362841715089f0edc7204340519c8"
+
+var ErrWantedOccurrence = errors.New("benchprofile: wanted occurrence refused")
+
+type WantedFailure struct {
+	BoundaryID string `json:"boundary_id"`
+	Stage      string `json:"stage"`
+	Resource   string `json:"resource"`
+	Emitter    string `json:"emitter"`
+	Predicate  string `json:"predicate"`
+	Check      string `json:"check"`
+	Reason     string `json:"reason"`
+}
+
+type WantedSourceRecord struct {
+	Failure      WantedFailure   `json:"failure"`
+	Family       string          `json:"family"`
+	Outcome      string          `json:"outcome"`
+	Status       string          `json:"status"`
+	Observation  int64           `json:"observation"`
+	Operation    int64           `json:"operation"`
+	Completed    int64           `json:"completed"`
+	OriginalExit json.RawMessage `json:"original_exit"`
+	ProducerExit json.RawMessage `json:"producer_exit"`
+	SinkExit     json.RawMessage `json:"sink_exit"`
+}
+
+type WantedSourceResult struct {
+	Schema         int64  `json:"schema"`
+	Representation string `json:"representation"`
+	AttemptID      string `json:"attempt_id"`
+	Exit           int64  `json:"exit"`
+	ExitKnown      bool   `json:"exit_known"`
+	TimedOut       bool   `json:"timed_out"`
+	TimeoutKnown   bool   `json:"timeout_known"`
+	Completion     string `json:"completion"`
+}
+
+type WantedRelation struct {
+	AuthorityRevision        string  `json:"authority_revision,omitempty"`
+	CollectionRevision       string  `json:"collection_revision,omitempty"`
+	CoverageRevision         string  `json:"coverage_revision,omitempty"`
+	EpisodeID                string  `json:"episode_id,omitempty"`
+	FileID                   string  `json:"file_id,omitempty"`
+	Kind                     string  `json:"kind"`
+	MappingRevision          string  `json:"mapping_revision,omitempty"`
+	PartID                   string  `json:"part_id,omitempty"`
+	ProjectionVersion        *uint32 `json:"projection_version,omitempty"`
+	PublicationReceiptID     string  `json:"publication_receipt_id,omitempty"`
+	PublicationReceiptSHA256 string  `json:"publication_receipt_sha256,omitempty"`
+	QuerySHA256              string  `json:"query_sha256,omitempty"`
+	QueryState               string  `json:"query_state,omitempty"`
+	ResultSHA256             string  `json:"result_sha256,omitempty"`
+	ResultState              string  `json:"result_state"`
+	ScopeRevision            string  `json:"scope_revision,omitempty"`
+	SelectedFileID           string  `json:"selected_file_id,omitempty"`
+	SelectionID              string  `json:"selection_id,omitempty"`
+	SelectionRevision        string  `json:"selection_revision,omitempty"`
+	SlotID                   string  `json:"slot_id,omitempty"`
+	TitleID                  string  `json:"title_id,omitempty"`
+}
+
+type WantedSourceOccurrence struct {
+	SourceOrder  int64           `json:"source_order"`
+	Source       json.RawMessage `json:"source"`
+	Relation     json.RawMessage `json:"relation,omitempty"`
+	SourceResult json.RawMessage `json:"source_result,omitempty"`
+}
+
+func wantedCanonical(data []byte, value any) bool {
+	if !utf8.Valid(data) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	dec.UseNumber()
+	if err := dec.Decode(value); err != nil {
+		return false
+	}
+	rebuilt, err := json.Marshal(value)
+	return err == nil && bytes.Equal(rebuilt, data)
+}
+
+func wantedIsDigest(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func wantedIsID(s string) bool {
+	if s == "" || s == "0" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func ValidateWantedRelation(data []byte) bool {
+	if len(data) == 0 || len(data) > 2048 {
+		return false
+	}
+	var r WantedRelation
+	if !wantedCanonical(data, &r) {
+		return false
+	}
+	retained := r.ResultState == "retained"
+	if r.ResultState != "unavailable" && !retained {
+		return false
+	}
+	if retained {
+		if !wantedIsDigest(r.ResultSHA256) {
+			return false
+		}
+		r.ResultSHA256 = ""
+	}
+	switch r.Kind {
+	case "acquisition":
+	case "wanted_addressed":
+		if retained || !wantedIsID(r.TitleID) || !wantedIsID(r.SlotID) {
+			return false
+		}
+		r.TitleID, r.SlotID = "", ""
+		if r.QueryState == "retained" {
+			if !wantedIsDigest(r.QuerySHA256) {
+				return false
+			}
+		} else if r.QueryState != "unavailable" {
+			return false
+		}
+		r.QueryState, r.QuerySHA256 = "", ""
+	case "wanted_snapshot":
+		for _, f := range []*string{&r.AuthorityRevision, &r.CollectionRevision, &r.CoverageRevision, &r.MappingRevision, &r.ScopeRevision, &r.SlotID, &r.TitleID} {
+			if !wantedIsID(*f) {
+				return false
+			}
+			*f = ""
+		}
+		if r.ProjectionVersion == nil || *r.ProjectionVersion == 0 || !wantedIsDigest(r.QuerySHA256) {
+			return false
+		}
+		r.ProjectionVersion, r.QuerySHA256 = nil, ""
+	case "coverage_link":
+		for _, f := range []*string{&r.EpisodeID, &r.FileID, &r.MappingRevision, &r.PartID, &r.PublicationReceiptID, &r.SelectedFileID, &r.SelectionID, &r.SelectionRevision, &r.SlotID, &r.TitleID} {
+			if !wantedIsID(*f) {
+				return false
+			}
+			*f = ""
+		}
+		if !wantedIsDigest(r.PublicationReceiptSHA256) {
+			return false
+		}
+		r.PublicationReceiptSHA256 = ""
+	default:
+		return false
+	}
+	r.Kind, r.ResultState = "", ""
+	return r == WantedRelation{}
+}
+
+func ValidateWantedSourceResult(data []byte, attempt string) bool {
+	if len(data) == 0 || len(data) > 256 {
+		return false
+	}
+	var view WantedSourceResult
+	if !wantedCanonical(data, &view) {
+		return false
+	}
+	if view.Schema != 1 || view.Representation != "inline" || view.AttemptID != attempt ||
+		len(attempt) != 32 || attempt == strings.Repeat("0", 32) ||
+		view.Exit < -1 || view.Exit > 255 ||
+		view.Completion != "tree_quiescent" && view.Completion != "unknown" {
+		return false
+	}
+	for _, c := range attempt {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// EncodeWantedOccurrence validates and canonically encodes one occurrence.
+func EncodeWantedOccurrence(occ WantedSourceOccurrence) ([]byte, error) {
+	data, err := json.Marshal(occ)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := DecodeWantedOccurrence(data, WantedProtocolSHA256, wantedOccurrenceAttempt(occ)); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func wantedOccurrenceAttempt(occ WantedSourceOccurrence) string {
+	var view WantedSourceResult
+	if len(occ.SourceResult) != 0 && json.Unmarshal(occ.SourceResult, &view) == nil {
+		return view.AttemptID
+	}
+	return strings.Repeat("a", 32)
+}
+
+// DecodeWantedOccurrence strictly decodes one occurrence under a held
+// protocol. The Wanted protocol requires a relation; any other protocol
+// refuses one. Boundary components must answer the boundary ID exactly.
+func DecodeWantedOccurrence(data []byte, protocol, attempt string) (WantedSourceOccurrence, error) {
+	var occ WantedSourceOccurrence
+	if len(data) == 0 || len(data) > 2048 || !wantedCanonical(data, &occ) || occ.SourceOrder < 1 || occ.SourceOrder > 256 {
+		return occ, ErrWantedOccurrence
+	}
+	var source WantedSourceRecord
+	if !wantedCanonical(occ.Source, &source) {
+		return occ, ErrWantedOccurrence
+	}
+	f := source.Failure
+	parts := strings.Split(f.BoundaryID, ":")
+	if len(parts) != 6 || parts[0] != "BC-WANTED" || parts[1] != f.Stage || parts[2] != f.Resource ||
+		parts[3] != f.Emitter || parts[4] != f.Predicate || parts[5] != f.Check ||
+		len(f.BoundaryID) > 128 || len(f.Reason) == 0 || len(f.Reason) > 64 ||
+		len(source.Status) == 0 || len(source.Status) > 64 ||
+		source.Observation < 0 || source.Observation > 10000000 ||
+		source.Operation < 0 || source.Operation > 10000000 ||
+		source.Completed < 0 || source.Completed > 10000000 ||
+		source.Family == "" || source.Outcome == "" {
+		return occ, ErrWantedOccurrence
+	}
+	for _, raw := range []json.RawMessage{source.OriginalExit, source.ProducerExit, source.SinkExit} {
+		if string(raw) == `"unavailable"` {
+			continue
+		}
+		var n int64
+		if err := json.Unmarshal(raw, &n); err != nil || n < 0 || n > 255 {
+			return occ, ErrWantedOccurrence
+		}
+	}
+	if protocol == WantedProtocolSHA256 {
+		if !ValidateWantedRelation(occ.Relation) {
+			return occ, ErrWantedOccurrence
+		}
+	} else if len(occ.Relation) != 0 {
+		return occ, ErrWantedOccurrence
+	}
+	if len(occ.SourceResult) != 0 && !ValidateWantedSourceResult(occ.SourceResult, attempt) {
+		return occ, ErrWantedOccurrence
+	}
+	return occ, nil
 }

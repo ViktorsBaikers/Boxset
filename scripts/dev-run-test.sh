@@ -5515,9 +5515,10 @@ EOF
 		}
 	}' "$_br_annex" | LC_ALL=C sort >"$_br/expected"
 	"$R" -bench-retain leaves | LC_ALL=C sort >"$_br/actual"
-	grep -v '^BC-LR:' "$_br/actual" >"$_br/actual-closure" || exit 1
+	grep -v -e '^BC-LR:' -e '^BC-WANTED:' "$_br/actual" >"$_br/actual-closure" || exit 1
 	grep '^BC-LR:' "$_br/actual" >"$_br/actual-library" || true
-	# Printed closure partition stays 618/95/713; BC-LR is counted beside it.
+	grep '^BC-WANTED:' "$_br/actual" >"$_br/actual-wanted" || true
+	# Printed closure partition stays 618/95/713; BC-LR and BC-WANTED count beside it.
 	_br_leaves=$(wc -l <"$_br/actual-closure" | tr -d ' ')
 	_br_host=$(awk -F: '$1 ~ /^BD-/' "$_br/actual-closure" | wc -l | tr -d ' ')
 	_br_child=$(awk -F: '$1 ~ /^BC-/' "$_br/actual-closure" | wc -l | tr -d ' ')
@@ -5557,13 +5558,65 @@ LibraryExpectedEOF
 	_br_lr=$(wc -l <"$_br/actual-library" | tr -d ' ')
 	_br_lr_missing=$(LC_ALL=C comm -23 "$_br/library-expected" "$_br/actual-library" | wc -l | tr -d ' ')
 	_br_lr_extra=$(LC_ALL=C comm -13 "$_br/library-expected" "$_br/actual-library" | wc -l | tr -d ' ')
+	cat >"$_br/wanted-expected" <<'WantedExpectedEOF'
+BC-WANTED:execution:budget:judge:latency:bounds	protocol
+BC-WANTED:execution:budget:judge:regression:bounds	protocol
+BC-WANTED:execution:coverage:apply:batch:status	retain
+BC-WANTED:execution:coverage:commit:projection:status	child
+BC-WANTED:execution:coverage:validate:mapping:identity	identity
+BC-WANTED:execution:coverage:validate:member:identity	identity
+BC-WANTED:execution:coverage:validate:receipt:identity	identity
+BC-WANTED:execution:oracle:compare:available:identity	protocol
+BC-WANTED:execution:oracle:compare:counts:identity	protocol
+BC-WANTED:execution:oracle:compare:coverage:identity	identity
+BC-WANTED:execution:oracle:compare:desired:identity	protocol
+BC-WANTED:execution:oracle:compare:remaining:identity	protocol
+BC-WANTED:execution:oracle:read:base:status	access
+BC-WANTED:execution:query:admit:current_authority:denied	identity
+BC-WANTED:execution:query:control:bypass:identity	protocol
+BC-WANTED:execution:query:control:delay:status	terminal
+BC-WANTED:execution:query:count:rows:status	access
+BC-WANTED:execution:query:cursor:continuation:identity	protocol
+BC-WANTED:execution:query:explain:index:identity	identity
+BC-WANTED:execution:query:invoke:page:status	access
+BC-WANTED:execution:query:normalize:input:shape	parser
+BC-WANTED:execution:query:rows:page:rows_error	access
+BC-WANTED:execution:query:rows:page:scan	parser
+BC-WANTED:execution:query:rows:page:status	access
+BC-WANTED:execution:query:snapshot:identity:read	access
+BC-WANTED:execution:query:snapshot:open:status	access
+BC-WANTED:execution:query:snapshot:revisions:identity	identity
+BC-WANTED:execution:samples:validate:inventory:identity	identity
+BC-WANTED:execution:writer:admit:block:status	child
+BC-WANTED:execution:writer:control:block:bounds	protocol
+BC-WANTED:execution:writer:observe:progress:bounds	protocol
+BC-WANTED:execution:writer:observe:waits:identity	protocol
+BC-WANTED:publish:samples:chmod:staged_file:status	publish
+BC-WANTED:publish:samples:close:staged_file:status	retain
+BC-WANTED:publish:samples:copy:complete_bytes:write	retain
+BC-WANTED:publish:samples:create:staged_file:write	retain
+BC-WANTED:publish:samples:mkdir:staging:write	transport
+BC-WANTED:publish:samples:rename:published_leaf:status	retain
+BC-WANTED:publish:samples:sync:directory:sync	publish
+BC-WANTED:publish:samples:sync:staged_file:sync	retain
+BC-WANTED:seed:catalogue:initialize:identity:status	identity
+BC-WANTED:seed:scope:reconcile:population:identity	identity
+BC-WANTED:serialize:samples:encode:wire:bounds	protocol
+BC-WANTED:serialize:samples:encode:wire:shape	protocol
+BC-WANTED:serialize:samples:validate:roundtrip:identity	protocol
+WantedExpectedEOF
+	LC_ALL=C sort -o "$_br/wanted-expected" "$_br/wanted-expected"
+	_br_wanted=$(wc -l <"$_br/actual-wanted" | tr -d ' ')
+	_br_wanted_missing=$(LC_ALL=C comm -23 "$_br/wanted-expected" "$_br/actual-wanted" | wc -l | tr -d ' ')
+	_br_wanted_extra=$(LC_ALL=C comm -13 "$_br/wanted-expected" "$_br/actual-wanted" | wc -l | tr -d ' ')
 	_br_missing=$(LC_ALL=C comm -23 "$_br/expected" "$_br/actual-closure" | wc -l | tr -d ' ')
 	_br_extra=$(LC_ALL=C comm -13 "$_br/expected" "$_br/actual-closure" | wc -l | tr -d ' ')
 	_br_dup=$(cut -f1 "$_br/actual-closure" | uniq -d | wc -l | tr -d ' ')
-	[ "$_br_leaves" = 713 ] && [ "$_br_host" = 618 ] && [ "$_br_child" = 95 ] && [ "$_br_lr" = 30 ] &&
+	[ "$_br_leaves" = 713 ] && [ "$_br_host" = 618 ] && [ "$_br_child" = 95 ] && [ "$_br_lr" = 30 ] && [ "$_br_wanted" = 45 ] &&
 		[ "$_br_lr_missing" = 0 ] && [ "$_br_lr_extra" = 0 ] &&
+		[ "$_br_wanted_missing" = 0 ] && [ "$_br_wanted_extra" = 0 ] &&
 		[ "$_br_missing" = 0 ] && [ "$_br_extra" = 0 ] && [ "$_br_dup" = 0 ] ||
-		_br_bad "annex inventory" "leaves=$_br_leaves host=$_br_host child=$_br_child library=$_br_lr library_missing=$_br_lr_missing library_extra=$_br_lr_extra missing=$_br_missing extra=$_br_extra duplicates=$_br_dup"
+		_br_bad "annex inventory" "leaves=$_br_leaves host=$_br_host child=$_br_child library=$_br_lr library_missing=$_br_lr_missing library_extra=$_br_lr_extra wanted=$_br_wanted wanted_missing=$_br_wanted_missing wanted_extra=$_br_wanted_extra missing=$_br_missing extra=$_br_extra duplicates=$_br_dup"
 
 	# One fixture per shell-owned host leaf. The inventory is the annex's own
 	# expansion: the four pre-boundary BD-INPUTS rows are accounted separately,
@@ -6376,19 +6429,19 @@ original-workload-output' ] || return 1
 	fi
 	[ "$_ls_ok" = 1 ] || _br_bad "library cohort" "go provider/retainer tests did not all pass"
 	if [ "$_br_fail" != 0 ]; then
-		printf 'BENCH-RETENTION-FAIL failed=%s leaves=%s shell=%s host=%s child=%s missing=%s extra=%s duplicates=%s library=%s\n' \
-			"$_br_fail" "$_br_leaves" "$_br_shell" "$_br_host" "$_br_child" "$_br_missing" "$_br_extra" "$_br_dup" "${_br_lr:-0}" >&2
+		printf 'BENCH-RETENTION-FAIL failed=%s leaves=%s shell=%s host=%s child=%s missing=%s extra=%s duplicates=%s library=%s wanted=%s\n' \
+			"$_br_fail" "$_br_leaves" "$_br_shell" "$_br_host" "$_br_child" "$_br_missing" "$_br_extra" "$_br_dup" "${_br_lr:-0}" "${_br_wanted:-0}" >&2
 		exit 1
 	fi
 	# The legacy line labels the declared historical corpus; faults is the honest
 	# reached current count, never the fabricated full-corpus reach.
-	_br_leaves_line=$(printf 'BENCH-RETENTION-LEAVES-PASS leaves=%s faults=%s host=%s child=%s missing=0 extra=0 duplicates=%s collisions_rejected=%s pre_boundary=%s library=%s' \
-		"$_br_shell" "$_br_reached" "$_br_host" "$_br_child" "$_br_dup" "$_br_collisions" "$_br_preboundary" "${_br_lr:-0}")
+	_br_leaves_line=$(printf 'BENCH-RETENTION-LEAVES-PASS leaves=%s faults=%s host=%s child=%s missing=0 extra=0 duplicates=%s collisions_rejected=%s pre_boundary=%s library=%s wanted=%s' \
+		"$_br_shell" "$_br_reached" "$_br_host" "$_br_child" "$_br_dup" "$_br_collisions" "$_br_preboundary" "${_br_lr:-0}" "${_br_wanted:-0}")
 	case "$_br_leaves_line" in
-	*'child=95 missing=0 extra=0'*'pre_boundary=4 library=30') ;;
+	*'child=95 missing=0 extra=0'*'pre_boundary=4 library=30 wanted=45') ;;
 	*) printf 'BENCH-RETENTION-FAIL leaves-format %s\n' "$_br_leaves_line" >&2; exit 1 ;;
 	esac
-	grep -Eq 'child=95 missing=0 extra=0.*pre_boundary=4.*library=30' <<EOF || { printf 'BENCH-RETENTION-FAIL leaves-format-regex\n' >&2; exit 1; }
+	grep -Eq 'child=95 missing=0 extra=0.*pre_boundary=4.*library=30.*wanted=45' <<EOF || { printf 'BENCH-RETENTION-FAIL leaves-format-regex\n' >&2; exit 1; }
 $_br_leaves_line
 EOF
 	printf '%s\n' "$_br_leaves_line"

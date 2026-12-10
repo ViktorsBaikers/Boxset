@@ -3878,9 +3878,9 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	if got := countPrefix(retentionTable, "BC-"); got != retainChildLeaves {
 		t.Fatalf("child leaves = %d, want %d", got, retainChildLeaves)
 	}
-	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 948 || len(retentionLibraryTable) != retainLibraryLeaves {
-		t.Fatalf("compatibility/operations/index/library = %d/%d/%d/%d, want 713/205/948/30",
-			len(retentionTable), len(retentionOperations), len(retentionByID), len(retentionLibraryTable))
+	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 993 || len(retentionLibraryTable) != retainLibraryLeaves || len(retentionWantedTable) != retainWantedLeaves {
+		t.Fatalf("compatibility/operations/index/library/wanted = %d/%d/%d/%d/%d, want 713/205/993/30/45",
+			len(retentionTable), len(retentionOperations), len(retentionByID), len(retentionLibraryTable), len(retentionWantedTable))
 	}
 	if leaf, ok := lookupRetention("BD-RETAIN-FINAL:retention:terminal:unlink:pending_predecessor:status"); !ok || leaf.Decision != "retain" {
 		t.Fatalf("pending predecessor unlink = %+v, %v", leaf, ok)
@@ -4723,21 +4723,23 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		t.Fatal("leaves failed")
 	} else {
 		// Printed partition: the closure table keeps its 618/95/713 print;
-		// the separately registered Library leaves print beside it.
-		var host, child, library int
+		// the separately registered Library and Wanted leaves print beside it.
+		var host, child, library, wanted int
 		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 			switch {
 			case strings.HasPrefix(line, "BD-"):
 				host++
 			case strings.HasPrefix(line, "BC-LR:"):
 				library++
+			case strings.HasPrefix(line, "BC-WANTED:"):
+				wanted++
 			case strings.HasPrefix(line, "BC-"):
 				child++
 			}
 		}
-		if host != retainHostLeaves || child != retainChildLeaves || library != retainLibraryLeaves {
-			t.Fatalf("printed partition host/child/library = %d/%d/%d, want %d/%d/%d",
-				host, child, library, retainHostLeaves, retainChildLeaves, retainLibraryLeaves)
+		if host != retainHostLeaves || child != retainChildLeaves || library != retainLibraryLeaves || wanted != retainWantedLeaves {
+			t.Fatalf("printed partition host/child/library/wanted = %d/%d/%d/%d, want %d/%d/%d/%d",
+				host, child, library, wanted, retainHostLeaves, retainChildLeaves, retainLibraryLeaves, retainWantedLeaves)
 		}
 	}
 }
@@ -7347,5 +7349,186 @@ func TestLibraryRetention(t *testing.T) {
 	closeErr = store3.close()
 	if readErr != nil || closeErr != nil || !bytes.Equal(again.Primary, encodeJSON(event)) {
 		t.Fatalf("reopen after successful cleanup = %+v, %v, %v", again, readErr, closeErr)
+	}
+}
+
+type wantedResultOwner struct{ boundary string }
+
+func (o wantedResultOwner) DiagnosticResult() (int, bool, bool, bool) { return 7, true, false, true }
+func (o wantedResultOwner) DiagnosticBoundary() string                { return o.boundary }
+
+type wantedPairedResult struct{ wantedResultOwner }
+
+func (wantedPairedResult) Error() string { return "paired result" }
+
+// TestSeriesWantedRetention drives one actual Wanted source record through
+// the sole retainer under the fixed Wanted protocol: occurrence with each
+// of the four relation arms, an inline result supplied by the original
+// owner, legal-ID collision mutants refused, and cleanup survival with the
+// terminal reopening intact.
+func TestSeriesWantedRetention(t *testing.T) {
+	attempt := strings.Repeat("a", 32)
+	identity := retentionIdentityFixture(attempt)
+	identity.Protocol = retainWantedProtocol
+	expected := retentionExpectedFixture(t, identity)
+	leafID := "BC-WANTED:execution:coverage:validate:receipt:identity"
+	leaf, ok := lookupRetention(leafID)
+	if !ok || leaf.Decision != "identity" || leaf.Family != "BC-WANTED" {
+		t.Fatalf("wanted leaf = %+v, %v", leaf, ok)
+	}
+	if len(retentionWantedTable) != retainWantedLeaves {
+		t.Fatalf("wanted partition = %d, want %d", len(retentionWantedTable), retainWantedLeaves)
+	}
+	source := retainSourceRecord{
+		Failure: retainFailure{BoundaryID: leafID, Stage: "execution", Resource: "coverage",
+			Emitter: "validate", Predicate: "receipt", Check: "identity", Reason: "coverage_receipt_refused"},
+		Family: "child", Outcome: "failed", Status: "coverage_receipt_refused",
+		Observation: 1, Operation: 1, Completed: 1,
+		OriginalExit: exitValue{Unavailable: true}, ProducerExit: exitValue{Unavailable: true},
+		SinkExit: exitValue{Unavailable: true}}
+	projVersion := uint32(1)
+	digest := strings.Repeat("b", 64)
+	arms := map[string]retainWantedRelation{
+		"acquisition":      {Kind: "acquisition", ResultState: "unavailable"},
+		"wanted_addressed": {Kind: "wanted_addressed", ResultState: "unavailable", TitleID: "1", SlotID: "10", QueryState: "retained", QuerySHA256: digest},
+		"wanted_snapshot": {Kind: "wanted_snapshot", ResultState: "retained", ResultSHA256: digest, TitleID: "1", SlotID: "10",
+			AuthorityRevision: "3", CollectionRevision: "9", CoverageRevision: "4", MappingRevision: "1", ScopeRevision: "2",
+			ProjectionVersion: &projVersion, QuerySHA256: digest},
+		"coverage_link": {Kind: "coverage_link", ResultState: "unavailable", TitleID: "1", SlotID: "10", EpisodeID: "1", PartID: "901",
+			FileID: "100", PublicationReceiptID: "501", PublicationReceiptSHA256: digest, SelectedFileID: "100",
+			SelectionID: "77", SelectionRevision: "1", MappingRevision: "1"},
+	}
+	// Inline result supplied by the original owner through the managed
+	// custody path; a paired foreign observation refuses.
+	completed := [16]byte{}
+	for i := range completed {
+		completed[i] = 0xaa
+	}
+	managed, err := retainManagedResult(completed, completed, "tree_quiescent",
+		wantedResultOwner{boundary: leafID}, nil)
+	if err != nil {
+		t.Fatalf("managed result refused: %v", err)
+	}
+	if _, err := retainManagedResult(completed, completed, "tree_quiescent",
+		wantedResultOwner{boundary: leafID}, wantedPairedResult{wantedResultOwner{boundary: "BC-WANTED:execution:coverage:validate:member:identity"}}); err == nil {
+		t.Fatal("foreign paired result accepted")
+	}
+	// Every relation arm decodes under the Wanted protocol; the same arms
+	// refuse under a base protocol, and a missing relation refuses under
+	// the Wanted protocol.
+	for name, relation := range arms {
+		occ := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(source),
+			Relation: encodeJSON(relation), SourceResult: encodeJSON(managed)}
+		raw := encodeJSON(occ)
+		if _, _, err := decodeRetainSourceOccurrence(raw, identity, expected); err != nil {
+			t.Fatalf("arm %s refused: %v", name, err)
+		}
+		baseIdentity := retentionIdentityFixture(attempt)
+		baseExpected := retentionExpectedFixture(t, baseIdentity)
+		if _, _, err := decodeRetainSourceOccurrence(raw, baseIdentity, baseExpected); err == nil {
+			t.Fatalf("arm %s accepted under base protocol", name)
+		}
+	}
+	bare := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(source)}
+	if _, _, err := decodeRetainSourceOccurrence(encodeJSON(bare), identity, expected); err == nil {
+		t.Fatal("wanted occurrence without relation accepted")
+	}
+	// Legal-ID collision mutants: boundary and components swapped between
+	// two legal leaves refuse, as does a check swapped on one leaf.
+	swapped := source
+	swapped.Failure.BoundaryID = "BC-WANTED:execution:coverage:validate:member:identity"
+	swapOcc := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(swapped),
+		Relation: encodeJSON(arms["coverage_link"])}
+	if _, _, err := decodeRetainSourceOccurrence(encodeJSON(swapOcc), identity, expected); err == nil {
+		t.Fatal("boundary/component swap accepted")
+	}
+	checkSwapped := source
+	checkSwapped.Failure.Check = "status"
+	checkOcc := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(checkSwapped),
+		Relation: encodeJSON(arms["coverage_link"])}
+	if _, _, err := decodeRetainSourceOccurrence(encodeJSON(checkOcc), identity, expected); err == nil {
+		t.Fatal("check swap accepted")
+	}
+	// Full flow through the sole retainer for the coverage_link arm.
+	dir := filepath.Join(t.TempDir(), "retained")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := retentionActionFixture(t, realRetainOps(), expected).initRetention(dir, identity); err != nil {
+		t.Fatal(err)
+	}
+	occurrence := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(source),
+		Relation: encodeJSON(arms["coverage_link"]), SourceResult: encodeJSON(managed)}
+	checkpoint := retainDiagnostic{Schema: 1, Attempt: identity.Attempt, Run: identity.Run,
+		Image: identity.Image, Inputs: identity.Inputs, Protocol: identity.Protocol,
+		Fixture: identity.Fixture, Build: identity.Build, State: "failed", Stage: "after",
+		Operation: 1, Completed: 1, ChildExit: exitValue{Value: 7}, Failure: encodeJSON(source.Failure),
+		OriginalSources: []json.RawMessage{encodeJSON(occurrence)}, SourcePrimary: 1}
+	id, err := retentionActionFixture(t, realRetainOps(), expected).acceptDiagnostic(dir, encodeJSON(checkpoint), 7, nil)
+	if err != nil || id != leafID {
+		t.Fatalf("source admission = %q, %v", id, err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, order, err := decodeEvent(bytes.TrimSuffix(body, []byte("\n")), identity, expected)
+	if err != nil || order != 1 || event.BoundaryID != leafID {
+		t.Fatalf("wanted event = %+v, %v", event, err)
+	}
+	var eventFields map[string]json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSuffix(body, []byte("\n")), &eventFields); err != nil || len(eventFields) != 19 {
+		t.Fatalf("wanted event keys = %d, %v", len(eventFields), err)
+	}
+	terminal := retainTerminal{Schema: 1, Generation: 1, State: "failed",
+		Primary: mapPrimary(identity.Attempt, 1), Cleanup: []json.RawMessage{mapPrimary(identity.Attempt, 1)},
+		LastStage: "after", LastOperation: 1, ChildExit: exitValue{Value: 7},
+		ArtifactState: "durable", WorkState: "private_retained", EventCount: 1}
+	if err := retentionActionFixture(t, realRetainOps(), expected).finalizeRetention(dir, terminal); err != nil {
+		t.Fatal(err)
+	}
+	// Cleanup of unrelated work cannot delete the retained evidence: the
+	// terminal and its primary event reopen intact afterwards.
+	scratch := filepath.Join(dir, "scratch.tmp")
+	if err := os.WriteFile(scratch, []byte("work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(scratch); err != nil {
+		t.Fatal(err)
+	}
+	store2, err := retentionActionFixture(t, realRetainOps(), expected).openRetainStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, _, readErr := store2.terminal()
+	closeErr := store2.close()
+	if readErr != nil || closeErr != nil || !bytes.Equal(again.Primary, encodeJSON(event)) || again.ChildExit != (exitValue{Value: 7}) {
+		t.Fatalf("reopen after cleanup = %+v, %v, %v", again, readErr, closeErr)
+	}
+	dupTerminal := terminal
+	dupTerminal.Cleanup = []json.RawMessage{mapPrimary(identity.Attempt, 1), mapPrimary(identity.Attempt, 1)}
+	if _, err := decodeTerminal(encodeJSON(dupTerminal), identity, expected); err == nil {
+		t.Fatal("duplicate cleanup sequence accepted")
+	}
+}
+
+// TestSeriesWantedGoldenCrossFeed decodes the exact producer golden bytes
+// (benchprofile's canonical encoding, pinned byte-for-byte there) through
+// the sole retainer's occurrence decoder, and refuses a corrupted digest.
+func TestSeriesWantedGoldenCrossFeed(t *testing.T) {
+	attempt := strings.Repeat("a", 32)
+	identity := retentionIdentityFixture(attempt)
+	identity.Protocol = retainWantedProtocol
+	expected := retentionExpectedFixture(t, identity)
+	source := `{"failure":{"boundary_id":"BC-WANTED:execution:coverage:validate:receipt:identity","stage":"execution","resource":"coverage","emitter":"validate","predicate":"receipt","check":"identity","reason":"coverage_receipt_refused"},"family":"child","outcome":"failed","status":"coverage_receipt_refused","observation":1,"operation":1,"completed":1,"original_exit":"unavailable","producer_exit":"unavailable","sink_exit":"unavailable"}`
+	relation := `{"episode_id":"1","file_id":"100","kind":"coverage_link","mapping_revision":"1","part_id":"901","publication_receipt_id":"501","publication_receipt_sha256":"` + strings.Repeat("c", 64) + `","result_state":"unavailable","selected_file_id":"100","selection_id":"77","selection_revision":"1","slot_id":"10","title_id":"1"}`
+	result := `{"schema":1,"representation":"inline","attempt_id":"` + attempt + `","exit":7,"exit_known":true,"timed_out":false,"timeout_known":true,"completion":"tree_quiescent"}`
+	golden := []byte(`{"source_order":1,"source":` + source + `,"relation":` + relation + `,"source_result":` + result + `}`)
+	if _, _, err := decodeRetainSourceOccurrence(golden, identity, expected); err != nil {
+		t.Fatalf("producer golden refused by retainer: %v", err)
+	}
+	corrupt := bytes.Replace(golden, []byte(strings.Repeat("c", 64)), []byte(strings.Repeat("z", 64)), 1)
+	if _, _, err := decodeRetainSourceOccurrence(corrupt, identity, expected); err == nil {
+		t.Fatal("corrupted golden accepted by retainer")
 	}
 }

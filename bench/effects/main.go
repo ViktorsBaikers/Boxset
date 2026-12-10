@@ -98,6 +98,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	workerMode := fs.String("worker-mode", "", "internal: closure mode")
 	workerControl := fs.Bool("worker-control", false, "internal: controlled write-block arm")
 	hold := fs.String("child-hold", "", "the resident child's size, e.g. 256MiB")
+	seriesWantedBudget := fs.Bool("series-wanted-budget", false, "series wanted: seed the exact-scale fixture, sample the production Wanted query and judge it (requires BOXSET_SERIES_BENCH=1)")
+	seriesWantedDB := fs.String("series-wanted-db", "", "series wanted: store path for the seeded fixture")
 	root := fs.String("root", ".", "repository root")
 	inputs := fs.String("inputs", inputsManifest, "measure: image input manifest to hash into the samples (the judge always reads the image's own)")
 	if err := fs.Parse(args); err != nil {
@@ -105,6 +107,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if closureFlagConflict(args, stdout, stderr) {
 		return exitUsage
+	}
+	if *seriesWantedBudget {
+		if fs.NArg() != 0 {
+			return exitUsage
+		}
+		return runSeriesWantedBudgetCLI(stdout, stderr, *seriesWantedDB)
 	}
 	if *closureCommandProof != "" {
 		if fs.NArg() != 0 || !closureCommandProofOnly(args) {

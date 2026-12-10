@@ -1257,3 +1257,78 @@ func TestLibraryArtifact(t *testing.T) {
 		}
 	})
 }
+
+func wantedGoldenParts() (source, relation, result string) {
+	source = `{"failure":{"boundary_id":"BC-WANTED:execution:coverage:validate:receipt:identity","stage":"execution","resource":"coverage","emitter":"validate","predicate":"receipt","check":"identity","reason":"coverage_receipt_refused"},"family":"child","outcome":"failed","status":"coverage_receipt_refused","observation":1,"operation":1,"completed":1,"original_exit":"unavailable","producer_exit":"unavailable","sink_exit":"unavailable"}`
+	relation = `{"episode_id":"1","file_id":"100","kind":"coverage_link","mapping_revision":"1","part_id":"901","publication_receipt_id":"501","publication_receipt_sha256":"` + strings.Repeat("c", 64) + `","result_state":"unavailable","selected_file_id":"100","selection_id":"77","selection_revision":"1","slot_id":"10","title_id":"1"}`
+	result = `{"schema":1,"representation":"inline","attempt_id":"` + strings.Repeat("a", 32) + `","exit":7,"exit_known":true,"timed_out":false,"timeout_known":true,"completion":"tree_quiescent"}`
+	return source, relation, result
+}
+
+func TestWantedOccurrenceCodec(t *testing.T) {
+	attempt := strings.Repeat("a", 32)
+	source, relation, result := wantedGoldenParts()
+	golden := `{"source_order":1,"source":` + source + `,"relation":` + relation + `,"source_result":` + result + `}`
+	occ := WantedSourceOccurrence{SourceOrder: 1, Source: json.RawMessage(source), Relation: json.RawMessage(relation), SourceResult: json.RawMessage(result)}
+	encoded, err := EncodeWantedOccurrence(occ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != golden {
+		t.Fatalf("encoded bytes drifted from golden:\n got %s\nwant %s", encoded, golden)
+	}
+	if _, err := DecodeWantedOccurrence(encoded, WantedProtocolSHA256, attempt); err != nil {
+		t.Fatalf("golden refused: %v", err)
+	}
+	if _, err := DecodeWantedOccurrence(encoded, strings.Repeat("c", 64), attempt); err == nil {
+		t.Fatal("golden accepted under base protocol")
+	}
+	// All four relation arms round-trip.
+	arms := []WantedRelation{
+		{Kind: "acquisition", ResultState: "unavailable"},
+		{Kind: "wanted_addressed", ResultState: "unavailable", TitleID: "1", SlotID: "10", QueryState: "unavailable"},
+		{Kind: "coverage_link", ResultState: "unavailable", TitleID: "1", SlotID: "10", EpisodeID: "1", PartID: "901", FileID: "100", PublicationReceiptID: "501", PublicationReceiptSHA256: strings.Repeat("c", 64), SelectedFileID: "100", SelectionID: "77", SelectionRevision: "1", MappingRevision: "1"},
+	}
+	ver := uint32(1)
+	arms = append(arms, WantedRelation{Kind: "wanted_snapshot", ResultState: "retained", ResultSHA256: strings.Repeat("d", 64), TitleID: "1", SlotID: "10", AuthorityRevision: "3", CollectionRevision: "9", CoverageRevision: "4", MappingRevision: "1", ScopeRevision: "2", ProjectionVersion: &ver, QuerySHA256: strings.Repeat("e", 64)})
+	for i, rel := range arms {
+		o := WantedSourceOccurrence{SourceOrder: 1, Source: json.RawMessage(source), Relation: mustMarshalWanted(t, rel)}
+		data, err := EncodeWantedOccurrence(o)
+		if err != nil {
+			t.Fatalf("arm %d encode: %v", i, err)
+		}
+		if _, err := DecodeWantedOccurrence(data, WantedProtocolSHA256, attempt); err != nil {
+			t.Fatalf("arm %d decode: %v", i, err)
+		}
+	}
+	// Mutants refuse: boundary/component swap, check swap, missing relation,
+	// retained addressed, foreign result, over-cap result.
+	swapped := strings.Replace(source, "validate:receipt:identity", "validate:member:identity", 1)
+	bad := WantedSourceOccurrence{SourceOrder: 1, Source: json.RawMessage(swapped), Relation: json.RawMessage(relation)}
+	if _, err := EncodeWantedOccurrence(bad); err == nil {
+		t.Fatal("boundary swap encoded")
+	}
+	checkSwapped := strings.Replace(source, `"check":"identity"`, `"check":"status"`, 1)
+	bad = WantedSourceOccurrence{SourceOrder: 1, Source: json.RawMessage(checkSwapped), Relation: json.RawMessage(relation)}
+	if _, err := EncodeWantedOccurrence(bad); err == nil {
+		t.Fatal("check swap encoded")
+	}
+	noRel := WantedSourceOccurrence{SourceOrder: 1, Source: json.RawMessage(source)}
+	if _, err := DecodeWantedOccurrence(mustMarshalWanted(t, noRel), WantedProtocolSHA256, attempt); err == nil {
+		t.Fatal("missing relation accepted")
+	}
+	foreign := strings.Replace(result, strings.Repeat("a", 32), strings.Repeat("b", 32), 1)
+	bad = WantedSourceOccurrence{SourceOrder: 1, Source: json.RawMessage(source), Relation: json.RawMessage(relation), SourceResult: json.RawMessage(foreign)}
+	if _, err := DecodeWantedOccurrence(mustMarshalWanted(t, bad), WantedProtocolSHA256, attempt); err == nil {
+		t.Fatal("foreign result accepted")
+	}
+}
+
+func mustMarshalWanted(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
