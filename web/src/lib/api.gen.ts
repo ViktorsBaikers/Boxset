@@ -279,6 +279,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/titles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List language-ordered library titles */
+        get: operations["listLibraryTitles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/metadata/search": {
         parameters: {
             query?: never;
@@ -1475,6 +1492,54 @@ export interface components {
             /** Format: int64 */
             id: number;
             name: string;
+        };
+        LibraryPage: {
+            changed: boolean;
+            /** Format: int64 */
+            collectionRevision: number;
+            items: components["schemas"]["LibraryTitle"][];
+            nextCursor?: string;
+            /** Format: int64 */
+            projectionVersion: number;
+            queryFingerprint: string;
+            resolvedLanguage: string;
+            /** Format: int64 */
+            total: number;
+        };
+        LibrarySpine: {
+            /** Format: int64 */
+            fullCount: number;
+            marks: components["schemas"]["LibrarySpineMark"][];
+            /** Format: int64 */
+            omittedCount: number;
+        };
+        LibrarySpineMark: {
+            id: string;
+            /** @enum {string} */
+            state: "missing" | "unaired" | "live" | "upgrade" | "on_disk" | "unmonitored";
+        };
+        LibraryTitle: {
+            /** Format: int64 */
+            id: number;
+            /** @enum {string} */
+            kind: "movie" | "series";
+            /** @enum {string} */
+            mediaState: "missing" | "on_disk" | "upgrade" | "live" | "unaired";
+            metadataId?: string;
+            metadataUnavailable?: boolean;
+            monitored: boolean;
+            name?: string;
+            nameUnavailable?: boolean;
+            /** @enum {string} */
+            nameUnavailableReason?: "source_unavailable" | "rights_unavailable" | "identity_conflict";
+            profile: string;
+            /** Format: int64 */
+            revision: number;
+            /** Format: int64 */
+            sizeBytes: number;
+            /** Format: int64 */
+            slotId: number;
+            spine: components["schemas"]["LibrarySpine"];
         };
         MemberView: {
             admission?: string;
@@ -3847,6 +3912,97 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listLibraryTitles: {
+        parameters: {
+            query: {
+                limit?: number;
+                libraryId?: number;
+                kind?: "movie" | "series";
+                language: string;
+                sort?: "title";
+                direction?: "asc" | "desc";
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

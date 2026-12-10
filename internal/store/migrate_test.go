@@ -23,6 +23,9 @@ import (
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
+
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
@@ -1001,8 +1004,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 19 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 19", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 21 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 21", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -1128,8 +1131,8 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 	ctx := t.Context()
 	src := mustSub(t)
 	names, err := fs.Glob(src, "*.sql")
-	if err != nil || len(names) != 19 {
-		t.Fatalf("migration chain = %v, %v; want nineteen files", names, err)
+	if err != nil || len(names) != 21 {
+		t.Fatalf("migration chain = %v, %v; want twenty-one files", names, err)
 	}
 	set, prior := fstest.MapFS{}, fstest.MapFS{}
 	for _, name := range names[:10] {
@@ -1280,8 +1283,8 @@ END;
 
 	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
 	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
-		if p.From != 10 || p.To != 19 {
-			t.Fatalf("retry pending = %+v, want 10 to 19", p)
+		if p.From != 10 || p.To != 21 {
+			t.Fatalf("retry pending = %+v, want 10 to 21", p)
 		}
 		return p.SnapshotInto(c, snapshot)
 	}})
@@ -1323,7 +1326,7 @@ END;
 		}
 	}
 	rawExec(t, path, `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`)
-	if got := storedHashes(t, path); len(got) != 19 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
+	if got := storedHashes(t, path); len(got) != 21 || got[10] != "11|"+fileSHA(t, "migrations/00011_title_search_doc.sql") {
 		t.Fatalf("retry migration hashes = %v", got)
 	}
 	if got := rawRows(t, path, "PRAGMA user_version"); !slices.Equal(got, []string{"2"}) {
@@ -3286,5 +3289,135 @@ func TestDownloadSchema(t *testing.T) {
 	t.Cleanup(func() { _ = reopened.Close() })
 	if got := rawRows(t, path, `SELECT COUNT(*) FROM download_poll_config`); len(got) != 1 || got[0] != "1" {
 		t.Fatalf("poll config after reopen = %v", got)
+	}
+}
+
+// TestLibraryBrowseSchema proves migration 21 applies over the current chain,
+// stores one deterministic collation key per installed context, and keeps the
+// keys in step with the title name in the same transaction. A fresh and a
+// reopened file both answer the same key set.
+func TestLibraryBrowseSchema(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:1', 'movie', 'Alpha')`); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows := rawRows(t, path, `SELECT language, length(sort_key) > 0 FROM title_collation WHERE title_id = 1 ORDER BY language`)
+	if len(rows) != 11 {
+		t.Fatalf("collation contexts = %v, want 11", rows)
+	}
+	alpha := rawRows(t, path, `SELECT hex(sort_key) FROM title_collation WHERE title_id = 1 AND language = 'en'`)
+	if len(alpha) != 1 || alpha[0] == "" {
+		t.Fatalf("english key = %v", alpha)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE title SET name = 'Zulu' WHERE id = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	renamed := rawRows(t, path, `SELECT hex(sort_key) FROM title_collation WHERE title_id = 1 AND language = 'en'`)
+	if len(renamed) != 1 || renamed[0] == alpha[0] {
+		t.Fatalf("a rename left the stored key unchanged: %v -> %v", alpha, renamed)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE title SET name = NULL, name_unavailable_reason = 'source_unavailable' WHERE id = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	missing := rawRows(t, path, `SELECT hex(sort_key) FROM title_collation WHERE title_id = 1 AND language = 'en'`)
+	if len(missing) != 1 || missing[0] == renamed[0] {
+		t.Fatalf("an unavailable name kept its old key: %v -> %v", renamed, missing)
+	}
+	closeIt(t, db)
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if got := rawRows(t, path, `SELECT COUNT(*) FROM title_collation WHERE title_id = 1`); len(got) != 1 || got[0] != "11" {
+		t.Fatalf("collation keys after reopen = %v", got)
+	}
+}
+
+// TestLibraryBrowseBackfill starts from a populated pre-00021 schema, applies
+// 21, and compares every stored key byte with the independent installed
+// collator. It also reopens and proves the bytes are stable.
+func TestLibraryBrowseBackfill(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	old := mustOpenSet(t, path, Options{}, migrationsThrough(t, 20))
+	if err := old.Write(ctx, func(tx *sql.Tx) error {
+		for _, title := range []struct {
+			id   int64
+			name any
+		}{
+			{1, "Alpha"}, {2, "Ялта"}, {3, nil}, {4, "北京"},
+		} {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO title (id, metadata_id, kind, name) VALUES (?, ?, 'movie', ?)`,
+				title.id, fmt.Sprintf("tmdb:%d", title.id), title.name); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, old)
+	backup := 0
+	next, err := Open(ctx, path, Options{BeforeMigrate: anyBackup(&backup)})
+	if err != nil {
+		t.Fatalf("apply 21 over a populated 20: %v", err)
+	}
+	if backup != 1 {
+		t.Fatalf("backup calls = %d, want 1", backup)
+	}
+	closeIt(t, next)
+
+	en := collate.New(language.English)
+	for _, title := range []struct {
+		id      int64
+		name    string
+		missing string
+	}{
+		{1, "Alpha", "0"}, {2, "Ялта", "0"}, {3, "", "1"}, {4, "北京", "0"},
+	} {
+		var buf collate.Buffer
+		want := en.Key(&buf, []byte(title.name))
+		got := rawRows(t, path, fmt.Sprintf(
+			`SELECT hex(sort_key) FROM title_collation WHERE title_id = %d AND language = 'en'`, title.id))
+		if len(got) != 1 || !strings.EqualFold(got[0], hex.EncodeToString(want)) {
+			t.Fatalf("title %d sort_key = %v, want %x", title.id, got, want)
+		}
+		prefix := byte(1)
+		if title.missing == "1" {
+			prefix = 0
+		}
+		wantDesc := append([]byte{prefix}, want...)
+		gotDesc := rawRows(t, path, fmt.Sprintf(
+			`SELECT hex(desc_key), name_missing FROM title_collation WHERE title_id = %d AND language = 'en'`, title.id))
+		if len(gotDesc) != 1 || !strings.EqualFold(gotDesc[0], hex.EncodeToString(wantDesc)+"|"+title.missing) {
+			t.Fatalf("title %d desc_key = %v, want %x|%s", title.id, gotDesc, wantDesc, title.missing)
+		}
+	}
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, reopened)
+	again := rawRows(t, path, `SELECT title_id, language, hex(sort_key), hex(desc_key), name_missing FROM title_collation ORDER BY title_id, language`)
+	if len(again) != 4*11 {
+		t.Fatalf("key rows after reopen = %d, want %d", len(again), 4*11)
 	}
 }

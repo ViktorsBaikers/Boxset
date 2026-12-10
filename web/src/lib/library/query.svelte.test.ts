@@ -1,5 +1,18 @@
 import { expect, test } from 'vitest';
-import { nextAfter, pageKey } from './query';
+import type { InfiniteData } from '@tanstack/svelte-query';
+import {
+	copyPersistableLibraryPage,
+	isPersistableLibraryQuery,
+	libraryQueryKey,
+	libraryQueryOptions,
+	nextAfter,
+	pageKey,
+	validateLibraryPage,
+	type LibraryPage,
+	type LibraryPageParam,
+	type LibraryQuery,
+	type LibraryQueryScope
+} from './query';
 
 test('nextAfter follows the last id and keeps the cursor on an empty page', () => {
 	expect(nextAfter({ items: [{ id: 4 }, { id: 9 }], total: 2, more: false }, 0)).toBe(9);
@@ -12,4 +25,152 @@ test('pageKey binds every filter in a stable order', () => {
 		'state:imported',
 		'after:0'
 	]);
+});
+
+const scope: LibraryQueryScope = {
+	installId: 'abcdef123456',
+	base: '',
+	userId: 7,
+	restoreEpoch: 2,
+	credential: 'cookie',
+	permissionKey: 'a'.repeat(64),
+	cacheSchema: 1,
+	buildCompatibility: 'boxset-web.1'
+};
+
+function page(overrides: Partial<LibraryPage> = {}): LibraryPage {
+	return {
+		items: [
+			{
+				id: 1,
+				name: 'Alpha',
+				kind: 'movie',
+				mediaState: 'on_disk',
+				monitored: true,
+				profile: 'HD-1080p',
+				revision: 1,
+				sizeBytes: 100,
+				slotId: 1,
+				spine: { fullCount: 1, omittedCount: 0, marks: [{ id: 'slot:1:0', state: 'on_disk' }] }
+			}
+		],
+		total: 1,
+		collectionRevision: 4,
+		changed: false,
+		projectionVersion: 1,
+		queryFingerprint: 'b'.repeat(64),
+		resolvedLanguage: 'en',
+		...overrides
+	};
+}
+
+test('the library key binds the resolved query and never the cursor', () => {
+	const base: LibraryQuery = { language: 'en' };
+	const explicit: LibraryQuery = {
+		language: 'en',
+		limit: 50,
+		libraryId: 0,
+		sort: 'title',
+		direction: 'asc'
+	};
+	expect(libraryQueryKey(scope, base)).toEqual(libraryQueryKey(scope, explicit));
+	expect(libraryQueryKey(scope, { language: 'ja' })).not.toEqual(libraryQueryKey(scope, base));
+	expect(libraryQueryKey(scope, { language: 'en', libraryId: 2 })).not.toEqual(
+		libraryQueryKey(scope, base)
+	);
+	for (const variant of [
+		{ language: 'en', limit: 10 },
+		{ language: 'en', kind: 'movie' as const },
+		{ language: 'en', sort: 'title' as const, direction: 'desc' as const }
+	]) {
+		expect(libraryQueryKey(scope, variant)).not.toEqual(libraryQueryKey(scope, base));
+	}
+});
+
+test('the library options return the same server cursor and stop when absent', () => {
+	const options = libraryQueryOptions(scope, { language: 'en' });
+	expect(options.initialPageParam).toEqual({ kind: 'first' });
+	expect(options.getNextPageParam(page({ nextCursor: 'next' }))).toEqual({
+		kind: 'cursor',
+		cursor: 'next'
+	});
+	expect(options.getNextPageParam(page())).toBeUndefined();
+});
+
+test('page validation refuses a repaired name and an invalid shape', () => {
+	const query: LibraryQuery = { language: 'en' };
+	expect(validateLibraryPage(page(), query)).toBe(true);
+	expect(
+		validateLibraryPage(
+			page({
+				items: [
+					{
+						...page().items[0],
+						nameUnavailable: true,
+						nameUnavailableReason: 'source_unavailable'
+					}
+				]
+			}),
+			query
+		)
+	).toBe(false);
+	expect(
+		validateLibraryPage(
+			page({
+				items: [{ ...page().items[0], name: undefined, nameUnavailable: true }]
+			}),
+			query
+		)
+	).toBe(false);
+	expect(validateLibraryPage(page({ queryFingerprint: 'short' }), query)).toBe(false);
+	expect(validateLibraryPage(page({ total: -1 }), query)).toBe(false);
+	expect(
+		validateLibraryPage(
+			page({
+				items: [
+					{
+						...page().items[0],
+						name: undefined,
+						nameUnavailable: true,
+						nameUnavailableReason: 'rights_unavailable'
+					}
+				]
+			}),
+			query
+		)
+	).toBe(true);
+	const many = Array.from({ length: 51 }, () => page().items[0]);
+	expect(validateLibraryPage(page({ items: many }), { language: 'en', limit: 50 })).toBe(false);
+	const longSpine = Array.from({ length: 25 }, (_, index) => ({
+		id: `slot:1:${index}`,
+		state: 'on_disk' as const
+	}));
+	expect(
+		validateLibraryPage(
+			page({
+				items: [{ ...page().items[0], spine: { fullCount: 25, omittedCount: 0, marks: longSpine } }]
+			}),
+			query
+		)
+	).toBe(false);
+});
+
+test('one retained page copies with its matching pageParam and active data stays whole', () => {
+	const param: LibraryPageParam = { kind: 'cursor', cursor: 'next' };
+	const data: InfiniteData<LibraryPage, LibraryPageParam> = {
+		pages: [page(), page({ nextCursor: 'next' })],
+		pageParams: [{ kind: 'first' }, param]
+	};
+	const copied = copyPersistableLibraryPage(data, 1, { language: 'en' });
+	expect(copied?.pages).toHaveLength(1);
+	expect(copied?.pageParams).toEqual([param]);
+	expect(copied?.pages[0]).not.toBe(data.pages[1]);
+	expect(data.pages).toHaveLength(2);
+	expect(copyPersistableLibraryPage(data, 9, { language: 'en' })).toBeUndefined();
+});
+
+test('persistence is limited to successful non-search browse keys', () => {
+	expect(isPersistableLibraryQuery(['library'], { language: 'en' })).toBe(true);
+	expect(isPersistableLibraryQuery(['library-search'], { language: 'en' })).toBe(false);
+	expect(isPersistableLibraryQuery(['series-detail'], { language: 'en' })).toBe(false);
 });

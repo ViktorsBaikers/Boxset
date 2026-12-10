@@ -1,5 +1,10 @@
 // One keyset page shape and its cursor helpers, shared by the Library and
 // Activity surfaces so every page binds the same scope in its query key.
+import type { InfiniteData } from '@tanstack/svelte-query';
+import * as v from 'valibot';
+import type { components, paths } from '../api.gen';
+import { libraryTitles } from './../api';
+
 export type KeysetPage<T> = {
 	items: T[];
 	total: number;
@@ -18,4 +23,187 @@ export function pageKey(
 	filters: Record<string, string | number | boolean>
 ): unknown[] {
 	return [scope, ...Object.entries(filters).map(([name, value]) => `${name}:${value}`)];
+}
+
+// The generated query of the one Library Poster page. No handwritten request
+// or page DTO: both shapes come from the committed OpenAPI document.
+export type LibraryQuery = paths['/api/v1/library/titles']['get']['parameters']['query'];
+export type LibraryPage = components['schemas']['LibraryPage'];
+export type LibraryRow = components['schemas']['LibraryTitle'];
+
+// Scope is the installation identity and representation a page belongs to.
+// The key never persists a token: the cookie, API key or bypass credential
+// class is the only credential fact it keeps.
+export type LibraryQueryScope = {
+	installId: string;
+	base: string;
+	userId: number;
+	restoreEpoch: number;
+	credential: 'cookie' | 'key' | 'local_bypass';
+	permissionKey: string;
+	cacheSchema: number;
+	buildCompatibility: string;
+};
+
+// A page parameter is the first page or the server's opaque continuation.
+export type LibraryPageParam =
+	| { kind: 'first' }
+	| { kind: 'cursor'; cursor: string }
+	| {
+			kind: 'window';
+			mode: 'id' | 'rank' | 'letter';
+			target: string;
+			expectedCollectionRevision: number;
+	  };
+
+// A detail-return anchor binds the stable row and its place in one query.
+export type LibraryAnchor = {
+	titleId: string;
+	queryFingerprint: string;
+	collectionRevision: number;
+	pageParam: LibraryPageParam;
+	offsetPx: number;
+	nextId?: string;
+	previousId?: string;
+};
+
+type QueryRequest = LibraryQuery & { cursor?: string };
+
+/** The canonical browse key. Every field that changes the order or scope is
+ * part of the tuple; the request defaults are applied by the server, so an
+ * omitted and an explicit documented default stay one key. */
+export function libraryQueryKey(scope: LibraryQueryScope, query: LibraryQuery): readonly unknown[] {
+	return [
+		'library',
+		scope.installId,
+		scope.base,
+		scope.credential,
+		scope.userId,
+		scope.restoreEpoch,
+		scope.permissionKey,
+		scope.cacheSchema,
+		scope.buildCompatibility,
+		libraryQueryFingerprint(query)
+	] as const;
+}
+
+function libraryQueryFingerprint(query: LibraryQuery): string {
+	return JSON.stringify([
+		query.limit ?? 50,
+		query.libraryId ?? 0,
+		query.kind ?? '',
+		query.language,
+		query.sort ?? 'title',
+		query.direction ?? 'asc'
+	]);
+}
+
+/** The sole infinite-query options of the Library Poster page. */
+export function libraryQueryOptions(scope: LibraryQueryScope, query: LibraryQuery) {
+	return {
+		queryKey: libraryQueryKey(scope, query),
+		queryFn: ({ pageParam, signal }: { pageParam: LibraryPageParam; signal?: AbortSignal }) =>
+			libraryTitles(requestFor(query, pageParam), signal),
+		initialPageParam: { kind: 'first' } satisfies LibraryPageParam,
+		getNextPageParam: (last: LibraryPage): LibraryPageParam | undefined =>
+			last.nextCursor ? { kind: 'cursor', cursor: last.nextCursor } : undefined,
+		maxPages: 5,
+		networkMode: 'always' as const,
+		retry: false,
+		gcTime: 24 * 60 * 60 * 1000,
+		staleTime: 0
+	};
+}
+
+function requestFor(query: LibraryQuery, pageParam: LibraryPageParam): QueryRequest {
+	if (pageParam.kind === 'cursor') return { ...query, cursor: pageParam.cursor };
+	return { ...query };
+}
+
+const count = v.pipe(v.number(), v.integer(), v.minValue(0));
+const countPositive = v.pipe(count, v.minValue(1));
+const spineMark = v.object({
+	id: v.pipe(v.string(), v.minLength(1)),
+	state: v.picklist(['missing', 'unaired', 'live', 'upgrade', 'on_disk', 'unmonitored'])
+});
+const spine = v.object({
+	marks: v.pipe(v.array(spineMark), v.maxLength(24)),
+	fullCount: count,
+	omittedCount: count
+});
+const libraryRow = v.object({
+	id: countPositive,
+	kind: v.picklist(['movie', 'series']),
+	mediaState: v.picklist(['missing', 'on_disk', 'upgrade', 'live', 'unaired']),
+	metadataId: v.optional(v.pipe(v.string(), v.minLength(1))),
+	metadataUnavailable: v.optional(v.boolean()),
+	monitored: v.boolean(),
+	name: v.optional(v.pipe(v.string(), v.minLength(1))),
+	nameUnavailable: v.optional(v.boolean()),
+	nameUnavailableReason: v.optional(v.string()),
+	profile: v.string(),
+	revision: countPositive,
+	sizeBytes: v.number(),
+	slotId: countPositive,
+	spine
+});
+const libraryPage = v.object({
+	changed: v.boolean(),
+	collectionRevision: count,
+	items: v.pipe(v.array(libraryRow), v.maxLength(500)),
+	nextCursor: v.optional(v.pipe(v.string(), v.minLength(1))),
+	projectionVersion: countPositive,
+	queryFingerprint: v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/)),
+	resolvedLanguage: v.pipe(v.string(), v.minLength(1)),
+	total: count
+});
+
+/** Checks the generated page shape and the page bounds. A structurally valid
+ * page never establishes current source or permission eligibility; the owning
+ * server guard does that. */
+export function validateLibraryPage(value: unknown, query: LibraryQuery): value is LibraryPage {
+	const result = v.safeParse(libraryPage, value);
+	if (!result.success) return false;
+	const page = result.output;
+	const limit = query.limit ?? 50;
+	if (page.items.length > limit) return false;
+	return page.items.every((row) => {
+		const hasName = row.name !== undefined;
+		const nameUnavailable = row.nameUnavailable === true;
+		if (hasName === nameUnavailable) return false;
+		if (!hasName && (row.nameUnavailableReason ?? '') === '') return false;
+		return true;
+	});
+}
+
+/** Copies exactly one retained page and its matching pageParam into a new
+ * InfiniteData. Active data is never mutated; invalid input returns undefined. */
+export function copyPersistableLibraryPage(
+	data: InfiniteData<LibraryPage, LibraryPageParam>,
+	index: number,
+	query: LibraryQuery
+): InfiniteData<LibraryPage, LibraryPageParam> | undefined {
+	const page = data.pages[index];
+	const pageParam = data.pageParams[index];
+	if (!page || !pageParam || !validateLibraryPage(page, query)) return undefined;
+	return {
+		pages: [structuredClone(page)],
+		pageParams: [structuredClone(pageParam)]
+	};
+}
+
+/** A successful non-search browse page is persistence-eligible; every other
+ * namespace (search, management, Series/Anime reads) is not. */
+export function isPersistableLibraryQuery(key: readonly unknown[], query: LibraryQuery): boolean {
+	if (key[0] !== 'library') return false;
+	return validateLibraryQuery(query);
+}
+
+function validateLibraryQuery(query: LibraryQuery): boolean {
+	return (
+		typeof query.language === 'string' &&
+		query.language.length > 0 &&
+		(query.sort === undefined || query.sort === 'title') &&
+		(query.direction === undefined || query.direction === 'asc' || query.direction === 'desc')
+	);
 }

@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
 	import { ApiError, indexers as listIndexers, session } from '../../lib/api';
-	import Library from '../../lib/movies/library.svelte';
+	import MovieLibrary from '../../lib/movies/library.svelte';
+	import PosterLibrary from '../../lib/library/Library.svelte';
+	import type { LibraryQueryScope } from '../../lib/library/query';
 	import SearchModal from '../../lib/movies/search-modal.svelte';
 	import Button from '../../lib/ui/Button.svelte';
 	import Status from '../../lib/ui/Status.svelte';
@@ -18,6 +20,22 @@
 	const rights = $derived(current.data?.rights ?? []);
 	const canRead = $derived(rights.includes('library:read'));
 	const canManage = $derived(rights.includes('library:manage'));
+	// The poster page binds the installation and current representation before
+	// it reads; no cached page paints without a confirmed session.
+	const browseScope = $derived.by((): LibraryQueryScope | undefined => {
+		const s = current.data;
+		if (!s) return undefined;
+		return {
+			installId: s.installId ?? '',
+			base: '',
+			userId: s.user?.id ?? 0,
+			restoreEpoch: s.restoreEpoch,
+			credential: s.credential,
+			permissionKey: s.permissionKey ?? '',
+			cacheSchema: 1,
+			buildCompatibility: 'boxset-web.1'
+		};
+	});
 	// Search needs the release API and its indexer sources: one right alone
 	// leaves no working entry point, so no entry is shown.
 	const canSearch = $derived(canManage && rights.includes('providers:manage'));
@@ -86,6 +104,7 @@
 				{/key}
 			{/if}
 		{/if}
-		<Library editable={canManage} />
+		<PosterLibrary scope={browseScope} language="en" enabled={canRead} />
+		<MovieLibrary editable={canManage} />
 	{/if}
 </main>

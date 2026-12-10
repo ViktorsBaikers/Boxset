@@ -871,6 +871,16 @@ func (s *Server) ListMovies(ctx context.Context, q library.MovieQuery) ([]librar
 	return b.Library.ListMovies(ctx, q)
 }
 
+// Browse is the language-ordered Poster page: the guard has required
+// library:read and this reads the canonical owner.
+func (s *Server) Browse(ctx context.Context, q library.BrowseQuery) (library.BrowsePage, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.BrowsePage{}, api.NewProblem(503, "recovering")
+	}
+	return b.Library.Browse(ctx, q)
+}
+
 // ListWantedMovies pages one wanted kind from the canonical lower reader. An
 // unattached database refuses instead of answering an empty page.
 func (s *Server) ListWantedMovies(ctx context.Context, _ auth.Actor, q api.MovieWantedQuery) (api.MoviePage, error) {

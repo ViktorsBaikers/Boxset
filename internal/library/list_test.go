@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -693,5 +694,174 @@ func testMediaListBenchQueryControl(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// TestLibraryBrowseMoviesOnly rejects the deferred series projection instead of
+// fabricating a missing/0 row and a movie route from a series title.
+func TestLibraryBrowseMoviesOnly(t *testing.T) {
+	w := newListWorld(t, 0)
+	if _, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Kind: "series"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("series browse = %v, want invalid input", err)
+	}
+	page, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range page.Items {
+		if item.Kind != kindMovie {
+			t.Fatalf("page holds a %s row: %+v", item.Kind, item)
+		}
+	}
+}
+
+// TestLibraryBrowseCursorBindings table-tests every snapshot dimension a cursor
+// binds: each mismatch is stale except a changed collection, which only marks
+// the page Changed and continues the keyset walk.
+func TestLibraryBrowseCursorBindings(t *testing.T) {
+	w := newListWorld(t, 3)
+	first, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Limit: 1})
+	if err != nil || first.Next == nil {
+		t.Fatalf("first page = %+v, %v", first, err)
+	}
+	base, err := first.Next.decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*browseCursor)
+		stale  bool
+	}{
+		{"installation", func(c *browseCursor) { c.InstallID = "other" }, true},
+		{"restore epoch", func(c *browseCursor) { c.RestoreEpoch++ }, true},
+		{"schema version", func(c *browseCursor) { c.SchemaVersion++ }, true},
+		{"projection", func(c *browseCursor) { c.Projection++ }, true},
+		{"collection revision", func(c *browseCursor) { c.CollectionRevision++ }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cursor := base
+			tc.mutate(&cursor)
+			page, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Limit: 1, After: encodeBrowseCursor(cursor)})
+			if tc.stale {
+				if !errors.As(err, new(ListCursorStale)) {
+					t.Fatalf("%s mismatch = %v, want stale", tc.name, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("collection change = %v", err)
+			}
+			if !page.Changed {
+				t.Fatalf("a changed collection revision did not set Changed: %+v", page)
+			}
+		})
+	}
+	// A real collection change after the first page is a hint, not a restart.
+	if _, err := w.lib.AddMembership(t.Context(), MembershipRequest{
+		LibraryID: w.libs["All"], MetadataID: "tmdb:9001", Kind: kindMovie, Name: "Zeta",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Limit: 1, After: first.Next})
+	if err != nil {
+		t.Fatalf("continuation after a new title: %v", err)
+	}
+	if !page.Changed {
+		t.Fatal("the continuation did not report a changed collection")
+	}
+}
+
+// TestLibraryBrowseNullNamePagination walks a boundary where the withheld name
+// sorts after every named row in both directions.
+func TestLibraryBrowseNullNamePagination(t *testing.T) {
+	w := newListWorld(t, 60)
+	hidden := w.titles["tmdb:101"]
+	if err := w.db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE title SET name = NULL WHERE id = ?`, int64(hidden))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, desc := range []bool{false, true} {
+		t.Run(fmt.Sprintf("desc=%v", desc), func(t *testing.T) {
+			all := browseOracleRows(t, w, 0)
+			want := browseOracleOrder(t, all, "en", desc)
+			items := walkBrowse(t, w.lib, BrowseQuery{Language: "en", Limit: 10, Desc: desc})
+			if len(items) != len(want) {
+				t.Fatalf("walked %d rows, want %d", len(items), len(want))
+			}
+			for i := range want {
+				if items[i].ID != want[i].id {
+					t.Fatalf("row %d id = %d, want %d", i, items[i].ID, want[i].id)
+				}
+			}
+			if desc {
+				if items[len(items)-1].ID != hidden || !items[len(items)-1].NameUnavailable {
+					t.Fatalf("descending tail = %+v, want the withheld row", items[len(items)-1])
+				}
+			} else if items[len(items)-1].ID != hidden || !items[len(items)-1].NameUnavailable {
+				t.Fatalf("ascending tail = %+v, want the withheld row", items[len(items)-1])
+			}
+		})
+	}
+}
+
+// TestLibraryBrowsePayloadTarget crosses the 128 KiB target with long but
+// legal names, returns fewer than the limit, and leaves a real continuation.
+func TestLibraryBrowsePayloadTarget(t *testing.T) {
+	w := newListWorld(t, 300)
+	if err := w.db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(),
+			`UPDATE title SET name = printf('%0256d', id) WHERE kind = 'movie'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Limit: 500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) == 0 || len(page.Items) >= 300 {
+		t.Fatalf("payload page holds %d rows, want a bounded prefix", len(page.Items))
+	}
+	if page.Next == nil {
+		t.Fatal("a payload-bounded page has no continuation")
+	}
+	body, err := json.Marshal(page.Items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) > browseTargetBytes {
+		t.Fatalf("domain page bytes = %d, target %d", len(body), browseTargetBytes)
+	}
+}
+func TestLibraryPageBounds(t *testing.T) {
+	w := newListWorld(t, 0)
+	all := browseOracleRows(t, w, 0)
+	exact, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Limit: int(len(all))})
+	if err != nil {
+		t.Fatalf("exact page: %v", err)
+	}
+	if exact.Next != nil {
+		t.Fatalf("an exact final page has a continuation")
+	}
+	more, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Limit: int(len(all)) - 1})
+	if err != nil || more.Next == nil {
+		t.Fatalf("a short final page = %+v, %v", more, err)
+	}
+	if _, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Limit: browseMaxLimit + 1}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("limit above the maximum = %v", err)
+	}
+	if _, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Sort: "kind"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("an unsupported sort = %v", err)
+	}
+	cursor, err := more.Next.decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor.Projection = browseProjectionVersion + 1
+	if _, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Limit: int(len(all)) - 1, After: encodeBrowseCursor(cursor)}); !errors.As(err, new(ListCursorStale)) {
+		t.Fatalf("a cursor of another projection = %v", err)
 	}
 }

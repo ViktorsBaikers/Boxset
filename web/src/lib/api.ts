@@ -16,6 +16,9 @@ export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
 export type MoviePage = components['schemas']['MoviePage'];
 export type Library = components['schemas']['Library'];
+export type LibraryTitlePage = components['schemas']['LibraryPage'];
+export type LibraryTitleRow = components['schemas']['LibraryTitle'];
+export type LibraryTitlesRequest = paths['/api/v1/library/titles']['get']['parameters']['query'];
 export type MovieReason = components['schemas']['MovieDetail']['reasons'][number];
 export type ArtworkDescriptor = components['schemas']['ArtworkDescriptor'];
 export type ArtworkSource = components['schemas']['ArtworkSource'];
@@ -187,6 +190,24 @@ export async function libraries(signal?: AbortSignal): Promise<Library[]> {
 	let result;
 	try {
 		result = await client.GET('/api/v1/libraries', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function libraryTitles(
+	request: LibraryTitlesRequest,
+	signal?: AbortSignal
+): Promise<LibraryTitlePage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/library/titles', {
+			params: { query: request },
+			cache: 'no-store',
+			signal
+		});
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
