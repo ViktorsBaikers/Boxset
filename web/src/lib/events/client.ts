@@ -23,11 +23,11 @@ const affected: Record<EventsFrame['event'], readonly string[]> = {
 	resync: ['access'],
 	job: [],
 	users: ['access'],
-	movie: ['library'],
+	movie: ['library', 'series'],
 	indexers: ['settings-indexers'],
 	system: ['access']
 };
-const protectedKeys = new Set(['access', 'library']);
+const protectedKeys = new Set(['access', 'library', 'series']);
 
 let port: MessagePort | undefined;
 let client: QueryClient | undefined;

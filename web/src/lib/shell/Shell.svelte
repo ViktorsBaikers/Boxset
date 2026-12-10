@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import type { Snippet } from 'svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import HealthChip from './HealthChip.svelte';
@@ -8,6 +9,7 @@
 	let { open, children }: { open: boolean; children: Snippet } = $props();
 
 	const destinations = ['home', 'library', 'search', 'activity', 'more'] as const;
+	const seriesHref = resolve('/series');
 	type Destination = (typeof destinations)[number];
 	const labels: Record<Destination, string> = {
 		home: m.shell_tab_home(),
@@ -140,6 +142,30 @@
 						<span class={compact ? 'sr-only' : undefined}>{labels[value]}</span>
 					</button>
 				{/each}
+				<a
+					href={seriesHref}
+					title={compact ? m.series_title() : undefined}
+					class={[
+						'flex items-center gap-3 rounded-control px-3 py-2 text-control font-medium text-rail-muted',
+						'transition-colors motion-reduce:transition-none hover:bg-rail-hi hover:text-rail-ink',
+						'focus-visible:[outline-color:var(--color-focus-on-rail)]',
+						compact && 'justify-center px-2.5 py-2.5'
+					]}
+				>
+					<svg
+						aria-hidden="true"
+						focusable="false"
+						viewBox="0 0 24 24"
+						class="size-5 shrink-0"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.5"
+					>
+						<rect x="3" y="5" width="18" height="14" rx="2" />
+						<path d="m10 9 5 3-5 3V9Z" stroke-linejoin="round" />
+					</svg>
+					<span class={compact ? 'sr-only' : undefined}>{m.series_title()}</span>
+				</a>
 			</nav>
 			<div class="mt-auto" data-boxset-region="health-chip">
 				<HealthChip {compact} />
@@ -179,7 +205,7 @@
 				data-boxset-region="phone-tabs"
 				aria-label={m.shell_sections_label()}
 				class={[
-					'sticky mt-auto z-10 grid-cols-5 bg-rail px-1 pt-1.5 text-rail-muted',
+					'sticky mt-auto z-10 grid-cols-6 bg-rail px-1 pt-1.5 text-rail-muted',
 					phone ? 'grid' : 'hidden'
 				]}
 				style:bottom="calc(var(--spacing-1) * 0)"
@@ -196,6 +222,24 @@
 						{labels[value]}
 					</button>
 				{/each}
+				<a
+					href={seriesHref}
+					class="flex flex-col items-center gap-1 px-1 py-1.5 text-label-tag font-semibold text-rail-muted transition-colors motion-reduce:transition-none hover:text-rail-ink focus-visible:[outline-color:var(--color-focus-on-rail)]"
+				>
+					<svg
+						aria-hidden="true"
+						focusable="false"
+						viewBox="0 0 24 24"
+						class="size-5 shrink-0"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.5"
+					>
+						<rect x="3" y="5" width="18" height="14" rx="2" />
+						<path d="m10 9 5 3-5 3V9Z" stroke-linejoin="round" />
+					</svg>
+					{m.series_title()}
+				</a>
 			</nav>
 		{/if}
 	</div>

@@ -113,6 +113,10 @@ type ServeConfig struct {
 	// MetadataEnvKey is BOXSET_TMDB_API_KEY, read once by the command. A stored
 	// key wins; this is only the development fallback when nothing is stored.
 	MetadataEnvKey string
+	// TVDBProjectKey and TVDBChannel are the H11 series channel the command's
+	// loader selected. Empty/unavailable is the ordinary key-free build.
+	TVDBProjectKey string
+	TVDBChannel    string
 }
 
 // RestoreOptions is the one receiver-free restore composition. The stopped

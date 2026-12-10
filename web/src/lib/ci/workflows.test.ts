@@ -134,7 +134,9 @@ const CI_RECIPES: Record<string, string> = {
 	'test-race':
 		"scripts/dev-run.sh --timeout 1800 -- sh -euc 'bun --cwd=web run build; exec env CGO_ENABLED=1 go test -race -p 2 -count=1 ./internal/... ./cmd/... ./deploy/dev/redact/...'",
 	'test-web': 'scripts/dev-run.sh -- bun --cwd=web run test',
-	'build-targets': 'scripts/dev-run.sh -- sh scripts/build-targets.sh'
+	'build-targets': 'scripts/dev-run.sh -- sh scripts/build-targets.sh',
+	'series-key-exclusion':
+		'scripts/dev-run.sh -- sh -euc \'test -z "${TVDB_PROJECT_KEY:-}"; CGO_ENABLED=0 go build -trimpath -tags=nodynamic -o /tmp/boxset-series-key-check ./cmd/boxset; test -s /tmp/boxset-series-key-check\''
 };
 
 function checkCiStructure(wf: Workflow): void {
@@ -147,7 +149,8 @@ function checkCiStructure(wf: Workflow): void {
 		'test-go',
 		'test-race',
 		'test-web',
-		'build-targets'
+		'build-targets',
+		'series-key-exclusion'
 	]);
 	for (const step of runSteps) {
 		const body = step.run ?? '';
@@ -173,11 +176,13 @@ function checkEdgeStructure(wf: Workflow): void {
 	expect(env.BOXSET_GHCR_TOKEN).toBe('${{ secrets.BOXSET_GHCR_TOKEN }}');
 	expect(env.BOXSET_COSIGN_PRIVATE_KEY).toBe('${{ secrets.BOXSET_COSIGN_PRIVATE_KEY }}');
 	expect(env.COSIGN_PASSWORD).toBe('${{ secrets.BOXSET_COSIGN_PASSWORD }}');
+	expect(env.TVDB_PROJECT_KEY).toBe('${{ secrets.TVDB_PROJECT_KEY }}');
 	const list = steps(wf, 'publish');
 	const index = (name: string): number => list.findIndex((s) => s.name === name);
 	const order = [
 		'credential-prerequisite',
 		'signing-prerequisite',
+		'series-key',
 		'image-build',
 		'sbom',
 		'sign',
@@ -189,6 +194,13 @@ function checkEdgeStructure(wf: Workflow): void {
 	for (let i = 1; i < order.length; i++) {
 		expect(index(order[i - 1]), `${order[i - 1]} before ${order[i]}`).toBeLessThan(index(order[i]));
 	}
+	const keyBody = stepNamed(wf, 'publish', 'series-key').run ?? '';
+	expect(keyBody).toContain('TVDB_PROJECT_KEY');
+	const imageBody = stepNamed(wf, 'publish', 'image-build').run ?? '';
+	expect(imageBody).toContain('ARG TVDB_PROJECT_KEY');
+	expect(imageBody).toContain('--build-arg TVDB_PROJECT_KEY=');
+	expect(imageBody).toContain('-X main.tvdbProjectKey=${TVDB_PROJECT_KEY}');
+	expect(imageBody).toContain('-trimpath');
 	const pushAt = index('push');
 	expect(pushAt).toBeGreaterThan(0);
 	let uploadCount = 0;
@@ -862,6 +874,7 @@ async function setupEdge(overrides: Record<string, string> = {}): Promise<EdgeFi
 		BOXSET_GHCR_TOKEN: FIXTURE_TOKEN,
 		BOXSET_COSIGN_PRIVATE_KEY: FIXTURE_KEY,
 		COSIGN_PASSWORD: FIXTURE_PASSWORD,
+		TVDB_PROJECT_KEY: 'fixture-series-key-not-a-secret',
 		...overrides
 	};
 	await writeFile(env.FIXTURE_LOG, '');
@@ -1152,6 +1165,14 @@ test('GATE AC-015 fail-closed: missing credential or artifact fails before any p
 	expect(await readFile(noToken.env.FIXTURE_LOG, 'utf8')).not.toContain('docker login');
 	expect(await readFile(noToken.env.FIXTURE_LOG, 'utf8')).not.toContain('crane delete');
 	expect((await readRecord(noToken, 12)).reason).toBe('nothing_pushed');
+
+	const noSeriesKey = await setupEdge({ TVDB_PROJECT_KEY: '' });
+	const keyRun = await runEdgeSteps(noSeriesKey, edge);
+	expect(resultOf(keyRun.results, 'series-key').status).not.toBe(0);
+	expect(keyRun.pushCount).toBe(0);
+	expect(await readFile(noSeriesKey.env.FIXTURE_LOG, 'utf8')).not.toContain(
+		'-X main.tvdbProjectKey'
+	);
 
 	const noSbom = await setupEdge({ FIXTURE_SYFT_MODE: 'fail' });
 	const sbomRun = await runEdgeSteps(noSbom, edge);

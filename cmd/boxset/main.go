@@ -425,7 +425,7 @@ func serve(stderr io.Writer) int {
 		CloseStore:      func(db *store.DB) error { return closeStore(db) },
 		MetadataEnvKey:  os.Getenv("BOXSET_TMDB_API_KEY"),
 	}
-	serving, err := server.Start(ctx, cfg)
+	serving, err := startServe(ctx, applySeriesProject(cfg))
 	if err != nil {
 		return serveRefusal(stderr, err)
 	}

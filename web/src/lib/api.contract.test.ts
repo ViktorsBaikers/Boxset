@@ -14,7 +14,16 @@ import type {
 	namingSettings,
 	wantedMovies,
 	searchMovieReleases,
-	getMovieSearch
+	getMovieSearch,
+	addSeries,
+	seriesAuthority,
+	seriesWanted,
+	previewSeriesScope,
+	applySeriesScope,
+	seriesMappingResult,
+	reviewSeriesMapping,
+	applySeriesMapping,
+	tvdbAccess
 } from './api';
 
 type Equals<A, B> =
@@ -135,3 +144,21 @@ export const contract: [
 	true,
 	true
 ];
+
+// The native series surface is generated from the same production document:
+// the mapping result resolves by operation, and the preview it returns
+// carries its own independent identity.
+export const seriesContract: [
+	Equals<Awaited<ReturnType<typeof addSeries>>, Schemas['SeriesOperation']>,
+	Equals<Awaited<ReturnType<typeof seriesAuthority>>, Schemas['SeriesAuthority']>,
+	Equals<Awaited<ReturnType<typeof seriesWanted>>, Schemas['SeriesWantedPage']>,
+	Equals<Awaited<ReturnType<typeof previewSeriesScope>>, Schemas['ScopePreview']>,
+	Equals<Awaited<ReturnType<typeof applySeriesScope>>, Schemas['SeriesOperation']>,
+	Equals<Awaited<ReturnType<typeof seriesMappingResult>>, Schemas['MappingPreview']>,
+	Equals<Awaited<ReturnType<typeof reviewSeriesMapping>>, Schemas['MappingPreview']>,
+	Equals<Awaited<ReturnType<typeof applySeriesMapping>>, Schemas['SeriesOperation']>,
+	Equals<Awaited<ReturnType<typeof tvdbAccess>>, Schemas['MetadataAccess']>,
+	Equals<Schemas['MappingPreview']['id'], number>,
+	Equals<Schemas['SeriesOperation']['action'], string>,
+	Equals<Schemas['MetadataAccess']['channel'], 'development' | 'release' | 'unavailable'>
+] = [true, true, true, true, true, true, true, true, true, true, true, true];

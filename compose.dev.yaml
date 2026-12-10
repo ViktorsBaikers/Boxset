@@ -28,6 +28,7 @@ services:
       HOME: /tmp
       BOXSET_DATA_DIR: /config
       BOXSET_PORT: '8484'
+      BOXSET_TVDB_API_KEY: ${BOXSET_TVDB_API_KEY:-}
       BUN_INSTALL_CACHE_DIR: /var/cache/bun
       CGO_ENABLED: '0'
       GOPATH: /go

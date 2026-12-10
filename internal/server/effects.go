@@ -282,8 +282,10 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		return importer.StartClient(ctx, clientID)
 	}
 	provider = metadata.NewClient(db, httpClient, secrets, metadata.Config{
-		EnvKey:    cfg.MetadataEnvKey,
-		Authorize: recheck(auth.RightProvidersManage),
+		EnvKey:         cfg.MetadataEnvKey,
+		TVDBProjectKey: cfg.TVDBProjectKey,
+		TVDBChannel:    cfg.TVDBChannel,
+		Authorize:      recheck(auth.RightProvidersManage),
 	})
 	posters = media.NewPosterCache(
 		posterSource{metadata: provider}, posterRights{metadata: provider},
@@ -1212,4 +1214,548 @@ func (d *clientDrivers) Close(ctx context.Context) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// --- Native series delegates ---
+//
+// The concrete Server is the api.SeriesService: every method below runs the
+// landed Library/metadata owners over the attached Backend and publishes the
+// library collection frame only after the underlying commit succeeded. The
+// hub has no series-named frame in this composition, so a series commit
+// publishes the library collection revision frame a Library reader already
+// invalidates against; a failed or refused write publishes nothing.
+
+func (s *Server) seriesBackend() (*Backend, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return nil, api.NewProblem(503, "recovering")
+	}
+	return b, nil
+}
+
+func seriesSubject(ctx context.Context) string {
+	if actor, ok := auth.ActorFrom(ctx); ok && actor.Credential() != "" {
+		return actor.Credential()
+	}
+	return "library"
+}
+
+func (s *Server) publishSeries(ctx context.Context, b *Backend, titleID int64) {
+	if b.Hub == nil {
+		return
+	}
+	if revision, err := b.mediaListRevision(ctx); err == nil {
+		b.Hub.Publish(events.Event{Name: events.NameMovie, Payload: api.EventMovie{ID: titleID, CollectionRevision: revision}})
+	} else if b.Log != nil {
+		b.Log.Warn("series frame dropped", "reason", "collection_revision_unavailable")
+	}
+}
+
+// fetchSeriesObservation reads every season of one TMDB candidate through the
+// one metadata client and decodes each page with the Library decoder. The
+// combined observation is complete only when a missing season terminates the
+// catalogue after at least one found season; a partial read stays partial.
+func fetchSeriesObservation(ctx context.Context, client *metadata.Client, provider, id, order string) (library.CatalogueObservation, error) {
+	if provider != "tmdb" {
+		return library.CatalogueObservation{}, fmt.Errorf("%w: provider %q has no admitted series read", library.ErrSeriesUnsupported, provider)
+	}
+	var combined library.CatalogueObservation
+	found := 0
+	complete := false
+	for season := 0; season <= 200; season++ {
+		req := metadata.SeriesPageRequest{
+			Provider: provider, ProviderID: id, Order: order, Season: season,
+			Language: "en", Representation: "season_details", ConfigRevision: 1,
+		}
+		page, err := client.ReadSeriesPage(ctx, nil, req)
+		if err != nil {
+			if errors.Is(err, metadata.ErrNotFound) {
+				if found > 0 {
+					complete = true
+					break
+				}
+				if season == 0 {
+					continue
+				}
+			}
+			return library.CatalogueObservation{}, err
+		}
+		obs, err := library.DecodeTMDBSeason(ctx, page, library.SeriesReadContext{
+			Series:          library.ProviderRef{Provider: provider, ID: id},
+			RequestedOrder:  order,
+			RequestedSeason: season,
+			Language:        "en",
+			Representation:  "season_details",
+			ConfigRevision:  1,
+		})
+		if err != nil {
+			return library.CatalogueObservation{}, err
+		}
+		if found == 0 {
+			combined = obs
+			combined.Episodes = nil
+		}
+		combined.Episodes = append(combined.Episodes, obs.Episodes...)
+		found++
+	}
+	if found == 0 {
+		return library.CatalogueObservation{}, metadata.ErrNotFound
+	}
+	if complete {
+		combined.Enumeration = library.EnumerationComplete
+	} else {
+		combined.Enumeration = library.EnumerationPartial
+	}
+	return combined, nil
+}
+
+// AddSeries adds one candidate: membership first, then the decoded complete
+// catalogue through the existing initializer. A partial or review proposal
+// writes nothing and answers preview_not_ready, never a fabricated operation.
+func (s *Server) AddSeries(ctx context.Context, req api.AddSeriesRequest) (api.SeriesOperation, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return api.SeriesOperation{}, err
+	}
+	if b.Metadata == nil {
+		return api.SeriesOperation{}, api.NewProblem(503, "recovering")
+	}
+	// Fetch and decode first: a failed or unsupported candidate (including a
+	// tvdb candidate, which has no admitted series read) writes nothing.
+	obs, err := fetchSeriesObservation(ctx, b.Metadata, req.Candidate.Provider, req.Candidate.ID, "tmdb_default")
+	if err != nil {
+		return api.SeriesOperation{}, err
+	}
+	membership, err := b.Library.AddMembership(ctx, library.MembershipRequest{
+		LibraryID:  library.LibraryID(req.LibraryID),
+		MetadataID: req.Candidate.Provider + ":" + req.Candidate.ID,
+		Kind:       "series",
+		Name:       req.Title,
+	})
+	if err != nil {
+		return api.SeriesOperation{}, err
+	}
+	init, err := b.Library.InitializeSeries(ctx, library.InitializeSeriesRequest{
+		TitleID:     membership.TitleID,
+		LibraryID:   library.LibraryID(req.LibraryID),
+		Candidate:   library.ProviderRef{Provider: req.Candidate.Provider, ID: req.Candidate.ID},
+		Order:       obs.RequestedOrder,
+		SeriesType:  req.SeriesType,
+		RequestID:   req.RequestID,
+		Observation: obs,
+	})
+	if err != nil {
+		return api.SeriesOperation{}, err
+	}
+	if init.OperationID < 1 {
+		return api.SeriesOperation{}, api.NewProblem(409, "preview_not_ready")
+	}
+	s.publishSeries(ctx, b, int64(membership.TitleID))
+	return api.SeriesOperation{
+		ID: int64(init.OperationID), Revision: init.Revision, TitleID: int64(membership.TitleID),
+		Action: "series_initialize.associate", State: "succeeded",
+		Applied: int64(len(init.Proposal.Entries)), Total: int64(len(init.Proposal.Entries)),
+		CreatedAt: time.Now().UTC(),
+	}, nil
+}
+
+// SeriesOperationByID reads the one stored series_operation row.
+func (s *Server) SeriesOperationByID(ctx context.Context, titleID, id int64) (api.SeriesOperation, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return api.SeriesOperation{}, err
+	}
+	if b.DB == nil {
+		return api.SeriesOperation{}, api.NewProblem(503, "recovering")
+	}
+	var op api.SeriesOperation
+	err = b.DB.Read(ctx, func(tx *sql.Tx) error {
+		var slot sql.NullInt64
+		var reason sql.NullString
+		var created int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT id, revision, title_id, slot_id, action, state, applied, total, reason, created_at
+			FROM series_operation WHERE id = ? AND title_id = ?`, id, titleID).
+			Scan(&op.ID, &op.Revision, &op.TitleID, &slot, &op.Action, &op.State, &op.Applied, &op.Total, &reason, &created)
+		if err != nil {
+			return err
+		}
+		if slot.Valid {
+			v := slot.Int64
+			op.SlotID = &v
+		}
+		op.Reason = reason.String
+		op.CreatedAt = time.Unix(created, 0).UTC()
+		return nil
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return api.SeriesOperation{}, library.ErrNotFound
+	}
+	return op, err
+}
+
+func apiHealthView(h library.SourceHealth) api.SourceHealth {
+	return api.SourceHealth{
+		State: h.State, AuthorityRevision: h.AuthorityRevision, Tier: h.Tier,
+		LastAcceptedAt: h.LastAcceptedAt, LastAttemptAt: h.LastAttemptAt,
+		RetryAt: h.RetryAt, NextDueAt: h.NextDueAt, ExpiresAt: h.ExpiresAt,
+		Reason: h.Reason, FeedCheckpoint: h.FeedCheckpoint,
+	}
+}
+
+func apiScopeView(sc library.SeriesScope) api.SeriesScope {
+	rule := api.FutureRule{Kind: sc.FutureRule.Kind, MappingRevision: sc.FutureRule.MappingRevision}
+	if len(sc.FutureRule.Seasons) > 0 {
+		rule.Seasons = append([]int(nil), sc.FutureRule.Seasons...)
+	}
+	return api.SeriesScope{
+		ID: int64(sc.ID), Revision: sc.Revision, TitleID: sc.TitleID, SlotID: sc.SlotID,
+		Preset: sc.Preset, DesiredSetRevision: sc.DesiredSetRevision, FutureRule: rule,
+		Follow: sc.Follow, StopReason: sc.StopReason,
+	}
+}
+
+// SeriesAuthority composes slots, their scopes and stored source health.
+func (s *Server) SeriesAuthority(ctx context.Context, titleID int64) (api.SeriesAuthority, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return api.SeriesAuthority{}, err
+	}
+	slots, err := b.Library.TitleSlots(ctx, library.TitleID(titleID))
+	if err != nil {
+		return api.SeriesAuthority{}, err
+	}
+	out := api.SeriesAuthority{TitleID: titleID, Slots: make([]api.SeriesSlot, 0, len(slots))}
+	out.Health = api.SourceHealth{State: library.SourceUnavailable}
+	if stored, err := b.Library.ReadSeriesMetadata(ctx, titleID, time.Now()); err == nil {
+		out.Health = apiHealthView(stored.Health)
+		out.Provider = stored.Observation.Series.Provider
+		out.ProviderID = stored.Observation.Series.ID
+	}
+	for _, slot := range slots {
+		view := api.SeriesSlot{SlotID: int64(slot.ID), Label: slot.Label, Profile: slot.Profile, Primary: slot.Primary}
+		if scope, err := b.Library.ReadSeriesScope(ctx, titleID, int64(slot.ID)); err == nil {
+			mapped := apiScopeView(scope)
+			view.Scope = &mapped
+		} else if !errors.Is(err, library.ErrNotFound) {
+			if b.Log != nil {
+				b.Log.Warn("series authority scope read", "reason", "scope_unavailable", "title", titleID, "slot", slot.ID)
+			}
+			return api.SeriesAuthority{}, err
+		}
+		out.Slots = append(out.Slots, view)
+	}
+	return out, nil
+}
+
+// WantedSeries pages the scoped Wanted query at the captured boundary.
+func (s *Server) WantedSeries(ctx context.Context, q library.WantedQuery) (library.WantedPage, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return library.WantedPage{}, err
+	}
+	if q.EvaluatedAt == 0 {
+		q.EvaluatedAt = time.Now().Unix()
+	}
+	if q.EvaluationZone == "" {
+		q.EvaluationZone = installZone(nil).String()
+	}
+	return b.Library.Wanted(ctx, q)
+}
+
+// syncSeriesWanted recomputes one slot's Wanted projection after a committed
+// scope or mapping change, so the read model the Wanted query serves matches
+// the membership that just committed.
+func syncSeriesWanted(ctx context.Context, b *Backend, titleID, slotID int64) error {
+	if b.DB == nil {
+		return api.NewProblem(503, "recovering")
+	}
+	if slotID < 1 {
+		return library.ErrNotFound
+	}
+	return b.DB.Write(ctx, func(tx *sql.Tx) error {
+		return library.SyncSeriesWantedProjection(ctx, tx, titleID, slotID, time.Now().Unix(), installZone(nil).String())
+	})
+}
+
+// Manage is asserted here because the HTTP handler already required
+// library:manage for this route, and the Library rechecks the actor's right
+// inside its write transaction; the principal carries the actor credential as
+// subject so the domain's own admission stays the permission truth.
+func (s *Server) PreviewSeriesScope(ctx context.Context, titleID int64, change library.ScopeChange) (library.ScopePreview, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return library.ScopePreview{}, err
+	}
+	return b.Library.PreviewScope(ctx, library.ScopePrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, change)
+}
+
+func (s *Server) ApplySeriesScope(ctx context.Context, titleID, previewID, expectedRevision int64, requestID string) (library.ScopeOperation, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return library.ScopeOperation{}, err
+	}
+	op, err := b.Library.ApplyScope(ctx, library.ScopePrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, previewID, expectedRevision, requestID)
+	if err == nil {
+		var slotID int64
+		if b.DB != nil {
+			_ = b.DB.Read(ctx, func(tx *sql.Tx) error {
+				return tx.QueryRowContext(ctx, `SELECT slot_id FROM scope_operation WHERE id = ?`, previewID).Scan(&slotID)
+			})
+		}
+		if serr := syncSeriesWanted(ctx, b, titleID, slotID); serr != nil {
+			if b.Log != nil {
+				b.Log.Warn("series wanted projection sync", "reason", "sync_failed", "title", titleID, "slot", slotID)
+			}
+			return op, serr
+		}
+		s.publishSeries(ctx, b, titleID)
+	}
+	return op, err
+}
+
+// FollowSeries dispatches durable Follow for one sealed scope operation
+// through the real indexer owner and this Server's slot-automation recheck.
+func (s *Server) FollowSeries(ctx context.Context, titleID, scopeID int64) (api.SeriesFollow, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return api.SeriesFollow{}, err
+	}
+	if b.DB == nil {
+		return api.SeriesFollow{}, api.NewProblem(503, "recovering")
+	}
+	var scopeTitle int64
+	if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT title_id FROM scope_operation WHERE id = ?`, scopeID).Scan(&scopeTitle)
+	}); err != nil || scopeTitle != titleID {
+		return api.SeriesFollow{}, library.ErrFollowNotFound
+	}
+	if b.Indexer == nil {
+		return api.SeriesFollow{}, library.ErrFollowDependency
+	}
+	dispatch, err := b.Library.DispatchFollow(ctx, library.ScopePrincipal{Subject: seriesSubject(ctx), Manage: true}, b.Indexer, s, scopeID)
+	if err != nil {
+		return api.SeriesFollow{}, err
+	}
+	if dispatch.Work.TitleID != titleID {
+		return api.SeriesFollow{}, library.ErrFollowNotFound
+	}
+	s.publishSeries(ctx, b, titleID)
+	op := dispatch.Operation
+	return api.SeriesFollow{
+		WorkID: dispatch.Work.ID, State: dispatch.Work.State, Reason: dispatch.Work.Reason, SearchID: dispatch.SearchID,
+		Operation: api.SeriesOperation{
+			ID: int64(op.ID), Revision: op.Revision, TitleID: titleID, SlotID: &dispatch.Work.SlotID,
+			Action: op.Action, State: op.State, Applied: op.Applied, Total: op.Total, Reason: op.Reason,
+			CreatedAt: time.Unix(op.CreatedAt, 0).UTC(),
+		},
+	}, nil
+}
+
+// PrepareSeriesMapping fetches the established series catalogue and stages
+// its correspondence through the reviewed mapping owner. The candidate
+// identity comes from the stored observation, never from the request: the
+// browser names provider, order and CAS only.
+func (s *Server) PrepareSeriesMapping(ctx context.Context, titleID int64, req api.PrepareMappingRequest) (library.MappingPreparation, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return library.MappingPreparation{}, err
+	}
+	if b.Metadata == nil || b.DB == nil {
+		return library.MappingPreparation{}, api.NewProblem(503, "recovering")
+	}
+	stored, err := b.Library.ReadSeriesMetadata(ctx, titleID, time.Now())
+	if err != nil {
+		return library.MappingPreparation{}, err
+	}
+	candidate := stored.Observation.Series
+	if candidate.Provider != req.Provider {
+		return library.MappingPreparation{}, library.ErrMappingConflict
+	}
+	obs, err := fetchSeriesObservation(ctx, b.Metadata, req.Provider, candidate.ID, req.Order)
+	if err != nil {
+		return library.MappingPreparation{}, err
+	}
+	var titleName string
+	if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT name FROM title WHERE id = ?`, titleID).Scan(&titleName)
+	}); err != nil {
+		return library.MappingPreparation{}, err
+	}
+	return b.Library.PrepareMapping(ctx, library.PrepareMappingRequest{
+		TitleID: titleID,
+		Release: library.MappingRelease{
+			Ref:   "native-series:" + req.RequestID,
+			Title: titleName,
+			Identities: []library.MappingReleaseIdentity{{
+				Namespace: candidate.Provider, State: "known", Value: candidate.ID,
+				Source: stored.Observation.Evidence.SourceRef,
+			}},
+		},
+		Observation:      obs,
+		ExpectedRevision: req.ExpectedRevision,
+		RequestID:        req.RequestID,
+	})
+}
+
+func (s *Server) SeriesMappingResult(ctx context.Context, titleID, operationID int64, page library.MappingPage) (library.MappingPreview, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return library.MappingPreview{}, err
+	}
+	return b.Library.ReadMappingResult(ctx, library.MappingPrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, operationID, page)
+}
+
+func (s *Server) SeriesMapping(ctx context.Context, titleID, previewID int64, page library.MappingPage) (library.MappingPreview, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return library.MappingPreview{}, err
+	}
+	return b.Library.ReadMapping(ctx, library.MappingPrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, previewID, page)
+}
+
+func (s *Server) ReviewSeriesMapping(ctx context.Context, titleID, previewID, expectedRevision int64, decisions []library.MappingDecisionInput) (library.MappingPreview, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return library.MappingPreview{}, err
+	}
+	return b.Library.ReviewMapping(ctx, library.MappingPrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, previewID, expectedRevision, decisions)
+}
+
+func (s *Server) ApplySeriesMapping(ctx context.Context, titleID, previewID, expectedRevision int64, requestID string) (library.MappingOperation, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return library.MappingOperation{}, err
+	}
+	op, err := b.Library.ApplyMapping(ctx, library.MappingPrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, previewID, expectedRevision, requestID)
+	if err == nil {
+		if slots, serr := b.Library.TitleSlots(ctx, library.TitleID(titleID)); serr == nil {
+			for _, slot := range slots {
+				if serr := syncSeriesWanted(ctx, b, titleID, int64(slot.ID)); serr != nil {
+					if b.Log != nil {
+						b.Log.Warn("series wanted projection sync", "reason", "sync_failed", "title", titleID, "slot", slot.ID)
+					}
+					return op, serr
+				}
+			}
+		}
+		s.publishSeries(ctx, b, titleID)
+	}
+	return op, err
+}
+
+// RefreshSeries runs one admitted source refresh for the established series:
+// header admission first, then the decoded catalogue, then the atomic apply.
+// A failed fetch records the retained health through the same owner and never
+// advances a success checkpoint.
+func (s *Server) RefreshSeries(ctx context.Context, titleID int64) (api.SeriesRefreshResult, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return api.SeriesRefreshResult{}, err
+	}
+	if b.Metadata == nil {
+		return api.SeriesRefreshResult{}, api.NewProblem(503, "recovering")
+	}
+	stored, err := b.Library.ReadSeriesMetadata(ctx, titleID, time.Now())
+	if err != nil {
+		return api.SeriesRefreshResult{}, err
+	}
+	now := time.Now().UTC()
+	admission, err := b.Library.AdmitSeriesRefresh(ctx, library.SeriesAdmissionRequest{
+		TitleID:               titleID,
+		Provider:              stored.Observation.Series.Provider,
+		ProviderID:            stored.Observation.Series.ID,
+		Order:                 stored.Observation.RequestedOrder,
+		SourceRef:             stored.Observation.Evidence.SourceRef,
+		ConfigurationRevision: stored.Observation.Evidence.ConfigurationRevision,
+		Representation:        stored.Observation.Evidence.Representation,
+		Now:                   now,
+	})
+	if err != nil {
+		return api.SeriesRefreshResult{}, err
+	}
+	obs, err := fetchSeriesObservation(ctx, b.Metadata, admission.Provider, admission.ProviderID, admission.Order)
+	if err != nil {
+		state := library.SourceUnavailable
+		if errors.Is(err, metadata.ErrKeyMissing) || errors.Is(err, metadata.ErrKeyUnreadable) {
+			state = library.SourceAuthRequired
+		}
+		if _, ferr := b.Library.RecordSeriesRefreshFailure(ctx, titleID, stored.Health.AuthorityRevision, state, "upstream_unavailable", now.Add(time.Minute).Unix(), now.Unix()); ferr != nil && b.Log != nil {
+			b.Log.Warn("series refresh failure record", "reason", "health_record_failed", "title", titleID)
+		}
+		return api.SeriesRefreshResult{}, err
+	}
+	tier := metadata.SeriesRefreshTier(stored.Health.Tier)
+	if tier == "" {
+		tier = metadata.SeriesTierContinuing
+	}
+	rightsWindow := time.Duration(0)
+	if admission.Provider == "tmdb" {
+		// TMDB's documented six-month source window; other providers admit no
+		// window here until a source-bound term exists (DEC-005).
+		rightsWindow = 180 * 24 * time.Hour
+	}
+	result, err := b.Library.ApplySeriesRefresh(ctx, library.SeriesRefreshApply{
+		Admission:    admission,
+		Observation:  obs,
+		RightsWindow: rightsWindow,
+		Tier:         tier,
+		Zone:         installZone(nil),
+		Now:          now,
+	})
+	if err != nil {
+		return api.SeriesRefreshResult{}, err
+	}
+	s.publishSeries(ctx, b, titleID)
+	return api.SeriesRefreshResult{
+		TitleID: result.TitleID, AuthorityRevision: result.AuthorityRevision,
+		ObservationID: result.ObservationID, Health: apiHealthView(result.Health),
+		Tier: string(result.Tier), NextDueAt: result.NextDueAt, Partial: result.Partial,
+	}, nil
+}
+
+func (s *Server) TVDBAccess(ctx context.Context) (metadata.TVDBAccess, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return metadata.TVDBAccess{}, err
+	}
+	if b.Metadata == nil {
+		return metadata.TVDBAccess{}, api.NewProblem(503, "recovering")
+	}
+	return b.Metadata.TVDBAccess(ctx)
+}
+
+func (s *Server) SaveTVDBAccess(ctx context.Context, req api.TVDBAccessRequest) (metadata.TVDBAccess, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return metadata.TVDBAccess{}, err
+	}
+	if b.Metadata == nil {
+		return metadata.TVDBAccess{}, api.NewProblem(503, "recovering")
+	}
+	current, err := b.Metadata.TVDBAccess(ctx)
+	if err != nil {
+		return metadata.TVDBAccess{}, err
+	}
+	if req.ExpectedRevision != 0 && req.ExpectedRevision != current.Revision {
+		return metadata.TVDBAccess{}, api.NewProblem(409, "revision_conflict")
+	}
+	if req.ClearPIN {
+		return b.Metadata.ClearTVDBPIN(ctx)
+	}
+	if req.PIN != "" {
+		return b.Metadata.SaveTVDBPIN(ctx, req.PIN)
+	}
+	// No credential change: the requested mode must already hold, or the write
+	// is refused explicitly rather than answered as a silent no-op success.
+	if req.Mode == "subscriber" && !current.PINConfigured {
+		return metadata.TVDBAccess{}, api.NewProblem(422, "validation_failed")
+	}
+	if req.Mode == "project" && current.PINConfigured {
+		return metadata.TVDBAccess{}, api.NewProblem(422, "validation_failed")
+	}
+	if req.Mode == "project" && !current.ProjectKeyConfigured {
+		return metadata.TVDBAccess{}, api.NewProblem(409, "tvdb_project_key_missing")
+	}
+	return current, nil
 }

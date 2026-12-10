@@ -216,6 +216,10 @@ test('a ready session shows the rail lockup, the search control and the five des
 	for (const name of ['Home', 'Library', 'Search', 'Activity', 'More']) {
 		await expect.element(nav.getByRole('button', { name, exact: true })).toBeVisible();
 	}
+	await expect.element(nav.getByRole('link', { name: 'Series', exact: true })).toBeVisible();
+	await expect
+		.element(nav.getByRole('link', { name: 'Series', exact: true }))
+		.toHaveAttribute('href', '/series');
 	await expect
 		.element(page.getByRole('button', { name: 'Open search', exact: false }))
 		.toBeVisible();

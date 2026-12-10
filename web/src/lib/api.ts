@@ -68,6 +68,24 @@ export type HistoryEntry = components['schemas']['HistoryEntry'];
 export type HistoryPage = components['schemas']['HistoryPage'];
 export type BlocklistEntry = components['schemas']['BlocklistEntry'];
 export type BlocklistPage = components['schemas']['BlocklistPage'];
+export type SeriesOperation = components['schemas']['SeriesOperation'];
+export type SeriesAuthority = components['schemas']['SeriesAuthority'];
+export type SeriesScope = components['schemas']['SeriesScope'];
+export type SeriesWantedPage = components['schemas']['SeriesWantedPage'];
+export type SeriesWantedRow = components['schemas']['SeriesWantedRow'];
+export type ScopePreview = components['schemas']['ScopePreview'];
+export type MappingPreview = components['schemas']['MappingPreview'];
+export type MappingEntry = components['schemas']['MappingEntry'];
+export type MappingPreparation = components['schemas']['MappingPreparation'];
+export type SeriesFollow = components['schemas']['SeriesFollow'];
+export type SeriesRefreshResult = components['schemas']['SeriesRefreshResult'];
+export type SeriesMetadataAccess = components['schemas']['MetadataAccess'];
+export type AddSeriesBody =
+	paths['/api/v1/series']['post']['requestBody']['content']['application/json'];
+export type ScopePreviewBody =
+	paths['/api/v1/series/{id}/scope/preview']['post']['requestBody']['content']['application/json'];
+export type MappingPrepareBody =
+	paths['/api/v1/series/{id}/mapping/preview']['post']['requestBody']['content']['application/json'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -213,6 +231,257 @@ export async function libraryTitles(
 			cache: 'no-store',
 			signal
 		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// The native series surface: every call goes through the generated client
+// above, never a bare fetch. Reads are no-store so a protected representation
+// is revalidated against current authority on every use; mutations settle
+// before events invalidations flush (the events client owns that rule).
+export async function addSeries(body: AddSeriesBody): Promise<SeriesOperation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function seriesAuthority(id: number, signal?: AbortSignal): Promise<SeriesAuthority> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}/authority', {
+			params: { path: { id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function seriesOperation(
+	id: number,
+	operationId: number,
+	signal?: AbortSignal
+): Promise<SeriesOperation> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}/operations/{operationId}', {
+			params: { path: { id, operationId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type SeriesWantedQuery = {
+	slotId: number;
+	season?: string;
+	desired?: 'true' | 'false';
+	available?: 'true' | 'false';
+	remaining?: 'true' | 'false';
+	cutoff?: 'known_met' | 'known_unmet' | 'unknown';
+	sort?: 'episode' | 'air';
+	direction?: 'asc' | 'desc';
+	limit?: number;
+	cursor?: string;
+};
+
+export async function seriesWanted(
+	id: number,
+	query: SeriesWantedQuery,
+	signal?: AbortSignal
+): Promise<SeriesWantedPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}/wanted', {
+			params: { path: { id }, query },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function previewSeriesScope(
+	id: number,
+	body: ScopePreviewBody
+): Promise<ScopePreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/scope/preview', {
+			params: { path: { id } },
+			body
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function applySeriesScope(
+	id: number,
+	previewId: number,
+	expectedRevision: number,
+	requestId: string
+): Promise<SeriesOperation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/scope/apply', {
+			params: { path: { id } },
+			body: { previewId, expectedRevision, requestId }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function followSeries(id: number, scopeId: number): Promise<SeriesFollow> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/follow', {
+			params: { path: { id } },
+			body: { scopeId }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function prepareSeriesMapping(
+	id: number,
+	body: MappingPrepareBody
+): Promise<MappingPreparation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/mapping/preview', {
+			params: { path: { id } },
+			body
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Resolves a preparation by its operation id. The returned preview carries
+// its own independent id, which every later review/apply call must use.
+export async function seriesMappingResult(
+	id: number,
+	operationId: number,
+	signal?: AbortSignal
+): Promise<MappingPreview> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}/mapping/result', {
+			params: { path: { id }, query: { operationId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function reviewSeriesMapping(
+	id: number,
+	previewId: number,
+	expectedRevision: number,
+	decisions: { entryId: number; decision: 'pending' | 'accept' | 'retain' | 'reject' }[]
+): Promise<MappingPreview> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/series/{id}/mapping/{previewId}', {
+			params: { path: { id, previewId } },
+			body: { expectedRevision, decisions }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function applySeriesMapping(
+	id: number,
+	previewId: number,
+	expectedRevision: number,
+	requestId: string
+): Promise<SeriesOperation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/mapping/apply', {
+			params: { path: { id } },
+			body: { previewId, expectedRevision, requestId }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function refreshSeries(id: number): Promise<SeriesRefreshResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/refresh', {
+			params: { path: { id } },
+			body: {}
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function tvdbAccess(signal?: AbortSignal): Promise<SeriesMetadataAccess> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/metadata/tvdb', {
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function saveTVDBAccess(body: {
+	mode: 'project' | 'subscriber';
+	pin?: string;
+	clearPin?: boolean;
+	expectedRevision?: number;
+}): Promise<SeriesMetadataAccess> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/settings/metadata/tvdb', { body });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

@@ -86,6 +86,26 @@ type WantedQuery struct {
 // WantedCursor is the opaque continuation of a Wanted page.
 type WantedCursor struct{ token string }
 
+// Token is the opaque continuation string a later page presents back. It is
+// bound by the library to the exact query, install and revisions that minted
+// it; callers carry it verbatim and never decode it themselves.
+func (c *WantedCursor) Token() string {
+	if c == nil {
+		return ""
+	}
+	return c.token
+}
+
+// ParseWantedCursor admits one presented continuation token. A malformed
+// token refuses here; query or revision mismatch refuses in Wanted itself.
+func ParseWantedCursor(token string) (*WantedCursor, error) {
+	c := &WantedCursor{token: token}
+	if _, err := c.decode(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
 // WantedRow is one projected episode of one slot. Air is the observed or
 // unavailable union: a denied header returns unknown precision with no
 // date, instant, zone or evidence, never an omitted row.

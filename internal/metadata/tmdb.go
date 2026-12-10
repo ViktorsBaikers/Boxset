@@ -71,6 +71,11 @@ type Config struct {
 	Transport    Transport
 	Now          func() time.Time
 	Authorize    func(ctx context.Context, tx *sql.Tx) error
+	// TVDBProjectKey is the release channel's linked project key, set only by
+	// the command's seriesProjectConfig loader. TVDBChannel names which input
+	// selected it. Neither is ever serialized or logged.
+	TVDBProjectKey string
+	TVDBChannel    string
 }
 
 // Client reads provider movie facts and stores the provider credential. It is
@@ -87,6 +92,8 @@ type Client struct {
 	envKey      string
 	now         func() time.Time
 	authorize   func(ctx context.Context, tx *sql.Tx) error
+	tvdbKey     string
+	tvdbChannel string
 }
 
 // NewClient returns the installation's one metadata client. A nil transport
@@ -108,6 +115,7 @@ func NewClient(db *store.DB, transport Transport, secrets *secret.Store, cfg Con
 		db: db, transport: transport, secrets: secrets, target: providerTarget(base),
 		baseURL: base, imageBase: imageBase, imageTarget: providerTarget(imageBase),
 		envKey: cfg.EnvKey, now: now, authorize: cfg.Authorize,
+		tvdbKey: cfg.TVDBProjectKey, tvdbChannel: cfg.TVDBChannel,
 	}
 }
 

@@ -208,6 +208,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, profileOperations(h)...)
 	ops = append(ops, indexerOperations(h)...)
 	ops = append(ops, movieOperations(h)...)
+	ops = append(ops, seriesOperations(h)...)
 	ops = append(ops, libraryOperations(h)...)
 	ops = append(ops, artworkOperations(h)...)
 	ops = append(ops, grabOperations(h)...)

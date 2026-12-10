@@ -25,3 +25,5 @@ jobs:
         run: scripts/dev-run.sh -- bun --cwd=web run test
       - name: build-targets
         run: scripts/dev-run.sh -- sh scripts/build-targets.sh
+      - name: series-key-exclusion
+        run: scripts/dev-run.sh -- sh -euc 'test -z "${TVDB_PROJECT_KEY:-}"; CGO_ENABLED=0 go build -trimpath -tags=nodynamic -o /tmp/boxset-series-key-check ./cmd/boxset; test -s /tmp/boxset-series-key-check'
