@@ -198,8 +198,9 @@ RUN GOCACHE=/var/cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=
 # image below as the guarded native PID1 helper (root:root 0555).
 FROM dev AS redact-build
 WORKDIR /src
-COPY go.mod /src/
+COPY go.mod go.sum /src/
 COPY deploy/dev/redact/ /src/deploy/dev/redact/
+COPY internal/movieproof/ /src/internal/movieproof/
 RUN GOCACHE=/var/cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=off GOENV=off \
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /redact ./deploy/dev/redact
 FROM scratch AS host-redact

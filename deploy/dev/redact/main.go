@@ -75,6 +75,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "-run" {
 		os.Exit(runController(os.Args, os.Environ()))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "movie" {
+		os.Exit(runMovie(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	os.Exit(run(os.Args[1:], os.Environ(), os.Stdin, os.Stdout))
 }
 

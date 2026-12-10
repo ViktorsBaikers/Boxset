@@ -37,6 +37,7 @@ HAVE_BENCHINPUT=0 BENCHIMAGE= INSRC= BENCHINPUT=
 
 SELFCHECK_ONLY=0
 WIRE_CHECK=0
+MOVIE_CHECK=0
 RETAIN_CHECK=0
 case "${1:-}" in
 --tools-failure | --benchmark-evidence)
@@ -58,12 +59,100 @@ case "${1:-}" in
 	[ $# = 1 ] || exit 2
 	RETAIN_CHECK=1
 	;;
+--movie-proof-entry-self-check)
+	[ $# = 1 ] || exit 2
+	MOVIE_CHECK=1
+	;;
 '') ;;
 *)
 	printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check]\n' >&2
 	exit 2
 	;;
 esac
+
+# MP-ENTRY: dispatched before any Docker/tool/build/capture setup. Requires
+# only the already-exported helper/fixture (bootstrap is separately admitted
+# and never prepared here); missing export refuses, never falls back.
+if [ "$MOVIE_CHECK" = 1 ]; then
+	MP_ROOT=$(pwd -P)
+	MP_HOST=$MP_ROOT/docs/spikes/movie-proof/.host
+	MP_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+	[ -f "$MP_ROOT/scripts/movie-proof.sh" ] && [ -x "$MP_HOST/redact" ] && [ -f "$MP_HOST/manifest.json" ] && [ -d "$MP_HOST/entry-fixture/$MP_ID" ] || {
+		printf 'MOVIE-PROOF-ENTRY: missing_export\n' >&2; exit 1; }
+	MP_TMP=$(mktemp -d) || exit 1
+	chmod 0700 "$MP_TMP" || exit 1
+	trap 'rm -rf "$MP_TMP"' EXIT HUP INT TERM
+	MP_ISO=$MP_TMP/iso
+	mkdir -m 0700 -p "$MP_ISO/scripts" "$MP_ISO/docs/spikes/movie-proof/.host" || exit 1
+	cp "$MP_ROOT/scripts/movie-proof.sh" "$MP_ISO/scripts/movie-proof.sh" || exit 1
+	cp "$MP_HOST/redact" "$MP_ISO/docs/spikes/movie-proof/.host/redact" || exit 1
+	chmod 0700 "$MP_ISO/docs/spikes/movie-proof/.host/redact" || exit 1
+	cp "$MP_HOST/manifest.json" "$MP_ISO/docs/spikes/movie-proof/.host/manifest.json" || exit 1
+	cp -R "$MP_HOST/entry-fixture/$MP_ID" "$MP_ISO/docs/spikes/movie-proof/$MP_ID" || exit 1
+	chmod 0700 "$MP_ISO/docs/spikes/movie-proof/$MP_ID" || exit 1
+	find "$MP_ISO/docs/spikes/movie-proof/$MP_ID" -type f -exec chmod 0600 {} + || exit 1
+	mkdir -p "$MP_ISO/deploy/dev" "$MP_ISO/internal/movieproof" || exit 1
+	cp "$MP_ROOT/go.mod" "$MP_ISO/go.mod" || exit 1
+	cp "$MP_ROOT/deploy/dev/Dockerfile" "$MP_ISO/deploy/dev/Dockerfile" || exit 1
+	cp "$MP_ROOT/internal/movieproof/contract.go" "$MP_ISO/internal/movieproof/contract.go" || exit 1
+	[ "$(sha256sum "$MP_ISO/scripts/movie-proof.sh" | cut -d' ' -f1)" = "$(sha256sum "$MP_ROOT/scripts/movie-proof.sh" | cut -d' ' -f1)" ] || exit 1
+	MP_CASES=0
+	MP_FAIL=0
+	mp_run() {
+		MP_OUT=$(cd "$MP_ISO" && timeout 30 sh scripts/movie-proof.sh "$@" 2>&1); MP_ST=$?
+	}
+	mp_expect_fixture() {
+		MP_CASES=$((MP_CASES + 1))
+		case "$MP_OUT" in *fixture_origin*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: %s out=%s\n' "$1" "$MP_OUT" >&2 ;; esac
+		case "$MP_OUT" in *GATE*) MP_FAIL=1 ;; esac
+		[ "$MP_ST" = 3 ] || MP_FAIL=1
+	}
+	mp_run check-journey "$MP_ID"; mp_expect_fixture check-journey
+	mp_run check-loop "$MP_ID"; mp_expect_fixture check-loop
+	MP_CASES=$((MP_CASES + 1))
+	mp_run check-journey "$MP_ID" extra; [ "$MP_ST" != 0 ] || MP_FAIL=1
+	MP_CASES=$((MP_CASES + 1))
+	mp_run check-journey AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA; [ "$MP_ST" != 0 ] || MP_FAIL=1
+	MP_CASES=$((MP_CASES + 1))
+	mp_run check-journey ../escape; [ "$MP_ST" != 0 ] || MP_FAIL=1
+	MP_CASES=$((MP_CASES + 1))
+	sed 's|exec timeout 30 "$HELPER" movie "$mode" "$ROOT" "$2"|exec timeout 30 "$HELPER" movie run|' "$MP_ISO/scripts/movie-proof.sh" >"$MP_ISO/scripts/movie-proof.mut.sh" || exit 1
+	MP_MUTOUT=$(cd "$MP_ISO" && timeout 30 sh "$MP_ISO/scripts/movie-proof.mut.sh" check-journey "$MP_ID" 2>&1); MP_MUTST=$?
+	case "$MP_MUTOUT" in *admission_required*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: mutant out=%s\n' "$MP_MUTOUT" >&2 ;; esac
+	case "$MP_MUTOUT" in *fixture_origin*) MP_FAIL=1 ;; esac
+	case "$MP_MUTOUT" in *GATE*) MP_FAIL=1 ;; esac
+	[ "$MP_MUTST" = 9 ] || MP_FAIL=1
+	# Tampered shell_sha256 in the manifest must refuse before any GATE.
+	MP_CASES=$((MP_CASES + 1))
+	cp "$MP_ISO/docs/spikes/movie-proof/.host/manifest.json" "$MP_TMP/manifest.bak" || exit 1
+	sed 's/"shell_sha256":"[0-9a-f]*"/"shell_sha256":"0000000000000000000000000000000000000000000000000000000000000000"/' "$MP_TMP/manifest.bak" >"$MP_ISO/docs/spikes/movie-proof/.host/manifest.json" || exit 1
+	mp_run check-journey "$MP_ID"
+	case "$MP_OUT" in *stale_manifest*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: tamper out=%s\n' "$MP_OUT" >&2 ;; esac
+	case "$MP_OUT" in *GATE*) MP_FAIL=1 ;; esac
+	[ "$MP_ST" = 2 ] || MP_FAIL=1
+	cp "$MP_TMP/manifest.bak" "$MP_ISO/docs/spikes/movie-proof/.host/manifest.json" || exit 1
+	# Tampered helper and codec files must refuse stale_manifest before any GATE.
+	MP_CASES=$((MP_CASES + 1))
+	printf 'x' >>"$MP_ISO/docs/spikes/movie-proof/.host/redact" || exit 1
+	mp_run check-journey "$MP_ID"
+	case "$MP_OUT" in *stale_manifest*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: helper-tamper out=%s\n' "$MP_OUT" >&2 ;; esac
+	case "$MP_OUT" in *GATE*) MP_FAIL=1 ;; esac
+	[ "$MP_ST" = 2 ] || MP_FAIL=1
+	cp "$MP_HOST/redact" "$MP_ISO/docs/spikes/movie-proof/.host/redact" || exit 1
+	chmod 0700 "$MP_ISO/docs/spikes/movie-proof/.host/redact" || exit 1
+	MP_CASES=$((MP_CASES + 1))
+	printf '\n// tamper\n' >>"$MP_ISO/internal/movieproof/contract.go" || exit 1
+	mp_run check-journey "$MP_ID"
+	case "$MP_OUT" in *stale_manifest*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: codec-tamper out=%s\n' "$MP_OUT" >&2 ;; esac
+	case "$MP_OUT" in *GATE*) MP_FAIL=1 ;; esac
+	[ "$MP_ST" = 2 ] || MP_FAIL=1
+	cp "$MP_ROOT/internal/movieproof/contract.go" "$MP_ISO/internal/movieproof/contract.go" || exit 1
+	trap - EXIT HUP INT TERM
+	rm -rf "$MP_TMP" || exit 1
+	[ "$MP_FAIL" = 0 ] || exit 1
+	printf 'MOVIE-PROOF-ENTRY-PASS cases=%s\n' "$MP_CASES"
+	exit 0
+fi
 
 for t in sh docker tar cp cmp mktemp sleep kill base64 comm sort find grep od tr sha256sum wc date head tail id cat timeout ln mv rm mkdir dd sed cut awk setsid env; do
 	command -v "$t" >/dev/null 2>&1 || {
