@@ -3,15 +3,8 @@
 	import { tick } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
-	import {
-		ApiError,
-		libraries,
-		movies,
-		poster,
-		refreshMovie,
-		type Library,
-		type Movie
-	} from '../api';
+	import { ApiError, libraries, movies, refreshMovie, type Library, type Movie } from '../api';
+	import Artwork from '../media/Artwork.svelte';
 	import AddMovie from './add-movie.svelte';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
@@ -26,57 +19,10 @@
 	let missing = $state(false);
 	let onDisk = $state(false);
 	let downloading = $state(false);
-	let posterFailures = $state<Record<number, string>>({});
-	let transientPosterFailures = $state<Record<number, string>>({});
 	let refreshing = $state<Record<number, boolean>>({});
 	let refreshStatuses = $state<Record<number, string>>({});
 	let staleRetries = $state<Record<number, boolean>>({});
 	let latestRefreshId = $state(0);
-	const mediaBase = resolve('/').replace(/\/$/, '');
-
-	function posterURL(movie: Movie): string {
-		return `${mediaBase}/img/${movie.id}?size=342&rev=${movie.revision}`;
-	}
-
-	type PosterFailure = { message: string; sticky: boolean };
-
-	function posterReason(error: unknown): PosterFailure {
-		const code = error instanceof ApiError ? error.code : '';
-		const status = error instanceof ApiError ? error.status : 0;
-		const reason = error instanceof ApiError ? error.params?.reason : undefined;
-		if (code === 'poster_corrupt') return { message: m.poster_corrupt_reason(), sticky: true };
-		if (code === 'poster_oversize') return { message: m.poster_oversize_reason(), sticky: true };
-		if (code === 'rights_unavailable' || reason === 'rights_unavailable')
-			return { message: m.poster_rights_reason(), sticky: false };
-		if (status === 0 || status === 429 || status === 502 || status === 503)
-			return { message: m.poster_outage_reason(), sticky: false };
-		return { message: m.poster_unavailable_reason(), sticky: false };
-	}
-
-	async function posterFailed(movie: Movie) {
-		if (posterFailures[movie.id] || transientPosterFailures[movie.id]) return;
-		try {
-			await poster(movie.id, 342);
-		} catch (error) {
-			const failure = posterReason(error);
-			if (failure.sticky) posterFailures = { ...posterFailures, [movie.id]: failure.message };
-			else transientPosterFailures = { ...transientPosterFailures, [movie.id]: failure.message };
-		}
-	}
-
-	function posterHidden(movie: Movie): boolean {
-		return Boolean(posterFailures[movie.id] || transientPosterFailures[movie.id]);
-	}
-
-	function clearPosterFailure(id: number) {
-		if (!(id in posterFailures) && !(id in transientPosterFailures)) return;
-		const sticky = { ...posterFailures };
-		const transient = { ...transientPosterFailures };
-		delete sticky[id];
-		delete transient[id];
-		posterFailures = sticky;
-		transientPosterFailures = transient;
-	}
 
 	function setRefreshStatus(id: number, message: string) {
 		if (message) latestRefreshId = id;
@@ -100,7 +46,7 @@
 		setStaleRetry(movie.id, false);
 		try {
 			await refreshMovie(movie.id, retry ? undefined : movie.revision);
-			clearPosterFailure(movie.id);
+			await client.invalidateQueries({ queryKey: ['artwork', movie.id] });
 		} catch (error) {
 			const status = error instanceof ApiError ? error.status : 0;
 			const code = error instanceof ApiError ? error.code : '';
@@ -158,24 +104,6 @@
 
 	const items = $derived(list.data?.pages.flatMap((page) => page.items) ?? []);
 	const total = $derived(list.data?.pages[0]?.total ?? 0);
-
-	// A non-sticky poster failure is a transport or outage state, not a property
-	// of the bytes. It clears when the list data changes so the next render
-	// retries the same stored representation. Assigning the failures here keeps
-	// them out of this effect's dependencies.
-	$effect(() => {
-		void list.dataUpdatedAt;
-		transientPosterFailures = {};
-	});
-
-	const posterFailureSummary = $derived.by(() => {
-		const failures = { ...posterFailures, ...transientPosterFailures };
-		const names = Object.keys(failures)
-			.map((id) => items.find((item) => item.id === Number(id)))
-			.filter((movie): movie is Movie => movie !== undefined)
-			.map((movie) => name(movie));
-		return names.length > 0 ? m.poster_failure_summary({ names: names.join(', ') }) : '';
-	});
 
 	const latestRefreshStatus = $derived.by(() => {
 		const id = latestRefreshId;
@@ -303,7 +231,6 @@
 		</div>
 	</div>
 
-	<div role="status" class="sr-only">{posterFailureSummary}</div>
 	<div role="status" class="sr-only">{latestRefreshStatus}</div>
 
 	{#if adding && editable}
@@ -332,15 +259,7 @@
 		<ul class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
 			{#each items as movie (movie.id)}
 				<li class="rounded-cover border border-rule bg-board p-3">
-					{#if movie.posterPath && !posterHidden(movie)}
-						<img
-							class="mb-2 aspect-2/3 w-full rounded-cover border border-rule object-cover"
-							src={posterURL(movie)}
-							alt=""
-							loading="lazy"
-							onerror={() => void posterFailed(movie)}
-						/>
-					{/if}
+					<Artwork titleId={movie.id} name={name(movie)} />
 					<a
 						class="text-control text-ink underline decoration-rule hover:decoration-ink"
 						href={resolve('/movies/[id]', { id: String(movie.id) })}
@@ -349,11 +268,6 @@
 							({movie.year}){/if}
 					</a>
 					<p class="text-data text-ink-muted">{stateLabel(movie)}</p>
-					{#if posterFailures[movie.id] || transientPosterFailures[movie.id]}
-						<p class="text-data text-ink-muted">
-							{posterFailures[movie.id] || transientPosterFailures[movie.id]}
-						</p>
-					{/if}
 					{#if refreshStatuses[movie.id]}
 						<p class="text-data text-fault">{refreshStatuses[movie.id]}</p>
 						{#if staleRetries[movie.id]}
@@ -396,15 +310,7 @@
 				{#each items as movie (movie.id)}
 					<tr class="border-b border-rule/60">
 						<td class="py-2 pe-3 text-control">
-							{#if movie.posterPath && !posterHidden(movie)}
-								<img
-									class="me-2 inline-block h-10 w-7 rounded-cover border border-rule object-cover align-middle"
-									src={posterURL(movie)}
-									alt=""
-									loading="lazy"
-									onerror={() => void posterFailed(movie)}
-								/>
-							{/if}
+							<Artwork titleId={movie.id} name={name(movie)} variant="thumb" />
 							<a
 								class="text-ink underline decoration-rule hover:decoration-ink"
 								href={resolve('/movies/[id]', { id: String(movie.id) })}
@@ -414,11 +320,6 @@
 							</a>
 							{#if !movie.monitored}
 								<span class="ms-2 text-label text-ink-muted">{m.library_unmonitored()}</span>
-							{/if}
-							{#if posterFailures[movie.id] || transientPosterFailures[movie.id]}
-								<p class="text-data text-ink-muted">
-									{posterFailures[movie.id] || transientPosterFailures[movie.id]}
-								</p>
 							{/if}
 							{#if refreshStatuses[movie.id]}
 								<p class="text-data text-fault">{refreshStatuses[movie.id]}</p>

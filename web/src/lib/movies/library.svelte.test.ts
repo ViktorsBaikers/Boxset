@@ -66,6 +66,32 @@ function movies(...names: string[]) {
 	});
 }
 
+function artworkBody(id: number, state: string, variants: unknown[] = [], source?: unknown) {
+	return {
+		titleId: String(id),
+		kind: 'poster',
+		revision: '1',
+		clearEpoch: '1',
+		state,
+		variants,
+		...(source ? { source } : {})
+	};
+}
+
+// A valid one-pixel GIF served inline, so the mounted image really decodes.
+const IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+
+function artworkVariant(width: number, codec = 'avif') {
+	return {
+		width,
+		height: width * 1.5,
+		codec,
+		recipeVersion: 1,
+		contentSha256: 'a'.repeat(64),
+		url: IMAGE
+	};
+}
+
 type Routes = {
 	sessionStatus?: number;
 	session?: Session;
@@ -77,19 +103,9 @@ type Routes = {
 	add?: (body: unknown) => Response;
 	indexers?: () => Response | Promise<Response>;
 	releases?: () => Response;
-	poster?: (url: URL) => Response;
+	artwork?: (url: URL) => Response;
 	refresh?: (body: unknown) => Response;
 };
-
-// A one-pixel GIF is enough for the mounted image element; the route contract,
-// not the pixel, is what these tests assert.
-const PIXEL = Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='), (c) =>
-	c.charCodeAt(0)
-);
-
-function pixel(): Response {
-	return new Response(PIXEL, { headers: { 'content-type': 'image/gif' } });
-}
 
 function fixture(routes: Routes) {
 	http.fixture.requests = [];
@@ -115,7 +131,11 @@ function fixture(routes: Routes) {
 						{ status: 201 }
 					);
 		if (path === '/api/v1/movies') return routes.movies ? routes.movies(url) : movies();
-		if (path.startsWith('/img/')) return routes.poster ? routes.poster(url) : pixel();
+		const artwork = path.match(/^\/api\/v1\/artwork\/(\d+)\/[a-z]+$/);
+		if (artwork)
+			return routes.artwork
+				? routes.artwork(url)
+				: Response.json(artworkBody(Number(artwork[1]), 'pending'));
 		if (/^\/api\/v1\/movies\/\d+\/refresh$/.test(path) && request.method === 'POST')
 			return routes.refresh
 				? routes.refresh(await request.json())
@@ -439,42 +459,141 @@ test('a caller without provider management sees no search entry', async () => {
 	expect(page.getByRole('textbox', { name: 'Release search' }).query()).toBeNull();
 });
 
-test('poster corrupt reason is named beside the row', async () => {
+test('a pending poster shows its placeholder and status word without a byte fetch', async () => {
 	fixture({
 		session: session(['status:read', 'library:read']),
 		movies: () => movies('The Matrix'),
-		poster: () => Response.json({ status: 422, code: 'poster_corrupt' }, { status: 422 })
+		artwork: () => Response.json(artworkBody(1, 'pending'))
 	});
 	await renderPage();
-	await expect.element(page.getByText('The poster image is corrupt.')).toBeVisible();
-	const images = http.fixture.requests.filter((url) => url.pathname.startsWith('/img/'));
-	expect(images.length).toBeGreaterThan(0);
-	expect(images.every((url) => url.searchParams.get('size') === '342')).toBe(true);
-	expect(images.some((url) => url.href.includes('original'))).toBe(false);
+	await expect.element(page.getByText('Artwork pending')).toBeVisible();
+	expect(page.getByRole('img', { name: 'The Matrix artwork' }).query()).not.toBeNull();
+	const cell = document.querySelector('td')!;
+	const figure = cell.querySelector('figure')!;
+	const wrapper = figure.querySelector('.w-7')!;
+	const caption = figure.querySelector('figcaption')!;
+	expect(wrapper.contains(caption)).toBe(false);
+	expect(caption.className).toContain('min-h-4');
+	expect(caption.getBoundingClientRect().right).toBeLessThanOrEqual(
+		cell.getBoundingClientRect().right + 1
+	);
 });
 
-test('poster oversize reason is named beside the row', async () => {
+test('a temporary JPEG names its separate identity', async () => {
 	fixture({
 		session: session(['status:read', 'library:read']),
 		movies: () => movies('The Matrix'),
-		poster: () => Response.json({ status: 422, code: 'poster_oversize' }, { status: 422 })
+		artwork: () => Response.json(artworkBody(1, 'temporary', [artworkVariant(400, 'jpeg')]))
 	});
 	await renderPage();
-	await expect.element(page.getByText('The poster image is too large to serve.')).toBeVisible();
+	await expect.element(page.getByText('Temporary image')).toBeVisible();
+	expect(document.querySelector('img')?.getAttribute('src')).toBe(IMAGE);
 });
 
-test('an unavailable poster names its state without colour', async () => {
+test('an unavailable artwork names its state without colour', async () => {
 	fixture({
 		session: session(['status:read', 'library:read']),
 		movies: () => movies('The Matrix'),
-		poster: () =>
+		artwork: () => Response.json({ status: 404, code: 'artwork_unavailable' }, { status: 404 })
+	});
+	await renderPage();
+	await expect.element(page.getByText('Artwork unavailable')).toBeVisible();
+	expect(page.getByRole('img', { name: 'The Matrix artwork' }).query()).not.toBeNull();
+});
+
+test('the published poster names its srcset, codec and attribution', async () => {
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () => movies('The Matrix'),
+		artwork: () =>
 			Response.json(
-				{ status: 404, code: 'poster_unavailable', params: { reason: 'rights_unavailable' } },
-				{ status: 404 }
+				artworkBody(1, 'final', [artworkVariant(200), artworkVariant(400)], {
+					provider: 'tmdb',
+					providerId: 'tmdb:603',
+					sourceRevision: 'rev-1',
+					attributionText: 'The Movie Database (TMDB)',
+					attributionLinkId: 'tmdb'
+				})
 			)
 	});
 	await renderPage();
-	await expect.element(page.getByText('The source may no longer show this poster.')).toBeVisible();
+	await expect.element(page.getByText('Artwork: The Movie Database (TMDB)')).toBeVisible();
+	const source = document.querySelector('source[type="image/avif"]');
+	expect(source?.getAttribute('srcset')).toContain(' 200w');
+	expect(source?.getAttribute('srcset')).toContain(' 400w');
+	expect(source?.getAttribute('sizes')).toBeTruthy();
+});
+
+test('a final descriptor whose bytes fail keeps the row placeholder', async () => {
+	fixture({
+		session: session(['status:read', 'library:read']),
+		movies: () => movies('The Matrix'),
+		artwork: () =>
+			Response.json(
+				artworkBody(1, 'final', [{ ...artworkVariant(400), url: '/missing-artwork.png' }], {
+					provider: 'tmdb',
+					providerId: 'tmdb:603',
+					sourceRevision: 'rev-1',
+					attributionText: 'The Movie Database (TMDB)',
+					attributionLinkId: 'tmdb'
+				})
+			)
+	});
+	await renderPage();
+	await expect.element(page.getByText('Artwork unavailable')).toBeVisible();
+	expect(document.querySelector('img')).toBeNull();
+	expect(page.getByRole('img', { name: 'The Matrix artwork' }).query()).not.toBeNull();
+});
+
+test('a refresh replaces the prior artwork identity with a new descriptor', async () => {
+	let descriptors = 0;
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => movies('The Matrix'),
+		artwork: () => {
+			descriptors++;
+			return Response.json(
+				descriptors === 1
+					? artworkBody(1, 'pending')
+					: artworkBody(1, 'final', [artworkVariant(400)])
+			);
+		},
+		refresh: () =>
+			Response.json({
+				titleId: 1,
+				state: 'known',
+				revision: 2,
+				eligibility: 'current',
+				refreshedAt: 1800000000,
+				expiresAt: 1815552000,
+				posterPath: '/poster-1.jpg'
+			})
+	});
+	await renderPage();
+	await expect.element(page.getByText('Artwork pending')).toBeVisible();
+	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+	await expect.poll(() => descriptors).toBe(2);
+	await expect.poll(() => document.querySelector('img')).not.toBeNull();
+	await expect.poll(() => page.getByText('Artwork pending').query()).toBeNull();
+});
+
+test('a refresh refetches only the refreshed title artwork', async () => {
+	const descriptorCalls: Record<number, number> = {};
+	fixture({
+		session: session(['status:read', 'library:read', 'library:manage']),
+		movies: () => Response.json({ items: [movie(1, 'The Matrix'), movie(2, 'Arrival')], total: 2 }),
+		artwork: (url) => {
+			const id = Number(url.pathname.split('/')[4]);
+			descriptorCalls[id] = (descriptorCalls[id] ?? 0) + 1;
+			return Response.json(artworkBody(id, 'pending'));
+		}
+	});
+	await renderPage();
+	await expect.poll(() => descriptorCalls[1] ?? 0).toBe(1);
+	await expect.poll(() => descriptorCalls[2] ?? 0).toBe(1);
+	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
+	await expect.poll(() => descriptorCalls[1] ?? 0).toBe(2);
+	expect(descriptorCalls[2]).toBe(1);
 });
 
 test('a stale title names its state and refreshes from the keyboard', async () => {
@@ -604,10 +723,18 @@ test('refreshing keeps its visible label in the accessible name', async () => {
 		.toBeNull();
 });
 
-test('refresh keeps the poster reason on failure and clears it on success', async () => {
+test('refresh keeps the current artwork on failure and replaces it on success', async () => {
 	let moviesFetches = 0;
 	let refreshCalls = 0;
+	let artworkCalls = 0;
 	let revision = 1;
+	const descriptor = (titleRevision: number) =>
+		artworkBody(1, 'final', [
+			{
+				...artworkVariant(400),
+				contentSha256: (titleRevision === 1 ? 'a' : 'b').repeat(64)
+			}
+		]);
 	fixture({
 		session: session(['status:read', 'library:read', 'library:manage']),
 		movies: () => {
@@ -617,10 +744,10 @@ test('refresh keeps the poster reason on failure and clears it on success', asyn
 				total: 1
 			});
 		},
-		poster: () =>
-			refreshCalls >= 2
-				? pixel()
-				: Response.json({ status: 422, code: 'poster_corrupt' }, { status: 422 }),
+		artwork: () => {
+			artworkCalls++;
+			return Response.json(descriptor(revision));
+		},
 		refresh: () => {
 			refreshCalls++;
 			if (refreshCalls === 1)
@@ -638,21 +765,19 @@ test('refresh keeps the poster reason on failure and clears it on success', asyn
 		}
 	});
 	await renderPage();
-	await expect.element(page.getByText('The poster image is corrupt.')).toBeVisible();
 	const before = moviesFetches;
+	await expect.poll(() => artworkCalls).toBe(1);
+	await expect.poll(() => document.querySelector('img')).not.toBeNull();
 	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
 	await expect
 		.element(page.getByText('Movie details could not be refreshed. Try again.', { exact: true }))
 		.toBeVisible();
-	await expect.element(page.getByText('The poster image is corrupt.')).toBeVisible();
+	expect(artworkCalls).toBe(1);
+	expect(document.querySelector('img')).not.toBeNull();
 	await page.getByRole('button', { name: 'Refresh details The Matrix' }).click();
 	await expect.poll(() => moviesFetches).toBeGreaterThan(before);
-	await expect.poll(() => page.getByText('The poster image is corrupt.').query()).toBeNull();
-	await expect
-		.poll(() =>
-			document.querySelector('img[src*="/img/1?"]')?.getAttribute('src')?.includes('rev=2')
-		)
-		.toBe(true);
+	await expect.poll(() => artworkCalls).toBe(2);
+	expect(document.querySelector('img')).not.toBeNull();
 });
 
 test('a second refresh click while pending sends one request and keeps focus', async () => {
@@ -710,15 +835,16 @@ test('refresh names a closed rights window and an unreadable stored key', async 
 	}
 });
 
-test('a broken poster image is removed instead of left broken', async () => {
+test('a failed artwork read keeps the stable placeholder instead of a broken image', async () => {
 	fixture({
 		session: session(['status:read', 'library:read']),
 		movies: () => movies('The Matrix'),
-		poster: () => Response.json({ status: 422, code: 'poster_corrupt' }, { status: 422 })
+		artwork: () => Response.json({ status: 500, code: 'internal_error' }, { status: 500 })
 	});
 	await renderPage();
-	await expect.element(page.getByText('The poster image is corrupt.')).toBeVisible();
-	expect(document.querySelector('img[src*="/img/1?"]')).toBeNull();
+	await expect.element(page.getByText('Artwork unavailable')).toBeVisible();
+	expect(page.getByRole('img', { name: 'The Matrix artwork' }).query()).not.toBeNull();
+	expect(document.querySelector('img')).toBeNull();
 });
 
 test('a filtered empty page offers a clear action that restores the list', async () => {
@@ -778,30 +904,23 @@ test('a stale provider state keeps the independent on-disk media state', async (
 	await expect.element(page.getByText('Details need a refresh · On disk')).toBeVisible();
 });
 
-test('a transient poster failure retries after the list data changes', async () => {
-	let posterCalls = 0;
-	fixture({
-		session: session(['status:read', 'library:read']),
-		movies: () => Response.json({ items: [movie(1, 'The Matrix')], total: 1 }),
-		poster: () => {
-			posterCalls++;
-			return posterCalls === 1
-				? Response.json({ status: 503, code: 'recovering' }, { status: 503 })
-				: pixel();
+test('an artwork read cap or outage names its unavailable state', async () => {
+	for (const handle of [
+		() => Response.json({ status: 429, code: 'read_cap' }, { status: 429 }),
+		() => {
+			throw new Error('network unavailable');
 		}
-	});
-	await renderPage();
-	await expect
-		.element(page.getByText('The poster could not be loaded. Reload the page to try again.'))
-		.toBeVisible();
-	expect(document.querySelector('img[src*="/img/1?"]')).toBeNull();
-	await page.getByRole('checkbox', { name: 'Monitored only' }).click();
-	await expect
-		.poll(() =>
-			page.getByText('The poster could not be loaded. Reload the page to try again.').query()
-		)
-		.toBeNull();
-	await expect.poll(() => document.querySelector('img[src*="/img/1?"]')).not.toBeNull();
+	]) {
+		fixture({
+			session: session(['status:read', 'library:read']),
+			movies: () => Response.json({ items: [movie(1, 'The Matrix')], total: 1 }),
+			artwork: () => handle()
+		});
+		await renderPage();
+		await expect.element(page.getByText('Artwork unavailable')).toBeVisible();
+		expect(document.querySelector('img')).toBeNull();
+		await cleanup();
+	}
 });
 
 test('the refresh live region names the movie whose outcome was written last', async () => {
@@ -825,30 +944,6 @@ test('the refresh live region names the movie whose outcome was written last', a
 			})
 		)
 		.toBeVisible();
-});
-
-test('a 429 poster read cap stays transient and clears with the list data', async () => {
-	let posterCalls = 0;
-	fixture({
-		session: session(['status:read', 'library:read']),
-		movies: () => Response.json({ items: [movie(1, 'The Matrix')], total: 1 }),
-		poster: () => {
-			posterCalls++;
-			return posterCalls === 1
-				? Response.json({ status: 429, code: 'read_cap' }, { status: 429 })
-				: pixel();
-		}
-	});
-	await renderPage();
-	await expect
-		.element(page.getByText('The poster could not be loaded. Reload the page to try again.'))
-		.toBeVisible();
-	await page.getByRole('checkbox', { name: 'Monitored only' }).click();
-	await expect
-		.poll(() =>
-			page.getByText('The poster could not be loaded. Reload the page to try again.').query()
-		)
-		.toBeNull();
 });
 
 test('refresh names a refused key and a movie that left the library', async () => {

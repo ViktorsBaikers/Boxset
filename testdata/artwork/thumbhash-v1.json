@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "reference": {
+    "format": "thumbhash",
+    "commit": "a652ce6ed691242f459f468f0a8756cda3b90a82",
+    "license": "MIT"
+  },
+  "valid": [
+    {
+      "id": "poster-portrait",
+      "hash": "oLYFHQxwh3F4eId4iId4eIBxCOiH",
+      "bytes": 21,
+      "width": 23,
+      "height": 32,
+      "rgbaSha256": "54962af8939ce9836090dfce7958a2e544a113c5c6b5dd528232070e31b6e275"
+    },
+    {
+      "id": "backdrop-landscape",
+      "hash": "WXsGG4pwd3eNd3iIcI342Hg=",
+      "bytes": 17,
+      "width": 32,
+      "height": 14,
+      "rgbaSha256": "3baa64d0d14b8f6a2d19ec4343f9a0707a6aecf1573d9ecf6b78108bef9b9933"
+    },
+    {
+      "id": "alpha-portrait",
+      "hash": "JR6CAwBYf4l4mHd/d/d2d2+ViIiIiHg=",
+      "bytes": 23,
+      "width": 19,
+      "height": 32,
+      "rgbaSha256": "66359f510b9ee1d4af535081799f8174369ea11b911df14a228c6eb73f6defb9"
+    },
+    {
+      "id": "alpha-square",
+      "hash": "28iFHQoKgIeNiHiIiICNCCiI8fBRUA8P9Q==",
+      "bytes": 25,
+      "width": 32,
+      "height": 32,
+      "rgbaSha256": "8b613e56073a0fba910690ba6d70e3a78a21b925c1b9f35af33992c73ed90918"
+    },
+    {
+      "id": "square-dark",
+      "hash": "xfcBBwBaXa57eIh3h2h3eIh/fJ+Yl4kP",
+      "bytes": 24,
+      "width": 32,
+      "height": 32,
+      "rgbaSha256": "c3412df168b983385bf49b6441d477a155eb23bbbb3c2bd83d13242b2b59675b"
+    }
+  ],
+  "malformed": [
+    {
+      "id": "empty",
+      "hash": ""
+    },
+    {
+      "id": "short",
+      "hash": "JIAAAA=="
+    },
+    {
+      "id": "oversize",
+      "hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    {
+      "id": "truncated-bitpack",
+      "hash": "JIAAB4AQIDBAUA=="
+    }
+  ]
+}
