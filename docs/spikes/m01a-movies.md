@@ -68,3 +68,24 @@ supervisor-held signature is future MP-RUN work. `run` refuses
 resource/legal authority) executes only under separate root authorization
 after MP-HOST/MP-ENTRY/MP-CHILD/P010/P-WIRE. No child Docker socket, mount
 or public port is introduced by these entries.
+
+Wave-1 admission (DW SLICE-010 producer): `run` now performs real
+admission verification before its terminal `admission_required` refusal —
+pinned qBit image digest present, and the K02 ffprobe probe-check over
+`testdata/import/movie.mp4`. `probe-check` (top-level helper dispatch)
+rejects playlist signatures over the whole input before exec (case-insensitive
+`#EXTM3U`/`<mpd` anywhere, `ffconcat` prefix; post-exec `dash`/`hls`/
+`concat`/`sdp` denylist as defense in depth), verifies
+`internal/proof/ffprobe.pin` (strict 3-line path/version/sha256, capped read)
+and the pinned asset's sha256 and exact version over its one open fd, then
+probes over an inherited seekable input fd (`/dev/fd/4`, empirically the form
+ffprobe accepts under `-protocol_whitelist file`; `fd:3` requires the
+non-file `fd` protocol) with the asset itself exec'd via `/dev/fd/3`,
+minimal env, own process group, 30s kill-group timeout and 64 KiB
+output cap. Tokens: `playlist_rejected`, `ffprobe_pin_missing`,
+`ffprobe_pin_malformed`, `ffprobe_asset_missing`, `ffprobe_asset_mismatch`,
+`invalid_media`, and `movieproof probe ok format=<token>` on success. The
+stub fixture yields `invalid_media` from a verified asset (admission
+evidence in `run`, printed as `admission_ok`), never a probe-ok claim.
+Supervisor lifecycle, the real loop, and any MP-RUN/GATE claim remain
+wave-2 / root authorization.

@@ -340,3 +340,30 @@ admitted by root. Timing is the closed 9-component host journey (5 phases,
 9 gaps, bridge-inclusive import; child clocks never subtract host clocks).
 Offline/fixture success is never MP-RUN completion, and neither is a
 synthetic coherent set passing the reader form checks.
+
+`run` admission (wave-1, not MP-RUN): before the terminal
+`admission_required` refusal, the entry verifies the pinned qBit image
+digest (`docker image inspect` Id versus `internal/proof/qbit.image`) and
+the pinned ffprobe asset (`internal/proof/ffprobe.pin`: absolute path,
+exact version, sha256) by calling the helper's `probe-check` dispatch on
+`testdata/import/movie.mp4`. Success prints `admission_ok` and still ends
+`admission_required` (exit 9); any failure prints
+`admission_refused <token>` (`image_missing`, `ffprobe_pin_missing`,
+`ffprobe_pin_malformed`, `ffprobe_asset_missing`, `ffprobe_asset_mismatch`,
+`playlist_rejected`, `probe_path_rejected`, `probe_failed`) and the same
+terminal refusal. The 24-byte stub fixture is not valid media, so a
+verified asset surfaces as structured `invalid_media` from `probe-check`
+— that token is admission evidence for the asset, never a probe success.
+`probe-check` maps the K02/H09 discipline: the symlink-resolved input must
+stay inside `testdata/import/` (regular file, at most 1 MiB, seekable;
+opened `O_NONBLOCK|O_NOFOLLOW` so a FIFO cannot hang), the whole input is
+sniffed case-insensitively (`#EXTM3U` or `<mpd` anywhere, `ffconcat`
+prefix) and rejected before any exec, a post-exec denylist
+(`dash`/`hls`/`concat`/`sdp`) also rejects, and the pinned asset is opened
+once, hashed, and exec'd via that fd (`/dev/fd/3`, no PATH lookup, no
+pathname re-exec) with minimal environment (`PATH=/usr/bin:/bin`,
+`TZ=UTC`, `LANG=C`), its own process group, a 30s kill-group timeout,
+64 KiB capped output, `-protocol_whitelist file`, and the input as an
+inherited seekable fd (`/dev/fd/4`). Supervisor lifecycle
+and the real acquisition loop remain wave-2; nothing here claims MP-RUN
+or a GATE.
