@@ -90,7 +90,7 @@ func (s *SABnzbd) Add(ctx context.Context, submission Submission, artifact Artif
 	if submission.ClientID != s.cfg.ID || submission.Protocol != ProtocolUsenet || artifact.SizeBytes <= 0 || artifact.Open == nil {
 		return ItemRef{}, ErrConfigField
 	}
-	body, err := multipartArtifact(ctx, artifact, "name", submission.Title+".nzb", "application/x-nzb", []formField{
+	body, contentType, err := multipartArtifact(ctx, artifact, "name", submission.Title+".nzb", "application/x-nzb", []formField{
 		{name: "cat", value: s.cfg.Category},
 	}, randomBoundary)
 	if err != nil {
@@ -102,6 +102,7 @@ func (s *SABnzbd) Add(ctx context.Context, submission Submission, artifact Artif
 		Method:      http.MethodPost,
 		URL:         s.api("addfile", nil),
 		RequestBody: body,
+		ContentType: contentType,
 	}, nil)
 	if err != nil {
 		return ItemRef{}, err

@@ -2051,3 +2051,27 @@ func TestM06RelationTransport(t *testing.T) {
 		}
 	})
 }
+
+func TestClientContentType(t *testing.T) {
+	var contentTypes []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		contentTypes = append(contentTypes, r.Header.Get("Content-Type"))
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	client, _ := newTestClient(loopbackResolver(), nil)
+	ops := []Op{
+		{Target: approvedTarget(t, srv), Method: http.MethodPost, URL: mustURL(t, srv.URL+"/form"), Body: "a=b", ContentType: "application/x-www-form-urlencoded"},
+		{Target: approvedTarget(t, srv), Method: http.MethodPost, URL: mustURL(t, srv.URL+"/bare"), Body: "a=b"},
+		{Target: approvedTarget(t, srv), Method: http.MethodGet, URL: mustURL(t, srv.URL+"/read"), Safe: true},
+	}
+	for _, op := range ops {
+		if _, err := client.Do(context.Background(), op, nil); err != nil {
+			t.Fatalf("do %s %s: %v", op.Method, op.URL.Path, err)
+		}
+	}
+	want := []string{"application/x-www-form-urlencoded", "", ""}
+	if !slices.Equal(contentTypes, want) {
+		t.Fatalf("Content-Type headers = %q, want %q", contentTypes, want)
+	}
+}

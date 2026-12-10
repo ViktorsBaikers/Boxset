@@ -147,7 +147,10 @@ type Op struct {
 	Method string
 	URL    *url.URL
 	Body   string
-	Safe   bool
+	// ContentType, when non-empty, is sent verbatim as the Content-Type
+	// header. Empty sends no Content-Type, as a bodyless request needs none.
+	ContentType string
+	Safe        bool
 
 	// The scope a read merges on: two reads of this destination and operation
 	// share one wire request only when every one of these is equal.
@@ -959,6 +962,9 @@ func (c *Client) exchange(ctx context.Context, op Op, hop *url.URL, approved Ori
 		request.ContentLength = op.RequestBody.Length
 	}
 	request.Header.Set("User-Agent", c.userAgent())
+	if op.ContentType != "" {
+		request.Header.Set("Content-Type", op.ContentType)
+	}
 	if credentialHeader != "" {
 		request.Header.Set(credentialHeader, credentialValue)
 	}
@@ -1129,6 +1135,7 @@ func flightKey(op Op) [sha256.Size]byte {
 	field(op.URL.EscapedPath())
 	field(credentialFreeQuery(op))
 	field(op.Body)
+	field(op.ContentType)
 	field(op.Language)
 	field(op.Representation)
 	var key [sha256.Size]byte

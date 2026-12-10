@@ -67,11 +67,12 @@ func (q *QBittorrent) login(ctx context.Context) error {
 	}
 	form := url.Values{"username": {string(q.creds["username"])}, "password": {string(q.creds["password"])}}.Encode()
 	op := outbound.Op{
-		Name:   "qbittorrent.login",
-		Target: q.target(),
-		Method: http.MethodPost,
-		URL:    &url.URL{Scheme: q.cfg.OriginScheme, Host: net.JoinHostPort(q.cfg.OriginHost, strconv.Itoa(q.cfg.OriginPort)), Path: "/api/v2/auth/login"},
-		Body:   form,
+		Name:        "qbittorrent.login",
+		Target:      q.target(),
+		Method:      http.MethodPost,
+		URL:         &url.URL{Scheme: q.cfg.OriginScheme, Host: net.JoinHostPort(q.cfg.OriginHost, strconv.Itoa(q.cfg.OriginPort)), Path: "/api/v2/auth/login"},
+		Body:        form,
+		ContentType: "application/x-www-form-urlencoded",
 	}
 	response, err := q.http.Do(ctx, op, nil)
 	if err != nil {
@@ -152,7 +153,7 @@ func (q *QBittorrent) Add(ctx context.Context, submission Submission, artifact A
 	if err := q.login(ctx); err != nil {
 		return ItemRef{}, err
 	}
-	body, err := multipartArtifact(ctx, artifact, "torrents", submission.Title+".torrent", "application/x-bittorrent", []formField{
+	body, contentType, err := multipartArtifact(ctx, artifact, "torrents", submission.Title+".torrent", "application/x-bittorrent", []formField{
 		{name: "category", value: q.cfg.Category},
 		{name: "paused", value: q.cfg.Settings["startPaused"]},
 	}, randomBoundary)
@@ -164,6 +165,7 @@ func (q *QBittorrent) Add(ctx context.Context, submission Submission, artifact A
 		Method:      http.MethodPost,
 		URL:         &url.URL{Scheme: q.cfg.OriginScheme, Host: net.JoinHostPort(q.cfg.OriginHost, strconv.Itoa(q.cfg.OriginPort)), Path: "/api/v2/torrents/add"},
 		RequestBody: body,
+		ContentType: contentType,
 	})
 	if err != nil {
 		return ItemRef{}, err
@@ -186,10 +188,11 @@ func (q *QBittorrent) AddMagnet(ctx context.Context, submission Submission, magn
 		return ItemRef{}, err
 	}
 	response, err := q.authenticated(ctx, outbound.Op{
-		Name:   "qbittorrent.add_magnet",
-		Method: http.MethodPost,
-		URL:    &url.URL{Scheme: q.cfg.OriginScheme, Host: net.JoinHostPort(q.cfg.OriginHost, strconv.Itoa(q.cfg.OriginPort)), Path: "/api/v2/torrents/add"},
-		Body:   url.Values{"urls": {magnet}}.Encode(),
+		Name:        "qbittorrent.add_magnet",
+		Method:      http.MethodPost,
+		URL:         &url.URL{Scheme: q.cfg.OriginScheme, Host: net.JoinHostPort(q.cfg.OriginHost, strconv.Itoa(q.cfg.OriginPort)), Path: "/api/v2/torrents/add"},
+		Body:        url.Values{"urls": {magnet}}.Encode(),
+		ContentType: "application/x-www-form-urlencoded",
 	})
 	if err != nil {
 		// Keep the caller's own end as the refusal cause instead of an opaque
@@ -259,10 +262,11 @@ func (q *QBittorrent) Remove(ctx context.Context, ref ItemRef) error {
 	}
 	form := url.Values{"hashes": {ref.ItemID}, "deleteFiles": {"false"}}.Encode()
 	_, err := q.authenticated(ctx, outbound.Op{
-		Name:   "qbittorrent.delete",
-		Method: http.MethodPost,
-		URL:    &url.URL{Scheme: q.cfg.OriginScheme, Host: net.JoinHostPort(q.cfg.OriginHost, strconv.Itoa(q.cfg.OriginPort)), Path: "/api/v2/torrents/delete"},
-		Body:   form,
+		Name:        "qbittorrent.delete",
+		Method:      http.MethodPost,
+		URL:         &url.URL{Scheme: q.cfg.OriginScheme, Host: net.JoinHostPort(q.cfg.OriginHost, strconv.Itoa(q.cfg.OriginPort)), Path: "/api/v2/torrents/delete"},
+		Body:        form,
+		ContentType: "application/x-www-form-urlencoded",
 	})
 	return err
 }
@@ -309,27 +313,28 @@ func multipartFraming(boundary, field, filename, contentType string, fields []fo
 	return prefix.Bytes(), []byte("\r\n--" + boundary + "--\r\n")
 }
 
-// multipartArtifact builds one exact-length multipart body. Each physical
-// attempt asks boundary for a fresh token, refuses an artifact containing it,
-// and opens the artifact afresh at byte zero for the streamed part. The boundary
-// generator must return a fixed-length token so the exact length stays constant.
-func multipartArtifact(ctx context.Context, artifact Artifact, field, filename, contentType string, fields []formField, boundary func() (string, error)) (*outbound.BodySource, error) {
+// multipartArtifact builds one exact-length multipart body and returns its
+// Content-Type value. The boundary is generated once, here, so the header can
+// name the exact boundary every attempt frames with; each Open still refuses
+// an artifact containing it. The boundary generator must return a
+// fixed-length token so the exact length stays constant.
+func multipartArtifact(ctx context.Context, artifact Artifact, field, filename, contentType string, fields []formField, boundary func() (string, error)) (*outbound.BodySource, string, error) {
 	if artifact.Open == nil || artifact.SizeBytes <= 0 {
-		return nil, ErrConfigField
+		return nil, "", ErrConfigField
 	}
 	sample := multipartBoundaryPrefix + strings.Repeat("0", multipartBoundaryBytes*2)
+	token, err := boundary()
+	if err != nil {
+		return nil, "", err
+	}
+	if len(token) != len(sample) {
+		return nil, "", ErrConfigField
+	}
 	head, tail := multipartFraming(sample, field, filename, contentType, fields)
 	length := int64(len(head)) + artifact.SizeBytes + int64(len(tail))
 	return &outbound.BodySource{
 		Length: length,
 		Open: func(ctx context.Context) (io.ReadCloser, error) {
-			token, err := boundary()
-			if err != nil {
-				return nil, err
-			}
-			if len(token) != len(sample) {
-				return nil, ErrConfigField
-			}
 			scan, err := artifact.Open(ctx)
 			if err != nil {
 				return nil, err
@@ -352,7 +357,7 @@ func multipartArtifact(ctx context.Context, artifact Artifact, field, filename, 
 			}
 			return &joinedReadCloser{Reader: io.MultiReader(bytes.NewReader(head), file, bytes.NewReader(tail)), close: file.Close}, nil
 		},
-	}, nil
+	}, "multipart/form-data; boundary=" + token, nil
 }
 
 // readerContains reports whether the stream carries the needle, keeping only

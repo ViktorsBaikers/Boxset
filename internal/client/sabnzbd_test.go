@@ -17,6 +17,7 @@ type sabExchange struct {
 	method string
 	body   []byte
 	query  url.Values
+	header http.Header
 }
 
 func newSABDriverServer(t *testing.T, addResponse, queueResponse string) (*httptest.Server, *[]sabExchange, *sync.Mutex) {
@@ -27,7 +28,7 @@ func newSABDriverServer(t *testing.T, addResponse, queueResponse string) (*httpt
 		body, _ := io.ReadAll(r.Body)
 		query := r.URL.Query()
 		mu.Lock()
-		exchanges = append(exchanges, sabExchange{method: r.Method, body: body, query: query})
+		exchanges = append(exchanges, sabExchange{method: r.Method, body: body, query: query, header: r.Header.Clone()})
 		mu.Unlock()
 		switch query.Get("mode") {
 		case "version":
@@ -147,6 +148,10 @@ func TestSABnzbdAddFraming(t *testing.T) {
 		}
 	}
 	assertMultipartBody(t, add.body, artifactBytes, "name", "Release.nzb", "application/x-nzb", []formField{{name: "cat", value: "tv"}})
+	boundary := string(add.body[2:bytes.Index(add.body, []byte("\r\n"))])
+	if got, want := add.header.Get("Content-Type"), "multipart/form-data; boundary="+boundary; got != want {
+		t.Fatalf("add Content-Type = %q, want %q", got, want)
+	}
 }
 
 func TestSABnzbdVersionRefusal(t *testing.T) {

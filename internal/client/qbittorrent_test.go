@@ -132,6 +132,12 @@ func TestQBittorrentSyncLocateRemove(t *testing.T) {
 	if cookie := remove.header.Get("Cookie"); cookie != "SID=session" {
 		t.Fatalf("remove cookie = %q, want SID=session", cookie)
 	}
+	if got := login.header.Get("Content-Type"); got != "application/x-www-form-urlencoded" {
+		t.Fatalf("login Content-Type = %q, want application/x-www-form-urlencoded", got)
+	}
+	if got := remove.header.Get("Content-Type"); got != "application/x-www-form-urlencoded" {
+		t.Fatalf("remove Content-Type = %q, want application/x-www-form-urlencoded", got)
+	}
 }
 
 func TestQBittorrentAddRefusals(t *testing.T) {
@@ -187,6 +193,9 @@ func TestQBittorrentAddMagnet(t *testing.T) {
 		}
 		if want := (url.Values{"urls": []string{magnet}}).Encode(); string(add.body) != want {
 			t.Fatalf("add body = %q, want %q", add.body, want)
+		}
+		if got := add.header.Get("Content-Type"); got != "application/x-www-form-urlencoded" {
+			t.Fatalf("add Content-Type = %q, want application/x-www-form-urlencoded", got)
 		}
 		if want := server.Listener.Addr().String(); add.host != want {
 			t.Fatalf("add host = %q, want the configured origin %q", add.host, want)
@@ -307,7 +316,7 @@ func TestMultipartArtifactBoundary(t *testing.T) {
 	fields := []formField{{name: "category", value: "movies"}}
 
 	collided := torrentArtifact([]byte("payload " + boundary + " tail"))
-	source, err := multipartArtifact(t.Context(), collided, "torrents", "Release.torrent", "application/x-bittorrent", fields, generator)
+	source, _, err := multipartArtifact(t.Context(), collided, "torrents", "Release.torrent", "application/x-bittorrent", fields, generator)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +328,7 @@ func TestMultipartArtifactBoundary(t *testing.T) {
 	// its overlap tail between reads.
 	straddle := bytes.Repeat([]byte("a"), 40000)
 	copy(straddle[32767:], boundary)
-	straddleSource, err := multipartArtifact(t.Context(), torrentArtifact(straddle), "torrents", "Release.torrent", "application/x-bittorrent", fields, generator)
+	straddleSource, _, err := multipartArtifact(t.Context(), torrentArtifact(straddle), "torrents", "Release.torrent", "application/x-bittorrent", fields, generator)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,16 +339,12 @@ func TestMultipartArtifactBoundary(t *testing.T) {
 	// The framing length is fixed, so a generator of a different token length is
 	// refused before any artifact byte is framed.
 	shortGenerator := func() (string, error) { return multipartBoundaryPrefix + "short", nil }
-	shortSource, err := multipartArtifact(t.Context(), torrentArtifact([]byte("payload")), "torrents", "Release.torrent", "application/x-bittorrent", fields, shortGenerator)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := shortSource.Open(t.Context()); !errors.Is(err, ErrConfigField) {
+	if _, _, err := multipartArtifact(t.Context(), torrentArtifact([]byte("payload")), "torrents", "Release.torrent", "application/x-bittorrent", fields, shortGenerator); !errors.Is(err, ErrConfigField) {
 		t.Fatalf("wrong-length boundary = %v, want ErrConfigField", err)
 	}
 
 	clean := []byte("payload without a collision")
-	cleanSource, err := multipartArtifact(t.Context(), torrentArtifact(clean), "torrents", "Release.torrent", "application/x-bittorrent", fields, generator)
+	cleanSource, cleanContentType, err := multipartArtifact(t.Context(), torrentArtifact(clean), "torrents", "Release.torrent", "application/x-bittorrent", fields, generator)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,6 +362,9 @@ func TestMultipartArtifactBoundary(t *testing.T) {
 	assertMultipartBody(t, body, clean, "torrents", "Release.torrent", "application/x-bittorrent", fields)
 	if int64(len(body)) != cleanSource.Length {
 		t.Fatalf("body length = %d, want %d", len(body), cleanSource.Length)
+	}
+	if want := "multipart/form-data; boundary=" + boundary; cleanContentType != want {
+		t.Fatalf("multipart Content-Type = %q, want %q", cleanContentType, want)
 	}
 }
 
@@ -384,5 +392,34 @@ func assertMultipartBody(t *testing.T, body, artifact []byte, field, filename, c
 	}
 	if count := bytes.Count(body, artifact); count != 1 {
 		t.Fatalf("artifact occurrences = %d, want 1", count)
+	}
+}
+
+func TestQBittorrentAddContentType(t *testing.T) {
+	server, exchanges, mu := newQbitTestServer(t, "Ok.")
+	driver := newQbitDriver(t, server, map[string][]byte{"username": []byte("admin"), "password": []byte("s3cret")})
+	data := []byte("d4:infod4:name4:testee")
+	ref, err := driver.Add(t.Context(), Submission{ClientID: "cinema", Title: "Release", Protocol: ProtocolTorrent}, torrentArtifact(data))
+	if err != nil || ref.ClientID != "cinema" {
+		t.Fatalf("add = %+v, %v", ref, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var add *qbitExchange
+	for i := range *exchanges {
+		if (*exchanges)[i].path == "/api/v2/torrents/add" {
+			add = &(*exchanges)[i]
+		}
+	}
+	if add == nil {
+		t.Fatal("no add exchange recorded")
+	}
+	contentType := add.header.Get("Content-Type")
+	boundary, ok := strings.CutPrefix(contentType, "multipart/form-data; boundary=")
+	if !ok || boundary == "" {
+		t.Fatalf("add Content-Type = %q, want multipart/form-data with boundary", contentType)
+	}
+	if want := "--" + boundary + "\r\n"; !bytes.HasPrefix(add.body, []byte(want)) {
+		t.Fatalf("add body does not open with the Content-Type boundary %q: %q", boundary, add.body[:min(len(add.body), 64)])
 	}
 }
