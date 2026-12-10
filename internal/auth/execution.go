@@ -13,15 +13,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
 // CurrentAuthority is the one current-configuration resolver Server supplies.
-// At this capability's cut it answers only the reconciled bypass snapshot; later
-// capabilities extend the same interface atomically with their real owners.
+// It answers the reconciled bypass snapshot and the standing slot-automation
+// recheck; later capabilities extend the same interface atomically.
 type CurrentAuthority interface {
 	CurrentBypass() (BypassConfig, bool)
+	RecheckSlotAutomation(context.Context, *sql.Tx, AutomationSlotRef, ExecutionBinding, time.Time) error
 }
 
 // ExecutionOrigin is the exclusive durable authority origin of one auth_execution
@@ -45,6 +47,45 @@ type ExecutionBinding struct {
 	PayloadSHA256 string
 	BindingSHA256 string
 }
+
+// AutomationSlotRef names the persisted slot-automation owner an accepted
+// finite Follow was captured under. The namespace is fixed to the one Series
+// scope owner; the IDs and restore epoch are canonical local values, never a
+// retained browser credential.
+type AutomationSlotRef struct {
+	ScopeNamespace string
+	ScopeID        int64
+	ScopeRevision  int64
+	TitleID        int64
+	SlotID         int64
+	RestoreEpoch   int64
+}
+
+// Validate checks the exact automation reference shape without reading the
+// database. The fixed namespace is the only one this capability admits.
+func (r AutomationSlotRef) Validate() error {
+	if r.ScopeNamespace != AutomationScopeNamespace || r.ScopeID <= 0 || r.ScopeRevision <= 0 ||
+		r.TitleID <= 0 || r.SlotID <= 0 || r.RestoreEpoch <= 0 {
+		return ErrAutomationDenied
+	}
+	return nil
+}
+
+// AutomationScopeNamespace is the sole namespace an automation slot names.
+const AutomationScopeNamespace = "library.series_scope_policy"
+
+// ExecutionID names one persisted automation slot row. It is never an
+// auth_execution ID: the additive relation keeps the two namespaces apart.
+type ExecutionID int64
+
+var (
+	// ErrAutomationUnavailable: no current slot-automation delegate is attached.
+	ErrAutomationUnavailable = errors.New("auth: automation delegate unavailable")
+	// ErrAutomationDenied: the automation reference or current policy refused.
+	ErrAutomationDenied = errors.New("auth: automation slot denied")
+	// ErrAutomationStale: the retained automation owner moved or expired.
+	ErrAutomationStale = errors.New("auth: automation slot stale")
+)
 
 // ClientPolicyRef names the originally saved configured-removal policy a
 // client_policy execution was accepted under. Field evidence lives in the
@@ -521,4 +562,124 @@ func HostAllowed(hostport string, allowed []string) bool {
 		}
 	}
 	return false
+}
+
+// CaptureAutomationExecution records one standing slot-automation owner in the
+// caller's transaction. It keeps auth_execution and every incumbent origin
+// untouched. A changed accepted scope revokes the previous active owner before
+// the new row is written. The current authority callback runs in the same
+// transaction, after the row exists, so a refused policy leaves neither row.
+func CaptureAutomationExecution(ctx context.Context, tx *sql.Tx, ref AutomationSlotRef, binding ExecutionBinding, now time.Time, authority CurrentAuthority) (ExecutionID, error) {
+	if tx == nil || authority == nil {
+		return 0, ErrAutomationUnavailable
+	}
+	if err := ref.Validate(); err != nil {
+		return 0, err
+	}
+	if err := validateAutomationBinding(binding); err != nil {
+		return 0, err
+	}
+	var epoch int64
+	if err := tx.QueryRowContext(ctx, `SELECT restore_epoch FROM installation WHERE id = 1`).Scan(&epoch); err != nil {
+		return 0, fmt.Errorf("auth: read restore epoch: %w", err)
+	}
+	if epoch != ref.RestoreEpoch {
+		return 0, fmt.Errorf("%w: restore epoch", ErrAutomationDenied)
+	}
+	var id int64
+	var ns string
+	var scopeID, scopeRevision, titleID, slotID, rowEpoch int64
+	var expires sql.NullInt64
+	err := tx.QueryRowContext(ctx, `
+		SELECT id, scope_namespace, scope_id, scope_revision, title_id, slot_id, restore_epoch, expires_at
+		FROM auth_automation_slot WHERE title_id = ? AND slot_id = ? AND state = 'active'`,
+		ref.TitleID, ref.SlotID).
+		Scan(&id, &ns, &scopeID, &scopeRevision, &titleID, &slotID, &rowEpoch, &expires)
+	switch {
+	case err == nil:
+		if ns == ref.ScopeNamespace && scopeID == ref.ScopeID && scopeRevision == ref.ScopeRevision &&
+			titleID == ref.TitleID && slotID == ref.SlotID && rowEpoch == ref.RestoreEpoch &&
+			(!expires.Valid || expires.Int64 > now.Unix()) {
+			if err := authority.RecheckSlotAutomation(ctx, tx, ref, binding, now); err != nil {
+				return 0, err
+			}
+			return ExecutionID(id), nil
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE auth_automation_slot SET state = 'revoked', revoked_at = ?, revision = revision + 1
+			WHERE id = ? AND state = 'active'`, now.Unix(), id); err != nil {
+			return 0, fmt.Errorf("auth: revoke automation slot: %w", err)
+		}
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return 0, fmt.Errorf("auth: read automation slot: %w", err)
+	}
+	var next int64
+	if err := tx.QueryRowContext(ctx, `
+		INSERT INTO auth_automation_slot
+			(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, NULL)
+		RETURNING id`,
+		ref.TitleID, ref.SlotID, ref.RestoreEpoch, ref.ScopeNamespace, ref.ScopeID, ref.ScopeRevision, now.Unix()).Scan(&next); err != nil {
+		return 0, fmt.Errorf("auth: insert automation slot: %w", err)
+	}
+	if err := authority.RecheckSlotAutomation(ctx, tx, ref, binding, now); err != nil {
+		return 0, err
+	}
+	return ExecutionID(next), nil
+}
+
+// RecheckAutomationExecution reloads one retained automation owner and runs the
+// current policy check. It never trusts a caller-supplied existence claim: a
+// revoked, expired, foreign-epoch or wrong-binding row denies.
+func RecheckAutomationExecution(ctx context.Context, tx *sql.Tx, id ExecutionID, binding ExecutionBinding, now time.Time, authority CurrentAuthority) error {
+	if tx == nil || authority == nil || id <= 0 {
+		return ErrAutomationUnavailable
+	}
+	if err := validateAutomationBinding(binding); err != nil {
+		return err
+	}
+	var ref AutomationSlotRef
+	var state string
+	var expires sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT scope_namespace, scope_id, scope_revision, title_id, slot_id, restore_epoch, state, expires_at
+		FROM auth_automation_slot WHERE id = ?`, int64(id)).
+		Scan(&ref.ScopeNamespace, &ref.ScopeID, &ref.ScopeRevision, &ref.TitleID, &ref.SlotID,
+			&ref.RestoreEpoch, &state, &expires); err != nil {
+		return fmt.Errorf("%w: automation slot", ErrAutomationStale)
+	}
+	if state != "active" || (expires.Valid && expires.Int64 <= now.Unix()) {
+		return fmt.Errorf("%w: automation state", ErrAutomationStale)
+	}
+	var epoch int64
+	if err := tx.QueryRowContext(ctx, `SELECT restore_epoch FROM installation WHERE id = 1`).Scan(&epoch); err != nil {
+		return fmt.Errorf("auth: read restore epoch: %w", err)
+	}
+	if epoch != ref.RestoreEpoch {
+		return fmt.Errorf("%w: restore epoch", ErrAutomationStale)
+	}
+	return authority.RecheckSlotAutomation(ctx, tx, ref, binding, now)
+}
+
+// RevokeAutomationExecution retires one owner without touching accepted work.
+func RevokeAutomationExecution(ctx context.Context, tx *sql.Tx, id ExecutionID, now time.Time) error {
+	if tx == nil || id <= 0 {
+		return ErrAutomationDenied
+	}
+	_, err := tx.ExecContext(ctx, `
+		UPDATE auth_automation_slot SET state = 'revoked', revoked_at = ?, revision = revision + 1
+		WHERE id = ? AND state = 'active'`, now.Unix(), int64(id))
+	return err
+}
+
+func validateAutomationBinding(binding ExecutionBinding) error {
+	if binding.OperationKind != "search" || binding.ResourceKind != "indexer.search_campaign" ||
+		binding.OperationID <= 0 || binding.ResourceID <= 0 || binding.OperationID != binding.ResourceID {
+		return ErrAutomationDenied
+	}
+	if !isDigest(binding.PayloadSHA256) || !isDigest(binding.BindingSHA256) {
+		return ErrAutomationDenied
+	}
+	return nil
 }

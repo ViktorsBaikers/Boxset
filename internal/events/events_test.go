@@ -49,6 +49,9 @@ func (a *currentAuthority) CurrentBypass() (auth.BypassConfig, bool) {
 	defer a.mu.Unlock()
 	return a.cfg, true
 }
+func (a *currentAuthority) RecheckSlotAutomation(context.Context, *sql.Tx, auth.AutomationSlotRef, auth.ExecutionBinding, time.Time) error {
+	return auth.ErrAutomationUnavailable
+}
 
 func (a *currentAuthority) set(cfg auth.BypassConfig) {
 	a.mu.Lock()

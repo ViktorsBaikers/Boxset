@@ -137,6 +137,9 @@ type fixedAuthority struct {
 }
 
 func (f fixedAuthority) CurrentBypass() (auth.BypassConfig, bool) { return f.cfg, f.ok }
+func (f fixedAuthority) RecheckSlotAutomation(context.Context, *sql.Tx, auth.AutomationSlotRef, auth.ExecutionBinding, time.Time) error {
+	return auth.ErrAutomationUnavailable
+}
 
 type clientFixture struct {
 	db      *store.DB

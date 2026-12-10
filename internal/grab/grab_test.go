@@ -37,6 +37,9 @@ const validNZB = `<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/20
 type grabAuthority struct{ cfg auth.BypassConfig }
 
 func (a grabAuthority) CurrentBypass() (auth.BypassConfig, bool) { return a.cfg, true }
+func (a grabAuthority) RecheckSlotAutomation(context.Context, *sql.Tx, auth.AutomationSlotRef, auth.ExecutionBinding, time.Time) error {
+	return auth.ErrAutomationUnavailable
+}
 
 type grabFixture struct {
 	db        *store.DB

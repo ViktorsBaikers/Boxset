@@ -7,10 +7,17 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/install"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
+
+// testAuthority denies automation rechecks: snapshot fakes grant no standing
+// slot authority. The production Server delegate is the only real checker.
+func (a testAuthority) RecheckSlotAutomation(context.Context, *sql.Tx, AutomationSlotRef, ExecutionBinding, time.Time) error {
+	return ErrAutomationUnavailable
+}
 
 func TestCurrentAuthorityRevisionSources(t *testing.T) {
 	ctx := context.Background()
@@ -332,4 +339,232 @@ func TestSourceCopyJournalConsumer(t *testing.T) {
 	if err != nil || kind != install.JournalKindSourceCopy {
 		t.Fatalf("auth journal dispatch = %q, %v", kind, err)
 	}
+}
+
+// slotAuthority is the auth test's current delegate. It proves the additive
+// owner row exists and is active in the caller's transaction; the concrete
+// Server/Library delegate is exercised in the server package.
+type slotAuthority struct{ deny bool }
+
+func (slotAuthority) CurrentBypass() (BypassConfig, bool) { return BypassConfig{}, false }
+
+func (a slotAuthority) RecheckSlotAutomation(ctx context.Context, tx *sql.Tx, ref AutomationSlotRef, binding ExecutionBinding, now time.Time) error {
+	if a.deny {
+		return ErrAutomationDenied
+	}
+	if binding.OperationKind != "search" || binding.ResourceKind != "indexer.search_campaign" ||
+		binding.OperationID != binding.ResourceID {
+		return ErrAutomationDenied
+	}
+	var n int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT count(*) FROM auth_automation_slot
+		WHERE title_id = ? AND slot_id = ? AND scope_namespace = ? AND scope_id = ?
+			AND scope_revision = ? AND restore_epoch = ? AND state = 'active'`,
+		ref.TitleID, ref.SlotID, ref.ScopeNamespace, ref.ScopeID, ref.ScopeRevision, ref.RestoreEpoch).Scan(&n); err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrAutomationDenied
+	}
+	return nil
+}
+
+// TestExecutionAuthority proves the additive automation owner: capture is
+// idempotent for one accepted scope, a new scope revokes the old head, and a
+// revoked, expired, foreign-epoch or wrong-binding owner denies.
+func TestExecutionAuthority(t *testing.T) {
+	t.Run("SlotAutomation", func(t *testing.T) {
+		ctx := t.Context()
+		db := openStore(t, t.TempDir())
+		now := time.Unix(1_700_000_000, 0)
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tvdb:77', 'series', 'Auth Follow')`); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language)
+				VALUES (10, 1, 'hd', 'HD', 'HD-1080p', 1, 'local', 1, 'en', 'en')`)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var epoch int64
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT restore_epoch FROM installation WHERE id = 1`).Scan(&epoch)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ref := AutomationSlotRef{ScopeNamespace: AutomationScopeNamespace, ScopeID: 5, ScopeRevision: 1, TitleID: 1, SlotID: 10, RestoreEpoch: epoch}
+		binding := ExecutionBinding{
+			OperationKind: "search", OperationID: 42, ResourceKind: "indexer.search_campaign", ResourceID: 42,
+			PayloadSHA256: strings.Repeat("a", 64), BindingSHA256: strings.Repeat("b", 64),
+		}
+		var first ExecutionID
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			id, err := CaptureAutomationExecution(ctx, tx, ref, binding, now, slotAuthority{})
+			first = id
+			return err
+		}); err != nil || first <= 0 {
+			t.Fatalf("capture = %d, %v", first, err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			again, err := CaptureAutomationExecution(ctx, tx, ref, binding, now, slotAuthority{})
+			if err != nil {
+				return err
+			}
+			if again != first {
+				t.Fatalf("duplicate capture = %d, want %d", again, first)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		next := ref
+		next.ScopeRevision = 2
+		var second ExecutionID
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			id, err := CaptureAutomationExecution(ctx, tx, next, binding, now, slotAuthority{})
+			second = id
+			return err
+		}); err != nil || second <= first {
+			t.Fatalf("new scope capture = %d, %v", second, err)
+		}
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			var active, revoked int64
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM auth_automation_slot WHERE state = 'active'`).Scan(&active); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM auth_automation_slot WHERE state = 'revoked'`).Scan(&revoked); err != nil {
+				return err
+			}
+			if active != 1 || revoked != 1 {
+				t.Fatalf("automation rows: active=%d revoked=%d, want 1/1", active, revoked)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return RecheckAutomationExecution(ctx, tx, first, binding, now, slotAuthority{})
+		}); !errors.Is(err, ErrAutomationStale) {
+			t.Fatalf("revoked recheck = %v, want stale", err)
+		}
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return RecheckAutomationExecution(ctx, tx, second, binding, now, slotAuthority{})
+		}); err != nil {
+			t.Fatalf("current recheck: %v", err)
+		}
+		wrong := binding
+		wrong.OperationKind = "grab"
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return RecheckAutomationExecution(ctx, tx, second, wrong, now, slotAuthority{})
+		}); !errors.Is(err, ErrAutomationDenied) {
+			t.Fatalf("wrong binding = %v, want denied", err)
+		}
+		if _, err := CaptureAutomationExecution(ctx, nil, ref, binding, now, slotAuthority{}); !errors.Is(err, ErrAutomationUnavailable) {
+			t.Fatalf("nil transaction = %v, want unavailable", err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := CaptureAutomationExecution(ctx, tx, ref, binding, now, nil)
+			return err
+		}); !errors.Is(err, ErrAutomationUnavailable) {
+			t.Fatalf("missing delegate = %v, want unavailable", err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE auth_automation_slot SET created_at = ?, expires_at = ? WHERE state = 'active'`, now.Unix()-100, now.Unix()-1)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return RecheckAutomationExecution(ctx, tx, second, binding, now, slotAuthority{})
+		}); !errors.Is(err, ErrAutomationStale) {
+			t.Fatalf("expired recheck = %v, want stale", err)
+		}
+		// An expired head is revoked and replaced without tripping the
+		// one-active-owner unique index.
+		var third ExecutionID
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			id, err := CaptureAutomationExecution(ctx, tx, next, binding, now, slotAuthority{})
+			third = id
+			return err
+		}); err != nil || third <= second {
+			t.Fatalf("expired-head capture = %d, %v", third, err)
+		}
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			var active int64
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM auth_automation_slot WHERE state = 'active'`).Scan(&active); err != nil {
+				return err
+			}
+			if active != 1 {
+				t.Fatalf("active owners after expired capture = %d, want 1", active)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// A refusing current policy rolls the new head back, leaving the prior
+		// owner and no partial row.
+		denied := next
+		denied.ScopeRevision = 3
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := CaptureAutomationExecution(ctx, tx, denied, binding, now, slotAuthority{deny: true})
+			return err
+		}); !errors.Is(err, ErrAutomationDenied) {
+			t.Fatalf("denied capture = %v, want denied", err)
+		}
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			var active, scoped int64
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM auth_automation_slot WHERE state = 'active'`).Scan(&active); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM auth_automation_slot WHERE scope_revision = 3`).Scan(&scoped); err != nil {
+				return err
+			}
+			if active != 1 || scoped != 0 {
+				t.Fatalf("denied capture left active=%d scoped=%d", active, scoped)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// A foreign auth_execution row with the same numeric ID is a different
+		// namespace and cannot satisfy or disturb the automation owner.
+		var installation string
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		key := strings.Repeat("c", 64)
+		digest := strings.Repeat("d", 64)
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO auth_execution
+				(id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id,
+				 subject_kind, subject_key, subject_user_id, credential_kind, credential_revision,
+				 permission_revision, identity_config_revision, restore_epoch, accepted_rights,
+				 payload_sha256, binding_sha256, expires_at, created_at)
+				VALUES (?, ?, 'user_execution', 'client_remove', 1, 'client_item', 1, 'user', ?, 7,
+				 'key', 1, 2, 3, ?, '["library:manage"]', ?, ?, 99, 1)`,
+				int64(third), installation, key, epoch, digest, digest)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return RecheckAutomationExecution(ctx, tx, third, binding, now, slotAuthority{})
+		}); err != nil {
+			t.Fatalf("equal-numeric foreign auth row disturbed automation: %v", err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			return RevokeAutomationExecution(ctx, tx, third, now)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return RecheckAutomationExecution(ctx, tx, third, binding, now, slotAuthority{})
+		}); !errors.Is(err, ErrAutomationStale) {
+			t.Fatalf("revoked recheck = %v, want stale", err)
+		}
+	})
 }

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/redact"
@@ -39,6 +40,9 @@ const (
 	rssFeedPage = 100
 	// maxPhysicalPerQuery is the recorded per-query attempt ceiling.
 	maxPhysicalPerQuery = 3
+	// followRunLease stops a second worker claiming the same occurrence while
+	// one finite run is in flight. A failed run releases it immediately.
+	followRunLease = 10 * time.Minute
 	// grabSelectionTTLSeconds bounds how long a completed interactive search's
 	// releases stay selectable. A grab after it is release_expired, so the user
 	// runs a targeted re-search instead of grabbing stale data.
@@ -250,6 +254,8 @@ func (s *Source) RSS(ctx context.Context, id SourceID, storedMinutes int, park f
 // close the search. RSS and Search differ only in the endpoint they build and the
 // search they open.
 func (s *Source) runRead(ctx context.Context, row storedb.IndexerConfig, origin outbound.Origin, endpoint *url.URL, opName string, park func(context.Context, func(context.Context) error) error, interactive bool, open func() (SearchID, QueryID, error)) (RSSResult, error) {
+	// Decrypt before any accepted search/query row exists: a missing or
+	// undecryptable key must leave the ledger empty and the campaign idle.
 	credential, err := s.credential(ctx, row)
 	if err != nil {
 		return RSSResult{}, err
@@ -258,9 +264,34 @@ func (s *Source) runRead(ctx context.Context, row storedb.IndexerConfig, origin 
 	if err != nil {
 		return RSSResult{}, err
 	}
+	return s.readAccepted(ctx, row, origin, endpoint, opName, park, interactive, searchID, queryID, credential, nil, false)
+}
+
+// readAccepted runs one already-accepted search and query. guard, when set,
+// rechecks current authority immediately before every physical reservation.
+func (s *Source) readAccepted(ctx context.Context, row storedb.IndexerConfig, origin outbound.Origin, endpoint *url.URL, opName string, park func(context.Context, func(context.Context) error) error, interactive bool, searchID SearchID, queryID QueryID, credential *outbound.Credential, guard func(context.Context) error, follow bool) (RSSResult, error) {
 	secretID, secretVersion := s.secretVersion(ctx, row.Key)
+	var nextAttempt int64
+	if err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT COALESCE(max(retry_ordinal) + 1, 0) FROM indexer_physical_attempt WHERE query_id = ?`,
+			int64(queryID)).Scan(&nextAttempt)
+	}); err != nil {
+		return RSSResult{SearchID: searchID, State: "unavailable"}, err
+	}
+	guardDenied := false
+	wrappedGuard := guard
+	if guard != nil {
+		wrappedGuard = func(ctx context.Context) error {
+			if err := guard(ctx); err != nil {
+				guardDenied = true
+				return err
+			}
+			return nil
+		}
+	}
 	ledger := &ledger{source: s, searchID: searchID, queryID: queryID, sourceID: SourceID(row.ID),
-		key: row.Key, configRevision: row.ConfigRevision, secretID: secretID, secretVersion: secretVersion}
+		key: row.Key, configRevision: row.ConfigRevision, secretID: secretID, secretVersion: secretVersion, guard: wrappedGuard}
+	ledger.ordinal.Store(nextAttempt)
 	op := outbound.Op{
 		Name: opName, Target: &outbound.Target{ID: row.Key, Origin: origin, Private: privateHost(origin.Host), Credential: credential},
 		Method: "GET", URL: endpoint, Safe: true, ConfigRevision: row.ConfigRevision,
@@ -272,8 +303,15 @@ func (s *Source) runRead(ctx context.Context, row storedb.IndexerConfig, origin 
 		err = finishErr
 	}
 	if err != nil {
-		_ = s.closeRSSSearch(ctx, searchID, queryID, "unavailable", "", 0)
-		return RSSResult{SearchID: searchID, State: "unavailable"}, err
+		state, reason := "unavailable", ""
+		switch {
+		case guardDenied:
+			state, reason = "cancelled", "authority_denied"
+		case follow && budgetExhausted(err):
+			state, reason = "exhausted", "physical_budget"
+		}
+		_ = s.closeRSSSearch(ctx, searchID, queryID, state, reason, 0)
+		return RSSResult{SearchID: searchID, State: state}, err
 	}
 	if refusal := newznabFeedRefusal(response.Body); refusal != nil {
 		reason := reasonWord(refusal)
@@ -297,6 +335,283 @@ func (s *Source) runRead(ctx context.Context, row storedb.IndexerConfig, origin 
 		return RSSResult{SearchID: searchID, State: "complete", Releases: releases}, err
 	}
 	return RSSResult{SearchID: searchID, State: "complete", Releases: releases}, nil
+}
+
+// searchPlan is the accepted source and query of one Follow work. Identity
+// fields stay on the retained work row; this plan carries only what the
+// acceptance writes.
+type searchPlan struct {
+	SourceID SourceID
+	Query    string
+}
+
+// acceptSearch records one finite search and its one query in the caller's
+// transaction. It refuses a source that is not current and usable. No transport
+// happens here; the accepted row is the durable checkpoint the worker resumes.
+func (s *Source) acceptSearch(ctx context.Context, tx *sql.Tx, plan searchPlan) (SearchID, error) {
+	if tx == nil || plan.SourceID <= 0 || strings.TrimSpace(plan.Query) == "" || len(plan.Query) > 512 {
+		return 0, ErrInvalidInput
+	}
+	q := storedb.New(tx)
+	row, err := q.GetIndexer(ctx, int64(plan.SourceID))
+	if err != nil {
+		return 0, ErrSourceNotFound
+	}
+	status, err := q.GetIndexerStatus(ctx, row.ID)
+	if err != nil || row.Enabled == 0 || status.State != "ok" || status.ConfigRevision != row.ConfigRevision {
+		return 0, ErrSourceUnhealthy
+	}
+	mode := "movie"
+	if row.Kind == "torznab" {
+		mode = "text"
+	}
+	declared, err := s.storedModeStateTx(ctx, tx, row, mode)
+	if err != nil {
+		return 0, err
+	}
+	if declared == "unsupported" {
+		return 0, ErrCapabilityUnsupported
+	}
+	searchID, err := q.InsertIndexerSearch(ctx, storedb.InsertIndexerSearchParams{
+		SourceID: row.ID, Mode: "automatic", AcceptedAt: s.now().Unix(), TotalQueries: 1,
+	})
+	if err != nil {
+		return 0, err
+	}
+	campaign, err := q.GetCampaign(ctx, storedb.GetCampaignParams{SourceID: row.ID, Kind: "search"})
+	if errors.Is(err, sql.ErrNoRows) {
+		campaignID, insertErr := q.InsertCampaign(ctx, storedb.InsertCampaignParams{
+			SourceID: row.ID, Kind: "search", CreatedAt: s.now().Unix(), UpdatedAt: s.now().Unix(),
+		})
+		if insertErr != nil {
+			return 0, insertErr
+		}
+		campaign = storedb.IndexerCampaign{ID: campaignID, SourceID: row.ID, Kind: "search", State: "idle", Revision: 1}
+	} else if err != nil {
+		return 0, err
+	}
+	if err := markCampaign(ctx, tx, campaign.ID, "running", s.now().Unix()); err != nil {
+		return 0, err
+	}
+	if _, err := q.InsertIndexerQuery(ctx, storedb.InsertIndexerQueryParams{
+		SearchID: searchID, CampaignID: sql.NullInt64{Int64: campaign.ID, Valid: true},
+		Mode: "series", Query: plan.Query,
+	}); err != nil {
+		return 0, err
+	}
+	return SearchID(searchID), nil
+}
+
+// AcceptFollow implements library.FollowSearch. It loads the retained work,
+// scope and occurrence in the caller's transaction, resolves the accepting
+// source and writes the canonical search/query rows. A replayed work returns
+// the same search; a changed revision or broken link refuses.
+func (s *Source) AcceptFollow(ctx context.Context, tx *sql.Tx, workID, expectedRevision int64) (int64, error) {
+	if tx == nil || workID <= 0 || expectedRevision <= 0 {
+		return 0, ErrInvalidInput
+	}
+	var revision, scopeID, scopeRevision, titleID, slotID int64
+	var state string
+	var searchID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT revision, scope_id, scope_revision, title_id, slot_id, search_id, state
+		FROM series_follow_work WHERE id = ?`, workID).
+		Scan(&revision, &scopeID, &scopeRevision, &titleID, &slotID, &searchID, &state); err != nil {
+		return 0, fmt.Errorf("%w: follow work", ErrInvalidInput)
+	}
+	if searchID.Valid {
+		if _, err := storedb.New(tx).GetIndexerSearch(ctx, searchID.Int64); err != nil {
+			return 0, fmt.Errorf("%w: retained search", ErrRevisionConflict)
+		}
+		return searchID.Int64, nil
+	}
+	if revision != expectedRevision {
+		return 0, fmt.Errorf("%w: follow work", ErrRevisionConflict)
+	}
+	if state != "due" && state != "accepted" {
+		return 0, fmt.Errorf("%w: follow work state %s", ErrRevisionConflict, state)
+	}
+	var sourceID int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT c.id FROM slot_indexer si JOIN indexer_config c ON c.key = si.indexer_key
+		WHERE si.slot_id = ? ORDER BY c.priority, c.id LIMIT 1`, slotID).Scan(&sourceID)
+	if err != nil {
+		return 0, ErrSourceDisabled
+	}
+	query, err := followSearchText(ctx, tx, titleID, scopeID, scopeRevision)
+	if err != nil {
+		return 0, err
+	}
+	created, err := s.acceptSearch(ctx, tx, searchPlan{SourceID: SourceID(sourceID), Query: query})
+	if err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE series_follow_work SET search_id = ?, state = 'accepted', revision = revision + 1
+		WHERE id = ? AND revision = ? AND search_id IS NULL`, int64(created), workID, expectedRevision)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n != 1 {
+		return 0, fmt.Errorf("%w: follow work moved", ErrRevisionConflict)
+	}
+	return int64(created), nil
+}
+
+// RunFollow executes the retained finite search of one Follow work. A terminal
+// search sends nothing; an accepted, running or unavailable search resumes on
+// the same occurrence and the same physical ledger. guard rechecks current
+// policy immediately before every reservation.
+func (s *Source) RunFollow(ctx context.Context, workID int64, guard func(context.Context) error) (RSSResult, error) {
+	if workID <= 0 || guard == nil {
+		return RSSResult{}, ErrInvalidInput
+	}
+	var searchID, queryID, sourceID int64
+	var state, query string
+	if err := s.db.Write(ctx, func(tx *sql.Tx) error {
+		var linked sql.NullInt64
+		var workRevision int64
+		if err := tx.QueryRowContext(ctx, `SELECT revision, search_id, state FROM series_follow_work WHERE id = ?`, workID).
+			Scan(&workRevision, &linked, &state); err != nil {
+			return fmt.Errorf("%w: follow work", ErrInvalidInput)
+		}
+		if !linked.Valid {
+			return fmt.Errorf("%w: follow work has no search", ErrRevisionConflict)
+		}
+		searchID = linked.Int64
+		search, err := storedb.New(tx).GetIndexerSearch(ctx, searchID)
+		if err != nil {
+			return fmt.Errorf("%w: follow search", ErrRevisionConflict)
+		}
+		if search.State == "complete" || search.State == "exhausted" || search.State == "cancelled" || search.State == "reconciling" {
+			state = search.State
+			sourceID = search.SourceID
+			return nil
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT id, query FROM indexer_query WHERE search_id = ? ORDER BY id LIMIT 1`, searchID).
+			Scan(&queryID, &query); err != nil {
+			return fmt.Errorf("%w: follow query", ErrRevisionConflict)
+		}
+		// One revision may be claimed by one runner. The loser reads the same
+		// revision and its CAS matches nothing, so it never sends a second
+		// occurrence or resets the shared attempt ledger.
+		now := s.now().Unix()
+		lease := s.now().Add(followRunLease).Unix()
+		res, err := tx.ExecContext(ctx, `
+			UPDATE series_follow_work SET state = 'running', revision = revision + 1, next_due_at = ?
+			WHERE id = ? AND revision = ?
+			  AND (state IN ('accepted', 'unavailable')
+			       OR (state = 'running' AND (next_due_at IS NULL OR next_due_at <= ?)))`,
+			lease, workID, workRevision, now)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("%w: follow run claimed", ErrRevisionConflict)
+		}
+		res, err = tx.ExecContext(ctx, `
+			UPDATE indexer_search SET state = 'running', revision = revision + 1
+			WHERE id = ? AND revision = ? AND state IN ('accepted', 'unavailable', 'running')`,
+			searchID, search.Revision)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("%w: follow search claimed", ErrRevisionConflict)
+		}
+		sourceID = search.SourceID
+		state = "running"
+		return nil
+	}); err != nil {
+		return RSSResult{}, err
+	}
+	if state == "complete" || state == "exhausted" || state == "cancelled" || state == "reconciling" {
+		return RSSResult{SearchID: SearchID(searchID), State: state}, nil
+	}
+	defer s.releaseFollowClaim(workID)
+	var row storedb.IndexerConfig
+	if err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		loaded, err := storedb.New(tx).GetIndexer(ctx, sourceID)
+		row = loaded
+		return err
+	}); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, ErrSourceNotFound
+		}
+		return RSSResult{}, err
+	}
+	var status storedb.IndexerStatus
+	if err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		loaded, err := storedb.New(tx).GetIndexerStatus(ctx, row.ID)
+		status = loaded
+		return err
+	}); err != nil {
+		return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, ErrSourceUnhealthy
+	}
+	if !usable(row, status) {
+		return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, ErrSourceUnhealthy
+	}
+	origin, _, base, err := originOf(row)
+	if err != nil {
+		return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, err
+	}
+	credential, err := s.credential(ctx, row)
+	if err != nil {
+		return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, err
+	}
+	endpoint := newznabSearchQuery(apiURL(base, row.ApiPath), query, 0)
+	return s.readAccepted(ctx, row, origin, endpoint, "indexer.search", nil, false, SearchID(searchID), QueryID(queryID), credential, guard, true)
+}
+
+func (s *Source) releaseFollowClaim(workID int64) {
+	reload := context.Background()
+	_ = s.db.Write(reload, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(reload, `
+			UPDATE series_follow_work SET next_due_at = NULL
+			WHERE id = ? AND state = 'running'`, workID)
+		return err
+	})
+}
+
+func followSearchText(ctx context.Context, tx *sql.Tx, titleID, scopeID, scopeRevision int64) (string, error) {
+	var name string
+	if err := tx.QueryRowContext(ctx, `SELECT name FROM title WHERE id = ?`, titleID).Scan(&name); err != nil {
+		return "", fmt.Errorf("%w: title", ErrInvalidInput)
+	}
+	for len(name) > 480 {
+		_, size := utf8.DecodeLastRuneInString(name)
+		name = name[:len(name)-size]
+	}
+	var season, number int64
+	var count int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT count(*), COALESCE(max(e.season), 0), COALESCE(max(e.number), 0)
+		FROM scope_operation_item i JOIN episode e ON e.id = i.episode_id AND e.title_id = i.title_id
+		WHERE i.operation_id = ? AND i.operation_revision = ?`, scopeID, scopeRevision).
+		Scan(&count, &season, &number); err != nil {
+		return "", err
+	}
+	if count == 1 {
+		name = fmt.Sprintf("%s S%02dE%02d", name, season, number)
+	}
+	if strings.TrimSpace(name) == "" {
+		return "", ErrInvalidInput
+	}
+	return name, nil
+}
+
+func budgetExhausted(err error) bool {
+	var target *outbound.Error
+	return errors.As(err, &target) && target.Reason == outbound.ReasonBudgetExhausted &&
+		target.Params["limit"] == "physical_attempts"
 }
 
 // openSearch records the accepted search and its one query before any send. RSS
@@ -343,7 +658,7 @@ func campaignState(state string) string {
 	switch state {
 	case "complete":
 		return "complete"
-	case "unavailable":
+	case "unavailable", "exhausted", "cancelled":
 		return "failed"
 	default:
 		return "running"
@@ -370,11 +685,18 @@ func (s *Source) closeRSSSearch(ctx context.Context, searchID SearchID, queryID 
 		if state == "complete" {
 			completed = row.TotalQueries
 		}
-		if err := q.UpdateIndexerSearch(ctx, storedb.UpdateIndexerSearchParams{
-			State: state, CompletedQueries: completed, TotalQueries: row.TotalQueries,
-			PhysicalReserved: row.PhysicalReserved, PhysicalFinished: row.PhysicalFinished, ID: row.ID,
-		}); err != nil {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE indexer_search SET state = ?, completed_queries = ?, total_queries = ?,
+				physical_reserved = ?, physical_finished = ?, revision = revision + 1
+			WHERE id = ? AND revision = ?`,
+			state, completed, row.TotalQueries, row.PhysicalReserved, row.PhysicalFinished, row.ID, row.Revision)
+		if err != nil {
 			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("%w: terminal search moved", ErrRevisionConflict)
 		}
 		if err := q.UpdateIndexerQuery(ctx, storedb.UpdateIndexerQueryParams{
 			State: state, PhysicalUsed: row.PhysicalReserved, ResultCount: int64(resultCount), Reason: reason, ID: int64(queryID),
@@ -959,13 +1281,20 @@ func (s *Source) Search(ctx context.Context, id SourceID, text string) (RSSResul
 // capability snapshot. An absent snapshot, a snapshot of another configuration
 // and a mode the provider did not mention are all unknown.
 func (s *Source) storedModeState(ctx context.Context, row storedb.IndexerConfig, mode string) (string, error) {
+	var state string
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		var loadErr error
+		state, loadErr = s.storedModeStateTx(ctx, tx, row, mode)
+		return loadErr
+	})
+	return state, err
+}
+
+func (s *Source) storedModeStateTx(ctx context.Context, tx *sql.Tx, row storedb.IndexerConfig, mode string) (string, error) {
 	var payload string
 	var configRevision int64
-	err := s.db.Read(ctx, func(tx *sql.Tx) error {
-		caps, err := storedb.New(tx).GetIndexerCapability(ctx, row.ID)
-		payload, configRevision = caps.Payload, caps.ConfigRevision
-		return err
-	})
+	err := tx.QueryRowContext(ctx, `SELECT payload, config_revision FROM indexer_capability WHERE source_id = ?`, row.ID).
+		Scan(&payload, &configRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -1046,16 +1375,24 @@ type ledger struct {
 	configRevision int64
 	secretID       int64
 	secretVersion  int64
+	guard          func(context.Context) error
+	reserved       atomic.Bool
 	ordinal        atomic.Int64
 }
 
 // beforeSend reserves the next physical exchange before the client sends it. A
 // fourth exchange is refused; a failure to record the reservation sends nothing.
 func (l *ledger) beforeSend(ctx context.Context) error {
+	if l.guard != nil {
+		if err := l.guard(ctx); err != nil {
+			return err
+		}
+	}
 	ordinal := l.ordinal.Add(1) - 1
 	if ordinal >= maxPhysicalPerQuery {
 		return &outbound.Error{Reason: outbound.ReasonBudgetExhausted, Params: map[string]string{"limit": "physical_attempts", "max": strconv.Itoa(maxPhysicalPerQuery)}}
 	}
+	l.reserved.Store(true)
 	if refusal := l.current(ctx); refusal != nil {
 		return refusal
 	}
@@ -1168,7 +1505,7 @@ func (s *Source) recheckTest(ctx context.Context, planned storedb.IndexerConfig,
 // finish marks the last reserved attempt with its outcome.
 func (l *ledger) finish(ctx context.Context, response outbound.Response, callErr error) error {
 	ordinal := l.ordinal.Load() - 1
-	if ordinal < 0 {
+	if ordinal < 0 || !l.reserved.Load() {
 		return nil
 	}
 	return l.source.db.Write(ctx, func(tx *sql.Tx) error {

@@ -277,6 +277,17 @@ func (s *Server) CurrentBypass() (auth.BypassConfig, bool) {
 	return *cfg, true
 }
 
+// RecheckSlotAutomation is the concrete current-authority delegate for one
+// persisted Follow owner. It runs the domain validator in the caller's
+// transaction; a server without an attached Library refuses dependency_unavailable.
+func (s *Server) RecheckSlotAutomation(ctx context.Context, tx *sql.Tx, ref auth.AutomationSlotRef, binding auth.ExecutionBinding, now time.Time) error {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return fmt.Errorf("dependency_unavailable: %w", auth.ErrAutomationUnavailable)
+	}
+	return b.Library.RecheckFollowAuthority(ctx, tx, ref, binding, now)
+}
+
 // SetState records the lifecycle state the next /ping reports.
 func (s *Server) SetState(st State) {
 	if st == Ready {

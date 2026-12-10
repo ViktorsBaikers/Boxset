@@ -59,6 +59,9 @@ type testCurrent struct{}
 func (testCurrent) CurrentBypass() (auth.BypassConfig, bool) {
 	return auth.BypassConfig{Revision: 1, ValidatedConfigDigest: "0000000000000000000000000000000000000000000000000000000000000000"}, true
 }
+func (testCurrent) RecheckSlotAutomation(context.Context, *sql.Tx, auth.AutomationSlotRef, auth.ExecutionBinding, time.Time) error {
+	return auth.ErrAutomationUnavailable
+}
 
 // fixedResolver answers one table of names, so an approved Private origin is reached
 // on loopback without the host resolver.
@@ -4311,4 +4314,184 @@ func TestSeriesMappingProviderIdentities(t *testing.T) {
 	}); !errors.Is(err, library.ErrMappingConflict) {
 		t.Fatalf("namespace inversion error = %v", err)
 	}
+}
+
+// TestSeriesFollow proves the concrete Server delegate runs the real Library
+// validator on the persisted additive automation owner, survives restart and
+// refuses a missing delegate, a changed policy, a foreign epoch or a wrong
+// binding.
+func TestSeriesFollow(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "follow.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ref, binding, searchID := seedServerFollow(t, db, dir)
+	now := time.Unix(1_700_000_000, 0)
+
+	srv, err := newServer(fakeDist(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := library.New(db)
+	srv.Attach(Backend{DB: db, Library: owner})
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return srv.RecheckSlotAutomation(ctx, tx, ref, binding, now)
+	}); err != nil {
+		t.Fatalf("delegate: %v", err)
+	}
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		wrong := binding
+		wrong.ResourceID++
+		return srv.RecheckSlotAutomation(ctx, tx, ref, wrong, now)
+	}); !errors.Is(err, library.ErrFollowForbidden) && !errors.Is(err, library.ErrFollowStale) {
+		t.Fatalf("wrong binding = %v, want refusal", err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE series_scope_policy SET follow = 'paused' WHERE title_id = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return srv.RecheckSlotAutomation(ctx, tx, ref, binding, now)
+	}); !errors.Is(err, library.ErrFollowForbidden) {
+		t.Fatalf("paused delegate = %v, want forbidden", err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE series_scope_policy SET follow = 'enabled' WHERE title_id = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return (&Server{}).RecheckSlotAutomation(ctx, tx, ref, binding, now)
+	}); !errors.Is(err, auth.ErrAutomationUnavailable) {
+		t.Fatalf("unattached delegate = %v, want dependency_unavailable", err)
+	}
+	if searchID <= 0 {
+		t.Fatalf("search id = %d", searchID)
+	}
+
+	// Restart keeps the same persisted owner; a changed restore epoch denies.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(ctx, filepath.Join(dir, "follow.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	restarted, err := newServer(fakeDist(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.Attach(Backend{DB: reopened, Library: library.New(reopened)})
+	if err := reopened.Read(ctx, func(tx *sql.Tx) error {
+		return restarted.RecheckSlotAutomation(ctx, tx, ref, binding, now)
+	}); err != nil {
+		t.Fatalf("restart delegate: %v", err)
+	}
+	if err := reopened.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE installation SET restore_epoch = restore_epoch + 1 WHERE id = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Read(ctx, func(tx *sql.Tx) error {
+		return restarted.RecheckSlotAutomation(ctx, tx, ref, binding, now)
+	}); err == nil {
+		t.Fatal("a foreign restore epoch was accepted")
+	}
+}
+
+func seedServerFollow(t *testing.T, db *store.DB, dir string) (auth.AutomationSlotRef, auth.ExecutionBinding, int64) {
+	t.Helper()
+	ctx := t.Context()
+	var epoch int64
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT restore_epoch FROM installation WHERE id = 1`).Scan(&epoch)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var searchID int64 = 50
+	ref := auth.AutomationSlotRef{
+		ScopeNamespace: auth.AutomationScopeNamespace, ScopeID: 5, ScopeRevision: 1,
+		TitleID: 1, SlotID: 10, RestoreEpoch: epoch,
+	}
+	occurrence := strings.Repeat("a", 32)
+	binding := auth.ExecutionBinding{
+		OperationKind: "search", OperationID: searchID, ResourceKind: "indexer.search_campaign", ResourceID: searchID,
+		PayloadSHA256: followServerPayload(occurrence),
+		BindingSHA256: followServerBinding(ref, occurrence, searchID),
+	}
+	memberDigest := sha256.Sum256([]byte("1\n"))
+	payload := `{"change":{"slotId":10,"target":{"kind":"series","mappingRevision":1},` +
+		`"preset":"all","futureRule":{"kind":"none"},"evaluationZone":"UTC","expectedRevision":1},` +
+		`"evaluatedAt":1000,"expiresAt":2000,"evaluationZone":"UTC","baseMappingRevision":1,` +
+		`"baseCoverageRevision":1,"targetDigest":"` + strings.Repeat("c", 64) + `"}`
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		stmts := []string{
+			`INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tvdb:101', 'series', 'Follow Show')`,
+			`INSERT INTO series_authority (title_id, revision, state, selected_provider, selected_order, mapping_revision, source_health)
+				VALUES (1, 3, 'active', 'tvdb', 'tvdb_aired', 1, '{"state":"current"}')`,
+			`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language)
+				VALUES (10, 1, 'hd', 'HD', 'HD-1080p', 1, 'local', 1, 'en', 'en')`,
+			`INSERT INTO episode (id, title_id, ord, season, number, air_precision) VALUES (1, 1, 1, 1, 1, 'date')`,
+			`INSERT INTO slot_episode (slot_id, episode_id, title_id, ord, monitored, state, size_bytes) VALUES (10, 1, 1, 1, 1, 'missing', 0)`,
+			`INSERT INTO series_scope_policy (title_id, slot_id, revision, preset, desired_set_revision, future_rule, follow, stop_reason)
+				VALUES (1, 10, 2, 'all', 2, '{"kind":"none"}', 'enabled', NULL)`,
+			`INSERT INTO indexer_config (id, key, name, kind, base_url, api_path, secret_id, enabled, priority, config_revision,
+				capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+				VALUES (1, 'follow', 'Follow', 'newznab', 'http://127.0.0.1', '/api', 1, 1, 5, 1, 1, 10, 60, 5, 60, 0, 0)`,
+			`INSERT INTO indexer_status (source_id, state, config_revision, revision) VALUES (1, 'ok', 1, 1)`,
+			`INSERT INTO slot_indexer (slot_id, indexer_key) VALUES (10, 'follow')`,
+			`INSERT INTO indexer_search (id, source_id, mode, state, accepted_at, completed_queries, total_queries, revision)
+				VALUES (50, 1, 'automatic', 'accepted', 10, 0, 1, 1)`,
+			`INSERT INTO indexer_query (id, search_id, campaign_id, mode, query, state, revision)
+				VALUES (60, 50, NULL, 'series', 'Follow Show', 'pending', 1)`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO scope_operation
+			(id, revision, title_id, slot_id, payload, selected_count, selected_digest, sealed)
+			VALUES (5, 1, 1, 10, ?, 1, ?, 0)`, payload, hex.EncodeToString(memberDigest[:])); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO scope_operation_item
+			(operation_id, operation_revision, title_id, slot_id, ordinal, episode_id) VALUES (5, 1, 1, 10, 0, 1)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE scope_operation SET sealed = 1 WHERE id = 5`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO series_follow_work
+			(id, revision, scope_id, scope_revision, title_id, slot_id, mapping_revision, occurrence, search_id, state)
+			VALUES (1, 2, 5, 1, 1, 10, 1, ?, 50, 'accepted')`, occurrence); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO auth_automation_slot
+			(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+			VALUES (1, 1, 10, ?, 'library.series_scope_policy', 5, 1, 'active', NULL, 10, NULL)`, epoch)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return ref, binding, searchID
+}
+
+func followServerPayload(occurrence string) string {
+	sum := sha256.Sum256([]byte("boxset.series-follow-payload/1\n" + occurrence))
+	return hex.EncodeToString(sum[:])
+}
+
+func followServerBinding(ref auth.AutomationSlotRef, occurrence string, searchID int64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("boxset.series-follow-binding/1\n%s\n%d\n%d\n%d\n%d\n%d\n%d\n%s",
+		ref.ScopeNamespace, ref.ScopeID, ref.ScopeRevision, ref.TitleID, ref.SlotID, ref.RestoreEpoch, searchID, occurrence)))
+	return hex.EncodeToString(sum[:])
 }

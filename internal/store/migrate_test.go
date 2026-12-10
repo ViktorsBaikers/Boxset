@@ -1004,8 +1004,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 23 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 23", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 24 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 24", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -3670,4 +3670,148 @@ func TestSeriesLegacyAirAndHistoryMigration(t *testing.T) {
 	if got := rawRows(t, path, `SELECT evidence FROM download_history_mapping WHERE history_id = 2 AND evidence LIKE 'legacy-ids:%'`); len(got) != 1 {
 		t.Fatalf("cross-title raw ids not retained in evidence: %v", got)
 	}
+}
+
+// TestSeriesAutomationMigration proves the additive 24th migration keeps every
+// pre-existing auth and scope row, adds the exclusive automation relation and
+// passes foreign-key and integrity checks after reopen.
+func TestSeriesAutomationMigration(t *testing.T) {
+	ctx := t.Context()
+	old, path := openThrough(t, 23)
+	var installation string
+	if err := old.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	key := strings.Repeat("a", 64)
+	digest := strings.Repeat("b", 64)
+	if err := old.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tvdb:606', 'series', 'Automation Show')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language)
+			VALUES (10, 1, 'hd', 'HD', 'HD-1080p', 1, 'local', 1, 'en', 'en')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO series_scope_policy
+			(title_id, slot_id, revision, preset, desired_set_revision, future_rule, follow, stop_reason)
+			VALUES (1, 10, 1, 'all', 1, '{"kind":"none"}', 'enabled', NULL)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_execution
+			(id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id,
+			 subject_kind, subject_key, subject_user_id, credential_kind, credential_revision,
+			 permission_revision, identity_config_revision, restore_epoch, accepted_rights,
+			 payload_sha256, binding_sha256, expires_at, created_at)
+			VALUES (1, ?, 'user_execution', 'client_remove', 1, 'client_item', 1, 'user', ?, 7,
+			 'key', 1, 2, 3, 1, '["library:manage"]', ?, ?, 99, 1)`, installation, key, digest, digest); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, old)
+
+	next, err := Open(ctx, path, Options{BeforeMigrate: anyBackup(new(int))})
+	if err != nil {
+		t.Fatalf("23->24: %v", err)
+	}
+	closeIt(t, next)
+
+	if got := rawRows(t, path, `SELECT count(*) FROM auth_execution WHERE id = 1`); !slices.Equal(got, []string{"1"}) {
+		t.Fatalf("auth_execution rows = %v, want the retained row", got)
+	}
+	if got := rawRows(t, path, `SELECT origin, operation_kind, payload_sha256 FROM auth_execution WHERE id = 1`); !slices.Equal(got, []string{"user_execution|client_remove|" + digest}) {
+		t.Fatalf("auth_execution values = %v, want the retained origin/binding", got)
+	}
+	if got := rawRows(t, path, `SELECT follow FROM series_scope_policy WHERE title_id = 1 AND slot_id = 10`); !slices.Equal(got, []string{"enabled"}) {
+		t.Fatalf("scope policy = %v, want the retained row", got)
+	}
+	if got := tableNames(t, path); !strings.Contains(got, "auth_automation_slot") ||
+		!strings.Contains(got, "auth_execution") || !strings.Contains(got, "selected_work") ||
+		!strings.Contains(got, "download_removal") || !strings.Contains(got, "series_follow_work") {
+		t.Fatalf("tables = %q, want the additive table and every predecessor", got)
+	}
+
+	rawExec(t, path, `INSERT INTO auth_automation_slot
+		(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+		VALUES (1, 1, 10, 1, 'library.series_scope_policy', 5, 1, 'active', NULL, 10, NULL)`)
+	if err := rawExecRefused(t, path, `INSERT INTO auth_automation_slot
+		(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+		VALUES (1, 1, 10, 1, 'library.series_scope_policy', 6, 1, 'active', NULL, 11, NULL)`); err == nil {
+		t.Fatal("a second active automation owner was accepted")
+	}
+	if err := rawExecRefused(t, path, `INSERT INTO auth_automation_slot
+		(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+		VALUES (1, 1, 99, 1, 'library.series_scope_policy', 7, 1, 'revoked', NULL, 12, 13)`); err == nil {
+		t.Fatal("a foreign slot automation row was accepted")
+	}
+	rawExec(t, path, `INSERT INTO auth_automation_slot
+		(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+		VALUES (1, 1, 10, 1, 'library.series_scope_policy', 6, 1, 'revoked', NULL, 12, 13)`)
+	for name, query := range map[string]string{
+		"foreign namespace": `INSERT INTO auth_automation_slot
+			(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+			VALUES (1, 1, 10, 1, 'other.namespace', 7, 1, 'paused', NULL, 14, NULL)`,
+		"revoked without time": `INSERT INTO auth_automation_slot
+			(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+			VALUES (1, 1, 10, 1, 'library.series_scope_policy', 8, 1, 'revoked', NULL, 14, NULL)`,
+		"expiry before creation": `INSERT INTO auth_automation_slot
+			(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+			VALUES (1, 1, 10, 1, 'library.series_scope_policy', 9, 1, 'paused', 5, 10, NULL)`,
+	} {
+		if err := rawExecRefused(t, path, query); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+	cascade := openStore(t, path, Options{})
+	if err := cascade.Write(ctx, func(tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`INSERT INTO title (id, metadata_id, kind, name) VALUES (2, 'tvdb:607', 'series', 'Cascade Show')`,
+			`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language)
+				VALUES (20, 2, 'hd', 'HD', 'HD-1080p', 1, 'local', 1, 'en', 'en')`,
+			`INSERT INTO auth_automation_slot
+				(revision, title_id, slot_id, restore_epoch, scope_namespace, scope_id, scope_revision, state, expires_at, created_at, revoked_at)
+				VALUES (1, 2, 20, 1, 'library.series_scope_policy', 10, 1, 'revoked', NULL, 12, 13)`,
+			`DELETE FROM slot WHERE id = 20`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, cascade)
+	if got := rawRows(t, path, `SELECT count(*) FROM auth_automation_slot WHERE title_id = 2`); !slices.Equal(got, []string{"0"}) {
+		t.Fatalf("cascade rows = %v, want 0", got)
+	}
+	if got := rawRows(t, path, `SELECT count(*) FROM pragma_foreign_key_check`); !slices.Equal(got, []string{"0"}) {
+		t.Fatalf("foreign_key_check = %v", got)
+	}
+	if got := rawRows(t, path, `SELECT integrity_check FROM pragma_integrity_check`); !slices.Equal(got, []string{"ok"}) {
+		t.Fatalf("integrity_check = %v", got)
+	}
+	reopened := openStore(t, path, Options{})
+	if got := rawRows(t, path, `SELECT count(*) FROM auth_automation_slot`); !slices.Equal(got, []string{"2"}) {
+		t.Fatalf("automation rows after reopen = %v, want 2", got)
+	}
+	closeIt(t, reopened)
+}
+
+func rawExecRefused(t *testing.T, path, query string) error {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(query)
+	return err
 }

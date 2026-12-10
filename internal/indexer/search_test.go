@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -736,4 +737,532 @@ func TestGrabSearch(t *testing.T) {
 			t.Fatalf("a foreign CGNAT locator was fetched %d times", calls)
 		}
 	})
+}
+
+const followIndexerFeed = `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<title>Follow Indexer</title>
+<item><title>Follow.Show.S01E01.1080p</title><link>https://peer/1</link><guid>g-1</guid>
+<enclosure url="https://peer/1" length="1000" type="application/x-nzb"/></item>
+</channel></rss>`
+
+// TestSeriesFollow proves the finite Follow handoff accepts one search once,
+// resumes the same ledger after restart, distinguishes outage from no_result
+// and refuses to refill an exhausted occurrence.
+func TestSeriesFollow(t *testing.T) {
+	source, db := testSource(t)
+	var mode, calls atomic.Int64 // 0 feed, 1 malformed, 2 empty, 3 failure
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch mode.Load() {
+		case 1:
+			_, _ = fmt.Fprint(w, "not a feed")
+		case 2:
+			_, _ = fmt.Fprint(w, `<rss><channel><title>Follow Indexer</title></channel></rss>`)
+		case 3:
+			http.Error(w, "outage", http.StatusInternalServerError)
+		default:
+			_, _ = fmt.Fprint(w, followIndexerFeed)
+		}
+	}))
+	defer srv.Close()
+	saved := saveSource(t, source, srv.URL, true)
+	seedFollowIndexer(t, db, saved.Key)
+	scopeID := int64(5)
+	workID := seedIndexerFollow(t, db, scopeID, strings.Repeat("a", 32))
+
+	var searchID int64
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		searchID, err = source.AcceptFollow(t.Context(), tx, workID, 1)
+		return err
+	}); err != nil {
+		t.Fatalf("AcceptFollow: %v", err)
+	}
+	if searchID <= 0 {
+		t.Fatalf("search id = %d", searchID)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		again, err := source.AcceptFollow(t.Context(), tx, workID, 2)
+		if err != nil {
+			return err
+		}
+		if again != searchID {
+			t.Fatalf("duplicate AcceptFollow = %d, want %d", again, searchID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	staleID := seedIndexerFollow(t, db, 60, strings.Repeat("c", 32))
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, staleID, 2)
+		return err
+	}); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale AcceptFollow = %v, want revision conflict", err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, workID+99, 1)
+		return err
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("wrong work = %v, want invalid input", err)
+	}
+
+	result, err := source.RunFollow(t.Context(), workID, allowFollow)
+	if err != nil {
+		t.Fatalf("RunFollow: %v", err)
+	}
+	if result.State != "complete" || len(result.Releases) != 1 {
+		t.Fatalf("follow result = %+v", result)
+	}
+	before := calls.Load()
+	again, err := source.RunFollow(t.Context(), workID, allowFollow)
+	if err != nil || again.State != "complete" {
+		t.Fatalf("terminal replay RunFollow = %+v, %v", again, err)
+	}
+	if calls.Load() != before {
+		t.Fatalf("restart sent again: calls %d -> %d", before, calls.Load())
+	}
+	var attempts, state string
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		var count int64
+		if err := tx.QueryRowContext(t.Context(), `SELECT count(*) FROM indexer_physical_attempt`).Scan(&count); err != nil {
+			return err
+		}
+		attempts = strconv.FormatInt(count, 10)
+		return tx.QueryRowContext(t.Context(), `SELECT state FROM indexer_search WHERE id = ?`, searchID).Scan(&state)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != "1" || state != "complete" {
+		t.Fatalf("ledger = %s/%s, want 1/complete", attempts, state)
+	}
+
+	// Outage (malformed document) is unavailable, never no_result. A later
+	// empty valid feed completes with zero releases.
+	mode.Store(1)
+	outageID := seedIndexerFollow(t, db, 6, strings.Repeat("b", 32))
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, outageID, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := source.RunFollow(t.Context(), outageID, allowFollow); err == nil || result.State != "unavailable" {
+		t.Fatalf("outage RunFollow = %+v, %v", result, err)
+	}
+	mode.Store(2)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE indexer_status SET state = 'ok'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := source.RunFollow(t.Context(), outageID, allowFollow); err != nil || result.State != "complete" || len(result.Releases) != 0 {
+		t.Fatalf("no-result RunFollow = %+v, %v", result, err)
+	}
+
+	// Physical exhaustion keeps the same occurrence and stops at three sends.
+	mode.Store(3)
+	exhaustedID := seedIndexerFollow(t, db, 7, strings.Repeat("d", 32))
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, exhaustedID, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		_, _ = source.RunFollow(t.Context(), exhaustedID, allowFollow)
+	}
+	state = ""
+	var exhaustedSearch, exhaustedAttempts int64
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		var linked sql.NullInt64
+		if err := tx.QueryRowContext(t.Context(), `SELECT search_id FROM series_follow_work WHERE id = ?`, exhaustedID).Scan(&linked); err != nil {
+			return err
+		}
+		exhaustedSearch = linked.Int64
+		if err := tx.QueryRowContext(t.Context(), `SELECT count(*) FROM indexer_physical_attempt a JOIN indexer_query q ON q.id = a.query_id WHERE q.search_id = ?`, exhaustedSearch).Scan(&exhaustedAttempts); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(t.Context(), `SELECT state FROM indexer_search WHERE id = ?`, exhaustedSearch).Scan(&state)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state != "exhausted" || exhaustedAttempts != 3 {
+		t.Fatalf("exhausted search = %s/%d, want exhausted/3", state, exhaustedAttempts)
+	}
+	stop := calls.Load()
+	if result, err := source.RunFollow(t.Context(), exhaustedID, allowFollow); err != nil || result.State != "exhausted" {
+		t.Fatalf("terminal RunFollow = %+v, %v", result, err)
+	}
+	if calls.Load() != stop {
+		t.Fatal("an exhausted occurrence sent a fourth request")
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		again, err := source.AcceptFollow(t.Context(), tx, exhaustedID, 2)
+		if err != nil {
+			return err
+		}
+		if again != exhaustedSearch {
+			t.Fatalf("exhausted AcceptFollow = %d, want %d", again, exhaustedSearch)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != stop {
+		t.Fatal("an exhausted occurrence was refilled")
+	}
+}
+
+func TestSeriesFollowMissingSecret(t *testing.T) {
+	source, db := testSource(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, followIndexerFeed)
+	}))
+	defer srv.Close()
+	saved := saveSource(t, source, srv.URL, true)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `DELETE FROM secret WHERE purpose = ?`, Purpose(saved.Key))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Search(t.Context(), saved.ID, "Follow Show"); err == nil {
+		t.Fatal("a source without a decryptable key sent")
+	}
+	var searches int64
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM indexer_search`).Scan(&searches)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if searches != 0 {
+		t.Fatalf("accepted searches after credential failure = %d, want 0", searches)
+	}
+}
+
+func TestSeriesFollowSourceGates(t *testing.T) {
+	source, db := testSource(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, followIndexerFeed)
+	}))
+	defer srv.Close()
+	saved := saveSource(t, source, srv.URL, true)
+	seedFollowIndexer(t, db, saved.Key)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `DELETE FROM slot_indexer WHERE slot_id = 10`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	workID := seedIndexerFollow(t, db, 5, strings.Repeat("a", 32))
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, workID, 1)
+		return err
+	}); !errors.Is(err, ErrSourceDisabled) {
+		t.Fatalf("unlinked slot source = %v, want source disabled", err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO slot_indexer (slot_id, indexer_key) VALUES (10, ?)`, saved.Key); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO indexer_capability
+			(source_id, revision, config_revision, protocol, representation, payload, tested_at)
+			VALUES (?, 1, ?, 'usenet', 'newznab', '{"searchModes":[{"mode":"movie","state":"unsupported"}]}', 1)`,
+			int64(saved.ID), saved.ConfigRevision)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, workID, 1)
+		return err
+	}); !errors.Is(err, ErrCapabilityUnsupported) {
+		t.Fatalf("unsupported capability = %v, want capability unsupported", err)
+	}
+	var searches int64
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM indexer_search`).Scan(&searches)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if searches != 0 {
+		t.Fatalf("accepted searches through refused sources = %d, want 0", searches)
+	}
+}
+
+func TestSeriesFollowConcurrentRun(t *testing.T) {
+	source, db := testSource(t)
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(80 * time.Millisecond)
+		_, _ = fmt.Fprint(w, followIndexerFeed)
+	}))
+	defer srv.Close()
+	saved := saveSource(t, source, srv.URL, true)
+	seedFollowIndexer(t, db, saved.Key)
+	workID := seedIndexerFollow(t, db, 5, strings.Repeat("a", 32))
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, workID, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	results := make([]RSSResult, 2)
+	errs := make([]error, 2)
+	start := make(chan struct{})
+	for i := range 2 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i], errs[i] = source.RunFollow(t.Context(), workID, allowFollow)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("concurrent Follow sends = %d, want 1", calls.Load())
+	}
+	var completed int
+	for i := range 2 {
+		if errs[i] == nil && results[i].State == "complete" {
+			completed++
+		} else if errs[i] != nil && !errors.Is(errs[i], ErrRevisionConflict) {
+			t.Fatalf("concurrent run %d = %+v, %v", i, results[i], errs[i])
+		}
+	}
+	if completed == 0 {
+		t.Fatalf("concurrent runs = %+v / %v, want one completion", results, errs)
+	}
+	var attempts int64
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM indexer_physical_attempt`).Scan(&attempts)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 {
+		t.Fatalf("concurrent physical attempts = %d, want 1", attempts)
+	}
+}
+
+type brokenOnceTransport struct {
+	base http.RoundTripper
+	once *atomic.Bool
+}
+
+func (b brokenOnceTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	response, err := b.base.RoundTrip(r)
+	if err != nil || !b.once.CompareAndSwap(false, true) {
+		return response, err
+	}
+	response.Body = io.NopCloser(io.MultiReader(response.Body, brokenBody{}))
+	return response, nil
+}
+
+type brokenBody struct{}
+
+func (brokenBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestSeriesFollowLostAck(t *testing.T) {
+	once := &atomic.Bool{}
+	source, db := testSourceWith(t, func(base http.RoundTripper) http.RoundTripper {
+		return brokenOnceTransport{base: base, once: once}
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, followIndexerFeed)
+	}))
+	defer srv.Close()
+	saved := saveSource(t, source, srv.URL, true)
+	seedFollowIndexer(t, db, saved.Key)
+	workID := seedIndexerFollow(t, db, 5, strings.Repeat("a", 32))
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, workID, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := source.RunFollow(t.Context(), workID, allowFollow); err == nil || result.State != "unavailable" {
+		t.Fatalf("broken acknowledgement = %+v, %v", result, err)
+	}
+	result, err := source.RunFollow(t.Context(), workID, allowFollow)
+	if err != nil || result.State != "complete" {
+		t.Fatalf("retained occurrence after lost ack = %+v, %v", result, err)
+	}
+	var searches int64
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM indexer_search`).Scan(&searches)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if searches != 1 {
+		t.Fatalf("searches after lost ack = %d, want 1", searches)
+	}
+}
+
+func TestSeriesFollowGuardDenial(t *testing.T) {
+	source, db := testSource(t)
+	mode := atomic.Int64{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mode.Load() == 1 {
+			_, _ = fmt.Fprint(w, "not a feed")
+			return
+		}
+		_, _ = fmt.Fprint(w, followIndexerFeed)
+	}))
+	defer srv.Close()
+	saved := saveSource(t, source, srv.URL, true)
+	seedFollowIndexer(t, db, saved.Key)
+	workID := seedIndexerFollow(t, db, 5, strings.Repeat("a", 32))
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, workID, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mode.Store(1)
+	if result, err := source.RunFollow(t.Context(), workID, allowFollow); err == nil || result.State != "unavailable" {
+		t.Fatalf("first attempt = %+v, %v", result, err)
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE indexer_status SET state = 'ok'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var beforeState, beforeOutcome string
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT state, outcome FROM indexer_physical_attempt ORDER BY id DESC LIMIT 1`).
+			Scan(&beforeState, &beforeOutcome)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := source.RunFollow(t.Context(), workID, func(context.Context) error {
+		return errors.New("authority stopped")
+	})
+	if err == nil || result.State != "cancelled" {
+		t.Fatalf("guard denial = %+v, %v", result, err)
+	}
+	var attempts int64
+	var afterState, afterOutcome, searchState string
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(t.Context(), `SELECT count(*) FROM indexer_physical_attempt`).Scan(&attempts); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(t.Context(), `SELECT state, outcome FROM indexer_physical_attempt ORDER BY id DESC LIMIT 1`).
+			Scan(&afterState, &afterOutcome); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(t.Context(), `SELECT state FROM indexer_search ORDER BY id DESC LIMIT 1`).Scan(&searchState)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 || beforeState != afterState || beforeOutcome != afterOutcome {
+		t.Fatalf("guard denial changed prior attempts: count=%d %s/%s -> %s/%s",
+			attempts, beforeState, beforeOutcome, afterState, afterOutcome)
+	}
+	if searchState != "cancelled" {
+		t.Fatalf("search state after guard denial = %q, want cancelled", searchState)
+	}
+}
+
+// allowFollow is the real allow guard every RunFollow caller must pass; a nil
+// guard is refused before any claim or send.
+func allowFollow(context.Context) error { return nil }
+
+// TestSeriesFollowBudgetClassification proves only the physical-attempts
+// limit terminates a Follow occurrence; a rate/slot budget refusal stays
+// resumable (unavailable), never exhausted.
+func TestSeriesFollowBudgetClassification(t *testing.T) {
+	physical := &outbound.Error{Reason: outbound.ReasonBudgetExhausted, Params: map[string]string{"limit": "physical_attempts"}}
+	if !budgetExhausted(physical) {
+		t.Fatal("physical_attempts budget refusal must exhaust the occurrence")
+	}
+	for _, limit := range []string{"budget_keys", "queue", "rate"} {
+		rate := &outbound.Error{Reason: outbound.ReasonBudgetExhausted, Params: map[string]string{"limit": limit}}
+		if budgetExhausted(rate) {
+			t.Fatalf("limit %q budget refusal classified as physical exhaustion", limit)
+		}
+	}
+	if budgetExhausted(errors.New("boom")) {
+		t.Fatal("a non-budget error classified as physical exhaustion")
+	}
+}
+
+func TestSeriesFollowNilGuardRefused(t *testing.T) {
+	source, db := testSource(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, followIndexerFeed)
+	}))
+	defer srv.Close()
+	saved := saveSource(t, source, srv.URL, true)
+	seedFollowIndexer(t, db, saved.Key)
+	workID := seedIndexerFollow(t, db, 5, strings.Repeat("a", 32))
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := source.AcceptFollow(t.Context(), tx, workID, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.RunFollow(t.Context(), workID, nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("nil guard RunFollow = %v, want invalid input", err)
+	}
+	var state string
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT state FROM series_follow_work WHERE id = ?`, workID).Scan(&state)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state != "accepted" {
+		t.Fatalf("work state after nil-guard refusal = %q, want accepted (unclaimed)", state)
+	}
+}
+
+func seedFollowIndexer(t *testing.T, db *store.DB, key string) {
+	t.Helper()
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tvdb:101', 'series', 'Follow Show')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language)
+			VALUES (10, 1, 'hd', 'HD', 'HD-1080p', 1, 'local', 1, 'en', 'en')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO episode (id, title_id, ord, season, number, air_precision)
+			VALUES (1, 1, 1, 1, 1, 'date')`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO slot_indexer (slot_id, indexer_key) VALUES (10, ?)`, key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedIndexerFollow(t *testing.T, db *store.DB, scopeID int64, occurrence string) int64 {
+	t.Helper()
+	var workID int64
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO scope_operation
+			(id, revision, title_id, slot_id, payload, selected_count, selected_digest, sealed)
+			VALUES (?, 1, 1, 10, '{}', 1, ?, 0)`, scopeID, strings.Repeat("e", 64)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO scope_operation_item
+			(operation_id, operation_revision, title_id, slot_id, ordinal, episode_id) VALUES (?, 1, 1, 10, 0, 1)`, scopeID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `UPDATE scope_operation SET sealed = 1 WHERE id = ?`, scopeID); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(t.Context(), `INSERT INTO series_follow_work
+			(revision, scope_id, scope_revision, title_id, slot_id, mapping_revision, occurrence, search_id, state, reason, next_due_at)
+			VALUES (1, ?, 1, 1, 10, 1, ?, NULL, 'due', NULL, NULL) RETURNING id`, scopeID, occurrence).Scan(&workID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return workID
 }
