@@ -1004,18 +1004,18 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 21 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 21", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 22 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 22", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
 		"SELECT count(*) FROM title_rollup": "1",
-		"SELECT rowid FROM title_search_title WHERE title_search_title MATCH 'alp' ORDER BY rowid LIMIT 10":   "1",
-		"SELECT rowid FROM title_search_title WHERE title_search_title MATCH 'bravo' ORDER BY rowid LIMIT 10": "1",
-		"SELECT alias_count FROM alias_generation WHERE id = 1":                                               "1",
-		"SELECT count(*) FROM pragma_foreign_key_check":                                                       "0",
-		"SELECT integrity_check FROM pragma_integrity_check":                                                  "ok",
-		"SELECT count(*) FROM slot WHERE owner = 'local' AND is_primary = 1":                                  "1",
+		"SELECT title_id FROM title_search_term WHERE term = 'alpha one' ORDER BY title_id LIMIT 10": "1",
+		"SELECT title_id FROM title_search_term WHERE term = 'bravo two' ORDER BY title_id LIMIT 10": "1",
+		"SELECT alias_count FROM alias_generation WHERE id = 1":                                      "1",
+		"SELECT count(*) FROM pragma_foreign_key_check":                                              "0",
+		"SELECT integrity_check FROM pragma_integrity_check":                                         "ok",
+		"SELECT count(*) FROM slot WHERE owner = 'local' AND is_primary = 1":                         "1",
 	} {
 		if got := rawRows(t, path, query); len(got) != 1 || got[0] != want {
 			t.Errorf("%s = %v, want %s", query, got, want)
@@ -1131,10 +1131,19 @@ func TestTitleSearchDocInterruptedBackfill(t *testing.T) {
 	ctx := t.Context()
 	src := mustSub(t)
 	names, err := fs.Glob(src, "*.sql")
-	if err != nil || len(names) != 21 {
-		t.Fatalf("migration chain = %v, %v; want twenty-one files", names, err)
+	if err != nil || len(names) < 21 {
+		t.Fatalf("migration chain = %v, %v; want at least twenty-one files", names, err)
 	}
-	set, prior := fstest.MapFS{}, fstest.MapFS{}
+	set, prior, src21 := fstest.MapFS{}, fstest.MapFS{}, fstest.MapFS{}
+	for i, name := range names {
+		if i < 21 {
+			body, err := fs.ReadFile(src, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src21[name] = &fstest.MapFile{Data: body}
+		}
+	}
 	for _, name := range names[:10] {
 		body, err := fs.ReadFile(src, name)
 		if err != nil {
@@ -1282,12 +1291,12 @@ END;
 	unchanged()
 
 	snapshot := filepath.Join(t.TempDir(), "pre-search-doc.db")
-	db, err := Open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
+	db, err := open(ctx, path, Options{BeforeMigrate: func(c context.Context, p Pending) error {
 		if p.From != 10 || p.To != 21 {
 			t.Fatalf("retry pending = %+v, want 10 to 21", p)
 		}
 		return p.SnapshotInto(c, snapshot)
-	}})
+	}}, src21)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1338,7 +1347,7 @@ END;
 	if older, err := openSet(t, path, Options{}, fstest.MapFS{"00001_library.sql": set["00001_library.sql"]}); older != nil || !errors.Is(err, ErrSchemaNewer) {
 		t.Fatalf("older binary over the retry = %v, %v; want ErrSchemaNewer", older, err)
 	}
-	reopened, err := Open(ctx, path, Options{})
+	reopened, err := open(ctx, path, Options{}, src21)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3419,5 +3428,182 @@ func TestLibraryBrowseBackfill(t *testing.T) {
 	again := rawRows(t, path, `SELECT title_id, language, hex(sort_key), hex(desc_key), name_missing FROM title_collation ORDER BY title_id, language`)
 	if len(again) != 4*11 {
 		t.Fatalf("key rows after reopen = %d, want %d", len(again), 4*11)
+	}
+}
+
+// TestLibrarySearchSchema proves migration 22 replaces the 00011 document
+// index with one normalized term row per title name and active alias, keeps
+// the canonical rows, and records a verified receipt. A reopen reads the same
+// keys and the same receipt.
+func TestLibrarySearchSchema(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:1', 'movie', '  Up  ')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title_alias (title_id, alias) VALUES (1, 'It')`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name) VALUES (2, 'tmdb:2', 'movie', 'Café')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	terms := rawRows(t, path, `SELECT title_id, term FROM title_search_term ORDER BY title_id, term`)
+	if got, want := strings.Join(terms, "\n"), "1|it\n1|up\n2|café"; got != want {
+		t.Fatalf("term rows:\n%s\nwant:\n%s", got, want)
+	}
+	short := rawRows(t, path, `SELECT prefix, title_id FROM title_search_short ORDER BY prefix, title_id`)
+	if got, want := strings.Join(short, "\n"), "c|2\nca|2\ni|1\nit|1\nu|1\nup|1"; got != want {
+		t.Fatalf("short rows:\n%s\nwant:\n%s", got, want)
+	}
+	docs := rawRows(t, path, `SELECT title_id, text FROM title_search_text ORDER BY title_id`)
+	if got, want := strings.Join(docs, "\n"), "1|it\x01up\n2|café"; got != want {
+		t.Fatalf("documents:\n%s\nwant:\n%s", got, want)
+	}
+	receipt := rawRows(t, path, `SELECT transition, recipe, verified, contracted, term_rows FROM library_search_migration`)
+	if got, want := strings.Join(receipt, "\n"), "21->22|browse.search.nfc-lower-nfc.1|1|1|0"; got != want {
+		t.Fatalf("receipt = %s, want %s", got, want)
+	}
+	for _, name := range []string{"title_search_term", "title_search_short", "title_search_text", "title_search_fts", "library_search_migration"} {
+		if got := rawRows(t, path, fmt.Sprintf(`SELECT count(*) FROM sqlite_schema WHERE name = %q`, name)); len(got) != 1 || got[0] != "1" {
+			t.Fatalf("%s is missing", name)
+		}
+	}
+	for _, name := range []string{"title_search_doc", "title_search_title", "title_search_title_ai"} {
+		if got := rawRows(t, path, fmt.Sprintf(`SELECT count(*) FROM sqlite_schema WHERE name = %q`, name)); len(got) != 1 || got[0] != "0" {
+			t.Fatalf("retired object %s is still present", name)
+		}
+	}
+	triggers := rawRows(t, path, `SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'library_search_%' ORDER BY name`)
+	if got, want := strings.Join(triggers, ","), "library_search_alias_ad,library_search_alias_ai,library_search_alias_au,library_search_generation_au,library_search_title_ad,library_search_title_ai,library_search_title_au"; got != want {
+		t.Fatalf("triggers = %s, want %s", got, want)
+	}
+	closeIt(t, db)
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if got := rawRows(t, path, `SELECT count(*) FROM title_search_term`); len(got) != 1 || got[0] != "3" {
+		t.Fatalf("terms after reopen = %v, want 3", got)
+	}
+}
+
+// TestLibrarySearchReceipt: an Open reads the receipt before returning. A
+// crash after the migration but before verification re-verifies; a recipe
+// mismatch or a planted term/FTS defect refuses startup.
+func TestLibrarySearchReceipt(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:1', 'movie', 'Up')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, db)
+
+	t.Run("crash after up before verified", func(t *testing.T) {
+		rawExec(t, path, `UPDATE library_search_migration SET verified = 0`)
+		reopened, err := Open(ctx, path, Options{})
+		if err != nil {
+			t.Fatalf("reopen after unverified receipt: %v", err)
+		}
+		closeIt(t, reopened)
+		if got := rawRows(t, path, `SELECT verified FROM library_search_migration`); !slices.Equal(got, []string{"1"}) {
+			t.Fatalf("verified after reopen = %v, want 1", got)
+		}
+	})
+
+	t.Run("recipe mismatch", func(t *testing.T) {
+		rawExec(t, path, `UPDATE library_search_migration SET recipe = 'browse.other.1'`)
+		if db, err := Open(ctx, path, Options{}); db != nil || err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Fatalf("recipe mismatch = %v, %v; want refusal", db, err)
+		}
+		rawExec(t, path, `UPDATE library_search_migration SET recipe = 'browse.search.nfc-lower-nfc.1'`)
+	})
+
+	t.Run("planted extra term", func(t *testing.T) {
+		rawExec(t, path, `UPDATE library_search_migration SET verified = 0`,
+			`INSERT INTO title_search_term (title_id, term) VALUES (1, 'planted')`)
+		if db, err := Open(ctx, path, Options{}); db != nil || err == nil {
+			t.Fatalf("planted term = %v, %v; want refusal", db, err)
+		}
+		rawExec(t, path, `DELETE FROM title_search_term WHERE term = 'planted'`)
+	})
+
+	t.Run("substituted term", func(t *testing.T) {
+		rawExec(t, path, `UPDATE library_search_migration SET verified = 0`,
+			`UPDATE title_search_term SET term = 'planted' WHERE title_id = 1`)
+		if db, err := Open(ctx, path, Options{}); db != nil || err == nil {
+			t.Fatalf("substituted term = %v, %v; want refusal", db, err)
+		}
+		rawExec(t, path, `UPDATE title_search_term SET term = 'up' WHERE title_id = 1`)
+	})
+
+	t.Run("planted missing posting", func(t *testing.T) {
+		rawExec(t, path, `UPDATE library_search_migration SET verified = 0`,
+			`INSERT INTO title_search_fts (title_search_fts, rowid, text) SELECT 'delete', title_id, text FROM title_search_text`)
+		if db, err := Open(ctx, path, Options{}); db != nil || err == nil {
+			t.Fatalf("missing posting = %v, %v; want refusal", db, err)
+		}
+	})
+
+	t.Run("21-only binary refuses 22", func(t *testing.T) {
+		if db, err := openSet(t, path, Options{}, migrationsThrough(t, 21)); db != nil || !errors.Is(err, ErrSchemaNewer) {
+			t.Fatalf("21-only binary = %v, %v; want ErrSchemaNewer", db, err)
+		}
+	})
+}
+
+// TestLibrarySearchBarrier starts with a populated 21 file, opens it through
+// the guarded 22 contraction, and proves both the receipt and the normalized
+// keys survive a crash between phases and a reopen.
+func TestLibrarySearchBarrier(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	old := mustOpenSet(t, path, Options{}, migrationsThrough(t, 21))
+	if err := old.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:1', 'movie', 'Alpha One')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title_alias (title_id, alias) VALUES (1, 'Bravo Two')`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name) VALUES (2, 'tmdb:2', 'movie', 'Charlie')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, old)
+	next, err := Open(ctx, path, Options{BeforeMigrate: anyBackup(new(int))})
+	if err != nil {
+		t.Fatalf("21->22: %v", err)
+	}
+	closeIt(t, next)
+	if got := rawRows(t, path, `SELECT verified FROM library_search_migration`); !slices.Equal(got, []string{"1"}) {
+		t.Fatalf("verified = %v, want 1", got)
+	}
+	rawExec(t, path, `UPDATE library_search_migration SET verified = 0`)
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatalf("reopen after interrupted verification: %v", err)
+	}
+	closeIt(t, reopened)
+	if got := rawRows(t, path, `SELECT title_id, term FROM title_search_term ORDER BY title_id, term`); !slices.Equal(got, []string{"1|alpha one", "1|bravo two", "2|charlie"}) {
+		t.Fatalf("terms = %v", got)
+	}
+	if got := rawRows(t, path, `SELECT count(*) FROM title`); !slices.Equal(got, []string{"2"}) {
+		t.Fatalf("canonical titles = %v, want 2", got)
 	}
 }

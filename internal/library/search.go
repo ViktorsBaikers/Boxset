@@ -6,17 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
-	"unicode/utf8"
 
+	"github.com/ViktorsBaikers/Boxset/internal/searchtext"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
-// Title and alias search. The FTS5 trigram index holds one document per title,
-// maintained with its name and visible aliases in the source transaction.
-// Manual aliases and active-generation aliases are visible; activation rebuilds
-// affected documents, while staging, retired and purge writes leave them alone.
+// Title and alias search. One normalized term row per title name and per
+// visible alias is maintained in the source transaction. A one- or
+// two-codepoint query uses the indexed exact/prefix range; a longer query uses
+// the literal term index. Manual aliases and active-generation aliases are
+// visible; activation rebuilds affected terms, while staging, retired and
+// purge writes leave them alone.
 
 // GenerationID names one alias_generation row.
 type GenerationID int64
@@ -26,19 +27,14 @@ const (
 	stateActive  = "active"
 	stateRetired = "retired"
 
-	// A trigram needs 3 characters, so a shorter term can never match.
-	minTerm  = 3
-	maxTerm  = 128
-	maxAlias = 128
-
-	// One document row concatenates a whole set, so the set size is bounded.
+	// One title or alias set is bounded, so one source write cannot grow the
+	// term set without limit.
+	maxAlias         = 128
 	maxAliasesPerSet = 128
 )
 
-// qSearch reads one FTS document per title in rowid order, without dedup or a sort.
-const qSearch = `SELECT rowid FROM title_search_title WHERE title_search_title MATCH ?1 ORDER BY rowid LIMIT ?2`
-
-// RenameTitle changes the title's name; the index follows in the same transaction.
+// RenameTitle changes the title's name; the term index follows in the same
+// transaction.
 func (l *Library) RenameTitle(ctx context.Context, id TitleID, name string) error {
 	if err := checkText("name", name, maxName); err != nil {
 		return err
@@ -52,13 +48,14 @@ func (l *Library) RenameTitle(ctx context.Context, id TitleID, name string) erro
 // SetAliases replaces the title's aliases of one set: the manual set when gen
 // is nil, else the set of a staging generation, which a search does not see
 // until the generation is activated. Duplicates collapse; a set holds at most
-// maxAliasesPerSet aliases.
+// maxAliasesPerSet aliases. A short alias is admitted: the term index answers
+// it with the same exact/prefix range as any other term.
 func (l *Library) SetAliases(ctx context.Context, id TitleID, gen *GenerationID, aliases []string) error {
 	seen := make(map[string]bool, len(aliases))
 	var uniq []string
 	for _, a := range aliases {
-		if len(a) < minTerm {
-			return invalid("alias", fmt.Sprintf("must be %d-%d bytes", minTerm, maxAlias))
+		if len(a) < 1 {
+			return invalid("alias", fmt.Sprintf("must be 1-%d bytes", maxAlias))
 		}
 		if err := checkText("alias", a, maxAlias); err != nil {
 			return err
@@ -131,7 +128,7 @@ func (l *Library) StageGeneration(ctx context.Context, dataset string) (Generati
 // the old set or the new one. The retire and the required job that deletes the
 // retired generation's aliases commit together, so a crash leaves both or
 // neither; a dataset with no active generation enqueues nothing. The state
-// changes rebuild the retiring and activated generations' title documents.
+// changes rebuild the retiring and activated generations' title terms.
 func (l *Library) ActivateGeneration(ctx context.Context, id GenerationID) error {
 	return l.db.Write(ctx, func(tx *sql.Tx) error { return activateGeneration(ctx, tx, id) })
 }
@@ -215,35 +212,24 @@ func (l *Library) PurgeGeneration(ctx context.Context, id GenerationID, batch in
 }
 
 // Search returns the ids, ascending and at most limit, of the titles whose
-// name or visible alias contains term, ignoring case. The term is one
-// quoted FTS5 string, so query syntax in it is matched as text. A term must be
-// 3-128 bytes of valid UTF-8 without NUL or the document separator U+0001.
+// normalized name or visible alias contains term. A one- or two-codepoint term
+// is an exact/prefix range over the indexed terms; a longer term is a literal
+// phrase over the same per-term index. Query syntax in the term is matched as
+// text: the term is one quoted phrase. Input must be valid UTF-8 without NUL or
+// U+0001, nonempty after the search transform, and at most 128 bytes.
 func (l *Library) Search(ctx context.Context, term string, limit int) ([]TitleID, error) {
-	if len(term) < minTerm || len(term) > maxTerm {
-		return nil, invalid("term", fmt.Sprintf("must be %d-%d bytes", minTerm, maxTerm))
-	}
-	if !utf8.ValidString(term) || strings.IndexByte(term, 0) >= 0 || strings.IndexByte(term, 1) >= 0 {
-		return nil, invalid("term", "is not valid text")
+	normalized, err := searchtext.NormalizeQuery(term)
+	if err != nil {
+		return nil, invalid("term", "must be 1-128 bytes of searchable text")
 	}
 	if limit < 1 {
 		return nil, invalid("limit", "must be at least 1")
 	}
-	quoted := `"` + strings.ReplaceAll(term, `"`, `""`) + `"`
 	var out []TitleID
-	err := l.db.Read(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, qSearch, quoted, limit)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var id TitleID
-			if err := rows.Scan(&id); err != nil {
-				return err
-			}
-			out = append(out, id)
-		}
-		return rows.Err()
+	err = l.db.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = searchIDs(ctx, tx, normalized, limit)
+		return err
 	})
 	if err != nil {
 		return nil, err

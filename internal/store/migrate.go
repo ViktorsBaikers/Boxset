@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/pressly/goose/v3/database"
 	"modernc.org/sqlite"
 
+	"github.com/ViktorsBaikers/Boxset/internal/searchtext"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
@@ -176,7 +178,7 @@ func (d *DB) migrate(ctx context.Context, base driver.Connector, set *migrationS
 			return err
 		}
 		if !st.adopt && st.applied == set.max() {
-			return nil
+			return verifyLibrarySearch(ctx, d.writer)
 		}
 		if opts.BeforeMigrate == nil {
 			return ErrBackupRequired
@@ -202,7 +204,228 @@ func (d *DB) migrate(ctx context.Context, base driver.Connector, set *migrationS
 	if _, err := p.Up(ctx); err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
 	}
+	if err := verifyLibrarySearch(ctx, mdb); err != nil {
+		return fmt.Errorf("store: verify library search: %w", err)
+	}
 	return nil
+}
+
+// titleTerms is the normalized term set of one title.
+type titleTerms map[string]bool
+
+// verifyLibrarySearch checks the search receipt and, when the receipt is not
+// verified, recomputes every normalized term, prefix and per-title document
+// from the canonical rows in both directions. It also asks FTS5 to check its
+// postings against the content rows. The recipe and transition must match this
+// binary; a mismatch refuses startup instead of opening mixed keys.
+func verifyLibrarySearch(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var hasTable int64
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'library_search_migration'`).Scan(&hasTable); err != nil {
+		return err
+	}
+	if hasTable == 0 {
+		return nil // a pre-22 file has no search contract to verify
+	}
+
+	var transition, recipe string
+	var verified int64
+	if err := tx.QueryRowContext(ctx, `SELECT transition, recipe, verified FROM library_search_migration WHERE id = 1`).
+		Scan(&transition, &recipe, &verified); err != nil {
+		return err
+	}
+	if transition != "21->22" || recipe != searchtext.Recipe {
+		return fmt.Errorf("receipt %s/%s does not match %s", transition, recipe, searchtext.Recipe)
+	}
+	if verified == 1 {
+		return nil
+	}
+
+	terms := map[[2]string]bool{} // title id (as text) and term
+	wantTerms := map[string]titleTerms{}
+	sourceTitles, sourceAliases := 0, 0
+	addTerm := func(id int64, term string) {
+		if term == "" {
+			return
+		}
+		key := [2]string{strconv.FormatInt(id, 10), term}
+		terms[key] = true
+		if wantTerms[key[0]] == nil {
+			wantTerms[key[0]] = titleTerms{}
+		}
+		wantTerms[key[0]][term] = true
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, name FROM title ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id int64
+		var name sql.NullString
+		if err := rows.Scan(&id, &name); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		sourceTitles++
+		if name.Valid {
+			term, err := searchtext.SourceTerm(name.String)
+			if err == nil {
+				addTerm(id, term)
+			}
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT ta.title_id, ta.alias FROM title_alias ta
+		WHERE ta.generation_id IS NULL OR EXISTS
+			(SELECT 1 FROM alias_generation g WHERE g.id = ta.generation_id AND g.state = 'active')
+		ORDER BY ta.id`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id int64
+		var alias string
+		if err := rows.Scan(&id, &alias); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		sourceAliases++
+		term, err := searchtext.SourceTerm(alias)
+		if err == nil {
+			addTerm(id, term)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+
+	wantShort := map[[2]string]bool{}
+	for key := range terms {
+		for _, n := range []int{1, 2} {
+			if p := searchtext.Prefix(key[1], n); p != "" {
+				wantShort[[2]string{key[0], p}] = true
+			}
+		}
+	}
+	terms = nil
+
+	got := map[[2]string]bool{}
+	rows, err = tx.QueryContext(ctx, `SELECT title_id, term FROM title_search_term ORDER BY title_id, term`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id int64
+		var term string
+		if err := rows.Scan(&id, &term); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		key := [2]string{strconv.FormatInt(id, 10), term}
+		if got[key] {
+			_ = rows.Close()
+			return fmt.Errorf("duplicate search term for title %s", key[0])
+		}
+		got[key] = true
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for key, set := range wantTerms {
+		for term := range set {
+			if !got[[2]string{key, term}] {
+				return fmt.Errorf("search term missing for title %s", key)
+			}
+		}
+	}
+	gotDocs := map[string]string{}
+	rows, err = tx.QueryContext(ctx, `SELECT title_id, text FROM title_search_text ORDER BY title_id`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id int64
+		var text string
+		if err := rows.Scan(&id, &text); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		gotDocs[strconv.FormatInt(id, 10)] = text
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for key, set := range wantTerms {
+		ordered := make([]string, 0, len(set))
+		for term := range set {
+			ordered = append(ordered, term)
+		}
+		slices.Sort(ordered)
+		want := strings.Join(ordered, "\x01")
+		if gotDocs[key] != want {
+			return fmt.Errorf("search document differs for title %s", key)
+		}
+		delete(gotDocs, key)
+	}
+	for key := range got {
+		if !wantTerms[key[0]][key[1]] {
+			return fmt.Errorf("search term not backed by a canonical row for title %s", key[0])
+		}
+	}
+	if len(gotDocs) != 0 {
+		return fmt.Errorf("%d search documents are not backed by a canonical row", len(gotDocs))
+	}
+
+	gotShort := map[[2]string]bool{}
+	rows, err = tx.QueryContext(ctx, `SELECT prefix, title_id FROM title_search_short`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var prefix string
+		var id int64
+		if err := rows.Scan(&prefix, &id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		key := [2]string{strconv.FormatInt(id, 10), prefix}
+		if gotShort[key] {
+			_ = rows.Close()
+			return fmt.Errorf("duplicate search prefix for title %s", key[0])
+		}
+		gotShort[key] = true
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for key := range wantShort {
+		if !gotShort[key] {
+			return fmt.Errorf("search prefix missing for title %s", key[0])
+		}
+	}
+	for key := range gotShort {
+		if !wantShort[key] {
+			return fmt.Errorf("search prefix not backed by a canonical term for title %s", key[0])
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO title_search_fts (title_search_fts, rank) VALUES ('integrity-check', 1)`); err != nil {
+		return fmt.Errorf("fts postings: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE library_search_migration
+		SET verified = 1, source_titles = ?, source_aliases = ?,
+		    term_rows = (SELECT count(*) FROM title_search_term) WHERE id = 1`,
+		sourceTitles, sourceAliases); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // snapshotInto is Pending.SnapshotInto: VACUUM INTO on the writer's one

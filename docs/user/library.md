@@ -49,6 +49,24 @@ A row whose provider name is withheld keeps the name out of the body and sets
 media state and monitoring value stay present. A withheld identity likewise
 sets `metadataUnavailable: true`; an empty string never stands for either.
 
+## Search
+
+`q` searches titles and their visible aliases. The server normalizes it once:
+it trims outer Unicode space, applies NFC, lowercases with the Go Unicode
+tables, then applies NFC again. It keeps internal spaces, punctuation,
+underscores, hyphens, digits and diacritics, and never transliterates or strips
+accents. The raw and normalized query must be 1–128 bytes of valid UTF-8
+without NUL or U+0001; an empty or invalid value is `query_invalid`.
+
+```sh
+curl -sS "http://127.0.0.1:8484/api/v1/library/titles?language=en&q=up"
+```
+
+One or two Unicode codepoints after normalization use the indexed exact/prefix
+match; three or more are matched literally. Search still returns one
+language-ordered keyset page, and its cursor is bound to the same normalized
+query.
+
 ## Continue
 
 The next page is the server's cursor, passed back unchanged:

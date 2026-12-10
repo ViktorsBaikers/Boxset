@@ -73,6 +73,7 @@ type LibraryTitlesInput struct {
 	Language  string `query:"language" minLength:"1" maxLength:"64" required:"true"`
 	Sort      string `query:"sort" enum:"title" default:"title"`
 	Direction string `query:"direction" enum:"asc,desc" default:"asc"`
+	Q         string `query:"q" doc:"Literal title or alias search. One or two codepoints after normalization use exact/prefix matching."`
 	Cursor    string `query:"cursor" maxLength:"8192"`
 }
 
@@ -94,7 +95,7 @@ func (h *handlers) listLibraryTitles(ctx context.Context, in *LibraryTitlesInput
 	}
 	q := library.BrowseQuery{
 		Limit: in.Limit, LibraryID: library.LibraryID(in.LibraryID), Kind: in.Kind,
-		Language: in.Language, Sort: in.Sort, Desc: in.Direction == "desc",
+		Language: in.Language, Sort: in.Sort, Desc: in.Direction == "desc", Q: in.Q,
 	}
 	if in.Cursor != "" {
 		q.After = library.BrowseCursorFromToken(in.Cursor)

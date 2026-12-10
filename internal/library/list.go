@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ViktorsBaikers/Boxset/internal/searchtext"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -351,6 +352,7 @@ type browseQuery struct {
 	language  string
 	sort      string
 	desc      bool
+	term      string
 }
 
 const qBrowseFrom = `
@@ -362,11 +364,49 @@ const qBrowseFrom = `
 	  AND (?2 = 0 OR EXISTS (SELECT 1 FROM library_title lt WHERE lt.library_id = ?2 AND lt.title_id = t.id))
 	  AND (?3 = '' OR t.kind = ?3)`
 
+// qBrowseFromSearch is the same source with the one normalized search term
+// joined in before the page is ordered.
+const qBrowseFromSearch = `
+	FROM title t
+	JOIN slot s ON s.title_id = t.id AND s.is_primary = 1
+	JOIN title_rollup r ON r.title_id = t.id AND r.slot_id = s.id
+	JOIN title_collation c ON c.title_id = t.id AND c.language = ?
+	JOIN (%s) m ON m.title_id = t.id
+	WHERE t.kind = 'movie'
+	  AND (? = 0 OR EXISTS (SELECT 1 FROM library_title lt WHERE lt.library_id = ? AND lt.title_id = t.id))
+	  AND (? = '' OR t.kind = ?)`
+
+// qBrowseSearchSource selects the matching canonical title ids for one
+// normalized term. The caller binds the short prefix range or the literal
+// phrase form.
+const qBrowseSearchSource = `SELECT title_id FROM title_search_short WHERE prefix = ?`
+
+const qBrowseSearchSourceLiteral = `SELECT rowid AS title_id FROM title_search_fts
+	WHERE title_search_fts MATCH ?`
+
 const qBrowseTotal = `SELECT count(*)` + qBrowseFrom
 
 const qBrowsePageSelect = `SELECT t.id, t.metadata_id, t.kind, t.name, t.name_unavailable_reason, t.revision,
 	s.id, s.profile, s.monitored, COALESCE(s.media_state, 'missing'), COALESCE(s.size_bytes, 0),
 	r.spine, r.spine_full, r.spine_omitted, c.sort_key, c.desc_key, c.name_missing`
+
+// browseFromSearch returns the search-aware source and its bound values in
+// placeholder order: language, search term(s), library id twice, kind twice.
+func browseFromSearch(q browseQuery) (string, []any) {
+	var source string
+	var search []any
+	if searchtext.Short(q.term) {
+		source = qBrowseSearchSource
+		search = []any{q.term}
+	} else {
+		source = qBrowseSearchSourceLiteral
+		search = []any{ftsPhrase(q.term)}
+	}
+	args := []any{q.language}
+	args = append(args, search...)
+	args = append(args, int64(q.libraryID), int64(q.libraryID), q.kind, q.kind)
+	return fmt.Sprintf(qBrowseFromSearch, source), args
+}
 
 // Browse returns one language-ordered page of canonical titles from one read
 // snapshot. The order is the stored collation key of the resolved language and
@@ -432,8 +472,15 @@ func (l *Library) Browse(ctx context.Context, in BrowseQuery) (BrowsePage, error
 			return err
 		}
 		var total int64
-		if err := tx.QueryRowContext(ctx, qBrowseTotal, q.language, int64(q.libraryID), q.kind).Scan(&total); err != nil {
-			return err
+		if q.term == "" {
+			if err := tx.QueryRowContext(ctx, qBrowseTotal, q.language, int64(q.libraryID), q.kind).Scan(&total); err != nil {
+				return err
+			}
+		} else {
+			from, args := browseFromSearch(q)
+			if err := tx.QueryRowContext(ctx, `SELECT count(*)`+from, args...).Scan(&total); err != nil {
+				return err
+			}
 		}
 		items, keys, more, err := browseRows(ctx, tx, q, after, afterKey, in.After != nil)
 		if err != nil {
@@ -491,6 +538,14 @@ func (in BrowseQuery) normalize() (browseQuery, error) {
 	default:
 		return browseQuery{}, invalid("sort", `must be "title"`)
 	}
+	term, err := searchtext.NormalizeQuery(in.Q)
+	if in.Q == "" {
+		term, err = "", nil
+	}
+	if err != nil {
+		return browseQuery{}, invalid("q", "must be 1-128 bytes of searchable text")
+	}
+	q.term = term
 	language, err := resolveLanguage(in.Language)
 	if err != nil {
 		return browseQuery{}, err
@@ -500,7 +555,7 @@ func (in BrowseQuery) normalize() (browseQuery, error) {
 }
 
 func (q browseQuery) fingerprint() string {
-	b, _ := json.Marshal([]any{q.limit, int64(q.libraryID), q.kind, q.language, q.sort, q.desc})
+	b, _ := json.Marshal([]any{q.limit, int64(q.libraryID), q.kind, q.language, q.sort, q.desc, q.term, searchtext.Recipe})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -557,15 +612,44 @@ func browseCursorKey(q browseQuery, ascending, descending []byte) []byte {
 	return ascending
 }
 
+// browseSearchPageSQL is the one page statement for a searched browse query.
+// Placeholders are unnumbered and bound in the order the fragment reads.
+func browseSearchPageSQL(q browseQuery, after browseCursor, afterKey []byte, paging bool) (string, []any) {
+	from, args := browseFromSearch(q)
+	query := qBrowsePageSelect + from
+	if q.desc {
+		if paging {
+			query += ` AND (c.desc_key < ? OR (c.desc_key = ? AND c.title_id < ?))`
+			args = append(args, afterKey, afterKey, after.ID)
+		}
+		query += ` ORDER BY c.desc_key DESC, c.title_id DESC LIMIT ?`
+		args = append(args, int64(q.limit+1))
+		return query, args
+	}
+	if paging {
+		query += ` AND (c.name_missing > ? OR (c.name_missing = ? AND (c.sort_key > ? OR (c.sort_key = ? AND c.title_id > ?))))`
+		args = append(args, int64(after.Missing), int64(after.Missing), afterKey, afterKey, after.ID)
+	}
+	query += ` ORDER BY c.name_missing ASC, c.sort_key ASC, c.title_id ASC LIMIT ?`
+	args = append(args, int64(q.limit+1))
+	return query, args
+}
+
 // browseRows reads at most limit+1 rows and stops before the payload target.
 // keys keeps one entry per emitted row, so the cursor binds the last row served.
 func browseRows(ctx context.Context, tx *sql.Tx, q browseQuery, after browseCursor, afterKey []byte, paging bool) ([]BrowseItem, [][]byte, bool, error) {
-	args := []any{q.language, int64(q.libraryID), q.kind}
-	if paging {
-		args = append(args, afterKey, after.ID, int64(after.Missing))
+	var args []any
+	var query string
+	if q.term != "" {
+		query, args = browseSearchPageSQL(q, after, afterKey, paging)
+	} else {
+		args = []any{q.language, int64(q.libraryID), q.kind}
+		if paging {
+			args = append(args, afterKey, after.ID, int64(after.Missing))
+		}
+		args = append(args, int64(q.limit+1))
+		query = browsePageSQL(q, paging)
 	}
-	args = append(args, int64(q.limit+1))
-	query := browsePageSQL(q, paging)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, nil, false, err

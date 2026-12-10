@@ -6,6 +6,7 @@
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
+	import Search from './search.svelte';
 	import { libraryQueryOptions, type LibraryQueryScope } from './query';
 
 	let {
@@ -18,9 +19,17 @@
 		enabled?: boolean;
 	} = $props();
 
+	let q = $state('');
+
 	const list = createInfiniteQuery(() => ({
 		...(scope
-			? libraryQueryOptions(scope, { language, sort: 'title', direction: 'asc', limit: 50 })
+			? libraryQueryOptions(scope, {
+					language,
+					sort: 'title',
+					direction: 'asc',
+					limit: 50,
+					...(q === '' ? {} : { q })
+				})
 			: {
 					queryKey: ['library', 'unconfirmed'],
 					queryFn: () => Promise.reject(new Error('unconfirmed')),
@@ -65,6 +74,13 @@
 		{/if}
 	</div>
 
+	{#if scope}
+		<Search
+			onsearch={(value) => (q = value)}
+			searching={q !== '' && (list.isPending || list.isFetching)}
+		/>
+	{/if}
+
 	{#if !scope}
 		<Status>{m.library_loading()}</Status>
 	{:else if list.isPending}
@@ -79,7 +95,7 @@
 			{/if}
 		</div>
 	{:else if items.length === 0}
-		<Status>{m.library_posters_empty()}</Status>
+		<Status>{q === '' ? m.library_posters_empty() : m.library_search_empty()}</Status>
 	{:else}
 		<ul class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
 			{#each items as row (row.id)}

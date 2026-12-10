@@ -3948,6 +3948,8 @@ export interface operations {
                 language: string;
                 sort?: "title";
                 direction?: "asc" | "desc";
+                /** @description Literal title or alias search. One or two codepoints after normalization use exact/prefix matching. */
+                q?: string;
                 cursor?: string;
             };
             header?: never;

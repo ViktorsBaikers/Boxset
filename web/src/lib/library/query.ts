@@ -94,7 +94,8 @@ function libraryQueryFingerprint(query: LibraryQuery): string {
 		query.kind ?? '',
 		query.language,
 		query.sort ?? 'title',
-		query.direction ?? 'asc'
+		query.direction ?? 'asc',
+		query.q ?? ''
 	]);
 }
 
@@ -201,6 +202,7 @@ export function isPersistableLibraryQuery(key: readonly unknown[], query: Librar
 
 function validateLibraryQuery(query: LibraryQuery): boolean {
 	return (
+		(query.q ?? '') === '' &&
 		typeof query.language === 'string' &&
 		query.language.length > 0 &&
 		(query.sort === undefined || query.sort === 'title') &&

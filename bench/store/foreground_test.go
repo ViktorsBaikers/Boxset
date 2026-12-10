@@ -81,7 +81,7 @@ const (
 	qRollupRow      = `SELECT r.episodes, r.monitored, r.on_disk, r.missing, r.size_bytes, r.next_air_utc, r.spine, r.spine_full, r.spine_omitted, t.kind, s.monitored, s.media_state FROM title_rollup r JOIN slot s ON s.id = r.slot_id JOIN title t ON t.id = r.title_id WHERE r.title_id = ? AND r.slot_id = ?`
 	qSlotEpisodeRow = `SELECT se.title_id, se.episode_id, se.monitored, se.state, se.size_bytes FROM slot s JOIN episode e ON e.title_id = s.title_id JOIN slot_episode se ON se.slot_id = s.id AND se.episode_id = e.id WHERE s.id = ? AND e.season = ? AND e.number = ?`
 	qSlotEpisodeSet = `UPDATE slot_episode SET monitored = ?, state = ?, size_bytes = ? WHERE slot_id = ? AND episode_id = ?`
-	qSearch         = `SELECT rowid FROM title_search_title WHERE title_search_title MATCH ?1 ORDER BY rowid LIMIT ?2`
+	qSearch         = `SELECT rowid FROM title_search_fts WHERE title_search_fts MATCH ?1 ORDER BY rowid LIMIT ?2`
 )
 
 type target struct {
@@ -707,7 +707,7 @@ func TestForegroundSeriesSearchStatement(t *testing.T) {
 			t.Fatalf("search plan needs one FTS match and no sort:\n%s", all)
 		}
 		for _, line := range lines {
-			if f := strings.Fields(line); len(f) > 1 && (f[0] == "SCAN" || f[0] == "SEARCH") && f[1] != "title_search_title" {
+			if f := strings.Fields(line); len(f) > 1 && (f[0] == "SCAN" || f[0] == "SEARCH") && f[1] != "title_search_fts" {
 				t.Fatalf("search plan reads an old or base table: %s", line)
 			}
 		}
@@ -1705,4 +1705,69 @@ func TestForegroundProducer(t *testing.T) {
 			t.Fatalf("every churn writer median comes from execution %v", holders)
 		}
 	})
+}
+
+// TestForegroundSearchOpenBudget measures the bounded Open/verification cost of
+// the normalized search source on 10k titled rows. It is the recorded evidence
+// for the atomic population: every row is normalized and verified, the receipt
+// is checked on the next Open, and the phase stays under the 600 s envelope.
+func TestForegroundSearchOpenBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("10k Open budget is not a short run")
+	}
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := store.Open(t.Context(), path, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const titles = 10000
+	for start := 0; start < titles; start += 500 {
+		if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+			for i := start; i < start+500 && i < titles; i++ {
+				name := fmt.Sprintf("Budget Title %05d", i)
+				if _, err := tx.ExecContext(t.Context(),
+					`INSERT INTO title (metadata_id, kind, name) VALUES (?, 'movie', ?)`,
+					fmt.Sprintf("tmdb:%d", i+1), name); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(t.Context(),
+					`INSERT INTO title_alias (title_id, alias) VALUES (last_insert_rowid(), ?)`,
+					fmt.Sprintf("Budget Alias %05d", i)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed titles %d-%d: %v", start, start+500, err)
+		}
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE library_search_migration SET verified = 0`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	reopened, err := store.Open(t.Context(), path, store.Options{})
+	elapsed := time.Since(began)
+	if err != nil {
+		t.Fatalf("Open over 10k search rows: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if elapsed > 600*time.Second {
+		t.Fatalf("10k Open took %s, over the 600 s envelope", elapsed)
+	}
+	var verified int64
+	if err := reopened.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT verified FROM library_search_migration`).Scan(&verified)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if verified != 1 {
+		t.Fatalf("receipt after 10k Open = %d, want 1", verified)
+	}
+	t.Logf("SEARCH-OPEN-10K rows=%d elapsed=%s per-row=%s", titles, elapsed, elapsed/titles)
 }

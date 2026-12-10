@@ -78,6 +78,9 @@ test('the library key binds the resolved query and never the cursor', () => {
 	expect(libraryQueryKey(scope, { language: 'en', libraryId: 2 })).not.toEqual(
 		libraryQueryKey(scope, base)
 	);
+	expect(libraryQueryKey(scope, { language: 'en', q: 'up' })).not.toEqual(
+		libraryQueryKey(scope, base)
+	);
 	for (const variant of [
 		{ language: 'en', limit: 10 },
 		{ language: 'en', kind: 'movie' as const },
@@ -171,6 +174,7 @@ test('one retained page copies with its matching pageParam and active data stays
 
 test('persistence is limited to successful non-search browse keys', () => {
 	expect(isPersistableLibraryQuery(['library'], { language: 'en' })).toBe(true);
+	expect(isPersistableLibraryQuery(['library'], { language: 'en', q: 'up' })).toBe(false);
 	expect(isPersistableLibraryQuery(['library-search'], { language: 'en' })).toBe(false);
 	expect(isPersistableLibraryQuery(['series-detail'], { language: 'en' })).toBe(false);
 });

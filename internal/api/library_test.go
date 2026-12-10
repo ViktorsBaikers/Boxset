@@ -63,10 +63,10 @@ func TestLibraryTitlesWire(t *testing.T) {
 	}}
 	ts := libraryServer(t, f, auth.RightLibraryRead)
 	var got LibraryPage
-	if code := getJSON(t, ts.URL+"/api/v1/library/titles?language=en&limit=2&sort=title&direction=asc", &got); code != http.StatusOK {
+	if code := getJSON(t, ts.URL+"/api/v1/library/titles?language=en&limit=2&sort=title&direction=asc&q=up", &got); code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
-	if f.query.Limit != 2 || f.query.Language != "en" || f.query.Sort != "title" || f.query.Desc {
+	if f.query.Limit != 2 || f.query.Language != "en" || f.query.Sort != "title" || f.query.Desc || f.query.Q != "up" {
 		t.Fatalf("query = %+v", f.query)
 	}
 	if len(got.Items) != 2 || got.Items[0].Name != "Alpha" || got.Items[0].MetadataID != "tmdb:1" {
@@ -112,6 +112,24 @@ func TestLibraryTitlesCursorAndRefusals(t *testing.T) {
 		ts := libraryServer(t, f, auth.RightLibraryRead)
 		var problem Problem
 		if code := getJSON(t, ts.URL+"/api/v1/library/titles?language=en&cursor=bad", &problem); code != http.StatusBadRequest || problem.Code != "cursor_invalid" {
+			t.Fatalf("status = %d code = %q", code, problem.Code)
+		}
+	})
+	t.Run("long and NUL search", func(t *testing.T) {
+		f := &libraryBrowseFake{err: library.ErrInvalidInput}
+		ts := libraryServer(t, f, auth.RightLibraryRead)
+		for _, q := range []string{strings.Repeat("x", 129), "a%00b"} {
+			var problem Problem
+			if code := getJSON(t, ts.URL+"/api/v1/library/titles?language=en&q="+q, &problem); code != http.StatusBadRequest || problem.Code != "query_invalid" {
+				t.Fatalf("q=%q status = %d code = %q", q, code, problem.Code)
+			}
+		}
+	})
+	t.Run("invalid search", func(t *testing.T) {
+		f := &libraryBrowseFake{err: library.ErrInvalidInput}
+		ts := libraryServer(t, f, auth.RightLibraryRead)
+		var problem Problem
+		if code := getJSON(t, ts.URL+"/api/v1/library/titles?language=en&q=%01", &problem); code != http.StatusBadRequest || problem.Code != "query_invalid" {
 			t.Fatalf("status = %d code = %q", code, problem.Code)
 		}
 	})

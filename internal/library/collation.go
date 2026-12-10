@@ -58,7 +58,8 @@ func resolveLanguage(raw string) (string, error) {
 }
 
 // BrowseQuery selects one language-ordered page of canonical titles. A zero
-// value means 50 rows, every library, both kinds, ascending title order.
+// value means 50 rows, every library, both kinds, ascending title order. Q is
+// the raw search input; it is normalized and validated before any SQL.
 type BrowseQuery struct {
 	Limit     int
 	LibraryID LibraryID
@@ -66,6 +67,7 @@ type BrowseQuery struct {
 	Language  string
 	Sort      string
 	Desc      bool
+	Q         string
 	After     *BrowseCursor
 }
 

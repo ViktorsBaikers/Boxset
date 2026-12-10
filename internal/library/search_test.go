@@ -17,15 +17,16 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ViktorsBaikers/Boxset/internal/searchtext"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
 // The search oracle reads title, title_alias and alias_generation with its own
-// SQL and decides a hit in Go: a title matches when its lowercased name, or
-// the lowercased text of a manual alias or an alias of an active generation,
-// contains the lowercased term. It calls nothing from search.go and never
-// reads title_search. Fixture terms are ASCII, so strings.ToLower folds as the
-// trigram tokenizer does.
+// SQL and decides a hit in Go: normalize the query and each source with the
+// sole helper, then match a short query as a prefix and a longer query as a
+// literal substring. It calls nothing from search.go and never reads the term
+// index. The fixtures use ASCII and composed accents, so the independent
+// expectation does not depend on the index implementation.
 
 type searchSource struct {
 	title int64
@@ -51,17 +52,33 @@ func searchSources(ctx context.Context, q oracleQueryer) ([]searchSource, error)
 	return out, err
 }
 
-func oracleSearch(sources []searchSource, term string) []TitleID {
-	want := strings.ToLower(term)
+func oracleSearch(sources []searchSource, raw string) []TitleID {
+	term, err := searchtext.NormalizeQuery(raw)
+	if err != nil {
+		return nil
+	}
+	short := searchtext.Short(term)
 	var out []TitleID
 	for _, s := range sources {
-		if strings.Contains(strings.ToLower(s.text), want) && !slices.Contains(out, TitleID(s.title)) {
+		text, err := searchtext.SourceTerm(s.text)
+		if err != nil {
+			continue
+		}
+		hit := strings.Contains(text, term)
+		if short {
+			hit = strings.HasPrefix(text, term)
+		}
+		if hit && !slices.Contains(out, TitleID(s.title)) {
 			out = append(out, TitleID(s.title))
 		}
 	}
 	slices.Sort(out)
 	return out
 }
+
+// minTerm is the shortest probe the random run generates; shorter input is
+// covered by its own prefix cases.
+const minTerm = 3
 
 type searchWorld struct {
 	t    *testing.T
@@ -153,8 +170,8 @@ func (w *searchWorld) oracle(terms ...string) {
 // the rank, an external-content table checks only its own structures and
 // never reads the content, so a missing posting goes unseen.
 const (
-	integrityRank1 = `INSERT INTO title_search_title (title_search_title, rank) VALUES ('integrity-check', 1)`
-	integrityOwn   = `INSERT INTO title_search_title (title_search_title) VALUES ('integrity-check')`
+	integrityRank1 = `INSERT INTO title_search_fts (title_search_fts, rank) VALUES ('integrity-check', 1)`
+	integrityOwn   = `INSERT INTO title_search_fts (title_search_fts) VALUES ('integrity-check')`
 )
 
 func (w *searchWorld) integrityErr(stmt string) error {
@@ -165,14 +182,14 @@ func (w *searchWorld) integrityErr(stmt string) error {
 	})
 }
 
-// integrity fails unless the index equals its content rows, a stale or missing
-// index row is an error, and every generation's alias_count equals the aliases
-// it holds.
+// integrity fails unless every normalized title and active-alias term is in
+// the index, no extra term is, a stale or missing index row is an error, and
+// every generation's alias_count equals the aliases it holds.
 func (w *searchWorld) integrity() {
 	w.t.Helper()
 	w.documents()
 	if err := w.integrityErr(integrityRank1); err != nil {
-		w.t.Fatalf("title_search_title integrity-check against content: %v", err)
+		w.t.Fatalf("title_search_fts integrity-check against content: %v", err)
 	}
 	if n := queryInt(w.t, w.db, `SELECT count(*) FROM alias_generation g
 		WHERE g.alias_count <> (SELECT count(*) FROM title_alias a WHERE a.generation_id = g.id)`); n != 0 {
@@ -180,9 +197,10 @@ func (w *searchWorld) integrity() {
 	}
 }
 
-func (w *searchWorld) documents() map[int64]string {
+func (w *searchWorld) documents() map[string]bool {
 	w.t.Helper()
-	want, got := map[int64]string{}, map[int64]string{}
+	want, got := map[string]bool{}, map[string]bool{}
+	key := func(id int64, term string) string { return strconv.FormatInt(id, 10) + "\x00" + term }
 	ctx := w.t.Context()
 	if err := w.db.Read(ctx, func(tx *sql.Tx) error {
 		src, err := searchSources(ctx, tx)
@@ -190,26 +208,28 @@ func (w *searchWorld) documents() map[int64]string {
 			return err
 		}
 		for _, s := range src {
-			if text, ok := want[s.title]; ok {
-				want[s.title] = text + "\x01" + s.text
-			} else {
-				want[s.title] = s.text
+			term, err := searchtext.SourceTerm(s.text)
+			if err != nil {
+				return err
+			}
+			if term != "" {
+				want[key(s.title, term)] = true
 			}
 		}
-		return oracleCollect(ctx, tx, `SELECT title_id, term FROM title_search_doc`, func(rows *sql.Rows) error {
+		return oracleCollect(ctx, tx, `SELECT title_id, term FROM title_search_term`, func(rows *sql.Rows) error {
 			var id int64
 			var term string
 			if err := rows.Scan(&id, &term); err != nil {
 				return err
 			}
-			got[id] = term
+			got[key(id, term)] = true
 			return nil
 		})
 	}); err != nil {
 		w.t.Fatal(err)
 	}
 	if !maps.Equal(got, want) {
-		w.t.Fatalf("title documents = %#v, base-table oracle = %#v", got, want)
+		w.t.Fatalf("title terms = %#v, base-table oracle = %#v", got, want)
 	}
 	return want
 }
@@ -269,7 +289,7 @@ func TestSearchConsistency(t *testing.T) {
 				t.Fatalf("RenameTitle %q = %v, want ErrInvalidInput", bad, err)
 			}
 		}
-		for _, bad := range []string{"ab", "", strings.Repeat("a", maxAlias+1), "bad\talias"} {
+		for _, bad := range []string{"", strings.Repeat("a", maxAlias+1), "bad\talias"} {
 			if err := w.lib.SetAliases(ctx, a, nil, []string{"good alias", bad}); !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("SetAliases with %q = %v, want ErrInvalidInput", bad, err)
 			}
@@ -618,7 +638,7 @@ func TestSearchConsistencyIntegrityCheck(t *testing.T) {
 	w := newSearchWorld(t)
 	w.aliases(w.addTitle("Alpha Show"), nil, "manual alias")
 	w.integrity()
-	if err := w.integrityErr(`INSERT INTO title_search_title (title_search_title, rowid, term) SELECT 'delete', title_id, term FROM title_search_doc`); err != nil {
+	if err := w.integrityErr(`INSERT INTO title_search_fts (title_search_fts, rowid, text) SELECT 'delete', title_id, text FROM title_search_text`); err != nil {
 		t.Fatalf("plant a missing posting: %v", err)
 	}
 	if err := w.integrityErr(integrityOwn); err != nil {
@@ -817,15 +837,16 @@ func TestSearchTermQuoted(t *testing.T) {
 	edge := strings.Repeat("o", 128)
 	w.want(edge, w.addTitle(edge)) // 128 bytes: accepted, finds its title
 	unicodeEdge := strings.Repeat("é", 64)
-	wantUnicode(unicodeEdge, 10, w.addTitle(unicodeEdge))
-	wantUnicode("éé", 10) // Four bytes, but fewer than three trigram characters.
+	unicodeLong := w.addTitle(unicodeEdge)
+	wantUnicode(unicodeEdge, 10, unicodeLong)
+	wantUnicode("éé", 10, unicodeTitle, manual, active, unicodeLong) // two codepoints: prefix
 	bad(unicodeEdge + "x")
 	ok("foo\nbar")
 	ok("foo\tbar")
 	w.want("foo\nbar")
 	w.want("foo\tbar")
 	bad("foo\x01bar")
-	for _, term := range []string{"", "f", "fo", "\xc3\xa9", strings.Repeat("o", 129), "foo\x00bar", "\xff\xfe\xfd\xfc"} {
+	for _, term := range []string{"", strings.Repeat("o", 129), "foo\x00bar", "\xff\xfe\xfd\xfc"} {
 		bad(term)
 	}
 	if _, err := w.lib.Search(ctx, "foo", 0); !errors.Is(err, ErrInvalidInput) {
@@ -870,7 +891,7 @@ func TestSearchBenchQueryControl(t *testing.T) {
 		term  string
 		limit int
 	}{
-		{"", 10}, {"fo", 10}, {strings.Repeat("o", 129), 10}, {"foo\x00bar", 10}, {"foo\x01bar", 10}, {"foo", 0},
+		{"", 10}, {strings.Repeat("o", 129), 10}, {"foo\x00bar", 10}, {"foo\x01bar", 10}, {"foo", 0},
 	} {
 		if got, err := w.lib.Search(ctx, call.term, call.limit); !errors.Is(err, ErrInvalidInput) || got != nil {
 			t.Fatalf("Search(%q,%d) = %v, %v; want ErrInvalidInput", call.term, call.limit, got, err)
@@ -997,68 +1018,270 @@ func TestSearchQueryPlan(t *testing.T) {
 	w.aliases(alpha, nil, "plan alias")
 	beta := w.addTitle("Other Title")
 	w.aliases(beta, nil, "plan second alias")
-	check := func(query string) error {
-		plan := planLines(t, w.db, query, `"plan"`, 10)
+
+	check := func(name string, plan []string) {
+		t.Helper()
 		all := strings.Join(plan, "\n")
-		t.Logf("plan:\n%s", all)
-		reads := 0
+		t.Logf("%s plan:\n%s", name, all)
+		if strings.Contains(all, "TEMP B-TREE") {
+			t.Fatalf("%s sorts in a temp B-tree:\n%s", name, all)
+		}
 		for _, line := range plan {
 			f := strings.Fields(line)
 			if len(f) == 0 || (f[0] != "SCAN" && f[0] != "SEARCH") {
 				continue
 			}
-			reads++
-			if !strings.Contains(line, "VIRTUAL TABLE INDEX") || !strings.Contains(line, ":M") {
-				return fmt.Errorf("extra or non-MATCH read: %s", line)
+			if f[1] == "title" || f[1] == "title_alias" {
+				t.Fatalf("%s scans a base table: %s", name, line)
 			}
 		}
-		if reads != 1 || strings.Count(all, "VIRTUAL TABLE INDEX") != 1 {
-			return fmt.Errorf("search needs exactly one FTS read, got %d:\n%s", reads, all)
+	}
+
+	shortPlan := planLines(t, w.db, qSearchShort, "pl", 10)
+	check("short", shortPlan)
+	if !strings.Contains(strings.Join(shortPlan, "\n"), "SEARCH title_search_short USING PRIMARY KEY (prefix=?)") {
+		t.Fatalf("short search does not read the prefix key:\n%s", strings.Join(shortPlan, "\n"))
+	}
+	short, err := searchInWorld(t, w, qSearchShort, "pl", 10)
+	if err != nil || !slices.Equal(short, []TitleID{alpha, beta}) {
+		t.Fatalf("short plan result = %v, %v; want [%d %d]", short, err, alpha, beta)
+	}
+
+	literalPlan := planLines(t, w.db, qSearchLiteral, `"plan"`, 10)
+	check("literal", literalPlan)
+	if !strings.Contains(strings.Join(literalPlan, "\n"), "VIRTUAL TABLE INDEX") {
+		t.Fatalf("literal search does not read the FTS index:\n%s", strings.Join(literalPlan, "\n"))
+	}
+	literal, err := searchInWorld(t, w, qSearchLiteral, `"plan"`, 10)
+	if err != nil || !slices.Equal(literal, []TitleID{alpha, beta}) {
+		t.Fatalf("literal plan result = %v, %v; want [%d %d]", literal, err, alpha, beta)
+	}
+
+	// The gate is sensitive: a query that has to dedupe and sort fails it.
+	bad := planLines(t, w.db, `SELECT DISTINCT title_id FROM title_search_term ORDER BY term`, 10)
+	if !strings.Contains(strings.Join(bad, "\n"), "TEMP B-TREE") {
+		t.Fatalf("plan failure fixture no longer sorts:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func searchInWorld(t *testing.T, w *searchWorld, query string, args ...any) ([]TitleID, error) {
+	t.Helper()
+	var out []TitleID
+	err := w.db.Read(t.Context(), func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(t.Context(), query, args...)
+		if err != nil {
+			return err
 		}
-		if strings.Contains(all, "TEMP B-TREE") {
-			return fmt.Errorf("search sorts in a temp B-tree:\n%s", all)
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id TitleID
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			out = append(out, id)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// TestLibrarySearch: one/two-codepoint input is a normalized prefix match,
+// longer input is literal, aliases participate, and every invalid input is
+// refused with ErrInvalidInput before SQL.
+func TestLibrarySearch(t *testing.T) {
+	w := newSearchWorld(t)
+	up := w.addTitle("Up")
+	it := w.addTitle("Other Film")
+	w.aliases(it, nil, "It")
+	cafe := w.addTitle("Café Noir")
+	decomposed := w.addTitle("Cafe\u0301 Light")
+	tokyo := w.addTitle("東京物語")
+	operator := w.addTitle(`Star* "Wars" OR`)
+
+	w.want("up", up)
+	w.want("UP", up)
+	w.want("it", it)
+	w.want("東", tokyo)
+	w.want("café", cafe, decomposed)
+	w.want("cafe\u0301", cafe, decomposed)
+	w.want("star*", operator)
+	w.want(`"wars" or`, operator)
+
+	// Prefix is over the normalized term: "Upper Room" joins "up", while a
+	// longer literal only matches a term that contains it.
+	upper := w.addTitle("Upper Room")
+	w.want("up", up, upper)
+	w.want("u", up, upper)
+	w.want("up ", up, upper)
+	w.want("upper", upper)
+
+	for _, bad := range []string{"", "  ", "\x00", "a\x01b", "\xff", strings.Repeat("x", 129)} {
+		if got, err := w.lib.Search(t.Context(), bad, 10); !errors.Is(err, ErrInvalidInput) || got != nil {
+			t.Fatalf("Search(%q) = %v, %v; want nil, ErrInvalidInput", bad, got, err)
+		}
+	}
+}
+
+// TestLibraryBrowseSearch: the page query carries the same normalized search
+// as Search, the total is the searched total, and a cursor belongs to exactly
+// one normalized query.
+func TestLibraryBrowseSearch(t *testing.T) {
+	w := newListWorld(t, 5)
+	alpha := w.titles["tmdb:101"]
+	beta := w.titles["tmdb:102"]
+	if err := w.lib.SetAliases(t.Context(), beta, nil, []string{"Be"}); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Q: "al", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != alpha {
+		t.Fatalf("short browse = total %d items %+v, want Alpha only", page.Total, page.Items)
+	}
+	page, err = w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Q: "lph", Limit: 50})
+	if err != nil || page.Total != 1 || page.Items[0].ID != alpha {
+		t.Fatalf("literal browse = %+v, %v", page, err)
+	}
+	page, err = w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Q: "be", Limit: 50})
+	if err != nil || page.Total != 1 || page.Items[0].ID != beta {
+		t.Fatalf("alias browse = %+v, %v; want Beta", page, err)
+	}
+	if _, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Q: "\x01"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("separator browse = %v, want ErrInvalidInput", err)
+	}
+
+	first, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Q: "filler", Limit: 2})
+	if err != nil || first.Total != 5 || len(first.Items) != 2 || first.Next == nil {
+		t.Fatalf("paged search = %+v, %v", first, err)
+	}
+	if _, err := w.lib.Browse(t.Context(), BrowseQuery{Language: "en", Q: "fille", Limit: 2, After: first.Next}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("cursor under another query = %v, want ErrInvalidInput", err)
+	}
+	seen := 0
+	q := BrowseQuery{Language: "en", Q: "filler", Limit: 2}
+	for {
+		p, err := w.lib.Browse(t.Context(), q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen += len(p.Items)
+		if p.Next == nil {
+			break
+		}
+		q.After = p.Next
+	}
+	if seen != 5 {
+		t.Fatalf("search walk returned %d rows, want 5", seen)
+	}
+}
+
+// TestSearchAliasesUnique: equal normalized aliases collapse to one term row,
+// including simple case and NFC/NFD forms, and the verifier accepts what the
+// schema creates.
+func TestSearchAliasesUnique(t *testing.T) {
+	w := newSearchWorld(t)
+	title := w.addTitle("Dup Title")
+	w.aliases(title, nil, "Up", "UP", "Café", "Cafe\u0301")
+	rows := dump(t, w.db, `SELECT term FROM title_search_term WHERE title_id = ? ORDER BY term`, int64(title))
+	if want := []string{`["café"]`, `["dup title"]`, `["up"]`}; !slices.Equal(rows, want) {
+		t.Fatalf("terms = %v, want %v", rows, want)
+	}
+	w.want("up", title)
+	w.want("café", title)
+	w.integrity()
+
+	// The same term from a title and an alias is still one row.
+	if err := w.lib.RenameTitle(t.Context(), title, "Up"); err != nil {
+		t.Fatal(err)
+	}
+	if n := queryInt(t, w.db, `SELECT count(*) FROM title_search_term WHERE title_id = ? AND term = 'up'`, int64(title)); n != 1 {
+		t.Fatalf("%d rows for a shared term, want 1", n)
+	}
+	w.integrity()
+}
+
+// TestSearchAliasMoveVisibility: moving an alias between titles rebuilds both
+// sides, and a move into a non-visible generation removes it from search.
+func TestSearchAliasMoveVisibility(t *testing.T) {
+	w := newSearchWorld(t)
+	ctx := t.Context()
+	a, b := w.addTitle("Alpha Move"), w.addTitle("Bravo Move")
+	active := w.stage("move")
+	w.aliases(a, &active, "moving alias")
+	if err := w.lib.ActivateGeneration(ctx, active); err != nil {
+		t.Fatal(err)
+	}
+	hidden := w.stage("hidden")
+	w.aliases(b, &hidden, "retired only")
+	w.want("moving alias", a)
+
+	// Move the active alias onto b into a staging generation: neither title shows it.
+	if err := w.db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE title_alias SET title_id = ?, generation_id = ? WHERE alias = 'moving alias'`, int64(b), int64(hidden))
+		return needRow(res, err, "move alias")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.want("moving alias")
+	w.integrity()
+
+	// Make it manual: only b shows it.
+	if err := w.db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE title_alias SET generation_id = NULL WHERE alias = 'moving alias'`)
+		return needRow(res, err, "make manual")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.want("moving alias", b)
+	w.want("alpha move", a)
+	w.want("bravo move", b)
+	w.integrity()
+}
+
+// TestSearchNoOpRename: an unchanged name writes no term row, whether the
+// update is `name = name` or the same value.
+func TestSearchNoOpRename(t *testing.T) {
+	w := newSearchWorld(t)
+	ctx := t.Context()
+	a := w.addTitle("Stable Name")
+	if err := w.db.Write(ctx, func(tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`CREATE TABLE rename_write (operation TEXT NOT NULL) STRICT`,
+			`CREATE TRIGGER rename_write_i AFTER INSERT ON title_search_term BEGIN INSERT INTO rename_write VALUES ('insert'); END`,
+			`CREATE TRIGGER rename_write_d AFTER DELETE ON title_search_term BEGIN INSERT INTO rename_write VALUES ('delete'); END`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
 		}
 		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range []struct{ name, query string }{
-		{"production", qSearch},
-		{"sole FTS alias", `SELECT f.rowid FROM title_search_title AS f WHERE f.term MATCH ?1 ORDER BY f.rowid LIMIT ?2`},
+	for _, stmt := range []string{
+		`UPDATE title SET name = name WHERE id = ?`,
+		`UPDATE title SET name = 'Stable Name' WHERE id = ?`,
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			if err := check(c.query); err != nil {
-				t.Fatal(err)
-			}
-			var got []TitleID
-			if err := w.db.Read(t.Context(), func(tx *sql.Tx) error {
-				rows, err := tx.QueryContext(t.Context(), c.query, `"plan"`, 10)
-				if err != nil {
-					return err
-				}
-				defer func() { _ = rows.Close() }()
-				for rows.Next() {
-					var id TitleID
-					if err := rows.Scan(&id); err != nil {
-						return err
-					}
-					got = append(got, id)
-				}
-				return rows.Err()
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(got, []TitleID{alpha, beta}) {
-				t.Fatalf("plan query result = %v, want [%d %d]", got, alpha, beta)
-			}
-		})
-	}
-	for _, query := range []string{
-		`SELECT f.rowid FROM title_search_title AS f JOIN title AS t ON t.id = f.rowid WHERE f.term MATCH ?1 ORDER BY f.rowid LIMIT ?2`,
-		`SELECT f.rowid FROM title_search_title AS f CROSS JOIN title AS t WHERE f.term MATCH ?1 ORDER BY f.rowid LIMIT ?2`,
-	} {
-		if err := check(query); err == nil {
-			t.Fatalf("plan oracle accepted extra aliased read: %s", query)
+		if err := w.db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM rename_write`)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.db.Write(ctx, func(tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, stmt, int64(a))
+			return needRow(res, err, "rename")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n := queryInt(t, w.db, `SELECT count(*) FROM rename_write`); n != 0 {
+			t.Fatalf("%s wrote %d term rows, want none", stmt, n)
 		}
 	}
+	w.want("stable name", a)
+	w.integrity()
 }
 
 // TestActivationEnqueuesPurge: the activation that retires a generation writes
@@ -1143,31 +1366,14 @@ func TestTitleSearchDocRebuild(t *testing.T) {
 	staging := w.stage("rebuild")
 	w.aliases(a, &staging, "hidden alias")
 	want := w.documents()
-	before := dump(t, w.db, `SELECT title_id, term FROM title_search_doc ORDER BY title_id`)
 	terms := []string{"alpha", "bravo", "film", "manual", "active", "retired", "hidden", "Filmmanual", "Film manual", "one manual"}
 	w.oracle(terms...)
 	w.integrity()
-	if err := w.db.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM title_search_doc`); err != nil {
-			return err
-		}
-		for _, id := range slices.Sorted(maps.Keys(want)) {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO title_search_doc (title_id, term) VALUES (?, ?)`, id, want[id]); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
+	if err := w.integrityErr(`INSERT INTO title_search_fts (title_search_fts) VALUES ('rebuild')`); err != nil {
 		t.Fatal(err)
 	}
-	if after := dump(t, w.db, `SELECT title_id, term FROM title_search_doc ORDER BY title_id`); !slices.Equal(after, before) {
-		t.Fatalf("rebuilt docs = %v, before = %v", after, before)
-	}
-	w.documents()
-	w.oracle(terms...)
-	w.integrity()
-	if err := w.integrityErr(`INSERT INTO title_search_title (title_search_title) VALUES ('rebuild')`); err != nil {
-		t.Fatal(err)
+	if !maps.Equal(w.documents(), want) {
+		t.Fatal("rebuild changed the persisted term rows")
 	}
 	w.oracle(terms...)
 	w.integrity()
@@ -1234,8 +1440,8 @@ func TestTitleSearchDocWriteAccounting(t *testing.T) {
 	if err := w.db.Write(ctx, func(tx *sql.Tx) error {
 		for _, stmt := range []string{
 			`CREATE TABLE doc_write (operation TEXT NOT NULL) STRICT`,
-			`CREATE TRIGGER doc_write_insert AFTER INSERT ON title_search_doc BEGIN INSERT INTO doc_write VALUES ('insert'); END`,
-			`CREATE TRIGGER doc_write_delete AFTER DELETE ON title_search_doc BEGIN INSERT INTO doc_write VALUES ('delete'); END`,
+			`CREATE TRIGGER doc_write_insert AFTER INSERT ON title_search_term BEGIN INSERT INTO doc_write VALUES ('insert'); END`,
+			`CREATE TRIGGER doc_write_delete AFTER DELETE ON title_search_term BEGIN INSERT INTO doc_write VALUES ('delete'); END`,
 		} {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return err
@@ -1317,11 +1523,16 @@ func TestSearchAliasSetCap(t *testing.T) {
 		t.Helper()
 		var term string
 		if err := w.db.Read(t.Context(), func(tx *sql.Tx) error {
-			return tx.QueryRow(`SELECT term FROM title_search_doc WHERE title_id = ?`, int64(id)).Scan(&term)
+			return tx.QueryRow(`SELECT text FROM title_search_text WHERE title_id = ?`, int64(id)).Scan(&term)
 		}); err != nil {
-			t.Fatalf("title_search_doc term: %v", err)
+			t.Fatalf("title_search_term terms: %v", err)
 		}
 		return term
+	}
+	sorted := func(in []string) string {
+		c := slices.Clone(in)
+		slices.Sort(c)
+		return strings.Join(c, "\x01")
 	}
 	aliasRows := func(t *testing.T, w *searchWorld, id TitleID) []string {
 		t.Helper()
@@ -1345,19 +1556,9 @@ func TestSearchAliasSetCap(t *testing.T) {
 		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE title_id = ?`, int64(a)); n != 128 {
 			t.Fatalf("%d aliases stored, want 128", n)
 		}
-		wantTerm := "Cap Film\x01" + strings.Join(full, "\x01")
+		wantTerm := sorted(full) + "\x01cap film"
 		if got := docTerm(t, w, a); got != wantTerm {
 			t.Fatalf("doc term = %q, want %q", got, wantTerm)
-		}
-		var exprTerm string
-		if err := w.db.Read(ctx, func(tx *sql.Tx) error {
-			return tx.QueryRow(`SELECT t.name || char(1) || group_concat(a.alias, char(1) ORDER BY a.id)
-				FROM title t JOIN title_alias a ON a.title_id = t.id WHERE t.id = ?`, int64(a)).Scan(&exprTerm)
-		}); err != nil {
-			t.Fatalf("doc expression: %v", err)
-		}
-		if exprTerm != wantTerm {
-			t.Fatalf("name || char(1) || group_concat(aliases ORDER BY id) = %q, want %q", exprTerm, wantTerm)
 		}
 		w.want("cap alias 00", a)
 		w.want("cap alias 127", a)
@@ -1380,7 +1581,7 @@ func TestSearchAliasSetCap(t *testing.T) {
 		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE title_id = ?`, int64(a)); n != 128 {
 			t.Fatalf("%d aliases after dedup, want 128", n)
 		}
-		if got, want := docTerm(t, w, a), "Cap Film\x01"+strings.Join(aliasSet("dedup alias", 128), "\x01"); got != want {
+		if got, want := docTerm(t, w, a), "cap film\x01"+sorted(aliasSet("dedup alias", 128)); got != want {
 			t.Fatalf("doc term after dedup = %q, want %q", got, want)
 		}
 		w.aliases(a, nil, slices.Repeat([]string{"same alias"}, 129)...) // 129 raw, 1 distinct
@@ -1412,7 +1613,7 @@ func TestSearchAliasSetCap(t *testing.T) {
 		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE generation_id = ?`, int64(g)); n != 128 {
 			t.Fatalf("%d staging aliases stored, want 128", n)
 		}
-		if got := docTerm(t, w, a); got != "Cap Film" {
+		if got := docTerm(t, w, a); got != "cap film" {
 			t.Fatalf("doc term with 128 staging aliases = %q, want the name alone", got)
 		}
 		w.want("cap alias")
@@ -1433,7 +1634,7 @@ func TestSearchAliasSetCap(t *testing.T) {
 		if n := queryInt(t, w.db, `SELECT count(*) FROM title_alias WHERE generation_id = ?`, int64(g)); n != 128 {
 			t.Fatalf("%d staging aliases stored, want 128", n)
 		}
-		wantTerm := "Cap Film\x01" + strings.Join(manual, "\x01")
+		wantTerm := "cap film\x01" + sorted(manual)
 		if got := docTerm(t, w, a); got != wantTerm {
 			t.Fatalf("doc term = %q, want %q", got, wantTerm)
 		}
