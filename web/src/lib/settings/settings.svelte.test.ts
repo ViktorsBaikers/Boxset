@@ -292,6 +292,36 @@ test('a test names the search modes the source does not offer', async () => {
 		.toBeVisible();
 });
 
+test('a btn indexer keeps its kind on enable and names the quota refusal', async () => {
+	const btnIndexer = {
+		...structuredClone(configuredIndexer),
+		kind: 'btn',
+		name: 'BTN',
+		enabled: false
+	};
+	api.indexers.mockResolvedValue([btnIndexer]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.updateIndexer.mockResolvedValue({ ...btnIndexer, enabled: true });
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.click(page.getByRole('button', { name: 'Enable BTN' }));
+	await expect.element(page.getByText('Saved BTN.')).toBeVisible();
+	const input = api.updateIndexer.mock.calls[0][1] as { kind: string };
+	expect(input.kind).toBe('btn');
+
+	await cleanup();
+	api.indexers.mockResolvedValue([structuredClone(btnIndexer)]);
+	api.testIndexer.mockRejectedValue(new ApiError(429, 'provider_quota_exceeded'));
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.click(page.getByRole('button', { name: 'Test BTN' }));
+	await expect
+		.element(
+			page.getByText(
+				'BTN reached the provider call limit. Wait and test again; nothing was retried after the limit answer.'
+			)
+		)
+		.toBeVisible();
+});
+
 test('enabling a failed indexer names the test failure', async () => {
 	api.indexers.mockResolvedValue([{ ...structuredClone(configuredIndexer), enabled: false }]);
 	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));

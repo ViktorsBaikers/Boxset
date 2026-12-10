@@ -1307,7 +1307,7 @@ export interface components {
             id: number;
             key: string;
             /** @enum {string} */
-            kind: "newznab" | "torznab";
+            kind: "newznab" | "torznab" | "btn";
             masked: string;
             name: string;
             /** Format: int64 */
@@ -1328,7 +1328,7 @@ export interface components {
             /** @enum {string} */
             protocol: "torrent" | "usenet";
             /** @enum {string} */
-            representation: "newznab" | "torznab" | "rss";
+            representation: "newznab" | "torznab" | "rss" | "btn";
             searchModes: string[] | null;
             unsupportedModes?: string[] | null;
             version?: string;
@@ -1358,7 +1358,7 @@ export interface components {
             grabWindowSeconds: number;
             key?: string;
             /** @enum {string} */
-            kind: "newznab" | "torznab";
+            kind: "newznab" | "torznab" | "btn";
             name: string;
         };
         IndexerPull: {
@@ -3360,6 +3360,15 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Internal Server Error */
             500: {
                 headers: {
@@ -3769,6 +3778,15 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Internal Server Error */
             500: {
                 headers: {
@@ -3847,6 +3865,15 @@ export interface operations {
             };
             /** @description Unprocessable Entity */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

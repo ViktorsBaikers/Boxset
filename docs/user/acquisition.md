@@ -33,6 +33,24 @@ Search support follows the provider's own caps answer. A Torznab text query is
 refused when the provider marked its text search unavailable; it does not
 inherit Usenet search modes or answer with an empty success.
 
+## BroadcasTheNet
+
+A BroadcasTheNet source is a TV torrent tracker reached by JSON-RPC. The API
+key travels in the request body only — never in a URL or a header — and the
+provider must have approved this server's source IP before a call is accepted.
+Search is free text or the documented TV criteria (TVDB, TVRage, IMDb, hash,
+tags, and the Season/Episode category); a TVDB id takes precedence over a
+TVRage id. An unsupported filter refuses instead of widening the search.
+
+A limit answer from the provider is a typed refusal: the query stops, nothing
+removes or retries it, and the source stays untested for that configuration.
+An unreadable or incomplete answer is refused the same way. A multi-page
+result that reaches the per-query physical bound keeps the releases already
+read and reports the query as partial, never as a completed empty search.
+Zero matches is a completed empty result. Provider counts, sizes and times
+stay explicit facts; a missing value stays unknown, and a provider `Internal`
+origin is provenance text, not a freeleech promise.
+
 ## Pull from Prowlarr
 
 A Prowlarr pull is a preview, not a write. Boxset reads the manager's configured

@@ -17,7 +17,7 @@ type Indexer struct {
 	ID                 int64  `json:"id" minimum:"1"`
 	Key                string `json:"key" minLength:"1" maxLength:"128"`
 	Name               string `json:"name" minLength:"1" maxLength:"256"`
-	Kind               string `json:"kind" enum:"newznab,torznab"`
+	Kind               string `json:"kind" enum:"newznab,torznab,btn"`
 	BaseURL            string `json:"baseUrl" minLength:"1" maxLength:"2048"`
 	APIPath            string `json:"apiPath" minLength:"1" maxLength:"512"`
 	Masked             string `json:"masked" maxLength:"32"`
@@ -36,7 +36,7 @@ type Indexer struct {
 type IndexerInput struct {
 	Key               string `json:"key,omitempty" maxLength:"128"`
 	Name              string `json:"name" minLength:"1" maxLength:"256"`
-	Kind              string `json:"kind" enum:"newznab,torznab"`
+	Kind              string `json:"kind" enum:"newznab,torznab,btn"`
 	BaseURL           string `json:"baseUrl" minLength:"1" maxLength:"2048"`
 	APIPath           string `json:"apiPath,omitempty" maxLength:"512"`
 	APIKey            string `json:"apiKey,omitempty" maxLength:"512"`
@@ -58,7 +58,7 @@ type IndexerID struct {
 // explicit rather than reading as an unmentioned capability.
 type IndexerCapability struct {
 	Protocol       string   `json:"protocol" enum:"torrent,usenet"`
-	Representation string   `json:"representation" enum:"newznab,torznab,rss"`
+	Representation string   `json:"representation" enum:"newznab,torznab,rss,btn"`
 	Version        string   `json:"version,omitempty"`
 	SearchModes    []string `json:"searchModes"`
 	// UnsupportedModes lists only modes the provider declared unavailable.
@@ -281,6 +281,13 @@ func (h *handlers) deleteIndexer(ctx context.Context, in *IndexerID) (*struct{},
 	return nil, nil
 }
 
+// btnIndexerTester is the optional BTN arm of TestIndexer. The composition
+// implements it beside the feed Test so a btn source runs its JSON-RPC
+// exchange instead of the caps document it does not have.
+type btnIndexerTester interface {
+	TestBTNIndexer(ctx context.Context, id int64) (IndexerCapability, IndexerStatus, error)
+}
+
 func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTestOutput, error) {
 	if _, err := indexerCaller(ctx); err != nil {
 		return nil, err
@@ -289,7 +296,14 @@ func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTest
 	if !ok {
 		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
 	}
-	caps, status, err := svc.TestIndexer(ctx, in.ID)
+	var caps IndexerCapability
+	var status IndexerStatus
+	var err error
+	if btnSvc, ok := svc.(btnIndexerTester); ok {
+		caps, status, err = btnSvc.TestBTNIndexer(ctx, in.ID)
+	} else {
+		caps, status, err = svc.TestIndexer(ctx, in.ID)
+	}
 	if err != nil {
 		return nil, indexerProblem(err)
 	}
@@ -393,6 +407,10 @@ func indexerProblem(err error) error {
 		return NewProblem(http.StatusUnprocessableEntity, "provider_body_rejected")
 	case errors.Is(err, indexer.ErrProviderPartial):
 		return NewProblem(http.StatusUnprocessableEntity, "provider_caps_incomplete")
+	case errors.Is(err, indexer.ErrBTNQuota):
+		return NewProblem(http.StatusTooManyRequests, "provider_quota_exceeded")
+	case errors.Is(err, indexer.ErrCapabilityUnsupported):
+		return NewProblem(http.StatusUnprocessableEntity, "capability_unsupported")
 	case errors.Is(err, indexer.ErrTestFailed):
 		return NewProblem(http.StatusUnprocessableEntity, "indexer_test_failed")
 	case errors.Is(err, indexer.ErrPullConflict):
@@ -416,12 +434,12 @@ func indexerOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "createIndexer", Method: http.MethodPost, Path: Prefix + "/indexers", Summary: "Add a configured indexer", Tags: []string{"settings"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.createIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
-			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"indexer_exists"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"indexer_exists"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete", "capability_unsupported"}, 429: {"provider_quota_exceeded"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "updateIndexer", Method: http.MethodPatch, Path: Prefix + "/indexers/{id}", Summary: "Edit a configured indexer", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.updateIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
-			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 409: {"revision_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 409: {"revision_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete", "capability_unsupported"}, 429: {"provider_quota_exceeded"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "deleteIndexer", Method: http.MethodDelete, Path: Prefix + "/indexers/{id}", Summary: "Remove a configured indexer", Tags: []string{"settings"}, DefaultStatus: http.StatusNoContent},
@@ -431,7 +449,7 @@ func indexerOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "testIndexer", Method: http.MethodPost, Path: Prefix + "/indexers/{id}/test", Summary: "Test a configured indexer", Tags: []string{"settings"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.testIndexer) }, class: ClassPrincipal, right: auth.RightProvidersManage,
-			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 422: {"indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 422: {"indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete", "capability_unsupported"}, 429: {"provider_quota_exceeded"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "previewIndexerPull", Method: http.MethodPost, Path: Prefix + "/indexers/pull", Summary: "Preview indexers from Prowlarr", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
@@ -462,7 +480,7 @@ func IndexerFieldSchema() []IndexerField {
 	return []IndexerField{
 		{Name: "key", Label: "Key", Kind: "text", Required: true},
 		{Name: "name", Label: "Name", Kind: "text", Required: true},
-		{Name: "kind", Label: "Kind", Kind: "text", Required: true, Options: []string{"newznab", "torznab"}},
+		{Name: "kind", Label: "Kind", Kind: "text", Required: true, Options: []string{"newznab", "torznab", "btn"}},
 		{Name: "baseUrl", Label: "Base URL", Kind: "text", Required: true},
 		{Name: "apiPath", Label: "API path", Kind: "text"},
 		{Name: "apiKey", Label: "API key", Kind: "secret"},

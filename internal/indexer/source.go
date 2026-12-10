@@ -635,7 +635,7 @@ func validateSave(in SaveInput) error {
 		return errors.New("indexer: invalid key")
 	case strings.TrimSpace(in.Name) == "" || len(in.Name) > 256:
 		return errors.New("indexer: invalid name")
-	case in.Kind != "newznab" && in.Kind != "torznab":
+	case in.Kind != "newznab" && in.Kind != "torznab" && in.Kind != btnKind:
 		return errors.New("indexer: invalid kind")
 	case in.BaseURL == "" || len(in.BaseURL) > 2048:
 		return errors.New("indexer: invalid base url")

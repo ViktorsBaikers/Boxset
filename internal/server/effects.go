@@ -172,10 +172,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	source = indexer.New(db, httpClient, secrets, indexer.Config{
 		Now: cfg.Now, Log: log, Authorize: recheck(auth.RightProvidersManage),
 	})
-	machine.Search = func(ctx context.Context, sourceID int64, query string) error {
-		_, err := source.Search(ctx, indexer.SourceID(sourceID), query)
-		return err
-	}
+	machine.Search = indexerSearch(source)
 	machine.Failure = queue.FailurePolicy{ReSearch: true}
 	configs := client.NewConfigService(db, secrets)
 	drivers := &clientDrivers{
@@ -731,7 +728,19 @@ func rssHandler(source func() *indexer.Source, db *store.DB, engine *decision.En
 				if !configured.Enabled {
 					continue
 				}
-				result, err := owner.RSS(ctx, configured.ID, settings.Minutes, park)
+				var result indexer.RSSResult
+				var err error
+				if configured.Kind == "btn" {
+					result, err = owner.BTNRSS(ctx, configured.ID, settings.Minutes, park)
+					if err != nil && len(result.Releases) > 0 {
+						good, bad := decideRSS(ctx, db, owner, engine, parser, configured.ID, result.Releases)
+						decided += good
+						failed += bad + 1
+						continue
+					}
+				} else {
+					result, err = owner.RSS(ctx, configured.ID, settings.Minutes, park)
+				}
 				if errors.Is(err, indexer.ErrSourceUnhealthy) {
 					// A source that recorded a failure is not a clean skip: the pass
 					// stays incomplete until that source recovers.
@@ -758,6 +767,45 @@ func rssHandler(source func() *indexer.Source, db *store.DB, engine *decision.En
 			}
 			return jobs.Outcome{Result: jobs.Succeeded, Reason: "rss_complete", Params: params}
 		},
+	}
+}
+
+// TestBTNIndexer is the BTN arm of TestIndexer: a btn source runs its
+// JSON-RPC exchange, every other kind keeps the caps Test beside it.
+func (s *Server) TestBTNIndexer(ctx context.Context, id int64) (api.IndexerCapability, api.IndexerStatus, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, api.NewProblem(503, "recovering")
+	}
+	configured, err := b.Indexer.Get(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	if configured.Kind != "btn" {
+		return s.TestIndexer(ctx, id)
+	}
+	caps, status, err := b.Indexer.BTNTest(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
+}
+
+// indexerSearch is the queue machine's re-search arm: a btn source is
+// queried over its JSON-RPC arm, every other kind over the feed Search. A
+// failed configuration read refuses instead of falling through to either.
+func indexerSearch(source *indexer.Source) func(ctx context.Context, sourceID int64, query string) error {
+	return func(ctx context.Context, sourceID int64, query string) error {
+		configured, err := source.Get(ctx, indexer.SourceID(sourceID))
+		if err != nil {
+			return err
+		}
+		if configured.Kind == "btn" {
+			_, err := source.BTNQuery(ctx, indexer.SourceID(sourceID), indexer.BTNFilter{Text: query})
+			return err
+		}
+		_, err = source.Search(ctx, indexer.SourceID(sourceID), query)
+		return err
 	}
 }
 

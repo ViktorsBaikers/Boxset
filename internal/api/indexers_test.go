@@ -362,6 +362,41 @@ func TestIndexerCapabilityViewTorrentFacts(t *testing.T) {
 	}
 }
 
+// TestBTNFieldSchemaAndProblems proves the schema-driven form offers the btn
+// kind with a write-only apiKey, and the BTN refusals map to their typed
+// HTTP problems without carrying provider text.
+func TestBTNFieldSchemaAndProblems(t *testing.T) {
+	var kindOptions []string
+	apiKeyKind := ""
+	for _, field := range IndexerFieldSchema() {
+		switch field.Name {
+		case "kind":
+			kindOptions = field.Options
+		case "apiKey":
+			apiKeyKind = field.Kind
+		}
+	}
+	if len(kindOptions) != 3 || kindOptions[2] != "btn" {
+		t.Fatalf("kind options = %v", kindOptions)
+	}
+	if apiKeyKind != "secret" {
+		t.Fatalf("apiKey field kind = %q, want secret", apiKeyKind)
+	}
+	for err, want := range map[error]struct {
+		status int
+		code   string
+	}{
+		indexer.ErrBTNQuota:              {http.StatusTooManyRequests, "provider_quota_exceeded"},
+		indexer.ErrBTNAuth:               {http.StatusUnprocessableEntity, "provider_auth_failed"},
+		indexer.ErrCapabilityUnsupported: {http.StatusUnprocessableEntity, "capability_unsupported"},
+	} {
+		problem, ok := indexerProblem(err).(*Problem)
+		if !ok || problem.Status != want.status || problem.Code != want.code {
+			t.Fatalf("problem for %v = %+v, want %d %s", err, indexerProblem(err), want.status, want.code)
+		}
+	}
+}
+
 func searchRoute(t *testing.T, ts *httptest.Server) (*http.Response, Problem) {
 	t.Helper()
 	request, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/releases/search", strings.NewReader(`{"indexerId":1,"query":"Dune"}`))

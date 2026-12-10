@@ -4495,3 +4495,126 @@ func followServerBinding(ref auth.AutomationSlotRef, occurrence string, searchID
 		ref.ScopeNamespace, ref.ScopeID, ref.ScopeRevision, ref.TitleID, ref.SlotID, ref.RestoreEpoch, searchID, occurrence)))
 	return hex.EncodeToString(sum[:])
 }
+
+// TestBTNConsumerDispatch drives every btn consumer arm (interactive
+// SearchIndexer, the queue machine re-search closure, TestBTNIndexer and
+// the RSS pass) to one BTN stub and proves the feed GET path is never
+// reached; caps-absent and stale-capability sources refuse typed without
+// a send.
+func TestBTNConsumerDispatch(t *testing.T) {
+	ctx := t.Context()
+	var gets, posts int
+	var lastSearch string
+	entry := `{"GroupName":"Neutral Series","GroupID":"55","TorrentID":"7","SeriesID":"66","Series":"Neutral Show","Category":"Episode","Snatched":"0","Seeders":"7","Leechers":"3","Source":"Internal","Container":"MKV","Codec":"x264","Resolution":"1080p","Origin":"Internal","ReleaseName":"Neutral.Show.S01E01.1080p","Size":"1000","Time":"1704153600","TvdbID":"274835","TvrageID":null,"ImdbID":"tt0000100","InfoHash":"0123456789abcdef0123456789abcdef01234567","Tags":[],"Genres":[],"DownloadURL":"https://peer.test/dl/7"}`
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Method == http.MethodGet {
+			gets++
+		} else {
+			posts++
+		}
+		var req struct {
+			ID     int64 `json:"id"`
+			Params struct {
+				Search json.RawMessage `json:"search"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(body, &req)
+		lastSearch = string(req.Params.Search)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(body), `"results":1,`) {
+			_, _ = fmt.Fprintf(w, `{"id":%d,"result":{"results":"0"}}`, req.ID)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"id":%d,"result":{"results":"1","torrents":{"7":%s}}}`, req.ID, entry)
+	}))
+	defer stub.Close()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := indexer.New(db, outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	}), secret.New(db, dir), indexer.Config{})
+	server, err := newServer(fakeDist(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Attach(Backend{DB: db, Indexer: source})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "btn", Name: "BTN Tracker", Kind: "btn", BaseURL: stub.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 100, APIWindowSeconds: 3600, GrabLimit: 10, GrabWindowSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.Test(ctx, saved.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := source.Get(ctx, saved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled, err := source.Save(ctx, indexer.SaveInput{
+		ID: got.ID, Key: got.Key, Name: got.Name, Kind: got.Kind, BaseURL: got.BaseURL,
+		APIPath: got.APIPath, Enabled: true,
+		APILimit: got.APILimit, APIWindowSeconds: got.APIWindowSeconds,
+		GrabLimit: got.GrabLimit, GrabWindowSeconds: got.GrabWindowSeconds,
+		ExpectedRevision: got.ConfigRevision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := server.SearchIndexer(ctx, int64(enabled.ID), "neutral")
+	if err != nil || len(result.Releases) != 1 {
+		t.Fatalf("SearchIndexer = %+v err %v, want one BTN release", result, err)
+	}
+	if err := indexerSearch(source)(ctx, int64(enabled.ID), "neutral"); err != nil {
+		t.Fatalf("machine re-search err = %v", err)
+	}
+	caps, _, err := server.TestBTNIndexer(ctx, int64(enabled.ID))
+	if err != nil || caps.Representation != "btn" {
+		t.Fatalf("TestBTNIndexer caps = %+v err %v, want btn", caps, err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1705028645, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := decision.NewEngine(parser, func() time.Time { return time.Unix(1705028645, 0) })
+	outcome := rssHandler(func() *indexer.Source { return source }, db, engine, parser).Run(ctx, nil)
+	if outcome.Result != jobs.Succeeded {
+		t.Fatalf("rss outcome = %+v, want succeeded", outcome)
+	}
+	if !strings.Contains(lastSearch, "86400") {
+		t.Fatalf("rss search = %s, want the recent age criterion", lastSearch)
+	}
+	if gets != 0 {
+		t.Fatalf("feed GET sends = %d, want zero across every btn arm", gets)
+	}
+	postsBefore := posts
+	raw, err := source.Save(ctx, indexer.SaveInput{
+		Key: "btnraw", Name: "BTN Raw", Kind: "btn", BaseURL: stub.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 100, APIWindowSeconds: 3600, GrabLimit: 10, GrabWindowSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Search(ctx, raw.ID, "neutral"); !errors.Is(err, indexer.ErrSourceDisabled) {
+		t.Fatalf("caps-absent btn search err = %v, want ErrSourceDisabled", err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE indexer_status SET config_revision = config_revision + 1 WHERE source_id = ?`, int64(enabled.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.SearchIndexer(ctx, int64(enabled.ID), "neutral"); !errors.Is(err, indexer.ErrSourceDisabled) {
+		t.Fatalf("stale-capability btn search err = %v, want ErrSourceDisabled", err)
+	}
+	if posts != postsBefore || gets != 0 {
+		t.Fatalf("refused btn searches sent: posts %d->%d gets %d", postsBefore, posts, gets)
+	}
+}

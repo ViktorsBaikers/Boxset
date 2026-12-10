@@ -85,6 +85,9 @@ func (s *Source) Test(ctx context.Context, id SourceID) (Capabilities, Status, e
 		}
 		return Capabilities{}, Status{}, err
 	}
+	if row.Kind == btnKind {
+		return s.BTNTest(ctx, id)
+	}
 	caps, err := s.test(ctx, row)
 	if err != nil {
 		status, _ := s.recordTest(ctx, row, nil, err)
@@ -218,6 +221,9 @@ func (s *Source) RSS(ctx context.Context, id SourceID, storedMinutes int, park f
 			return RSSResult{}, ErrSourceNotFound
 		}
 		return RSSResult{}, err
+	}
+	if row.Kind == btnKind {
+		return s.BTNRSS(ctx, id, storedMinutes, park)
 	}
 	if row.Enabled == 0 {
 		return RSSResult{}, ErrSourceDisabled
@@ -357,6 +363,9 @@ func (s *Source) acceptSearch(ctx context.Context, tx *sql.Tx, plan searchPlan) 
 	if err != nil {
 		return 0, ErrSourceNotFound
 	}
+	if row.Kind == btnKind {
+		return 0, ErrCapabilityUnsupported
+	}
 	status, err := q.GetIndexerStatus(ctx, row.ID)
 	if err != nil || row.Enabled == 0 || status.State != "ok" || status.ConfigRevision != row.ConfigRevision {
 		return 0, ErrSourceUnhealthy
@@ -492,6 +501,13 @@ func (s *Source) RunFollow(ctx context.Context, workID int64, guard func(context
 			sourceID = search.SourceID
 			return nil
 		}
+		var kind string
+		if err := tx.QueryRowContext(ctx, `SELECT kind FROM indexer_config WHERE id = ?`, search.SourceID).Scan(&kind); err != nil {
+			return fmt.Errorf("%w: follow source", ErrRevisionConflict)
+		}
+		if kind == btnKind {
+			return ErrCapabilityUnsupported
+		}
 		if err := tx.QueryRowContext(ctx, `SELECT id, query FROM indexer_query WHERE search_id = ? ORDER BY id LIMIT 1`, searchID).
 			Scan(&queryID, &query); err != nil {
 			return fmt.Errorf("%w: follow query", ErrRevisionConflict)
@@ -531,6 +547,9 @@ func (s *Source) RunFollow(ctx context.Context, workID int64, guard func(context
 		state = "running"
 		return nil
 	}); err != nil {
+		if errors.Is(err, ErrCapabilityUnsupported) {
+			return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, err
+		}
 		return RSSResult{}, err
 	}
 	if state == "complete" || state == "exhausted" || state == "cancelled" || state == "reconciling" {
@@ -547,6 +566,9 @@ func (s *Source) RunFollow(ctx context.Context, workID int64, guard func(context
 			return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, ErrSourceNotFound
 		}
 		return RSSResult{}, err
+	}
+	if row.Kind == btnKind {
+		return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, ErrCapabilityUnsupported
 	}
 	var status storedb.IndexerStatus
 	if err := s.db.Read(ctx, func(tx *sql.Tx) error {
@@ -1228,6 +1250,9 @@ func (s *Source) Search(ctx context.Context, id SourceID, text string) (RSSResul
 			return RSSResult{}, ErrSourceNotFound
 		}
 		return RSSResult{}, err
+	}
+	if row.Kind == btnKind {
+		return s.BTNQuery(ctx, id, BTNFilter{Text: text})
 	}
 	if row.Enabled == 0 {
 		return RSSResult{}, ErrSourceDisabled

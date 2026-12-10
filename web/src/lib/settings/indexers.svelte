@@ -46,7 +46,10 @@
 
 	const fields = $derived<IndexerField[]>(settings?.fields ?? []);
 	const editName = $derived(items.find((item) => item.id === editing)?.name ?? '');
+	const btnKind = $derived(String(form.kind ?? '') === 'btn');
 	const torrentKind = $derived(String(form.kind ?? '') === 'torznab');
+	const kindOf = (value: string): IndexerInput['kind'] =>
+		value === 'torznab' ? 'torznab' : value === 'btn' ? 'btn' : 'newznab';
 
 	// Every blank form starts from the same provider default, so the kind select
 	// always holds a valid value after add, save, cancel or a reload.
@@ -137,6 +140,10 @@
 				return m.settings_indexers_failed_body({ name });
 			case 'provider_caps_incomplete':
 				return m.settings_indexers_failed_partial({ name });
+			case 'provider_quota_exceeded':
+				return m.settings_indexers_failed_quota({ name });
+			case 'capability_unsupported':
+				return m.settings_indexers_failed_unsupported({ name });
 			default:
 				return m.settings_indexers_failed_generic({ name });
 		}
@@ -165,7 +172,7 @@
 		return {
 			key: value('key', ''),
 			name: value('name', ''),
-			kind: value('kind', 'newznab') === 'torznab' ? 'torznab' : 'newznab',
+			kind: kindOf(value('kind', 'newznab')),
 			baseUrl: value('baseUrl', ''),
 			apiPath: value('apiPath', '/api'),
 			apiKey: value('apiKey', ''),
@@ -229,7 +236,7 @@
 		const apiPath = value('apiPath') === '' ? '/api' : value('apiPath');
 		return (
 			value('name') !== item.name ||
-			(value('kind') === 'torznab' ? 'torznab' : 'newznab') !== item.kind ||
+			kindOf(value('kind')) !== item.kind ||
 			baseUrl !== item.baseUrl ||
 			(apiPath.startsWith('/') ? apiPath : `/${apiPath}`) !== item.apiPath ||
 			value('apiKey') !== '' ||
@@ -361,7 +368,7 @@
 			const updated = await updateIndexer(item.id, {
 				key: item.key,
 				name: item.name,
-				kind: item.kind === 'torznab' ? 'torznab' : 'newznab',
+				kind: kindOf(item.kind),
 				baseUrl: item.baseUrl,
 				apiPath: item.apiPath,
 				apiKey: '',
@@ -794,6 +801,9 @@
 				</div>
 				{#if torrentKind}
 					<p class="text-data text-ink-muted">{m.settings_indexers_torznab_note()}</p>
+				{/if}
+				{#if btnKind}
+					<p class="text-data text-ink-muted">{m.settings_indexers_btn_note()}</p>
 				{/if}
 				<div class="flex flex-wrap gap-3">
 					<Button type="submit" variant="primary" disabled={saving}>

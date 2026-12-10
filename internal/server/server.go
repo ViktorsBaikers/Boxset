@@ -548,7 +548,16 @@ func (s *Server) SearchIndexer(ctx context.Context, id int64, query string) (ind
 	if b == nil || b.Indexer == nil {
 		return indexer.RSSResult{}, api.NewProblem(503, "recovering")
 	}
-	result, err := b.Indexer.Search(ctx, indexer.SourceID(id), query)
+	configured, err := b.Indexer.Get(ctx, indexer.SourceID(id))
+	if err != nil {
+		return indexer.RSSResult{}, err
+	}
+	var result indexer.RSSResult
+	if configured.Kind == "btn" {
+		result, err = b.Indexer.BTNQuery(ctx, indexer.SourceID(id), indexer.BTNFilter{Text: query})
+	} else {
+		result, err = b.Indexer.Search(ctx, indexer.SourceID(id), query)
+	}
 	// A spent budget or a full queue is the query's refusal, not this source's
 	// unavailable state: the documented answer keeps its status and wait.
 	var refused *outbound.Error

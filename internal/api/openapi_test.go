@@ -239,12 +239,12 @@ var expected = map[string]struct {
 	}},
 	"POST /api/v1/indexers": {ClassPrincipal, auth.RightProvidersManage, "201", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
-		"409": {"indexer_exists"}, "413": {"body_too_large"}, "422": {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+		"409": {"indexer_exists"}, "413": {"body_too_large"}, "422": {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete", "capability_unsupported"}, "429": {"provider_quota_exceeded"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"PATCH /api/v1/indexers/{id}": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
-		"404": {"indexer_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"},
-		"500": {"internal_error"}, "503": {"draining", "recovering"},
+		"404": {"indexer_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed", "indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete", "capability_unsupported"},
+		"429": {"provider_quota_exceeded"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"DELETE /api/v1/indexers/{id}": {ClassPrincipal, auth.RightProvidersManage, "204", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
@@ -252,7 +252,7 @@ var expected = map[string]struct {
 	}},
 	"POST /api/v1/indexers/{id}/test": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
-		"404": {"indexer_not_found"}, "422": {"indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+		"404": {"indexer_not_found"}, "422": {"indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete", "capability_unsupported"}, "429": {"provider_quota_exceeded"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"POST /api/v1/indexers/pull": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},

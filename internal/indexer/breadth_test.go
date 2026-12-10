@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,4 +159,61 @@ func TestM06ProviderSchema(t *testing.T) {
 	if storedCaps.Representation != capability.Representation || storedCaps.Protocol != capability.Protocol {
 		t.Fatalf("capability row disagrees with payload: %+v", capability)
 	}
+
+	t.Run("btn representation dispatch and stored capability", func(t *testing.T) {
+		captured := &btnCaptured{}
+		sends := 0
+		srv := btnServer(t, captured, func(id int64, offset int) string {
+			sends++
+			return fmt.Sprintf(`{"id":%d,"result":{"results":"0"}}`, id)
+		})
+		defer srv.Close()
+		source, db := btnTestSource(t)
+		saved := saveBTN(t, source, srv.URL)
+		caps, _, err := source.Test(t.Context(), saved.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enabled := enableBTN(t, source, saved)
+		result, err := source.Search(t.Context(), enabled.ID, "neutral")
+		if err != nil || result.State != "complete" {
+			t.Fatalf("dispatched btn search = %+v err %v, want a complete BTN answer", result, err)
+		}
+		if sends != 3 {
+			t.Fatalf("sends = %d, want the two BTN Tests plus the dispatched search", sends)
+		}
+		if captured.method != "POST" || strings.Contains(captured.query, "apikey") || strings.Contains(captured.query, "secret-key") {
+			t.Fatalf("btn search reached the feed path: method %s query %q", captured.method, captured.query)
+		}
+		if string(captured.search) != `"neutral"` {
+			t.Fatalf("btn search form = %s", captured.search)
+		}
+		var capability storedb.IndexerCapability
+		if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+			row, err := storedb.New(tx).GetIndexerCapability(t.Context(), int64(saved.ID))
+			capability = row
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var storedCaps Capabilities
+		if err := json.Unmarshal([]byte(capability.Payload), &storedCaps); err != nil {
+			t.Fatal(err)
+		}
+		if storedCaps.Representation != "btn" || caps.Representation != "btn" || capability.Representation != "btn" {
+			t.Fatalf("representation = %q %q", storedCaps.Representation, capability.Representation)
+		}
+		if storedCaps.Protocol != "torrent" || storedCaps.Version != "1.1.1" {
+			t.Fatalf("stored caps = %+v", storedCaps)
+		}
+		untested, _ := btnTestSource(t)
+		raw := saveBTN(t, untested, srv.URL)
+		before := sends
+		if _, err := untested.Search(t.Context(), raw.ID, "neutral"); !errors.Is(err, ErrSourceDisabled) {
+			t.Fatalf("untested btn search err = %v, want ErrSourceDisabled", err)
+		}
+		if sends != before {
+			t.Fatal("untested btn search was sent")
+		}
+	})
 }
