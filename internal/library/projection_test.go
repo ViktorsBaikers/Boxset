@@ -35,10 +35,10 @@ func mustSeries(t *testing.T, w *s2World, lib, meta string, n int) (TitleID, []S
 	if n > 0 {
 		eps := make([]EpisodeSpec, n)
 		for i := range eps {
-			eps[i].Season, eps[i].Number = epKey(i + 1)
-			eps[i].AirPrecision = "unknown"
+			season, number := epKey(i + 1)
+			eps[i] = testUnknownEpisode(season, number, i+1)
 		}
-		if err := w.lib.AddEpisodes(t.Context(), r.TitleID, eps); err != nil {
+		if _, err := w.lib.AddEpisodes(t.Context(), r.TitleID, eps); err != nil {
 			t.Fatalf("AddEpisodes %s: %v", meta, err)
 		}
 	}
@@ -48,9 +48,22 @@ func mustSeries(t *testing.T, w *s2World, lib, meta string, n int) (TitleID, []S
 func mustSet(t *testing.T, l *Library, slot SlotID, ord int, monitored bool, state string, size int64) {
 	t.Helper()
 	s, n := epKey(ord)
-	if err := l.SetSlotEpisode(t.Context(), SlotEpisodeChange{SlotID: slot, Season: s, Number: n, Monitored: monitored, State: state, SizeBytes: size}); err != nil {
+	if err := l.SetSlotEpisode(t.Context(), SlotEpisodeChange{SlotID: slot, EpisodeID: slotEpisodeID(t, l, slot, s, n),
+		Monitored: monitored, State: state, SizeBytes: size}); err != nil {
 		t.Fatalf("SetSlotEpisode slot %d ord %d: %v", slot, ord, err)
 	}
+}
+
+func slotEpisodeID(t *testing.T, l *Library, slot SlotID, season, number int) EpisodeID {
+	t.Helper()
+	var id int64
+	if err := l.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT e.id FROM episode e JOIN slot s ON s.title_id = e.title_id
+			WHERE s.id = ? AND e.season = ? AND e.number = ?`, int64(slot), season, number).Scan(&id)
+	}); err != nil {
+		t.Fatalf("slot %d episode S%dE%d: %v", slot, season, number, err)
+	}
+	return EpisodeID(id)
 }
 
 func mustMovie(t *testing.T, l *Library, slot SlotID, state string, size int64) {
@@ -99,7 +112,7 @@ func pinWAL(t *testing.T, db *store.DB) {
 	}
 }
 
-// walFrames is the number of frames in the -wal file; valid after pinWAL.
+// walFrames is the number of frames in the -wal file.
 func walFrames(t *testing.T, db *store.DB) int64 {
 	t.Helper()
 	pageSize := int64(queryInt(t, db, `PRAGMA page_size`))
@@ -110,12 +123,27 @@ func walFrames(t *testing.T, db *store.DB) int64 {
 	if err != nil {
 		t.Fatalf("stat wal: %v", err)
 	}
-	return max(0, (fi.Size()-32)/(pageSize+24)) // 32-byte header, then frames of a 24-byte header and a page
+	return max(0, (fi.Size()-32)/(pageSize+24))
+}
+
+// checkpoint truncates the WAL so the next probe starts below the automatic
+// checkpoint threshold and a no-op write is distinguishable from a real one.
+func checkpoint(t *testing.T, db *store.DB) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", dbPath(t, db))
+	if err != nil {
+		t.Fatalf("open for checkpoint: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
 }
 
 // framesOf runs op and returns the WAL frames it wrote.
 func framesOf(t *testing.T, db *store.DB, op func()) int64 {
 	t.Helper()
+	checkpoint(t, db)
 	before := walFrames(t, db)
 	op()
 	return walFrames(t, db) - before
@@ -373,20 +401,21 @@ func TestNoRevisionChurn(t *testing.T) {
 		op   func() error
 	}{
 		{"SetSlotEpisode to the stored values", func() error {
-			return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: hd9001, Season: 1, Number: 1, Monitored: true, State: "on_disk", SizeBytes: 1000})
+			return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: hd9001, EpisodeID: slotEpisodeID(t, w.lib, hd9001, 1, 1), Monitored: true, State: "on_disk", SizeBytes: 1000})
 		}},
 		{"SetSlotEpisode on a fresh row", func() error {
-			return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: uhd9002, Season: 2, Number: 2, Monitored: false, State: "missing"})
+			return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: uhd9002, EpisodeID: slotEpisodeID(t, w.lib, uhd9002, 2, 2), Monitored: false, State: "missing"})
 		}},
 		{"SetMovieSlot to the stored state", func() error {
 			return w.lib.SetMovieSlot(ctx, MovieSlotChange{SlotID: movie, State: "missing"})
 		}},
 		{"AddEpisodes of existing episodes", func() error {
-			return w.lib.AddEpisodes(ctx, w.titles["tvdb:9001"], []EpisodeSpec{
-				{Season: 1, Number: 1, AirPrecision: "unknown"}, {Season: 2, Number: 2, AirPrecision: "unknown"}})
+			_, err := w.lib.AddEpisodes(ctx, w.titles["tvdb:9001"], []EpisodeSpec{
+				testUnknownEpisode(1, 1, 1001), testUnknownEpisode(2, 2, 2002)})
+			return err
 		}},
 		{"SetEpisodeAir to the stored air", func() error {
-			return w.lib.SetEpisodeAir(ctx, w.titles["tvdb:9001"], EpisodeSpec{Season: 1, Number: 1, AirPrecision: "unknown"})
+			return setAirAt(t, w.lib, w.titles["tvdb:9001"], 1, 1, Air{Precision: AirUnknown, Evidence: testEvidence()})
 		}},
 		{"AddMembership replay", func() error {
 			_, err := w.lib.AddMembership(ctx, MembershipRequest{LibraryID: w.libs["Series"], MetadataID: "tvdb:9001", Kind: "series", Name: "Synthetic Series"})
@@ -528,10 +557,8 @@ func TestIndexedQueryPlans(t *testing.T) {
 		{"next airing", qNextAir, []any{slot}, "slot_episode_airing"},
 		{"window ending at the anchor", qWindowTo, []any{slot, 2500}, "slot_episode_by_ord"},
 		{"first window", qWindowFirst, []any{slot}, "slot_episode_by_ord"},
-		{"episode row", qSlotEpisodeRow, []any{slot, 1, 1}, "sqlite_autoindex_episode"},
+		{"episode row", qSlotEpisodeRow, []any{slot, 1}, "sqlite_autoindex_slot_episode_1"},
 		{"episode set", qSlotEpisodeSet, []any{1, "missing", 0, slot, 1}, "sqlite_autoindex_slot_episode_1"},
-		{"episode by key", qEpisodeAir, []any{title, 1, 1}, "sqlite_autoindex_episode"},
-		{"episode air set", qEpisodeAirSet, []any{nullArg, "unknown", 1}, "INTEGER PRIMARY KEY"},
 		{"slot episode air set", qSlotEpisodeAirSet, []any{nullArg, slot, 1}, "sqlite_autoindex_slot_episode_1"},
 		{"movie row", qMovieRow, []any{slot}, "INTEGER PRIMARY KEY"},
 		{"movie set", qMovieSet, []any{"missing", 0, slot}, "INTEGER PRIMARY KEY"},
@@ -604,9 +631,9 @@ func TestReaderSnapshotsConsistent(t *testing.T) {
 		case 0:
 			err = w.lib.SetMovieSlot(ctx, MovieSlotChange{SlotID: movie, State: states[rng.IntN(5)], SizeBytes: rng.Int64N(1000)})
 		case 1:
-			err = w.lib.AddEpisodes(ctx, w.titles["tvdb:9002"], []EpisodeSpec{{Season: 5, Number: i, AirPrecision: "unknown"}})
+			_, err = w.lib.AddEpisodes(ctx, w.titles["tvdb:9002"], []EpisodeSpec{testUnknownEpisode(5, i, 900000+i)})
 		default:
-			err = w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: slot, Season: key[0], Number: key[1], Monitored: rng.IntN(2) == 0, State: states[rng.IntN(5)], SizeBytes: rng.Int64N(1000)})
+			err = w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: slot, EpisodeID: slotEpisodeID(t, w.lib, slot, key[0], key[1]), Monitored: rng.IntN(2) == 0, State: states[rng.IntN(5)], SizeBytes: rng.Int64N(1000)})
 		}
 		if err != nil {
 			t.Fatalf("write %d: %v", i, err)
@@ -678,7 +705,7 @@ func TestOracleDisagreementIsFailure(t *testing.T) {
 			check("after a mutation elsewhere")
 
 			// A mutation of the same slot applies its delta to what is stored; it does not rebuild the count.
-			change := SlotEpisodeChange{SlotID: slot, Season: 2, Number: 2, Monitored: true, State: "on_disk", SizeBytes: 77}
+			change := SlotEpisodeChange{SlotID: slot, EpisodeID: slotEpisodeID(t, w.lib, slot, 2, 2), Monitored: true, State: "on_disk", SizeBytes: 77}
 			err := w.lib.SetSlotEpisode(ctx, change)
 			switch {
 			case c.name == "missing row":
@@ -768,12 +795,39 @@ func TestDeleteTitleRefusesWithFiles(t *testing.T) {
 	requireOracle(t, w.db)
 }
 
+func airEpisode(air Air) EpisodeSpec {
+	air.Evidence = testEvidence()
+	return EpisodeSpec{Air: air, Provider: ProviderRef{Provider: "tmdb", ID: "1"}, Evidence: testEvidence()}
+}
+
 var (
-	dateAir    = EpisodeSpec{AirPrecision: "date"}
-	unknownAir = EpisodeSpec{AirPrecision: "unknown"}
+	dateAir    = airEpisode(Air{Precision: AirDate, SourceDate: "2026-11-07"})
+	unknownAir = airEpisode(Air{Precision: AirUnknown})
 )
 
-func instantAir(v int64) EpisodeSpec { return EpisodeSpec{AirUTC: &v, AirPrecision: "instant"} }
+func instantAir(v int64) EpisodeSpec {
+	return airEpisode(Air{Precision: AirInstant, SourceUTC: v})
+}
+
+func specAirUTC(e EpisodeSpec) *int64 {
+	if e.Air.Precision != AirInstant {
+		return nil
+	}
+	v := e.Air.SourceUTC
+	return &v
+}
+
+func coordSpec(season, number int, air Air) EpisodeSpec {
+	e := airEpisode(air)
+	e.Season, e.Number = season, number
+	return e
+}
+
+func setAirAt(t *testing.T, l *Library, title TitleID, season, number int, air Air) error {
+	t.Helper()
+	_, err := l.SetEpisodeAir(t.Context(), title, testEpisodeID(t, t.Context(), l, title, season, number), air, 0)
+	return err
+}
 
 // twoSlotSeries enrolls a series with two slots and one episode per spec, S1E1 on (epKey).
 func twoSlotSeries(t *testing.T, w *s2World, meta string, specs ...EpisodeSpec) (TitleID, SlotID, SlotID) {
@@ -790,8 +844,9 @@ func twoSlotSeries(t *testing.T, w *s2World, meta string, specs ...EpisodeSpec) 
 	eps := slices.Clone(specs)
 	for i := range eps {
 		eps[i].Season, eps[i].Number = epKey(i + 1)
+		eps[i].Provider.ID = strconv.Itoa(i + 1)
 	}
-	if err := w.lib.AddEpisodes(ctx, r.TitleID, eps); err != nil {
+	if _, err := w.lib.AddEpisodes(ctx, r.TitleID, eps); err != nil {
 		t.Fatalf("AddEpisodes %s: %v", meta, err)
 	}
 	ss, err := w.lib.TitleSlots(ctx, r.TitleID)
@@ -803,8 +858,8 @@ func twoSlotSeries(t *testing.T, w *s2World, meta string, specs ...EpisodeSpec) 
 
 func mustAir(t *testing.T, l *Library, title TitleID, ord int, e EpisodeSpec) {
 	t.Helper()
-	e.Season, e.Number = epKey(ord)
-	if err := l.SetEpisodeAir(t.Context(), title, e); err != nil {
+	season, number := epKey(ord)
+	if _, err := l.SetEpisodeAir(t.Context(), title, testEpisodeID(t, t.Context(), l, title, season, number), e.Air, 0); err != nil {
 		t.Fatalf("SetEpisodeAir title %d ord %d %+v: %v", title, ord, e, err)
 	}
 }
@@ -887,13 +942,14 @@ func TestRollupPerTitleSlotAirChange(t *testing.T) {
 	stored := func(ord int, e EpisodeSpec) {
 		t.Helper()
 		s, n := epKey(ord)
+		utc := specAirUTC(e)
 		if got := queryInt(t, w.db, `SELECT count(*) FROM episode WHERE title_id = ? AND season = ? AND number = ? AND air_precision = ? AND air_utc IS ?`,
-			int64(title), s, n, e.AirPrecision, e.AirUTC); got != 1 {
+			int64(title), s, n, e.Air.Precision, utc); got != 1 {
 			t.Errorf("episode %d is not stored as %+v", ord, e)
 		}
 		if got := queryInt(t, w.db, `SELECT count(*) FROM slot_episode se JOIN episode e ON e.id = se.episode_id
-			WHERE e.title_id = ? AND e.season = ? AND e.number = ? AND se.air_utc IS ?`, int64(title), s, n, e.AirUTC); got != 2 {
-			t.Errorf("%d slot rows of episode %d carry %s, want 2", got, ord, fmtAir(e.AirUTC))
+			WHERE e.title_id = ? AND e.season = ? AND e.number = ? AND se.air_utc IS ?`, int64(title), s, n, utc); got != 2 {
+			t.Errorf("%d slot rows of episode %d carry %s, want 2", got, ord, fmtAir(utc))
 		}
 	}
 	revisions := func() [2]int64 {
@@ -928,7 +984,7 @@ func TestRollupPerTitleSlotAirChange(t *testing.T) {
 
 	// AddEpisodes stays append-only: a repeated key keeps its air.
 	snap := rollupSnapshot(t, w.db)
-	if err := l.AddEpisodes(ctx, title, []EpisodeSpec{{Season: 1, Number: 1, AirUTC: at(12345), AirPrecision: "instant"}}); err != nil {
+	if _, err := l.AddEpisodes(ctx, title, []EpisodeSpec{coordSpec(1, 1, Air{Precision: AirInstant, SourceUTC: 12345, Evidence: testEvidence()})}); err != nil {
 		t.Fatal(err)
 	}
 	stored(1, unknownAir)
@@ -957,18 +1013,20 @@ func TestRollupPerTitleSlotAirChange(t *testing.T) {
 	wantNext(t, "slot marks the changed episode unaired", l, title, at(50), a)
 	wantNext(t, "other slot keeps its own rows", l, title, at(100), b)
 
+	unknownAirEvidence := Air{Precision: AirUnknown, Evidence: testEvidence()}
 	for _, c := range []struct {
-		name string
-		id   TitleID
-		e    EpisodeSpec
-		want error
+		name      string
+		id        TitleID
+		episodeID EpisodeID
+		air       Air
+		want      error
 	}{
-		{"unknown episode", title, EpisodeSpec{Season: 77, Number: 1, AirPrecision: "unknown"}, ErrNotFound},
-		{"unknown title", 999999, EpisodeSpec{Season: 1, Number: 1, AirPrecision: "unknown"}, ErrNotFound},
-		{"instant without a value", title, EpisodeSpec{Season: 1, Number: 1, AirPrecision: "instant"}, ErrInvalidInput},
-		{"date with a value", title, EpisodeSpec{Season: 1, Number: 1, AirUTC: at(1), AirPrecision: "date"}, ErrInvalidInput},
+		{"unknown episode", title, 0, unknownAirEvidence, ErrNotFound},
+		{"unknown title", 999999, 0, unknownAirEvidence, ErrNotFound},
+		{"instant without a value", title, 1, Air{Precision: AirInstant, Evidence: testEvidence()}, ErrInvalidInput},
+		{"date with a value", title, 1, Air{Precision: AirDate, SourceUTC: 1, Evidence: testEvidence()}, ErrInvalidInput},
 	} {
-		if err := l.SetEpisodeAir(ctx, c.id, c.e); !errors.Is(err, c.want) {
+		if _, err := l.SetEpisodeAir(ctx, c.id, c.episodeID, c.air, 0); !errors.Is(err, c.want) {
 			t.Errorf("%s: err = %v, want %v", c.name, err, c.want)
 		}
 	}
@@ -1013,7 +1071,12 @@ func TestRollupPerTitleSlotAirChangeRollsBack(t *testing.T) {
 		WHEN (SELECT sum(revision) FROM title_rollup WHERE title_id = NEW.title_id) > ` + strconv.Itoa(sum) +
 		` BEGIN SELECT RAISE(ABORT, 'air rollback probe'); END`)
 
-	err := l.SetEpisodeAir(ctx, title, EpisodeSpec{Season: 1, Number: 1, AirUTC: at(500), AirPrecision: "instant"})
+	setAir := func(v int64) error {
+		_, err := l.SetEpisodeAir(ctx, title, testEpisodeID(t, ctx, l, title, 1, 1),
+			Air{Precision: AirInstant, SourceUTC: v, Evidence: testEvidence()}, 0)
+		return err
+	}
+	err := setAir(500)
 	if err == nil || !strings.Contains(err.Error(), "air rollback probe") {
 		t.Fatalf("SetEpisodeAir err = %v, want the injected failure", err)
 	}
@@ -1030,7 +1093,7 @@ func TestRollupPerTitleSlotAirChangeRollsBack(t *testing.T) {
 	requireOracle(t, w.db)
 
 	trigger(`DROP TRIGGER air_rollback_probe`)
-	if err := l.SetEpisodeAir(ctx, title, EpisodeSpec{Season: 1, Number: 1, AirUTC: at(500), AirPrecision: "instant"}); err != nil {
+	if err := setAir(500); err != nil {
 		t.Fatalf("SetEpisodeAir retry: %v", err)
 	}
 	wantNext(t, "after the retry", l, title, at(500), a, b)
@@ -1160,10 +1223,12 @@ func (r *randRun) enroll() *randTitle {
 		var eps []EpisodeSpec
 		for n := 1; n <= 1+r.rng.IntN(8); n++ {
 			air, prec := r.air()
-			eps = append(eps, EpisodeSpec{Season: 1, Number: n, AirUTC: air, AirPrecision: prec})
+			e := coordSpec(1, n, airFrom(prec, air))
+			e.Provider.ID = strconv.Itoa(testProviderID(1, n))
+			eps = append(eps, e)
 			tt.keys = append(tt.keys, [2]int{1, n})
 		}
-		if err := r.w.lib.AddEpisodes(ctx, tt.id, eps); err != nil {
+		if _, err := r.w.lib.AddEpisodes(ctx, tt.id, eps); err != nil {
 			t.Fatalf("AddEpisodes %s: %v", meta, err)
 		}
 	}
@@ -1183,7 +1248,7 @@ func (r *randRun) step() (name string, touched TitleID) {
 		if r.rng.IntN(2) == 0 {
 			size = r.rng.Int64N(1 << 40)
 		}
-		c := SlotEpisodeChange{SlotID: slot, Season: key[0], Number: key[1], Monitored: r.rng.IntN(3) > 0, State: randStates[r.rng.IntN(5)], SizeBytes: size}
+		c := SlotEpisodeChange{SlotID: slot, EpisodeID: slotEpisodeID(t, l, slot, key[0], key[1]), Monitored: r.rng.IntN(3) > 0, State: randStates[r.rng.IntN(5)], SizeBytes: size}
 		if err := l.SetSlotEpisode(ctx, c); err != nil {
 			t.Fatalf("SetSlotEpisode %+v: %v", c, err)
 		}
@@ -1210,11 +1275,13 @@ func (r *randRun) step() (name string, touched TitleID) {
 		var eps []EpisodeSpec
 		for n := 1; n <= 1+r.rng.IntN(5); n++ {
 			air, prec := r.air()
-			eps = append(eps, EpisodeSpec{Season: season, Number: n, AirUTC: air, AirPrecision: prec})
+			e := coordSpec(season, n, airFrom(prec, air))
+			e.Provider.ID = strconv.Itoa(testProviderID(season, n))
+			eps = append(eps, e)
 			tt.keys = append(tt.keys, [2]int{season, n})
 		}
-		eps = append(eps, EpisodeSpec{Season: tt.keys[0][0], Number: tt.keys[0][1], AirPrecision: "unknown"})
-		if err := l.AddEpisodes(ctx, tt.id, eps); err != nil {
+		eps = append(eps, testUnknownEpisode(tt.keys[0][0], tt.keys[0][1], testProviderID(tt.keys[0][0], tt.keys[0][1])))
+		if _, err := l.AddEpisodes(ctx, tt.id, eps); err != nil {
 			t.Fatalf("AddEpisodes: %v", err)
 		}
 		return fmt.Sprintf("AddEpisodes %d to %s", len(eps), tt.meta), tt.id
@@ -1282,16 +1349,16 @@ func (r *randRun) step() (name string, touched TitleID) {
 		tt := r.pickSeries()
 		key := r.pickKey(tt)
 		air, prec := r.air()
-		e := EpisodeSpec{Season: key[0], Number: key[1], AirUTC: air, AirPrecision: prec}
+		episodeID := testEpisodeID(t, ctx, l, tt.id, key[0], key[1])
 		for range 1 + r.rng.IntN(2) {
-			if err := l.SetEpisodeAir(ctx, tt.id, e); err != nil {
-				t.Fatalf("SetEpisodeAir %+v: %v", e, err)
+			if _, err := l.SetEpisodeAir(ctx, tt.id, episodeID, airFrom(prec, air), 0); err != nil {
+				t.Fatalf("SetEpisodeAir %d.%d: %v", key[0], key[1], err)
 			}
 		}
 		return fmt.Sprintf("SetEpisodeAir %d.%d to %s of %s", key[0], key[1], prec, tt.meta), tt.id
 	default: // the same episode change twice: a no-op
 		tt := r.pickSeries()
-		c := SlotEpisodeChange{SlotID: tt.slots[0], Season: tt.keys[0][0], Number: tt.keys[0][1], Monitored: true, State: "on_disk", SizeBytes: 42}
+		c := SlotEpisodeChange{SlotID: tt.slots[0], EpisodeID: slotEpisodeID(t, l, tt.slots[0], tt.keys[0][0], tt.keys[0][1]), Monitored: true, State: "on_disk", SizeBytes: 42}
 		for range 2 {
 			if err := l.SetSlotEpisode(ctx, c); err != nil {
 				t.Fatalf("SetSlotEpisode %+v: %v", c, err)
@@ -1339,17 +1406,18 @@ func TestRandomizedMutationsMatchOracle(t *testing.T) {
 	eps := make([]EpisodeSpec, longSeriesEpisodes)
 	for i := range eps {
 		s, n := epKey(i + 1)
-		eps[i] = EpisodeSpec{Season: s, Number: n, AirPrecision: "unknown"}
+		eps[i] = testUnknownEpisode(s, n, i+1)
 		switch {
 		case i >= longSeriesEpisodes-100:
-			v := r.base + int64(i)*86400
-			eps[i].AirUTC, eps[i].AirPrecision = &v, "instant"
+			eps[i] = coordSpec(s, n, Air{Precision: AirInstant, SourceUTC: r.base + int64(i)*86400, Evidence: testEvidence()})
+			eps[i].Provider.ID = strconv.Itoa(i + 1)
 		case i%11 == 0:
-			eps[i].AirPrecision = "date"
+			eps[i] = coordSpec(s, n, Air{Precision: AirDate, SourceDate: "2026-11-07", Evidence: testEvidence()})
+			eps[i].Provider.ID = strconv.Itoa(i + 1)
 		}
 		long.keys = append(long.keys, [2]int{s, n})
 	}
-	if err := w.lib.AddEpisodes(t.Context(), long.id, eps); err != nil {
+	if _, err := w.lib.AddEpisodes(t.Context(), long.id, eps); err != nil {
 		t.Fatal(err)
 	}
 	r.refreshSlots(long)

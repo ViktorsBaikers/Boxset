@@ -686,6 +686,48 @@ func TestSnapshotNamespaceBarrier(t *testing.T) {
 	})
 }
 
+// TestSeriesSnapshotHeadroom proves publication admits only when the volume can
+// hold the current file, the new copy and every retained snapshot at once. A
+// refused admission publishes nothing and leaves the current file unmigrated.
+func TestSeriesSnapshotHeadroom(t *testing.T) {
+	l := existingInstallation(t)
+	none := osFS
+	none.available = func(string) (int64, error) { return 0, nil }
+	db, err := openWith(t, l, none, nil)
+	if db != nil || !errors.Is(err, ErrCapacityInsufficient) {
+		t.Fatalf("Open with no headroom = %v, %v; want ErrCapacityInsufficient", db, err)
+	}
+	if _, err := os.Stat(l.Backups()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("backups exists after the refused publication (%v)", err)
+	}
+	requireNotMigrated(t, l)
+
+	roomy := osFS
+	roomy.available = func(string) (int64, error) { return 1 << 50, nil }
+	db, err = openWith(t, l, roomy, nil)
+	if err != nil {
+		t.Fatalf("Open with headroom: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	names, err := os.ReadDir(l.Backups())
+	if err != nil || len(names) != 1 {
+		t.Fatalf("published snapshots = %d (%v), want 1", len(names), err)
+	}
+
+	// Capacity loss after publication refuses the next phase instead of
+	// pruning the copy that was already published.
+	tight := osFS
+	tight.available = func(string) (int64, error) { return fileSizeBytes(l.DB()) + 1, nil }
+	if err := checkCapacity(l.Dir, tight.available, fileSizeBytes(l.DB()), fileSizeBytes(l.DB()), 0); !errors.Is(err, ErrCapacityInsufficient) {
+		t.Fatalf("capacity loss = %v, want ErrCapacityInsufficient", err)
+	}
+	if names, err := os.ReadDir(l.Backups()); err != nil || len(names) != 1 {
+		t.Fatalf("published snapshots after capacity loss = %d (%v), want 1", len(names), err)
+	}
+}
+
 // A clock set back must not make the snapshot just published the oldest one:
 // it is kept, with the two newest earlier ones, and is the real pre-migration state.
 func TestSnapshotRetentionClockRollback(t *testing.T) {

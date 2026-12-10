@@ -132,9 +132,17 @@ var crashScenarios = map[string]crashScenario{
 			if err := tx.QueryRowContext(ctx, `SELECT sum(revision) FROM title_rollup`).Scan(&before); err != nil {
 				return err
 			}
+			first, err := slotEpisodeIDTx(ctx, tx, SlotID(series), 1, 2)
+			if err != nil {
+				return err
+			}
+			second, err := slotEpisodeIDTx(ctx, tx, SlotID(series), 2, 1)
+			if err != nil {
+				return err
+			}
 			for _, c := range []SlotEpisodeChange{
-				{SlotID: SlotID(series), Season: 1, Number: 2, Monitored: true, State: "live", SizeBytes: 77},
-				{SlotID: SlotID(series), Season: 2, Number: 1, Monitored: true, State: "on_disk", SizeBytes: 55},
+				{SlotID: SlotID(series), EpisodeID: first, Monitored: true, State: "live", SizeBytes: 77},
+				{SlotID: SlotID(series), EpisodeID: second, Monitored: true, State: "on_disk", SizeBytes: 55},
 			} {
 				if err := setSlotEpisode(ctx, tx, c); err != nil {
 					return err
@@ -446,8 +454,8 @@ func TestKilledWriterProjectionMatchesOracle(t *testing.T) {
 	// Replay: the same changes land, base rows and rollups together.
 	l := New(db)
 	for _, c := range []SlotEpisodeChange{
-		{SlotID: series, Season: 1, Number: 2, Monitored: true, State: "live", SizeBytes: 77},
-		{SlotID: series, Season: 2, Number: 1, Monitored: true, State: "on_disk", SizeBytes: 55},
+		{SlotID: series, EpisodeID: slotEpisodeID(t, l, series, 1, 2), Monitored: true, State: "live", SizeBytes: 77},
+		{SlotID: series, EpisodeID: slotEpisodeID(t, l, series, 2, 1), Monitored: true, State: "on_disk", SizeBytes: 55},
 	} {
 		if err := l.SetSlotEpisode(ctx, c); err != nil {
 			t.Fatalf("replay %+v: %v", c, err)

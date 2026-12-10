@@ -1004,8 +1004,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 22 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 22", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 23 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 23", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -3605,5 +3605,69 @@ func TestLibrarySearchBarrier(t *testing.T) {
 	}
 	if got := rawRows(t, path, `SELECT count(*) FROM title`); !slices.Equal(got, []string{"2"}) {
 		t.Fatalf("canonical titles = %v, want 2", got)
+	}
+}
+
+// TestSeriesLegacyAirAndHistoryMigration proves the guarded 22→23 tail turns a
+// legacy date-only Air into unknown, keeps the episode identity, and gives an
+// imported history mapping its canonical title key without dropping the row.
+func TestSeriesLegacyAirAndHistoryMigration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	old := mustOpenSet(t, path, Options{}, migrationsThrough(t, 22))
+	if err := old.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name)
+			VALUES (1, 'tvdb:9911', 'series', 'Legacy Air')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO episode (id, title_id, ord, season, number, air_precision)
+			VALUES (1, 1, 1, 1, 1, 'date')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name)
+			VALUES (2, 'tvdb:9912', 'series', 'Other Air')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO episode (id, title_id, ord, season, number, air_precision)
+			VALUES (2, 2, 1, 1, 1, 'unknown')`); err != nil {
+			return err
+		}
+		for _, row := range [][4]any{{1, 1, "legacy-event", "material"}, {2, 2, "cross-event", "material"}} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO download_history
+				(id, kind, title_id, imported_identity, imported_material, event_key, event_time, observed_at, detail, created_at)
+				VALUES (?, 'imported_source', ?, ?, ?, ?, 10, 10, '{}', 10)`,
+				row[0], row[1], row[2], row[3], row[2]); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO download_history_mapping
+			(history_id, ordinal, episode_id, required_part_id, file_path, evidence)
+			VALUES (1, 0, NULL, NULL, 'legacy.mkv', 'source')`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO download_history_mapping
+			(history_id, ordinal, episode_id, required_part_id, file_path, evidence)
+			VALUES (2, 0, 2, 9, 'cross.mkv', 'source')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, old)
+	next, err := Open(ctx, path, Options{BeforeMigrate: anyBackup(new(int))})
+	if err != nil {
+		t.Fatalf("22->23: %v", err)
+	}
+	closeIt(t, next)
+	if got := rawRows(t, path, `SELECT air_precision, IFNULL(air_utc, -1) FROM episode WHERE id = 1`); !slices.Equal(got, []string{"unknown|-1"}) {
+		t.Fatalf("legacy date air = %v, want unknown with no instant", got)
+	}
+	if got := rawRows(t, path, `SELECT title_id, episode_id, file_path FROM download_history_mapping WHERE history_id = 1`); !slices.Equal(got, []string{"1|<nil>|legacy.mkv"}) {
+		t.Fatalf("legacy history mapping = %v, want the canonical title and no invented episode", got)
+	}
+	if got := rawRows(t, path, `SELECT title_id, episode_id, required_part_id, file_path FROM download_history_mapping WHERE history_id = 2`); !slices.Equal(got, []string{"2|<nil>|<nil>|cross.mkv"}) {
+		t.Fatalf("cross-title mapping = %v, want NULL canonical IDs", got)
+	}
+	if got := rawRows(t, path, `SELECT evidence FROM download_history_mapping WHERE history_id = 2 AND evidence LIKE 'legacy-ids:%'`); len(got) != 1 {
+		t.Fatalf("cross-title raw ids not retained in evidence: %v", got)
 	}
 }

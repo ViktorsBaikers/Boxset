@@ -36,6 +36,29 @@ test('history shows the imported release, profile and file links', async () => {
 	await expect.element(page.getByText('Indexer: News')).toBeVisible();
 });
 
+test('history shows a plural series mapping with every member', async () => {
+	await render(History, {
+		props: {
+			rows: [
+				{
+					...row,
+					id: 4,
+					detail: {
+						...row.detail,
+						release: { ...row.detail.release, title: 'Plural Show' },
+						mappings: [
+							{ episodeId: 9007199254740992, requiredPartId: 7001, filePath: 'show.mkv' },
+							{ episodeId: 9007199254740994, requiredPartId: 7002, filePath: 'show.mkv' }
+						]
+					}
+				}
+			]
+		}
+	});
+	await expect.element(page.getByText('Plural Show')).toBeVisible();
+	await expect.element(page.getByText('2 file links')).toBeVisible();
+});
+
 test('history falls back to the detail indexer when the row has none', async () => {
 	await render(History, {
 		props: {

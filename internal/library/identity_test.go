@@ -361,9 +361,9 @@ func TestPerSlotEpisodeState(t *testing.T) {
 	}
 	var eps []EpisodeSpec
 	for n := 1; n <= 400; n++ {
-		eps = append(eps, EpisodeSpec{Season: 1 + n/101, Number: n, AirPrecision: "unknown"})
+		eps = append(eps, testUnknownEpisode(1+n/101, n, n))
 	}
-	if err := w.lib.AddEpisodes(ctx, r.TitleID, eps); err != nil {
+	if _, err := w.lib.AddEpisodes(ctx, r.TitleID, eps); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := w.lib.ApplyPersona(ctx, PersonaRequest{LibraryID: w.libs["Kids"], Persona: "4k", MetadataID: "tvdb:9100", Kind: "series", Name: "Long"}); err != nil {
@@ -377,8 +377,12 @@ func TestPerSlotEpisodeState(t *testing.T) {
 		t.Fatalf("monitored rows hd/uhd = %d/%d, want 400/0 for a slot added after its episodes", hd, uhd)
 	}
 	air := int64(1_900_000_000)
-	more := []EpisodeSpec{{Season: 9, Number: 1, AirUTC: &air, AirPrecision: "instant"}, {Season: 9, Number: 2, AirPrecision: "date"}}
-	if err := w.lib.AddEpisodes(ctx, r.TitleID, append(more, eps[:5]...)); err != nil { // the first five already exist
+	more := []EpisodeSpec{
+		testUnknownEpisode(9, 1, 9001),
+		testDateEpisode(9, 2, 9002, "2026-11-07"),
+	}
+	more[0].Air = Air{Precision: AirInstant, SourceUTC: air, Evidence: testEvidence()}
+	if _, err := w.lib.AddEpisodes(ctx, r.TitleID, append(more, eps[:5]...)); err != nil { // the first five already exist
 		t.Fatal(err)
 	}
 	for _, s := range slots {
@@ -403,19 +407,19 @@ func TestPerSlotEpisodeState(t *testing.T) {
 	// One slot's change leaves the other slot's row alone, in both directions.
 	q := `SELECT count(*) FROM slot_episode se JOIN episode e ON e.id = se.episode_id
 		WHERE se.slot_id = ? AND e.season = ? AND e.number = ? AND se.monitored = ? AND se.state = ? AND se.size_bytes = ?`
-	if err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: slots[1].ID, Season: 1, Number: 1, Monitored: true, State: "live", SizeBytes: 5}); err != nil {
+	if err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: slots[1].ID, EpisodeID: slotEpisodeID(t, w.lib, slots[1].ID, 1, 1), Monitored: true, State: "live", SizeBytes: 5}); err != nil {
 		t.Fatal(err)
 	}
 	if queryInt(t, w.db, q, int64(slots[1].ID), 1, 1, 1, "live", 5) != 1 || queryInt(t, w.db, q, int64(slots[0].ID), 1, 1, 1, "missing", 0) != 1 {
 		t.Fatal("SetSlotEpisode must change only its own slot")
 	}
-	if err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: slots[0].ID, Season: 1, Number: 2, Monitored: false, State: "on_disk", SizeBytes: 7}); err != nil {
+	if err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: slots[0].ID, EpisodeID: slotEpisodeID(t, w.lib, slots[0].ID, 1, 2), Monitored: false, State: "on_disk", SizeBytes: 7}); err != nil {
 		t.Fatal(err)
 	}
 	if queryInt(t, w.db, q, int64(slots[0].ID), 1, 2, 0, "on_disk", 7) != 1 || queryInt(t, w.db, q, int64(slots[1].ID), 1, 2, 0, "missing", 0) != 1 {
 		t.Fatal("SetSlotEpisode must change only its own slot")
 	}
-	if err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: slots[0].ID, Season: 77, Number: 1, State: "missing"}); !errors.Is(err, ErrNotFound) {
+	if err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: slots[0].ID, EpisodeID: 999999, State: "missing"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown episode: %v, want ErrNotFound", err)
 	}
 
@@ -491,7 +495,7 @@ func TestPerSlotEpisodeStateSettersAcceptEverySchemaState(t *testing.T) {
 			return dump(t, w.db, `SELECT * FROM slot_episode WHERE slot_id = ?`, int64(hd))
 		}
 		before := siblingRows()
-		if err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: uhd, Season: 2, Number: 1, Monitored: mon, State: st, SizeBytes: size}); err != nil {
+		if err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: uhd, EpisodeID: slotEpisodeID(t, w.lib, uhd, 2, 1), Monitored: mon, State: st, SizeBytes: size}); err != nil {
 			t.Fatalf("SetSlotEpisode %s: %v", st, err)
 		}
 		want := []string{fmt.Sprintf("[%q,%d,%d]", st, size, b2i(mon))}
@@ -589,7 +593,10 @@ func TestIdentityInputRejectedBeforeWrite(t *testing.T) {
 		add("library "+name, func() error { _, err := w.lib.AddLibrary(ctx, spec); return err })
 	}
 	eps := func(name string, id TitleID, e ...EpisodeSpec) {
-		add("episodes "+name, func() error { return w.lib.AddEpisodes(ctx, id, e) })
+		add("episodes "+name, func() error {
+			_, err := w.lib.AddEpisodes(ctx, id, e)
+			return err
+		})
 	}
 
 	for _, m := range []string{"", "603", "TMDB:603", "tmdb:", ":603", "tmdb:60 3", "tmdb:603\n", strings.Repeat("a", 17) + ":1", "tmdb:" + strings.Repeat("1", 49)} {
@@ -645,23 +652,20 @@ func TestIdentityInputRejectedBeforeWrite(t *testing.T) {
 	add("relabel profile", func() error { return w.lib.RelabelSlot(ctx, movieSlot, "l", "a\tb") })
 	add("relabel long label", func() error { return w.lib.RelabelSlot(ctx, movieSlot, strings.Repeat("l", 65), "p") })
 	eps("none", seriesTitle)
-	eps("precision", seriesTitle, EpisodeSpec{Season: 1, Number: 1, AirPrecision: "exact"})
-	eps("instant without air", seriesTitle, EpisodeSpec{Season: 1, Number: 1, AirPrecision: "instant"})
-	eps("date with air", seriesTitle, EpisodeSpec{Season: 1, Number: 1, AirUTC: &air, AirPrecision: "date"})
-	eps("negative season", seriesTitle, EpisodeSpec{Season: -1, Number: 1, AirPrecision: "unknown"})
-	eps("one bad of many", seriesTitle, EpisodeSpec{Season: 3, Number: 1, AirPrecision: "unknown"}, EpisodeSpec{Season: 3, Number: -1, AirPrecision: "unknown"})
-	eps("on a movie", movieTitle, EpisodeSpec{Season: 1, Number: 1, AirPrecision: "unknown"})
+	eps("precision", seriesTitle, coordSpec(1, 1, Air{Precision: "exact", Evidence: testEvidence()}))
+	eps("instant without air", seriesTitle, coordSpec(1, 1, Air{Precision: AirInstant, Evidence: testEvidence()}))
+	eps("date with air", seriesTitle, coordSpec(1, 1, Air{Precision: AirDate, SourceUTC: air, Evidence: testEvidence()}))
+	eps("negative season", seriesTitle, testUnknownEpisode(-1, 1, 1))
+	eps("one bad of many", seriesTitle, testUnknownEpisode(3, 1, 1), testUnknownEpisode(3, -1, 2))
+	eps("on a movie", movieTitle, testUnknownEpisode(1, 1, 1))
 	add("slot episode state", func() error {
-		return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, Season: 1, Number: 1, Monitored: false, State: "done", SizeBytes: 1})
+		return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, EpisodeID: 1, Monitored: false, State: "done", SizeBytes: 1})
 	})
 	add("slot episode size", func() error {
-		return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, Season: 1, Number: 1, Monitored: false, State: "live", SizeBytes: -1})
+		return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, EpisodeID: 1, Monitored: false, State: "live", SizeBytes: -1})
 	})
-	add("slot episode season", func() error {
-		return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, Season: maxSeason + 1, Number: 1, State: "live"})
-	})
-	add("slot episode number", func() error {
-		return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, Season: 1, Number: -1, State: "live"})
+	add("slot episode identity", func() error {
+		return w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, EpisodeID: 0, State: "live"})
 	})
 	add("movie slot state", func() error {
 		return w.lib.SetMovieSlot(ctx, MovieSlotChange{SlotID: movieSlot, State: "gone", SizeBytes: 1})
@@ -721,11 +725,12 @@ func TestIdentityInputRejectedBeforeWriteCanceledContext(t *testing.T) {
 	cancel()
 	before := snapshot(t, w.db)
 
-	err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, Season: 1, Number: 1, Monitored: false, State: "done", SizeBytes: 1})
+	episodeID := slotEpisodeID(t, w.lib, seriesSlot, 1, 1)
+	err := w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, EpisodeID: episodeID, Monitored: false, State: "done", SizeBytes: 1})
 	if !errors.Is(err, ErrInvalidInput) || errors.Is(err, context.Canceled) {
 		t.Errorf("invalid request on a canceled context: %v, want ErrInvalidInput and not context.Canceled", err)
 	}
-	err = w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, Season: 1, Number: 1, Monitored: false, State: "live", SizeBytes: 1})
+	err = w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: seriesSlot, EpisodeID: episodeID, Monitored: false, State: "live", SizeBytes: 1})
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrInvalidInput) {
 		t.Errorf("valid request on a canceled context: %v, want context.Canceled and not ErrInvalidInput", err)
 	}
@@ -751,7 +756,7 @@ func TestS2IdentityReuseCompositeForeignKeysRefuseCrossTitleRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := w.lib.AddEpisodes(ctx, r.TitleID, []EpisodeSpec{{Season: 1, Number: 1, AirPrecision: "unknown"}, {Season: 1, Number: 2, AirPrecision: "unknown"}}); err != nil {
+		if _, err := w.lib.AddEpisodes(ctx, r.TitleID, []EpisodeSpec{testUnknownEpisode(1, 1, 1), testUnknownEpisode(1, 2, 2)}); err != nil {
 			t.Fatal(err)
 		}
 		return series{

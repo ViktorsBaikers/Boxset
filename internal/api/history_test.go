@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -155,6 +156,67 @@ func TestHistoryComposition(t *testing.T) {
 	if got := request("/activity/blocklist").Code; got != http.StatusOK {
 		t.Fatalf("blocklist = %d", got)
 	}
+
+	t.Run("SeriesPluralComposition", func(t *testing.T) {
+		var seriesTitle, episodeA, episodeB, partA, partB int64
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `INSERT INTO title (metadata_id, kind, name)
+				VALUES ('tvdb:9401','series','Plural API Show') RETURNING id`).Scan(&seriesTitle); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `INSERT INTO episode (title_id, ord, season, number, air_precision)
+				VALUES (?, 1, 1, 1, 'unknown') RETURNING id`, seriesTitle).Scan(&episodeA); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `INSERT INTO episode (title_id, ord, season, number, air_precision)
+				VALUES (?, 2, 1, 2, 'unknown') RETURNING id`, seriesTitle).Scan(&episodeB); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `INSERT INTO episode_required_part
+				(id, title_id, episode_id, revision, label, evidence) VALUES (3, ?, ?, 1, 'main', '{}') RETURNING id`,
+				seriesTitle, episodeA).Scan(&partA); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `INSERT INTO episode_required_part
+				(id, title_id, episode_id, revision, label, evidence) VALUES (4, ?, ?, 1, 'main', '{}') RETURNING id`,
+				seriesTitle, episodeB).Scan(&partB); err != nil {
+				return err
+			}
+			entry := queue.HistoryEntry{
+				Kind: queue.HistoryImportedSource, TitleID: seriesTitle,
+				ImportedIdentity: "api-plural", ImportedMaterial: "api-material",
+				EventTime: 500, ObservedAt: 500, Outcome: queue.HistoryImported,
+				Detail: queue.ImportedDetail{
+					Origin:   queue.ImportedOrigin{Source: "manual", SourceID: "api-plural"},
+					Release:  queue.ImportedReleaseFacts{Title: "Plural API Show"},
+					Download: queue.ImportedDownloadFacts{Client: "cinema"},
+					Mappings: []queue.ImportedMapping{
+						{EpisodeID: &episodeA, RequiredPartID: &partA, FilePath: "plural.mkv", Evidence: "source"},
+						{EpisodeID: &episodeB, RequiredPartID: &partB, FilePath: "plural.mkv", Evidence: "source"},
+					},
+				},
+			}
+			_, err := queue.ImportHistory(ctx, tx, entry)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w := request("/activity/history?titleId=" + strconv.FormatInt(seriesTitle, 10))
+		if w.Code != http.StatusOK {
+			t.Fatalf("series history = %d %s", w.Code, w.Body.String())
+		}
+		var page queue.HistoryPage
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != 1 || len(page.Items) != 1 || len(page.Items[0].Detail.Mappings) != 2 {
+			t.Fatalf("series page = %+v", page)
+		}
+		m := page.Items[0].Detail.Mappings
+		if *m[0].EpisodeID != episodeA || *m[1].EpisodeID != episodeB || *m[0].RequiredPartID != partA || *m[1].RequiredPartID != partB {
+			t.Fatalf("series mappings = %+v", m)
+		}
+	})
 }
 
 type activityFake struct {

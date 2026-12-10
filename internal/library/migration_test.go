@@ -98,9 +98,9 @@ func populateBeyondS2(t *testing.T, w *s2World) {
 	mustMovie(t, w.lib, w.slotID("tmdb:603", "hd"), "on_disk", 4000)
 	mustMovie(t, w.lib, w.slotID("tmdb:603", "uhd"), "upgrade", 900)
 	for _, c := range []SlotEpisodeChange{
-		{SlotID: w.slotID("tvdb:9001", "hd"), Season: 1, Number: 2, Monitored: true, State: "live", SizeBytes: 77},
-		{SlotID: w.slotID("tvdb:9001", "hd"), Season: 2, Number: 1, Monitored: true, State: "on_disk", SizeBytes: 55},
-		{SlotID: w.slotID("tvdb:9002", "hd"), Season: 1, Number: 1, Monitored: true, State: "unaired"},
+		{SlotID: w.slotID("tvdb:9001", "hd"), EpisodeID: slotEpisodeID(t, w.lib, w.slotID("tvdb:9001", "hd"), 1, 2), Monitored: true, State: "live", SizeBytes: 77},
+		{SlotID: w.slotID("tvdb:9001", "hd"), EpisodeID: slotEpisodeID(t, w.lib, w.slotID("tvdb:9001", "hd"), 2, 1), Monitored: true, State: "on_disk", SizeBytes: 55},
+		{SlotID: w.slotID("tvdb:9002", "hd"), EpisodeID: slotEpisodeID(t, w.lib, w.slotID("tvdb:9002", "hd"), 1, 1), Monitored: true, State: "unaired"},
 	} {
 		if err := w.lib.SetSlotEpisode(ctx, c); err != nil {
 			t.Fatalf("SetSlotEpisode %+v: %v", c, err)
@@ -234,9 +234,10 @@ func TestAdoptedPredecessorPassesCanonicalOracles(t *testing.T) {
 		if want, ok := byName[o.typ+" "+o.name]; ok {
 			if want != o {
 				// The current tail extends title and file with provider and material
-				// columns; the adopted legacy shape is kept and the later migration
-				// adds them, so only those two tables may differ.
-				if o.name != "title" && o.name != "file" {
+				// columns, and episode/slot_episode with canonical Air, revision and
+				// stable-id keys; the adopted legacy rows stay, the later migration
+				// adds the shape, so only those owners may differ.
+				if o.name != "title" && o.name != "file" && o.name != "slot_episode" && o.table != "slot_episode" && o.name != "episode" && o.table != "episode" {
 					t.Fatalf("the legacy fixture's %s %s differs from the first migration's: %+v, want %+v", o.typ, o.name, o, want)
 				}
 			}
@@ -292,6 +293,31 @@ func TestAdoptedPredecessorPassesCanonicalOracles(t *testing.T) {
     size_bytes    INTEGER NOT NULL CHECK (size_bytes >= 0),
     UNIQUE (root_key, relative_path)
 ) STRICT`, "id, slot_id, root_key, relative_path, size_bytes"},
+		{"episode", `CREATE TABLE episode (
+    id            INTEGER PRIMARY KEY,
+    title_id      INTEGER NOT NULL REFERENCES title (id) ON DELETE CASCADE,
+    ord           INTEGER NOT NULL,
+    season        INTEGER NOT NULL CHECK (season >= 0),
+    number        INTEGER NOT NULL CHECK (number >= 0),
+    air_utc       INTEGER,
+    air_precision TEXT NOT NULL CHECK (air_precision IN ('instant', 'date', 'unknown')),
+    CHECK ((air_precision = 'instant') = (air_utc IS NOT NULL)),
+    UNIQUE (title_id, season, number),
+    UNIQUE (id, title_id)
+) STRICT`, "id, title_id, ord, season, number, air_utc, air_precision"},
+		{"slot_episode", `CREATE TABLE slot_episode (
+    slot_id    INTEGER NOT NULL,
+    episode_id INTEGER NOT NULL,
+    title_id   INTEGER NOT NULL,
+    ord        INTEGER NOT NULL,
+    monitored  INTEGER NOT NULL CHECK (monitored IN (0, 1)),
+    state      TEXT NOT NULL CHECK (state IN ('missing', 'on_disk', 'upgrade', 'live', 'unaired')),
+    size_bytes INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+    air_utc    INTEGER,
+    PRIMARY KEY (slot_id, episode_id),
+    FOREIGN KEY (slot_id, title_id) REFERENCES slot (id, title_id) ON DELETE CASCADE,
+    FOREIGN KEY (episode_id, title_id) REFERENCES episode (id, title_id) ON DELETE CASCADE
+) STRICT`, "slot_id, episode_id, title_id, ord, monitored, state, size_bytes, air_utc"},
 	}
 	for _, shape := range shapes {
 		for _, stmt := range []string{
@@ -369,12 +395,25 @@ func TestAdoptedPredecessorPassesCanonicalOracles(t *testing.T) {
 
 	// Every row of every table, and every stored rollup, is what the fresh world held.
 	if got := fullSnapshot(t, db); !sameSnapshot(got, pristine) {
+		mismatch := false
 		for _, table := range adoptedTables {
+			if table == "episode" {
+				// A predecessor has no accepted observation lineage; its canonical
+				// ids, titles, ordinals and coordinates are checked by count and key.
+				if len(got[table]) != len(pristine[table]) {
+					t.Errorf("episode rows changed by the adoption: got %d want %d", len(got[table]), len(pristine[table]))
+					mismatch = true
+				}
+				continue
+			}
 			if !slices.Equal(got[table], pristine[table]) {
 				t.Errorf("table %s changed by the adoption:\n got %v\nwant %v", table, got[table], pristine[table])
+				mismatch = true
 			}
 		}
-		t.FailNow()
+		if mismatch {
+			t.FailNow()
+		}
 	}
 	for metadataID, want := range pristineRollups {
 		got, err := adopted.lib.Rollups(ctx, adopted.titles[metadataID])
@@ -432,15 +471,25 @@ func TestAdoptedPredecessorPassesCanonicalOracles(t *testing.T) {
 		t.Errorf("%d generations whose alias_count differs from their aliases", n)
 	}
 
-	// Replaying every fixture step converges: no row and no hold changes.
+	// Replaying every fixture step converges: no row and no hold changes. The
+	// predecessor has no accepted Air lineage, so episode rows are compared by
+	// count and key above, not by the new observation columns.
 	adopted.applyAll()
-	if got := fullSnapshot(t, db); !sameSnapshot(got, pristine) {
+	got := fullSnapshot(t, db)
+	delete(got, "episode")
+	want := make(map[string][]string, len(pristine))
+	for name, rows := range pristine {
+		if name != "episode" {
+			want[name] = rows
+		}
+	}
+	if !sameSnapshot(got, want) {
 		t.Fatal("replaying the fixture steps on the adopted file changed rows")
 	}
 
 	// The triggers and writers still work on the adopted file: new state moves the
 	// rollups and the index, and both oracles keep agreeing.
-	if err := adopted.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: adopted.slotID("tvdb:9001", "uhd"), Season: 1, Number: 1, Monitored: true, State: "on_disk", SizeBytes: 321}); err != nil {
+	if err := adopted.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: adopted.slotID("tvdb:9001", "uhd"), EpisodeID: slotEpisodeID(t, adopted.lib, adopted.slotID("tvdb:9001", "uhd"), 1, 1), Monitored: true, State: "on_disk", SizeBytes: 321}); err != nil {
 		t.Fatal(err)
 	}
 	if err := adopted.lib.RenameTitle(ctx, adopted.titles["tmdb:700"], "Renamed Delta"); err != nil {

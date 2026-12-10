@@ -5,7 +5,9 @@ package storebench
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -124,15 +126,42 @@ func (w *world) seedTitles(ctx context.Context) error {
 		}
 		eps := make([]library.EpisodeSpec, n)
 		for j := range eps {
-			eps[j].Season, eps[j].Number = epKey(j + 1)
-			eps[j].AirPrecision = "unknown"
+			season, number := epKey(j + 1)
+			eps[j] = benchEpisodeSpec(season, number)
 		}
-		if err := w.lib.AddEpisodes(ctx, r.TitleID, eps); err != nil {
+		if _, err := w.lib.AddEpisodes(ctx, r.TitleID, eps); err != nil {
 			return err
 		}
 		w.titles = append(w.titles, target{id: r.TitleID, name: name, slots: r.SlotIDs, episodes: n})
 	}
 	return CreateProbe(ctx, w.db)
+}
+
+// benchEvidence is one accepted provider acquisition for a bench fixture.
+func benchEvidence() library.SourceEvidence {
+	digest := sha256.Sum256([]byte("bench-series"))
+	return library.SourceEvidence{
+		Provider: "tmdb", APIVersion: "3", SourceRef: "bench_series",
+		InputSHA256: hex.EncodeToString(digest[:]), FetchedAt: 1_700_000_000,
+		ConfigurationRevision: 1, Language: "en-US", Representation: "json", CacheState: "network",
+	}
+}
+
+func benchEpisodeSpec(season, number int) library.EpisodeSpec {
+	evidence := benchEvidence()
+	return library.EpisodeSpec{
+		Season: season, Number: number, Air: library.Air{Precision: library.AirUnknown, Evidence: evidence},
+		Provider: library.ProviderRef{Provider: "tmdb", ID: strconv.Itoa(season*1000 + number)}, Evidence: evidence,
+	}
+}
+
+func (w *world) episodeID(ctx context.Context, titleID library.TitleID, season, number int) (library.EpisodeID, error) {
+	var id int64
+	err := w.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT id FROM episode WHERE title_id = ? AND season = ? AND number = ?`,
+			int64(titleID), season, number).Scan(&id)
+	})
+	return library.EpisodeID(id), err
 }
 
 var states = [...]string{"on_disk", "missing", "live", "upgrade", "unaired"}
@@ -164,15 +193,23 @@ func (w *world) mutate(ctx context.Context, r *rand.Rand) (int64, error) {
 	switch {
 	case op < 70: // churn is all slot-episode state
 		s, n := epKey(ord)
+		episodeID, err := w.episodeID(ctx, t.id, s, n)
+		if err != nil {
+			return 0, err
+		}
 		state := states[c%int64(len(states))]
-		err := w.lib.SetSlotEpisode(ctx, library.SlotEpisodeChange{
-			SlotID: t.slots[r.IntN(len(t.slots))], Season: s, Number: n, Monitored: c%3 != 0, State: state, SizeBytes: c,
+		err = w.lib.SetSlotEpisode(ctx, library.SlotEpisodeChange{
+			SlotID: t.slots[r.IntN(len(t.slots))], EpisodeID: episodeID, Monitored: c%3 != 0, State: state, SizeBytes: c,
 		})
 		return int64(9 + len(state)), err
 	case op < 80:
 		s, n := epKey(ord)
-		at := int64(1_700_000_000) + c
-		err := w.lib.SetEpisodeAir(ctx, t.id, library.EpisodeSpec{Season: s, Number: n, AirUTC: &at, AirPrecision: "instant"})
+		episodeID, err := w.episodeID(ctx, t.id, s, n)
+		if err != nil {
+			return 0, err
+		}
+		air := library.Air{Precision: library.AirInstant, SourceUTC: int64(1_700_000_000) + c, Evidence: benchEvidence()}
+		_, err = w.lib.SetEpisodeAir(ctx, t.id, episodeID, air, 0)
 		return 8 + int64(len("instant")), err
 	case op < 90:
 		name := fmt.Sprintf("%s r%d", t.name, c)

@@ -951,9 +951,13 @@ func ImportHistory(ctx context.Context, tx *sql.Tx, e HistoryEntry) (int64, erro
 		if mapping.RequiredPartID != nil {
 			mappingPart = *mapping.RequiredPartID
 		}
+		var mappingTitle any
+		if mapping.EpisodeID != nil {
+			mappingTitle = e.TitleID
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO download_history_mapping
-			(history_id, ordinal, episode_id, required_part_id, file_path, evidence)
-			VALUES (?, ?, ?, ?, ?, ?)`, id, ordinal, mappingEpisode, mappingPart, mapping.FilePath, mapping.Evidence); err != nil {
+			(history_id, ordinal, title_id, episode_id, required_part_id, file_path, evidence)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`, id, ordinal, mappingTitle, mappingEpisode, mappingPart, mapping.FilePath, mapping.Evidence); err != nil {
 			return 0, err
 		}
 	}

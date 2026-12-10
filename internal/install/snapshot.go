@@ -42,6 +42,7 @@ type snapshotFS struct {
 	lstat            func(path string) (os.FileInfo, error)
 	rename           func(oldpath, newpath string) error
 	now              func() time.Time
+	available        func(dir string) (int64, error)
 }
 
 var osFS = snapshotFS{
@@ -52,6 +53,7 @@ var osFS = snapshotFS{
 	lstat:            os.Lstat,
 	rename:           os.Rename,
 	now:              time.Now,
+	available:        availableDiskBytes,
 }
 
 // PublishSnapshot is the store's BeforeMigrate hook. Where the platform has no
@@ -79,6 +81,14 @@ func publish(ctx context.Context, fsys snapshotFS, l Layout, p store.Pending) (e
 		return err
 	}
 	dir := l.Backups()
+	published, err := directoryBytes(dir)
+	if err != nil {
+		return fmt.Errorf("install: snapshot_create: %w", err)
+	}
+	current := fileSizeBytes(l.DB())
+	if err := checkCapacity(l.Dir, fsys.available, current, current, published); err != nil {
+		return err
+	}
 	if err := fsys.mkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("install: snapshot_create: %w", err)
 	}

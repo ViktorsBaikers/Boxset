@@ -282,6 +282,71 @@ func (l Layout) Journal() string { return filepath.Join(l.Dir, "restore.journal"
 func (l Layout) SourceCopyWorking() string { return filepath.Join(l.Dir, ".source-copy-working.db") }
 func (l Layout) SourceCopyFinal() string   { return filepath.Join(l.Dir, ".source-copy-final.db") }
 
+// ErrCapacityInsufficient: the target volume cannot hold the staged snapshot,
+// the pinned recovery copy and the new publication at the same time. Nothing
+// is created or replaced when admission refuses.
+var ErrCapacityInsufficient = errors.New("install: capacity_insufficient: the volume cannot hold the restore and publication copies")
+
+// directoryBytes sums the regular files directly under dir. Absence is zero.
+func directoryBytes(dir string) (int64, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return 0, err
+		}
+		if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= 1<<62-total {
+			total += info.Size()
+		}
+	}
+	return total, nil
+}
+
+// fileSizeBytes is the size of one regular file; absence is zero.
+func fileSizeBytes(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return 0
+	}
+	return info.Size()
+}
+
+// checkCapacity admits one phase only when the volume can hold every copy the
+// phase keeps at once: the current file, published snapshots, the staged copy,
+// the recovery copy and one publication/restore growth allowance.
+func checkCapacity(dir string, probe func(string) (int64, error), current, staged, snapshots int64) error {
+	const growth = 64 << 20
+	available, err := probe(dir)
+	if err != nil {
+		return fmt.Errorf("install: capacity_probe: %w", err)
+	}
+	var need int64
+	for _, part := range []int64{current, staged, snapshots} {
+		if part < 0 || part > 1<<62-need {
+			return ErrCapacityInsufficient
+		}
+		need += part
+	}
+	if need > 1<<62-growth {
+		return ErrCapacityInsufficient
+	}
+	need += growth
+	if available < need {
+		return fmt.Errorf("%w: need=%d available=%d", ErrCapacityInsufficient, need, available)
+	}
+	return nil
+}
+
 // RestoreStaged is where the snapshot is staged before it replaces the database.
 func (l Layout) RestoreStaged() string { return filepath.Join(l.Dir, ".restore.db") }
 
@@ -470,6 +535,7 @@ type restoreFS struct {
 	readFile          func(path string, max int64) ([]byte, error)
 	writeFile         func(name string, data []byte, perm fs.FileMode) error
 	now               func() time.Time
+	available         func(dir string) (int64, error)
 	beforeReplacement func() error // test seam: after the recovery copy, before the committed replacement
 	afterReplacement  func() error // test seam: after the replacement, before the pre-ready Write
 	afterReconcile    func() error // test seam: after the pre-ready Write, before the journal is removed
@@ -489,6 +555,9 @@ var osRestoreFS = restoreFS{
 func (o RestoreOptions) withDefaults() RestoreOptions {
 	if o.fs.namespaceBarrier == nil {
 		o.fs = osRestoreFS
+	}
+	if o.fs.available == nil {
+		o.fs.available = availableDiskBytes
 	}
 	return o
 }
@@ -532,6 +601,13 @@ func Restore(ctx context.Context, l Layout, snapshot string, opts RestoreOptions
 	// attempt stages.
 	if err := removeStaged(staged); err != nil {
 		return out, fmt.Errorf("install: restore: %w", err)
+	}
+	published, err := directoryBytes(l.Backups())
+	if err != nil {
+		return out, fmt.Errorf("install: restore: %w", err)
+	}
+	if err := checkCapacity(l.Dir, opts.fs.available, fileSizeBytes(l.DB())+published, fileSizeBytes(snapshot), fileSizeBytes(snapshot)); err != nil {
+		return out, err
 	}
 	if err := copyFile(snapshot, staged); err != nil {
 		return out, fmt.Errorf("install: restore: %w", err)

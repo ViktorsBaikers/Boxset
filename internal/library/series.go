@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -401,6 +402,227 @@ func PrepareSeriesCatalogue(ctx context.Context, observation CatalogueObservatio
 		proposal.Reason = "partial_observation"
 	}
 	return proposal, nil
+}
+
+// InitializeSeriesRequest is one admitted series initialization. The exact
+// decoded observation is the sole catalogue input; CallerVerified and inferred
+// order/newness do not exist.
+type InitializeSeriesRequest struct {
+	TitleID     TitleID
+	LibraryID   LibraryID
+	Candidate   ProviderRef
+	Order       string
+	SeriesType  string
+	RequestID   string
+	Observation CatalogueObservation
+}
+
+// SeriesInitialization reports the proposal that was prepared and, when it was
+// admissible and complete, the committed operation and new authority revision.
+type SeriesInitialization struct {
+	Proposal    CatalogueProposal
+	OperationID OperationID
+	Revision    int64
+}
+
+// InitializeSeries reuses PrepareSeriesCatalogue against the stored authority
+// snapshot. Only a complete observation whose proposal needs no review writes:
+// it persists the selected authority, the verified provider links, canonical
+// episodes and their accepted Air in one transaction. Partial or conflicting
+// input returns its proposal and writes nothing.
+func (l *Library) InitializeSeries(ctx context.Context, req InitializeSeriesRequest) (SeriesInitialization, error) {
+	if req.TitleID < 1 || req.LibraryID < 1 {
+		return SeriesInitialization{}, invalid("title or library", "must be positive")
+	}
+	if req.RequestID == "" || len(req.RequestID) > 128 {
+		return SeriesInitialization{}, invalid("request_id", "must be 1-128 bytes")
+	}
+	switch req.SeriesType {
+	case "", "standard", "daily", "anime":
+	default:
+		return SeriesInitialization{}, invalid("series_type", "must be standard, daily or anime")
+	}
+	if req.Observation.Series != req.Candidate || req.Order == "" || req.Observation.RequestedOrder != req.Order {
+		return SeriesInitialization{}, fmt.Errorf("%w: candidate or order does not answer the observation", ErrSeriesEvidence)
+	}
+	var result SeriesInitialization
+	err := l.db.Write(ctx, func(tx *sql.Tx) error {
+		if err := l.authorize(ctx, tx); err != nil {
+			return err
+		}
+		var kind string
+		if err := tx.QueryRowContext(ctx, `SELECT kind FROM title WHERE id = ?`, int64(req.TitleID)).Scan(&kind); err != nil {
+			return notFound(err, "title "+strconv.FormatInt(int64(req.TitleID), 10))
+		}
+		if kind != kindSeries {
+			return invalid("title", strconv.FormatInt(int64(req.TitleID), 10)+" is not a series")
+		}
+		var member bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM library_title WHERE library_id = ? AND title_id = ?)`,
+			int64(req.LibraryID), int64(req.TitleID)).Scan(&member); err != nil {
+			return err
+		}
+		if !member {
+			return notFound(nil, "library membership")
+		}
+		snapshot, err := storedSeriesSnapshot(ctx, tx, int64(req.TitleID))
+		if err != nil {
+			return err
+		}
+		proposal, err := PrepareSeriesCatalogue(ctx, req.Observation, snapshot)
+		if err != nil {
+			return err
+		}
+		result.Proposal = proposal
+		if proposal.Admission != AdmissionStage || req.Observation.Enumeration != EnumerationComplete {
+			return nil
+		}
+		revision := snapshot.Revision + 1
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO series_authority (title_id, revision, state, selected_provider, selected_order, mapping_revision, source_health)
+			VALUES (?, ?, 'active', ?, ?, 1, '{"state":"current"}')
+			ON CONFLICT (title_id) DO UPDATE SET revision = excluded.revision, state = 'active',
+				selected_provider = excluded.selected_provider, selected_order = excluded.selected_order,
+				source_health = excluded.source_health`,
+			int64(req.TitleID), revision, req.Candidate.Provider, req.Order); err != nil {
+			return err
+		}
+		if err := upsertSeriesProviderLink(ctx, tx, int64(req.TitleID), req.Candidate.ID, req.Observation.Evidence); err != nil {
+			return err
+		}
+		airByProvider := make(map[string]Air, len(req.Observation.Episodes))
+		for _, episode := range req.Observation.Episodes {
+			airByProvider[episode.ProviderID] = episode.Air
+		}
+		var lastID, ord int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(id), 0) FROM episode`).Scan(&lastID); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(ord), 0) FROM episode WHERE title_id = ?`, int64(req.TitleID)).Scan(&ord); err != nil {
+			return err
+		}
+		created := false
+		for i := range proposal.Entries {
+			entry := &proposal.Entries[i]
+			air, ok := airByProvider[entry.ProviderID]
+			if !ok {
+				return fmt.Errorf("%w: proposal entry has no observed air", ErrSeriesPayload)
+			}
+			if entry.Disposition == DispositionNew {
+				spec := EpisodeSpec{Season: entry.Season, Number: entry.Number, Air: air,
+					Provider: ProviderRef{Provider: req.Candidate.Provider, ID: entry.ProviderID},
+					Evidence: req.Observation.Evidence}
+				if episode, isNew, err := addEpisode(ctx, tx, int64(req.TitleID), spec, ord); err != nil {
+					return err
+				} else {
+					if !isNew {
+						return fmt.Errorf("%w: legacy episode %d at S%dE%d needs reviewed provider association",
+							ErrIdentityConflict, episode.ID, entry.Season, entry.Number)
+					}
+					entry.EpisodeID = int64(episode.ID)
+					ord++
+					created = true
+				}
+				continue
+			}
+			if entry.Disposition != DispositionMatched {
+				return fmt.Errorf("%w: inadmissible proposal disposition %q", ErrIdentityConflict, entry.Disposition)
+			}
+			if _, err := setEpisodeAirTx(ctx, tx, int64(req.TitleID), entry.EpisodeID, air, 0); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE episode_coordinate SET active = 0 WHERE episode_id = ? AND title_id = ? AND active = 1`,
+				entry.EpisodeID, int64(req.TitleID)); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO episode_coordinate (episode_id, title_id, authority_revision, mapping_revision, season, number, active)
+				VALUES (?, ?, ?, 1, ?, ?, 1)`,
+				entry.EpisodeID, int64(req.TitleID), revision, entry.Season, entry.Number); err != nil {
+				return err
+			}
+		}
+		if created {
+			if err := fillEpisodeRows(ctx, tx, int64(req.TitleID), lastID); err != nil {
+				return err
+			}
+		}
+		var operationID int64
+		if err := tx.QueryRowContext(ctx, `
+			INSERT INTO series_operation (revision, title_id, action, state, applied, total, request_id, created_at, updated_at)
+			VALUES (1, ?, 'series_initialize.associate', 'succeeded', ?, ?, ?, ?, ?)
+			RETURNING id`,
+			int64(req.TitleID), len(proposal.Entries), len(proposal.Entries), req.RequestID,
+			req.Observation.Evidence.FetchedAt, req.Observation.Evidence.FetchedAt).Scan(&operationID); err != nil {
+			return err
+		}
+		result.Proposal = proposal
+		result.OperationID = OperationID(operationID)
+		result.Revision = revision
+		return nil
+	})
+	if err != nil {
+		return SeriesInitialization{}, err
+	}
+	return result, nil
+}
+
+// storedSeriesSnapshot reads the sole authority/crosswalk proposal input.
+func storedSeriesSnapshot(ctx context.Context, tx *sql.Tx, titleID int64) (SeriesAuthoritySnapshot, error) {
+	snapshot := SeriesAuthoritySnapshot{TitleID: titleID}
+	var provider, order sql.NullString
+	err := tx.QueryRowContext(ctx, `
+		SELECT revision, state, selected_provider, selected_order FROM series_authority WHERE title_id = ?`, titleID).
+		Scan(&snapshot.Revision, &snapshot.State, &provider, &order)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return snapshot, err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		snapshot.State = "legacy_unverified"
+	}
+	snapshot.SelectedProvider = provider.String
+	snapshot.ActiveOrder = order.String
+	rows, err := tx.QueryContext(ctx, `
+		SELECT e.id, e.season, e.number,
+		       COALESCE((SELECT l.provider FROM episode_provider_link l
+		                 WHERE l.episode_id = e.id AND l.title_id = e.title_id AND l.eligibility = 'current'
+		                 ORDER BY l.id LIMIT 1), ''),
+		       COALESCE((SELECT l.provider_id FROM episode_provider_link l
+		                 WHERE l.episode_id = e.id AND l.title_id = e.title_id AND l.eligibility = 'current'
+		                 ORDER BY l.id LIMIT 1), '')
+		FROM episode e WHERE e.title_id = ? ORDER BY e.ord, e.id`, titleID)
+	if err != nil {
+		return snapshot, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var episode CanonicalEpisode
+		if err := rows.Scan(&episode.EpisodeID, &episode.Season, &episode.Number, &episode.Provider, &episode.ProviderID); err != nil {
+			return snapshot, err
+		}
+		snapshot.Episodes = append(snapshot.Episodes, episode)
+	}
+	return snapshot, rows.Err()
+}
+
+// upsertSeriesProviderLink stores one current admitted series correspondence.
+func upsertSeriesProviderLink(ctx context.Context, tx *sql.Tx, titleID int64, providerID string, evidence SourceEvidence) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO series_provider_link (revision, title_id, provider, provider_id, verified_at, payload,
+			origin, admission_ref, admission_revision, access_partition_digest, configuration_revision,
+			eligibility, eligibility_revision, acquired_at)
+		VALUES (1, ?, ?, ?, ?, '{}', 'source', ?, ?, NULL, ?, 'current', 1, ?)
+		ON CONFLICT (title_id, provider, provider_id) DO UPDATE SET
+			revision = revision + 1, verified_at = excluded.verified_at, payload = excluded.payload,
+			origin = excluded.origin, admission_ref = excluded.admission_ref,
+			admission_revision = excluded.admission_revision,
+			configuration_revision = excluded.configuration_revision,
+			eligibility = 'current', eligibility_revision = eligibility_revision + 1,
+			acquired_at = excluded.acquired_at`,
+		titleID, evidence.Provider, providerID, evidence.FetchedAt,
+		evidence.SourceRef, evidence.FetchedAt, evidence.ConfigurationRevision, evidence.FetchedAt)
+	return err
 }
 
 func validateObservation(observation CatalogueObservation) error {

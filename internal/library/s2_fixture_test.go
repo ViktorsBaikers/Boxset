@@ -199,12 +199,13 @@ func (w *s2World) apply(s s2Step) {
 		var eps []EpisodeSpec
 		for _, se := range s.Seasons {
 			for n := 1; n <= se.Episodes; n++ {
-				eps = append(eps, EpisodeSpec{Season: se.Season, Number: n, AirPrecision: "unknown"})
+				eps = append(eps, testUnknownEpisode(se.Season, n, testProviderID(se.Season, n)))
 			}
 		}
-		err = w.lib.AddEpisodes(ctx, w.titles[s.MetadataID], eps)
+		_, err = w.lib.AddEpisodes(ctx, w.titles[s.MetadataID], eps)
 	case "slot_episode":
-		err = w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: w.slotID(s.MetadataID, s.SlotKey), Season: s.Season, Number: s.Number,
+		slot := w.slotID(s.MetadataID, s.SlotKey)
+		err = w.lib.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: slot, EpisodeID: slotEpisodeID(t, w.lib, slot, s.Season, s.Number),
 			Monitored: s.Monitored, State: s.State, SizeBytes: s.SizeBytes})
 	default:
 		t.Fatalf("unknown fixture op %q", s.Op)

@@ -366,13 +366,30 @@ func (s *closureSeeder) addTitle(ctx context.Context, i int, all, even library.L
 	if !movie {
 		specs := make([]library.EpisodeSpec, title.Episodes)
 		for e := range specs {
-			specs[e] = library.EpisodeSpec{Season: 1, Number: e + 1, AirPrecision: "unknown"}
+			specs[e] = closureEpisodeSpec(1, e+1)
 		}
-		if err := s.lib.AddEpisodes(ctx, title.ID, specs); err != nil {
+		if _, err := s.lib.AddEpisodes(ctx, title.ID, specs); err != nil {
 			return closureTitle{}, fmt.Errorf("closure fixture: add episodes %d: %w", i, err)
 		}
 	}
 	return title, nil
+}
+
+func closureEvidence() library.SourceEvidence {
+	digest := sha256.Sum256([]byte("closure-series"))
+	return library.SourceEvidence{
+		Provider: "tmdb", APIVersion: "3", SourceRef: "closure_series",
+		InputSHA256: hex.EncodeToString(digest[:]), FetchedAt: 1_700_000_000,
+		ConfigurationRevision: 1, Language: "en-US", Representation: "json", CacheState: "network",
+	}
+}
+
+func closureEpisodeSpec(season, number int) library.EpisodeSpec {
+	evidence := closureEvidence()
+	return library.EpisodeSpec{
+		Season: season, Number: number, Air: library.Air{Precision: library.AirUnknown, Evidence: evidence},
+		Provider: library.ProviderRef{Provider: "tmdb", ID: strconv.Itoa(season*1000 + number)}, Evidence: evidence,
+	}
 }
 
 func (s *closureSeeder) addAliases(ctx context.Context, i int, id library.TitleID, generation library.GenerationID) error {

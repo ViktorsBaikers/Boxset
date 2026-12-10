@@ -59,6 +59,37 @@ func installFixture(t *testing.T) Layout {
 	return Layout{Dir: dir}
 }
 
+// TestSeriesRestoreHeadroom proves staging admits only when the snapshot, the
+// current file, published copies and the recovery copy fit together. A refusal
+// creates no staged file and no journal; a later capacity loss still refuses.
+func TestSeriesRestoreHeadroom(t *testing.T) {
+	l := installFixture(t)
+	snapshot := snapshotOf(t, l)
+	none := osRestoreFS
+	none.available = func(string) (int64, error) { return 0, nil }
+	_, err := Restore(t.Context(), l, snapshot, RestoreOptions{Reconcile: (&recorder{}).reconcile, fs: none})
+	if !errors.Is(err, ErrCapacityInsufficient) {
+		t.Fatalf("Restore with no headroom = %v, want ErrCapacityInsufficient", err)
+	}
+	if _, err := os.Stat(l.RestoreStaged()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged file exists after refusal (%v)", err)
+	}
+	if _, err := os.Stat(l.Journal()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal exists after refusal (%v)", err)
+	}
+
+	roomy := osRestoreFS
+	roomy.available = func(string) (int64, error) { return 1 << 50, nil }
+	if err := checkCapacity(l.Dir, roomy.available, fileSizeBytes(l.DB()), fileSizeBytes(snapshot), 0); err != nil {
+		t.Fatalf("sufficient headroom refused: %v", err)
+	}
+	tight := osRestoreFS
+	tight.available = func(string) (int64, error) { return fileSizeBytes(l.DB()) + fileSizeBytes(snapshot) + 1, nil }
+	if err := checkCapacity(l.Dir, tight.available, fileSizeBytes(l.DB()), fileSizeBytes(snapshot), 0); !errors.Is(err, ErrCapacityInsufficient) {
+		t.Fatalf("capacity loss = %v, want ErrCapacityInsufficient", err)
+	}
+}
+
 // snapshotOf copies the database of l as a published snapshot would hold it.
 func snapshotOf(t *testing.T, l Layout) string {
 	t.Helper()
@@ -1438,6 +1469,84 @@ func TestRestoreImportedHistory(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("SeriesPluralRestore", func(t *testing.T) {
+		var seriesTitle, episodeA, episodeB, partA, partB int64
+		if err := restored.Write(t.Context(), func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(t.Context(), `INSERT INTO title (metadata_id, kind, name)
+				VALUES ('tvdb:9501','series','Restored Show') RETURNING id`).Scan(&seriesTitle); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(t.Context(), `INSERT INTO episode (title_id, ord, season, number, air_precision)
+				VALUES (?, 1, 1, 1, 'unknown') RETURNING id`, seriesTitle).Scan(&episodeA); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(t.Context(), `INSERT INTO episode (title_id, ord, season, number, air_precision)
+				VALUES (?, 2, 1, 2, 'unknown') RETURNING id`, seriesTitle).Scan(&episodeB); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(t.Context(), `INSERT INTO episode_required_part
+				(id, title_id, episode_id, revision, label, evidence) VALUES (5, ?, ?, 1, 'main', '{}') RETURNING id`,
+				seriesTitle, episodeA).Scan(&partA); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(t.Context(), `INSERT INTO episode_required_part
+				(id, title_id, episode_id, revision, label, evidence) VALUES (6, ?, ?, 1, 'main', '{}') RETURNING id`,
+				seriesTitle, episodeB).Scan(&partB); err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(t.Context(), `INSERT INTO download_history
+				(kind, title_id, imported_identity, imported_material, event_key, event_time, observed_at, detail, created_at)
+				VALUES ('imported_source', ?, 'restored-plural', 'material-r', 'restored-plural', 600, 600, '{}', 600)`, seriesTitle)
+			if err != nil {
+				return err
+			}
+			historyID, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			for ordinal, pair := range [][2]int64{{episodeA, partA}, {episodeB, partB}} {
+				if _, err := tx.ExecContext(t.Context(), `INSERT INTO download_history_mapping
+					(history_id, ordinal, title_id, episode_id, required_part_id, file_path, evidence)
+					VALUES (?, ?, ?, ?, ?, 'show.mkv', 'source')`, historyID, ordinal, seriesTitle, pair[0], pair[1]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := restored.Close(); err != nil {
+			t.Fatal(err)
+		}
+		againSnapshot := snapshotOf(t, l)
+		if _, err := Restore(t.Context(), l, againSnapshot, (&recorder{}).options()); err != nil {
+			t.Fatalf("restore plural series: %v", err)
+		}
+		reopened, err := store.Open(t.Context(), l.DB(), store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reopened.Close() })
+		if err := reopened.Read(t.Context(), func(tx *sql.Tx) error {
+			var rows, titled int
+			if err := tx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM download_history_mapping WHERE episode_id IN (?, ?)`,
+				episodeA, episodeB).Scan(&rows); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM download_history_mapping
+				WHERE title_id = ? AND episode_id IN (?, ?) AND required_part_id IN (?, ?)`,
+				seriesTitle, episodeA, episodeB, partA, partB).Scan(&titled); err != nil {
+				return err
+			}
+			if rows != 2 || titled != 2 {
+				t.Fatalf("restored plural mappings rows=%d titled=%d, want 2/2", rows, titled)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // removalOptions is the real imported-removal participant over the auth-neutral

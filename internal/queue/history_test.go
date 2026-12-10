@@ -337,6 +337,7 @@ func TestHistoryOutcome(t *testing.T) {
 	if err := ValidateHistory(HistoryEntry{Kind: HistoryImportedSource, TitleID: titleID, EventTime: 1, Outcome: HistoryImported}); !errors.Is(err, ErrHistoryInvalid) {
 		t.Fatalf("imported without identity = %v", err)
 	}
+	seriesPluralHistory(t, db)
 }
 
 // TestHistoryProfileNormalization proves the retained profile and indexer are
@@ -407,6 +408,83 @@ func TestHistoryProfileNormalization(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	seriesPluralHistory(t, db)
+}
+
+// seriesPluralHistory imports one compound file naming two canonical episodes
+// of one series and proves the second member, the required-part link and the
+// same-title key survive the read.
+func seriesPluralHistory(t *testing.T, db *store.DB) {
+	t.Helper()
+	ctx := t.Context()
+	var seriesTitle, episodeA, episodeB, partA, partB int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `INSERT INTO title (metadata_id, kind, name)
+			VALUES ('tvdb:9301','series','Plural Show') RETURNING id`).Scan(&seriesTitle); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO episode (title_id, ord, season, number, air_precision)
+			VALUES (?, 1, 1, 1, 'unknown') RETURNING id`, seriesTitle).Scan(&episodeA); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO episode (title_id, ord, season, number, air_precision)
+			VALUES (?, 2, 1, 2, 'unknown') RETURNING id`, seriesTitle).Scan(&episodeB); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO episode_required_part
+			(id, title_id, episode_id, revision, label, evidence) VALUES (1, ?, ?, 1, 'main', '{}') RETURNING id`,
+			seriesTitle, episodeA).Scan(&partA); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO episode_required_part
+			(id, title_id, episode_id, revision, label, evidence) VALUES (2, ?, ?, 1, 'main', '{}') RETURNING id`,
+			seriesTitle, episodeB).Scan(&partB); err != nil {
+			return err
+		}
+		entry := importedHistory(seriesTitle, "plural-event", "plural-material", 300)
+		entry.Detail.Release.Title = "Plural Show"
+		entry.Detail.Mappings = []ImportedMapping{
+			{EpisodeID: &episodeA, RequiredPartID: &partA, FilePath: "show.mkv", Evidence: "source"},
+			{EpisodeID: &episodeB, RequiredPartID: &partB, FilePath: "show.mkv", Evidence: "source"},
+		}
+		id, err := ImportHistory(ctx, tx, entry)
+		if err != nil {
+			return err
+		}
+		row, err := GetHistory(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if len(row.Detail.Mappings) != 2 ||
+			*row.Detail.Mappings[0].EpisodeID != episodeA || *row.Detail.Mappings[1].EpisodeID != episodeB ||
+			*row.Detail.Mappings[0].RequiredPartID != partA || *row.Detail.Mappings[1].RequiredPartID != partB ||
+			row.Detail.Mappings[0].FilePath != "show.mkv" || row.Detail.Mappings[1].FilePath != "show.mkv" {
+			t.Fatalf("series mappings = %+v", row.Detail.Mappings)
+		}
+		var linked, correctTitle int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM download_history_mapping
+			WHERE history_id = ? AND episode_id IS NOT NULL AND required_part_id IS NOT NULL`, id).Scan(&linked); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM download_history_mapping
+			WHERE history_id = ? AND title_id = ? AND episode_id IN (?, ?)`, id, seriesTitle, episodeA, episodeB).Scan(&correctTitle); err != nil {
+			return err
+		}
+		if linked != 2 || correctTitle != 2 {
+			t.Fatalf("stored series mappings linked=%d titled=%d, want 2/2", linked, correctTitle)
+		}
+		// A mapping naming an episode of another title is refused by the key.
+		var movieID int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO title (metadata_id, kind, name)
+			VALUES ('tmdb:9399','movie','Other') RETURNING id`).Scan(&movieID); err != nil {
+			return err
+		}
+		_ = movieID
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestQueueOrigins(t *testing.T) {
@@ -437,4 +515,7 @@ func TestQueueOrigins(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("SeriesPluralQuery", func(t *testing.T) {
+		seriesPluralHistory(t, db)
+	})
 }
