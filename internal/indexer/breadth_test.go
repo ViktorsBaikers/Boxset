@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -214,6 +215,56 @@ func TestM06ProviderSchema(t *testing.T) {
 		}
 		if sends != before {
 			t.Fatal("untested btn search was sent")
+		}
+	})
+
+	t.Run("filelist representation dispatch and stored capability", func(t *testing.T) {
+		captured := &filelistCaptured{}
+		srv := filelistServer(t, captured, func(q url.Values) (int, string) { return 0, `[]` })
+		defer srv.Close()
+		source, db := filelistTestSource(t)
+		saved := saveFileList(t, source, srv.URL)
+		caps, _, err := source.Test(t.Context(), saved.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enabled := enableFileList(t, source, saved)
+		result, err := source.Search(t.Context(), enabled.ID, "neutral")
+		if err != nil || result.State != "complete" {
+			t.Fatalf("dispatched filelist search = %+v err %v, want a complete FileList answer", result, err)
+		}
+		if captured.path != "/api.php" || captured.query.Get("action") != "search-torrents" {
+			t.Fatalf("filelist search reached the feed path: %s %s", captured.path, captured.raw)
+		}
+		if captured.auth != fileListWantAuth || strings.Contains(captured.raw, "apikey") {
+			t.Fatalf("filelist search credential placement wrong: auth %q query %q", captured.auth, captured.raw)
+		}
+		var capability storedb.IndexerCapability
+		if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+			row, err := storedb.New(tx).GetIndexerCapability(t.Context(), int64(saved.ID))
+			capability = row
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var storedCaps Capabilities
+		if err := json.Unmarshal([]byte(capability.Payload), &storedCaps); err != nil {
+			t.Fatal(err)
+		}
+		if storedCaps.Representation != "filelist" || caps.Representation != "filelist" || capability.Representation != "filelist" {
+			t.Fatalf("representation = %q %q", storedCaps.Representation, capability.Representation)
+		}
+		if storedCaps.Protocol != "torrent" {
+			t.Fatalf("stored caps = %+v", storedCaps)
+		}
+		rawSource, _ := filelistTestSource(t)
+		raw := saveFileList(t, rawSource, srv.URL)
+		before := captured.count
+		if _, err := rawSource.Search(t.Context(), raw.ID, "neutral"); !errors.Is(err, ErrSourceDisabled) {
+			t.Fatalf("untested filelist search err = %v, want ErrSourceDisabled", err)
+		}
+		if captured.count != before {
+			t.Fatal("untested filelist search was sent")
 		}
 	})
 }

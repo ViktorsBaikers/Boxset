@@ -47,9 +47,16 @@
 	const fields = $derived<IndexerField[]>(settings?.fields ?? []);
 	const editName = $derived(items.find((item) => item.id === editing)?.name ?? '');
 	const btnKind = $derived(String(form.kind ?? '') === 'btn');
+	const filelistKind = $derived(String(form.kind ?? '') === 'filelist');
 	const torrentKind = $derived(String(form.kind ?? '') === 'torznab');
 	const kindOf = (value: string): IndexerInput['kind'] =>
-		value === 'torznab' ? 'torznab' : value === 'btn' ? 'btn' : 'newznab';
+		value === 'torznab'
+			? 'torznab'
+			: value === 'btn'
+				? 'btn'
+				: value === 'filelist'
+					? 'filelist'
+					: 'newznab';
 
 	// Every blank form starts from the same provider default, so the kind select
 	// always holds a valid value after add, save, cancel or a reload.
@@ -61,6 +68,8 @@
 			baseUrl: '',
 			apiPath: '/api',
 			apiKey: '',
+			username: '',
+			passkey: '',
 			enabled: false,
 			apiLimit: 1,
 			apiWindowSeconds: 60,
@@ -83,6 +92,10 @@
 				return m.settings_indexers_api_path();
 			case 'apiKey':
 				return m.settings_indexers_api_key();
+			case 'username':
+				return m.settings_indexers_username();
+			case 'passkey':
+				return m.settings_indexers_passkey();
 			case 'enabled':
 				return m.settings_indexers_enabled();
 			case 'priority':
@@ -176,6 +189,8 @@
 			baseUrl: value('baseUrl', ''),
 			apiPath: value('apiPath', '/api'),
 			apiKey: value('apiKey', ''),
+			username: value('username', ''),
+			passkey: value('passkey', ''),
 			// A new source has no Test yet, so it cannot start enabled; the row
 			// action enables it after a successful Test.
 			enabled: false,
@@ -208,6 +223,8 @@
 			baseUrl: item.baseUrl,
 			apiPath: item.apiPath,
 			apiKey: '',
+			username: '',
+			passkey: '',
 			enabled: item.enabled,
 			apiLimit: item.apiLimit,
 			apiWindowSeconds: item.apiWindowSeconds,
@@ -240,6 +257,8 @@
 			baseUrl !== item.baseUrl ||
 			(apiPath.startsWith('/') ? apiPath : `/${apiPath}`) !== item.apiPath ||
 			value('apiKey') !== '' ||
+			value('username') !== '' ||
+			value('passkey') !== '' ||
 			Number(value('apiLimit')) !== item.apiLimit ||
 			Number(value('apiWindowSeconds')) !== item.apiWindowSeconds ||
 			Number(value('grabLimit')) !== item.grabLimit ||
@@ -372,6 +391,8 @@
 				baseUrl: item.baseUrl,
 				apiPath: item.apiPath,
 				apiKey: '',
+				username: '',
+				passkey: '',
 				enabled: true,
 				apiLimit: item.apiLimit,
 				apiWindowSeconds: item.apiWindowSeconds,
@@ -804,6 +825,9 @@
 				{/if}
 				{#if btnKind}
 					<p class="text-data text-ink-muted">{m.settings_indexers_btn_note()}</p>
+				{/if}
+				{#if filelistKind}
+					<p class="text-data text-ink-muted">{m.settings_indexers_filelist_note()}</p>
 				{/if}
 				<div class="flex flex-wrap gap-3">
 					<Button type="submit" variant="primary" disabled={saving}>

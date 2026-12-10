@@ -553,9 +553,12 @@ func (s *Server) SearchIndexer(ctx context.Context, id int64, query string) (ind
 		return indexer.RSSResult{}, err
 	}
 	var result indexer.RSSResult
-	if configured.Kind == "btn" {
+	switch configured.Kind {
+	case "btn":
 		result, err = b.Indexer.BTNQuery(ctx, indexer.SourceID(id), indexer.BTNFilter{Text: query})
-	} else {
+	case "filelist":
+		result, err = b.Indexer.FileListQuery(ctx, indexer.SourceID(id), indexer.FileListFilter{Text: query})
+	default:
 		result, err = b.Indexer.Search(ctx, indexer.SourceID(id), query)
 	}
 	// A spent budget or a full queue is the query's refusal, not this source's
@@ -1298,7 +1301,7 @@ func (s *Server) SaveIndexer(ctx context.Context, in api.IndexerInput, id int64)
 	}
 	saved, err := b.Indexer.Save(ctx, indexer.SaveInput{
 		ID: indexer.SourceID(id), Key: in.Key, Name: in.Name, Kind: in.Kind, BaseURL: in.BaseURL,
-		APIPath: in.APIPath, APIKey: in.APIKey, Enabled: in.Enabled,
+		APIPath: in.APIPath, APIKey: in.APIKey, Username: in.Username, Passkey: in.Passkey, Enabled: in.Enabled,
 		APILimit: in.APILimit, APIWindowSeconds: in.APIWindowSeconds,
 		GrabLimit: in.GrabLimit, GrabWindowSeconds: in.GrabWindowSeconds, ExpectedRevision: in.ExpectedRevision,
 	})

@@ -322,6 +322,23 @@ test('a btn indexer keeps its kind on enable and names the quota refusal', async
 		.toBeVisible();
 });
 
+test('a filelist indexer keeps its kind on enable', async () => {
+	const filelistIndexer = {
+		...structuredClone(configuredIndexer),
+		kind: 'filelist',
+		name: 'FileList',
+		enabled: false
+	};
+	api.indexers.mockResolvedValue([filelistIndexer]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.updateIndexer.mockResolvedValue({ ...filelistIndexer, enabled: true });
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.click(page.getByRole('button', { name: 'Enable FileList' }));
+	await expect.element(page.getByText('Saved FileList.')).toBeVisible();
+	const input = api.updateIndexer.mock.calls[0][1] as { kind: string };
+	expect(input.kind).toBe('filelist');
+});
+
 test('enabling a failed indexer names the test failure', async () => {
 	api.indexers.mockResolvedValue([{ ...structuredClone(configuredIndexer), enabled: false }]);
 	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));

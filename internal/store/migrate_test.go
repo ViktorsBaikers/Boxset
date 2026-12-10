@@ -1004,8 +1004,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 25 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 25", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 26 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 26", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -3917,6 +3917,108 @@ func TestIndexerKindsMigration(t *testing.T) {
 			VALUES (3, 'bogus', 'Bogus', 'bogus', 'https://peer.test', '/api', 1, 0, 5, 1, 0, 100, 3600, 10, 3600, 10, 10)`)
 		if err == nil {
 			return errors.New("unknown kind accepted after the widening migration")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIndexerKindsBreadthMigration proves the 25->26 tail widens the indexer
+// kind and capability representation CHECKs to the full provider inventory
+// while keeping every populated row, its foreign keys and its indexes.
+func TestIndexerKindsBreadthMigration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	old := mustOpenSet(t, path, Options{}, migrationsThrough(t, 25))
+	if err := old.Write(ctx, func(tx *sql.Tx) error {
+		rows := []string{
+			`INSERT INTO indexer_config
+				(id, key, name, kind, base_url, api_path, secret_id, enabled, priority, config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+				VALUES (1, 'news', 'News', 'newznab', 'https://peer.test', '/api', 1, 1, 5, 1, 1, 100, 3600, 10, 3600, 10, 10)`,
+			`INSERT INTO indexer_config
+				(id, key, name, kind, base_url, api_path, secret_id, enabled, priority, config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+				VALUES (2, 'btnsrc', 'BTN Source', 'btn', 'https://peer.test', '/api', 1, 0, 5, 1, 0, 100, 3600, 10, 3600, 10, 10)`,
+			`INSERT INTO indexer_capability
+				(source_id, revision, config_revision, protocol, representation, page_limit, payload, tested_at)
+				VALUES (2, 1, 1, 'torrent', 'btn', 1000, '{}', 10)`,
+			`INSERT INTO indexer_status
+				(source_id, state, reason, config_revision, capability_revision, last_test_at, revision)
+				VALUES (1, 'ok', '', 1, 1, 10, 1)`,
+			`INSERT INTO release_artifact (id, kind, locator, created_at) VALUES (1, 'magnet', 'https://peer.test/download.php?id=1', 10)`,
+			`INSERT INTO indexer_search
+				(id, source_id, mode, state, accepted_at, revision)
+				VALUES (1, 1, 'interactive', 'complete', 10, 1)`,
+			`INSERT INTO indexer_campaign
+				(id, source_id, kind, state, created_at, updated_at, revision)
+				VALUES (1, 1, 'rss', 'idle', 10, 10, 1)`,
+			`INSERT INTO indexer_query
+				(id, search_id, campaign_id, mode, query, state, physical_used, result_count, revision)
+				VALUES (1, 1, 1, 't', 'q', 'complete', 1, 1, 1)`,
+			`INSERT INTO release_cache
+				(id, source_id, search_id, query_id, key, revision, protocol, name, artifact_id, body, created_at)
+				VALUES (1, 1, 1, 1, 'k1', 1, 'torrent', 'Release.One', 1, '{}', 10)`,
+		}
+		for _, row := range rows {
+			if _, err := tx.ExecContext(ctx, row); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO indexer_config
+			(id, key, name, kind, base_url, api_path, secret_id, enabled, priority, config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+			VALUES (3, 'early', 'Early', 'filelist', 'https://peer.test', '/api', 1, 0, 5, 1, 0, 100, 3600, 10, 3600, 10, 10)`)
+		if err == nil {
+			return errors.New("filelist kind accepted before the breadth migration")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, old)
+	next, err := Open(ctx, path, Options{BeforeMigrate: anyBackup(new(int))})
+	if err != nil {
+		t.Fatalf("25->26: %v", err)
+	}
+	defer closeIt(t, next)
+	kept := map[string]string{
+		`SELECT id, kind, name FROM indexer_config ORDER BY id`:             "1|newznab|News\n2|btn|BTN Source",
+		`SELECT source_id, representation, payload FROM indexer_capability`: "2|btn|{}",
+		`SELECT source_id, state FROM indexer_status`:                       "1|ok",
+		`SELECT id, source_id, state FROM indexer_search`:                   "1|1|complete",
+		`SELECT id, source_id, search_id, name FROM release_cache`:          "1|1|1|Release.One",
+		`SELECT id, kind, locator FROM release_artifact ORDER BY id`:          "1|magnet|https://peer.test/download.php?id=1",
+		`SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'indexer_config' AND name NOT LIKE 'sqlite_autoindex%' ORDER BY name`: "indexer_config_enabled",
+	}
+	for query, want := range kept {
+		got := strings.Join(rawRows(t, path, query), "\n")
+		if got != want {
+			t.Fatalf("%s = %q, want %q preserved", query, got, want)
+		}
+	}
+	if got := rawRows(t, path, `PRAGMA foreign_key_check`); len(got) != 0 {
+		t.Fatalf("foreign_key_check = %v, want no violations", got)
+	}
+	inventory := []string{"newznab", "torznab", "btn", "filelist", "hdbit", "ptp", "torrentpotato", "fanzub", "nyaa", "torrentleech", "iptorrents", "rss"}
+	if err := next.Write(ctx, func(tx *sql.Tx) error {
+		for i, kind := range inventory {
+			id := int64(10 + i)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO indexer_config
+				(id, key, name, kind, base_url, api_path, secret_id, enabled, priority, config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+				VALUES (?, ?, ?, ?, 'https://peer.test', '/api', 1, 0, 5, 1, 0, 100, 3600, 10, 3600, 10, 10)`,
+				id, kind+"srcx", kind+" Sourcex", kind); err != nil {
+				return fmt.Errorf("kind %s refused after breadth migration: %w", kind, err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO indexer_capability
+				(source_id, revision, config_revision, protocol, representation, page_limit, payload, tested_at)
+				VALUES (?, 1, 1, 'torrent', ?, 100, '{}', 10)`, id, kind); err != nil {
+				return fmt.Errorf("representation %s refused after breadth migration: %w", kind, err)
+			}
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO indexer_config
+			(id, key, name, kind, base_url, api_path, secret_id, enabled, priority, config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+			VALUES (99, 'bogus', 'Bogus', 'bogus', 'https://peer.test', '/api', 1, 0, 5, 1, 0, 100, 3600, 10, 3600, 10, 10)`)
+		if err == nil {
+			return errors.New("unknown kind accepted after the breadth migration")
 		}
 		return nil
 	}); err != nil {

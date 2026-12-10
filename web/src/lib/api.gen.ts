@@ -1307,7 +1307,7 @@ export interface components {
             id: number;
             key: string;
             /** @enum {string} */
-            kind: "newznab" | "torznab" | "btn";
+            kind: "newznab" | "torznab" | "btn" | "filelist";
             masked: string;
             name: string;
             /** Format: int64 */
@@ -1328,7 +1328,7 @@ export interface components {
             /** @enum {string} */
             protocol: "torrent" | "usenet";
             /** @enum {string} */
-            representation: "newznab" | "torznab" | "rss" | "btn";
+            representation: "newznab" | "torznab" | "rss" | "btn" | "filelist";
             searchModes: string[] | null;
             unsupportedModes?: string[] | null;
             version?: string;
@@ -1358,8 +1358,10 @@ export interface components {
             grabWindowSeconds: number;
             key?: string;
             /** @enum {string} */
-            kind: "newznab" | "torznab" | "btn";
+            kind: "newznab" | "torznab" | "btn" | "filelist";
             name: string;
+            passkey?: string;
+            username?: string;
         };
         IndexerPull: {
             apiKey?: string;

@@ -17,7 +17,7 @@ type Indexer struct {
 	ID                 int64  `json:"id" minimum:"1"`
 	Key                string `json:"key" minLength:"1" maxLength:"128"`
 	Name               string `json:"name" minLength:"1" maxLength:"256"`
-	Kind               string `json:"kind" enum:"newznab,torznab,btn"`
+	Kind               string `json:"kind" enum:"newznab,torznab,btn,filelist"`
 	BaseURL            string `json:"baseUrl" minLength:"1" maxLength:"2048"`
 	APIPath            string `json:"apiPath" minLength:"1" maxLength:"512"`
 	Masked             string `json:"masked" maxLength:"32"`
@@ -36,10 +36,12 @@ type Indexer struct {
 type IndexerInput struct {
 	Key               string `json:"key,omitempty" maxLength:"128"`
 	Name              string `json:"name" minLength:"1" maxLength:"256"`
-	Kind              string `json:"kind" enum:"newznab,torznab,btn"`
+	Kind              string `json:"kind" enum:"newznab,torznab,btn,filelist"`
 	BaseURL           string `json:"baseUrl" minLength:"1" maxLength:"2048"`
 	APIPath           string `json:"apiPath,omitempty" maxLength:"512"`
 	APIKey            string `json:"apiKey,omitempty" maxLength:"512"`
+	Username          string `json:"username,omitempty" maxLength:"512"`
+	Passkey           string `json:"passkey,omitempty" maxLength:"512"`
 	Enabled           bool   `json:"enabled"`
 	APILimit          uint32 `json:"apiLimit" minimum:"1" maximum:"1000000"`
 	APIWindowSeconds  uint32 `json:"apiWindowSeconds" minimum:"1" maximum:"604800"`
@@ -58,7 +60,7 @@ type IndexerID struct {
 // explicit rather than reading as an unmentioned capability.
 type IndexerCapability struct {
 	Protocol       string   `json:"protocol" enum:"torrent,usenet"`
-	Representation string   `json:"representation" enum:"newznab,torznab,rss,btn"`
+	Representation string   `json:"representation" enum:"newznab,torznab,rss,btn,filelist"`
 	Version        string   `json:"version,omitempty"`
 	SearchModes    []string `json:"searchModes"`
 	// UnsupportedModes lists only modes the provider declared unavailable.
@@ -288,6 +290,13 @@ type btnIndexerTester interface {
 	TestBTNIndexer(ctx context.Context, id int64) (IndexerCapability, IndexerStatus, error)
 }
 
+// filelistIndexerTester is the optional FileList arm of TestIndexer. The
+// composition implements it beside the feed Test so a filelist source runs
+// its Basic-auth JSON exchange instead of the caps document it does not have.
+type filelistIndexerTester interface {
+	TestFileListIndexer(ctx context.Context, id int64) (IndexerCapability, IndexerStatus, error)
+}
+
 func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTestOutput, error) {
 	if _, err := indexerCaller(ctx); err != nil {
 		return nil, err
@@ -299,7 +308,9 @@ func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTest
 	var caps IndexerCapability
 	var status IndexerStatus
 	var err error
-	if btnSvc, ok := svc.(btnIndexerTester); ok {
+	if filelistSvc, ok := svc.(filelistIndexerTester); ok {
+		caps, status, err = filelistSvc.TestFileListIndexer(ctx, in.ID)
+	} else if btnSvc, ok := svc.(btnIndexerTester); ok {
 		caps, status, err = btnSvc.TestBTNIndexer(ctx, in.ID)
 	} else {
 		caps, status, err = svc.TestIndexer(ctx, in.ID)
@@ -409,6 +420,8 @@ func indexerProblem(err error) error {
 		return NewProblem(http.StatusUnprocessableEntity, "provider_caps_incomplete")
 	case errors.Is(err, indexer.ErrBTNQuota):
 		return NewProblem(http.StatusTooManyRequests, "provider_quota_exceeded")
+	case errors.Is(err, indexer.ErrFileListQuota):
+		return NewProblem(http.StatusTooManyRequests, "provider_quota_exceeded")
 	case errors.Is(err, indexer.ErrCapabilityUnsupported):
 		return NewProblem(http.StatusUnprocessableEntity, "capability_unsupported")
 	case errors.Is(err, indexer.ErrTestFailed):
@@ -480,10 +493,12 @@ func IndexerFieldSchema() []IndexerField {
 	return []IndexerField{
 		{Name: "key", Label: "Key", Kind: "text", Required: true},
 		{Name: "name", Label: "Name", Kind: "text", Required: true},
-		{Name: "kind", Label: "Kind", Kind: "text", Required: true, Options: []string{"newznab", "torznab", "btn"}},
+		{Name: "kind", Label: "Kind", Kind: "text", Required: true, Options: []string{"newznab", "torznab", "btn", "filelist"}},
 		{Name: "baseUrl", Label: "Base URL", Kind: "text", Required: true},
 		{Name: "apiPath", Label: "API path", Kind: "text"},
 		{Name: "apiKey", Label: "API key", Kind: "secret"},
+		{Name: "username", Label: "Username", Kind: "secret"},
+		{Name: "passkey", Label: "Passkey", Kind: "secret"},
 		{Name: "enabled", Label: "Enabled", Kind: "boolean"},
 		{Name: "apiLimit", Label: "API limit", Kind: "number", Required: true},
 		{Name: "apiWindowSeconds", Label: "API window", Kind: "number", Required: true},

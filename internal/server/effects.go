@@ -730,8 +730,12 @@ func rssHandler(source func() *indexer.Source, db *store.DB, engine *decision.En
 				}
 				var result indexer.RSSResult
 				var err error
-				if configured.Kind == "btn" {
-					result, err = owner.BTNRSS(ctx, configured.ID, settings.Minutes, park)
+				if configured.Kind == "btn" || configured.Kind == "filelist" {
+					if configured.Kind == "btn" {
+						result, err = owner.BTNRSS(ctx, configured.ID, settings.Minutes, park)
+					} else {
+						result, err = owner.FileListRSS(ctx, configured.ID, settings.Minutes, park)
+					}
 					if err != nil && len(result.Releases) > 0 {
 						good, bad := decideRSS(ctx, db, owner, engine, parser, configured.ID, result.Releases)
 						decided += good
@@ -791,6 +795,28 @@ func (s *Server) TestBTNIndexer(ctx context.Context, id int64) (api.IndexerCapab
 	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
 }
 
+// TestFileListIndexer is the FileList arm of TestIndexer: a filelist source
+// runs its Basic-auth JSON exchange, every other kind keeps the caps Test
+// beside it.
+func (s *Server) TestFileListIndexer(ctx context.Context, id int64) (api.IndexerCapability, api.IndexerStatus, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, api.NewProblem(503, "recovering")
+	}
+	configured, err := b.Indexer.Get(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	if configured.Kind != "filelist" {
+		return s.TestIndexer(ctx, id)
+	}
+	caps, status, err := b.Indexer.FileListTest(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
+}
+
 // indexerSearch is the queue machine's re-search arm: a btn source is
 // queried over its JSON-RPC arm, every other kind over the feed Search. A
 // failed configuration read refuses instead of falling through to either.
@@ -802,6 +828,10 @@ func indexerSearch(source *indexer.Source) func(ctx context.Context, sourceID in
 		}
 		if configured.Kind == "btn" {
 			_, err := source.BTNQuery(ctx, indexer.SourceID(sourceID), indexer.BTNFilter{Text: query})
+			return err
+		}
+		if configured.Kind == "filelist" {
+			_, err := source.FileListQuery(ctx, indexer.SourceID(sourceID), indexer.FileListFilter{Text: query})
 			return err
 		}
 		_, err = source.Search(ctx, indexer.SourceID(sourceID), query)

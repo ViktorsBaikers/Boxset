@@ -376,7 +376,7 @@ func TestBTNFieldSchemaAndProblems(t *testing.T) {
 			apiKeyKind = field.Kind
 		}
 	}
-	if len(kindOptions) != 3 || kindOptions[2] != "btn" {
+	if len(kindOptions) != 4 || kindOptions[2] != "btn" || kindOptions[3] != "filelist" {
 		t.Fatalf("kind options = %v", kindOptions)
 	}
 	if apiKeyKind != "secret" {
@@ -389,6 +389,31 @@ func TestBTNFieldSchemaAndProblems(t *testing.T) {
 		indexer.ErrBTNQuota:              {http.StatusTooManyRequests, "provider_quota_exceeded"},
 		indexer.ErrBTNAuth:               {http.StatusUnprocessableEntity, "provider_auth_failed"},
 		indexer.ErrCapabilityUnsupported: {http.StatusUnprocessableEntity, "capability_unsupported"},
+	} {
+		problem, ok := indexerProblem(err).(*Problem)
+		if !ok || problem.Status != want.status || problem.Code != want.code {
+			t.Fatalf("problem for %v = %+v, want %d %s", err, indexerProblem(err), want.status, want.code)
+		}
+	}
+}
+
+// TestFileListFieldSchemaAndProblems proves the schema-driven form offers
+// the filelist kind with write-only username and passkey fields, and the
+// FileList refusals map to their typed HTTP problems.
+func TestFileListFieldSchemaAndProblems(t *testing.T) {
+	kinds := map[string]string{}
+	for _, field := range IndexerFieldSchema() {
+		kinds[field.Name] = field.Kind
+	}
+	if kinds["username"] != "secret" || kinds["passkey"] != "secret" {
+		t.Fatalf("filelist credential fields = username %q passkey %q, want both secret", kinds["username"], kinds["passkey"])
+	}
+	for err, want := range map[error]struct {
+		status int
+		code   string
+	}{
+		indexer.ErrFileListQuota: {http.StatusTooManyRequests, "provider_quota_exceeded"},
+		indexer.ErrFileListAuth:  {http.StatusUnprocessableEntity, "provider_auth_failed"},
 	} {
 		problem, ok := indexerProblem(err).(*Problem)
 		if !ok || problem.Status != want.status || problem.Code != want.code {

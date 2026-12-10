@@ -415,7 +415,7 @@ func TestM06IndexerSettingsHTTP(t *testing.T) {
 	if err := jsonDecode(body, &settings); err != nil {
 		t.Fatal(err)
 	}
-	if len(settings.Fields) != 11 {
+	if len(settings.Fields) != 13 {
 		t.Fatalf("fields = %+v", settings.Fields)
 	}
 	names := make(map[string]IndexerField, len(settings.Fields))
@@ -425,8 +425,11 @@ func TestM06IndexerSettingsHTTP(t *testing.T) {
 	if names["apiKey"].Kind != "secret" || names["baseUrl"].Kind != "text" || names["apiLimit"].Kind != "number" {
 		t.Fatalf("field inventory = %+v", settings.Fields)
 	}
-	if len(names["kind"].Options) != 3 || names["kind"].Options[0] != "newznab" || names["kind"].Options[1] != "torznab" || names["kind"].Options[2] != "btn" {
+	if len(names["kind"].Options) != 4 || names["kind"].Options[0] != "newznab" || names["kind"].Options[1] != "torznab" || names["kind"].Options[2] != "btn" || names["kind"].Options[3] != "filelist" {
 		t.Fatalf("kind options = %+v", names["kind"].Options)
+	}
+	if names["username"].Kind != "secret" || names["passkey"].Kind != "secret" {
+		t.Fatalf("filelist credential fields = %+v", settings.Fields)
 	}
 	if settings.RSS.Minutes != 30 || settings.RSS.Clamped != 30 || !settings.RSS.Enabled || settings.RSS.Revision != 1 {
 		t.Fatalf("rss = %+v", settings.RSS)
