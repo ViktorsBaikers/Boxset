@@ -2,7 +2,12 @@ import axe from 'axe-core';
 import { afterEach, expect, test, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { cleanup, render } from 'vitest-browser-svelte';
-import type { MappingPreview, ScopePreview, SeriesAuthority } from '../api';
+import {
+	wantedNextCursor,
+	type MappingPreview,
+	type ScopePreview,
+	type SeriesAuthority
+} from '../api';
 import SeriesAuthorityView from './SeriesAuthority.svelte';
 import SeriesMapping from './SeriesMapping.svelte';
 import SeriesScope from './SeriesScope.svelte';
@@ -265,7 +270,7 @@ test('TvdbAccess requires a PIN for subscriber mode and saves through its callba
 			onClear
 		}
 	});
-	await userEvent.selectOptions(page.getByRole('combobox', { name: 'TVDB access' }), 'subscriber');
+	await userEvent.selectOptions(page.getByRole('combobox', { name: 'Mode' }), 'subscriber');
 	await userEvent.click(page.getByRole('button', { name: 'Save PIN' }));
 	expect(onSave).not.toHaveBeenCalled();
 	await expect.element(page.getByText('This field is required.')).toBeVisible();
@@ -273,4 +278,12 @@ test('TvdbAccess requires a PIN for subscriber mode and saves through its callba
 	await userEvent.click(page.getByRole('button', { name: 'Save PIN' }));
 	expect(onSave).toHaveBeenCalledWith('subscriber', 'pin-value');
 	await expectNoAxeViolation();
+});
+
+test('wantedNextCursor never resurrects the first-page cursor after exhaustion', () => {
+	expect(wantedNextCursor('first-token', null)).toBe('first-token');
+	expect(wantedNextCursor('first-token', { cursor: 'second-token' })).toBe('second-token');
+	expect(wantedNextCursor('first-token', { cursor: '' })).toBeUndefined();
+	expect(wantedNextCursor(undefined, null)).toBeUndefined();
+	expect(wantedNextCursor(undefined, { cursor: '' })).toBeUndefined();
 });

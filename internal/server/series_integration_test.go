@@ -14,6 +14,7 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
@@ -26,11 +27,13 @@ const seriesSeasonBody = `{"id":101,"season_number":1,"episodes":[` +
 	`{"id":202,"show_id":101,"season_number":1,"episode_number":2,"air_date":"2026-11-14"}]}`
 
 type seriesWorld struct {
-	s       *Server
-	lib     *library.Library
-	libID   int64
-	titleID int64
-	slotID  int64
+	s         *Server
+	lib       *library.Library
+	libID     int64
+	titleID   int64
+	slotID    int64
+	dir       string
+	transport *outbound.Client
 }
 
 func newSeriesWorld(t *testing.T) *seriesWorld {
@@ -83,7 +86,7 @@ func newSeriesWorld(t *testing.T) *seriesWorld {
 
 	s := &Server{}
 	s.backend.Store(&Backend{Library: lib, DB: db, Metadata: client})
-	return &seriesWorld{s: s, lib: lib, libID: int64(libID)}
+	return &seriesWorld{s: s, lib: lib, libID: int64(libID), dir: dir, transport: transport}
 }
 
 func (w *seriesWorld) add(t *testing.T) api.SeriesOperation {
@@ -362,5 +365,90 @@ func TestSeriesIntegrationFailedAddWritesNothing(t *testing.T) {
 	}
 	if n := countTitles(); n != 0 {
 		t.Fatalf("titles after failed adds = %d, want 0 (no partial writes)", n)
+	}
+}
+
+func TestSeriesIntegrationTVDBRevisionConflict(t *testing.T) {
+	w := newSeriesWorld(t)
+	ctx := t.Context()
+	b := w.s.backend.Load()
+	dir := t.TempDir()
+	_ = dir
+	tvdbClient := metadata.NewClient(b.DB, nil, secret.New(b.DB, t.TempDir()), metadata.Config{
+		TVDBProjectKey: "linked-project-key", TVDBChannel: metadata.TVDBChannelRelease,
+		Now: func() time.Time { return time.Unix(1800000000, 0) },
+	})
+	orig := b.Metadata
+	b.Metadata = tvdbClient
+	defer func() { b.Metadata = orig }()
+
+	// Zero is legitimate only pre-first-PIN: a stale nonzero expectation
+	// conflicts inside the write, and the correct revision then succeeds.
+	if _, err := w.s.SaveTVDBAccess(ctx, api.TVDBAccessRequest{Mode: "subscriber", PIN: "pin-value", ExpectedRevision: 7}); !errors.Is(err, metadata.ErrTVDBRevisionConflict) {
+		t.Fatalf("stale save err = %v, want tvdb revision conflict", err)
+	}
+	saved, err := w.s.SaveTVDBAccess(ctx, api.TVDBAccessRequest{Mode: "subscriber", PIN: "pin-value", ExpectedRevision: 0})
+	if err != nil {
+		t.Fatalf("save at revision 0: %v", err)
+	}
+	if !saved.PINConfigured || saved.Revision != 1 {
+		t.Fatalf("saved = %+v, want PIN at revision 1", saved)
+	}
+	if _, err := w.s.SaveTVDBAccess(ctx, api.TVDBAccessRequest{Mode: "subscriber", PIN: "pin-two", ExpectedRevision: 0}); !errors.Is(err, metadata.ErrTVDBRevisionConflict) {
+		t.Fatalf("second stale save err = %v, want tvdb revision conflict", err)
+	}
+}
+
+func TestSeriesIntegrationFollowThroughDelegate(t *testing.T) {
+	w := newSeriesWorld(t)
+	ctx := t.Context()
+	w.add(t)
+	scopeID := w.applyAllScope(t)
+	b := w.s.backend.Load()
+
+	// Seed the source-policy rows the real recheck and AcceptFollow require:
+	// profile, one enabled source with ok status, and the slot's indexer key.
+	if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+		stmts := []string{
+			`INSERT INTO profile (name, cutoff, size_min_mib, created_at, updated_at) VALUES ('1080p', 'hd1080', 0, 1800000000, 1800000000)`,
+			`INSERT INTO indexer_config (id, key, name, kind, base_url, api_path, secret_id, enabled, priority, config_revision,
+				capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+				VALUES (1, 'follow', 'Follow', 'newznab', 'http://127.0.0.1', '/api', 1, 1, 5, 1, 1, 10, 60, 5, 60, 0, 0)`,
+			`INSERT INTO indexer_status (source_id, state, config_revision, revision) VALUES (1, 'ok', 1, 1)`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO slot_indexer (slot_id, indexer_key) VALUES (?, 'follow')`, w.slotID)
+		return err
+	}); err != nil {
+		t.Fatalf("seed follow source: %v", err)
+	}
+	b.Indexer = indexer.New(b.DB, w.transport, secret.New(b.DB, w.dir), indexer.Config{
+		Now: func() time.Time { return time.Unix(1800000000, 0) },
+	})
+
+	follow, err := w.s.FollowSeries(ctx, w.titleID, scopeID)
+	if err != nil {
+		t.Fatalf("FollowSeries delegate: %v", err)
+	}
+	if follow.WorkID <= 0 || follow.SearchID <= 0 {
+		t.Fatalf("follow = %+v, want real work and search ids", follow)
+	}
+	if follow.Operation.TitleID != w.titleID || follow.Operation.Action != "series_follow.dispatch" {
+		t.Fatalf("follow operation = %+v, want series_follow.dispatch on this title", follow.Operation)
+	}
+	if follow.State != library.FollowAccepted {
+		t.Fatalf("follow state = %q, want accepted", follow.State)
+	}
+	// Replay returns the same work and search, never a second dispatch.
+	again, err := w.s.FollowSeries(ctx, w.titleID, scopeID)
+	if err != nil {
+		t.Fatalf("FollowSeries replay: %v", err)
+	}
+	if again.WorkID != follow.WorkID || again.SearchID != follow.SearchID {
+		t.Fatalf("replay = %+v, want same work/search as %+v", again, follow)
 	}
 }

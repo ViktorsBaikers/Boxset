@@ -93,7 +93,7 @@ func (s *seriesFakeService) TVDBAccess(context.Context) (metadata.TVDBAccess, er
 }
 
 func (s *seriesFakeService) SaveTVDBAccess(_ context.Context, req TVDBAccessRequest) (metadata.TVDBAccess, error) {
-	if req.ExpectedRevision != 0 && req.ExpectedRevision != 3 {
+	if req.ExpectedRevision != 3 {
 		return metadata.TVDBAccess{}, NewProblem(http.StatusConflict, "revision_conflict")
 	}
 	if req.PIN != "" {
@@ -224,7 +224,7 @@ func TestSeriesNativeContract(t *testing.T) {
 			t.Fatalf("access = %+v", access)
 		}
 		// PIN without a project key is a conflict, never a false success.
-		body := `{"mode":"subscriber","pin":"1234"}`
+		body := `{"mode":"subscriber","pin":"1234","expectedRevision":3}`
 		w = seriesRequest(t, svc, http.MethodPatch, "/api/v1/settings/metadata/tvdb", body, []string{auth.RightProvidersManage, auth.RightAccountsManage})
 		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "tvdb_project_key_missing") {
 			t.Fatalf("pin-only status = %d; body %s", w.Code, w.Body.String())

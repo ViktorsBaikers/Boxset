@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import type { Snippet } from 'svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import HealthChip from './HealthChip.svelte';
@@ -10,6 +11,7 @@
 
 	const destinations = ['home', 'library', 'search', 'activity', 'more'] as const;
 	const seriesHref = resolve('/series');
+	const seriesActive = $derived(page.url.pathname.endsWith('/series'));
 	type Destination = (typeof destinations)[number];
 	const labels: Record<Destination, string> = {
 		home: m.shell_tab_home(),
@@ -85,6 +87,11 @@
 	<circle cx="11" cy="11" r="8" />
 {/snippet}
 
+{#snippet seriesIcon()}
+	<rect x="3" y="5" width="18" height="14" rx="2" />
+	<path d="m10 9 5 3-5 3V9Z" stroke-linejoin="round" />
+{/snippet}
+
 <div class={open ? 'flex min-h-dvh' : undefined}>
 	{#if open}
 		<a
@@ -144,6 +151,7 @@
 				{/each}
 				<a
 					href={seriesHref}
+					aria-current={seriesActive ? 'page' : undefined}
 					title={compact ? m.series_title() : undefined}
 					class={[
 						'flex items-center gap-3 rounded-control px-3 py-2 text-control font-medium text-rail-muted',
@@ -161,8 +169,7 @@
 						stroke="currentColor"
 						stroke-width="1.5"
 					>
-						<rect x="3" y="5" width="18" height="14" rx="2" />
-						<path d="m10 9 5 3-5 3V9Z" stroke-linejoin="round" />
+						{@render seriesIcon()}
 					</svg>
 					<span class={compact ? 'sr-only' : undefined}>{m.series_title()}</span>
 				</a>
@@ -224,7 +231,8 @@
 				{/each}
 				<a
 					href={seriesHref}
-					class="flex flex-col items-center gap-1 px-1 py-1.5 text-label-tag font-semibold text-rail-muted transition-colors motion-reduce:transition-none hover:text-rail-ink focus-visible:[outline-color:var(--color-focus-on-rail)]"
+					aria-current={seriesActive ? 'page' : undefined}
+					class="flex flex-col items-center gap-1 px-1 py-1.5 text-label-tag font-semibold text-rail-muted transition-colors motion-reduce:transition-none hover:text-rail-ink focus-visible:[outline-color:var(--color-focus-on-rail)] aria-[current=page]:text-rail-ink"
 				>
 					<svg
 						aria-hidden="true"
@@ -235,8 +243,7 @@
 						stroke="currentColor"
 						stroke-width="1.5"
 					>
-						<rect x="3" y="5" width="18" height="14" rx="2" />
-						<path d="m10 9 5 3-5 3V9Z" stroke-linejoin="round" />
+						{@render seriesIcon()}
 					</svg>
 					{m.series_title()}
 				</a>

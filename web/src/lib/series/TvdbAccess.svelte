@@ -41,13 +41,13 @@
 			class="flex flex-wrap items-end gap-3"
 		>
 			<label class="flex flex-col gap-1 text-control text-ink">
-				{m.tvdb_title()}
+				{m.tvdb_mode()}
 				<select
 					bind:value={mode}
 					class="rounded-control border border-rule bg-board px-2 py-2 text-body text-ink"
 				>
-					<option value="project">project</option>
-					<option value="subscriber">subscriber</option>
+					<option value="project">{m.tvdb_mode_project()}</option>
+					<option value="subscriber">{m.tvdb_mode_subscriber()}</option>
 				</select>
 			</label>
 			<Field
@@ -60,7 +60,7 @@
 				oninput={(event) => (pin = event.currentTarget.value)}
 			/>
 			<Button variant="primary" type="submit" disabled={busy || pinMissing}>
-				{m.tvdb_save()}
+				{mode === 'subscriber' ? m.tvdb_save() : m.tvdb_save_project()}
 			</Button>
 			{#if access.pinConfigured}
 				<Button disabled={busy} onclick={onClear}>{m.tvdb_clear()}</Button>

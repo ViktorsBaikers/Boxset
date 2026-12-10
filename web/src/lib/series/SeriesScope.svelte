@@ -61,7 +61,12 @@
 		}
 	};
 	let preset = $state<Preset>('all');
-	const expired = $derived(preview !== null && preview.expiresAt * 1000 <= Date.now());
+	let tick = $state(Date.now());
+	$effect(() => {
+		const timer = setInterval(() => (tick = Date.now()), 1000);
+		return () => clearInterval(timer);
+	});
+	const expired = $derived(preview !== null && preview.expiresAt * 1000 <= tick);
 	const expiryWord = $derived(
 		preview
 			? m.series_scope_expires({

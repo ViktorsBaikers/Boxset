@@ -1309,9 +1309,10 @@ func fetchSeriesObservation(ctx context.Context, client *metadata.Client, provid
 	return combined, nil
 }
 
-// AddSeries adds one candidate: membership first, then the decoded complete
-// catalogue through the existing initializer. A partial or review proposal
-// writes nothing and answers preview_not_ready, never a fabricated operation.
+// AddSeries adds one candidate: the catalogue is fetched and decoded first
+// (a failed or unsupported fetch writes nothing), then membership, then the
+// existing initializer. A partial or review proposal writes no authority and
+// answers preview_not_ready, never a fabricated operation.
 func (s *Server) AddSeries(ctx context.Context, req api.AddSeriesRequest) (api.SeriesOperation, error) {
 	b, err := s.seriesBackend()
 	if err != nil {
@@ -1499,9 +1500,14 @@ func (s *Server) ApplySeriesScope(ctx context.Context, titleID, previewID, expec
 	if err == nil {
 		var slotID int64
 		if b.DB != nil {
-			_ = b.DB.Read(ctx, func(tx *sql.Tx) error {
+			if rerr := b.DB.Read(ctx, func(tx *sql.Tx) error {
 				return tx.QueryRowContext(ctx, `SELECT slot_id FROM scope_operation WHERE id = ?`, previewID).Scan(&slotID)
-			})
+			}); rerr != nil {
+				if b.Log != nil {
+					b.Log.Warn("series wanted projection sync", "reason", "slot_unavailable", "title", titleID)
+				}
+				return op, rerr
+			}
 		}
 		if serr := syncSeriesWanted(ctx, b, titleID, slotID); serr != nil {
 			if b.Log != nil {
@@ -1629,7 +1635,14 @@ func (s *Server) ApplySeriesMapping(ctx context.Context, titleID, previewID, exp
 	}
 	op, err := b.Library.ApplyMapping(ctx, library.MappingPrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, previewID, expectedRevision, requestID)
 	if err == nil {
-		if slots, serr := b.Library.TitleSlots(ctx, library.TitleID(titleID)); serr == nil {
+		slots, serr := b.Library.TitleSlots(ctx, library.TitleID(titleID))
+		if serr != nil {
+			if b.Log != nil {
+				b.Log.Warn("series wanted projection sync", "reason", "slots_unavailable", "title", titleID)
+			}
+			return op, serr
+		}
+		{
 			for _, slot := range slots {
 				if serr := syncSeriesWanted(ctx, b, titleID, int64(slot.ID)); serr != nil {
 					if b.Log != nil {
@@ -1737,14 +1750,13 @@ func (s *Server) SaveTVDBAccess(ctx context.Context, req api.TVDBAccessRequest) 
 	if err != nil {
 		return metadata.TVDBAccess{}, err
 	}
-	if req.ExpectedRevision != 0 && req.ExpectedRevision != current.Revision {
-		return metadata.TVDBAccess{}, api.NewProblem(409, "revision_conflict")
-	}
+	// The revision CAS is enforced inside the metadata write transaction
+	// (expectedRevision is required; 0 is legitimate only pre-first-PIN).
 	if req.ClearPIN {
-		return b.Metadata.ClearTVDBPIN(ctx)
+		return b.Metadata.ClearTVDBPIN(ctx, req.ExpectedRevision)
 	}
 	if req.PIN != "" {
-		return b.Metadata.SaveTVDBPIN(ctx, req.PIN)
+		return b.Metadata.SaveTVDBPIN(ctx, req.PIN, req.ExpectedRevision)
 	}
 	// No credential change: the requested mode must already hold, or the write
 	// is refused explicitly rather than answered as a silent no-op success.

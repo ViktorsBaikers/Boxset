@@ -268,23 +268,16 @@ export async function seriesAuthority(id: number, signal?: AbortSignal): Promise
 	throw failure(result.response, result.error);
 }
 
-export async function seriesOperation(
-	id: number,
-	operationId: number,
-	signal?: AbortSignal
-): Promise<SeriesOperation> {
-	let result;
-	try {
-		result = await client.GET('/api/v1/series/{id}/operations/{operationId}', {
-			params: { path: { id, operationId } },
-			cache: 'no-store',
-			signal
-		});
-	} catch {
-		throw new ApiError(0, 'offline');
-	}
-	if (result.data) return result.data;
-	throw failure(result.response, result.error);
+// The next Wanted continuation: the first page's cursor until an extra page
+// is fetched, then that page's own cursor. A fetched extra page with no
+// cursor means the catalogue is exhausted — the first page's cursor must
+// never resurrect into another Load more.
+export function wantedNextCursor(
+	first: string | undefined,
+	extra: { cursor: string } | null
+): string | undefined {
+	if (extra) return extra.cursor || undefined;
+	return first;
 }
 
 export type SeriesWantedQuery = {
@@ -477,7 +470,7 @@ export async function saveTVDBAccess(body: {
 	mode: 'project' | 'subscriber';
 	pin?: string;
 	clearPin?: boolean;
-	expectedRevision?: number;
+	expectedRevision: number;
 }): Promise<SeriesMetadataAccess> {
 	let result;
 	try {

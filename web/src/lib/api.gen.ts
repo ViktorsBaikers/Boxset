@@ -2725,7 +2725,7 @@ export interface components {
         TVDBAccessRequest: {
             clearPin?: boolean;
             /** Format: int64 */
-            expectedRevision?: number;
+            expectedRevision: number;
             /** @enum {string} */
             mode: "project" | "subscriber";
             pin?: string;

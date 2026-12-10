@@ -290,7 +290,7 @@ type MetadataAccess struct {
 // TVDBAccessRequest is one TVDB settings write. The PIN is write-only: it is
 // accepted here and never returned by any read.
 type TVDBAccessRequest struct {
-	ExpectedRevision int64  `json:"expectedRevision,omitempty" minimum:"0"`
+	ExpectedRevision int64  `json:"expectedRevision" minimum:"0"`
 	Mode             string `json:"mode" enum:"project,subscriber"`
 	PIN              string `json:"pin,omitempty" maxLength:"512"`
 	ClearPIN         bool   `json:"clearPin,omitempty"`
@@ -811,6 +811,8 @@ func seriesProblem(err error) error {
 		return NewProblem(http.StatusConflict, "metadata_key_unreadable")
 	case errors.Is(err, metadata.ErrKeyInvalid):
 		return NewProblem(http.StatusUnprocessableEntity, "metadata_key_invalid")
+	case errors.Is(err, metadata.ErrTVDBRevisionConflict):
+		return NewProblem(http.StatusConflict, "revision_conflict")
 	case errors.Is(err, metadata.ErrTVDBProjectKeyMissing):
 		return NewProblem(http.StatusConflict, "tvdb_project_key_missing")
 	case errors.Is(err, metadata.ErrTVDBPINInvalid):

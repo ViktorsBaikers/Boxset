@@ -34,6 +34,9 @@ var (
 	ErrTVDBProjectKeyMissing = errors.New("metadata: tvdb_project_key_missing")
 	// ErrTVDBPINInvalid: the PIN is outside its admitted byte bound.
 	ErrTVDBPINInvalid = errors.New("metadata: tvdb_pin_invalid")
+	// ErrTVDBRevisionConflict: the caller's expected PIN revision is not the
+	// stored secret version inside the write transaction.
+	ErrTVDBRevisionConflict = errors.New("metadata: tvdb_revision_conflict")
 )
 
 // TVDBAccess is the safe TVDB settings view: booleans and the channel word
@@ -83,7 +86,7 @@ func (c *Client) TVDBAccess(ctx context.Context) (TVDBAccess, error) {
 // refuses without a configured project key: PIN-only is never a success. The
 // PIN is validated by length only here; provider authentication happens at
 // use, through the one outbound client, never by storing it.
-func (c *Client) SaveTVDBPIN(ctx context.Context, pin string) (TVDBAccess, error) {
+func (c *Client) SaveTVDBPIN(ctx context.Context, pin string, expectedRevision int64) (TVDBAccess, error) {
 	if c.tvdbKey == "" {
 		return TVDBAccess{}, ErrTVDBProjectKeyMissing
 	}
@@ -102,6 +105,15 @@ func (c *Client) SaveTVDBPIN(ctx context.Context, pin string) (TVDBAccess, error
 		var haveID, haveVersion int64
 		err := tx.QueryRowContext(ctx, `SELECT id, version FROM secret
 			WHERE purpose = ? AND is_current = 1`, PurposeTVDBPIN).Scan(&haveID, &haveVersion)
+		currentVersion := haveVersion
+		if errors.Is(err, sql.ErrNoRows) {
+			currentVersion = 0
+		}
+		if err == nil || errors.Is(err, sql.ErrNoRows) {
+			if currentVersion != expectedRevision {
+				return ErrTVDBRevisionConflict
+			}
+		}
 		switch {
 		case err == nil:
 			id, version = haveID, haveVersion+1
@@ -157,7 +169,7 @@ func (c *Client) SaveTVDBPIN(ctx context.Context, pin string) (TVDBAccess, error
 
 // ClearTVDBPIN retires the stored subscriber PIN. The archived ciphertext
 // stays, as every retired secret version does; no current row remains.
-func (c *Client) ClearTVDBPIN(ctx context.Context) (TVDBAccess, error) {
+func (c *Client) ClearTVDBPIN(ctx context.Context, expectedRevision int64) (TVDBAccess, error) {
 	err := c.db.Write(ctx, func(tx *sql.Tx) error {
 		if c.authorize != nil {
 			if err := c.authorize(ctx, tx); err != nil {
@@ -168,7 +180,13 @@ func (c *Client) ClearTVDBPIN(ctx context.Context) (TVDBAccess, error) {
 		err := tx.QueryRowContext(ctx, `SELECT id, version FROM secret
 			WHERE purpose = ? AND is_current = 1`, PurposeTVDBPIN).Scan(&id, &version)
 		if errors.Is(err, sql.ErrNoRows) {
+			if expectedRevision != 0 {
+				return ErrTVDBRevisionConflict
+			}
 			return nil
+		}
+		if version != expectedRevision {
+			return ErrTVDBRevisionConflict
 		}
 		if err != nil {
 			return err

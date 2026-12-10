@@ -666,5 +666,11 @@
 	"series_field_required": "This field is required.",
 	"series_operation_invalid": "Enter a positive operation ID.",
 	"series_empty_hint": "Set a monitoring scope to see wanted episodes.",
-	"series_libraries_empty": "No libraries yet. Create one in settings first."
+	"series_libraries_empty": "No libraries yet. Create one in settings first.",
+	"series_open_submit": "Open",
+	"tvdb_mode": "Mode",
+	"tvdb_mode_project": "Project key",
+	"tvdb_mode_subscriber": "Subscriber PIN",
+	"tvdb_save_project": "Save project mode",
+	"tvdb_cleared": "PIN removed."
 }

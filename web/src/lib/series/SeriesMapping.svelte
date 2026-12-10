@@ -86,6 +86,7 @@
 					</p>
 					{#if canManage}
 						<label class="text-data text-ink-muted">
+							<span>{identity}:</span>
 							<select
 								aria-label={`${m.series_mapping_heading()}: ${identity}`}
 								bind:value={choices[entry.id]}

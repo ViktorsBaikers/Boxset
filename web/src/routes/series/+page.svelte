@@ -15,6 +15,7 @@
 		seriesMappingResult,
 		saveTVDBAccess,
 		seriesWanted,
+		wantedNextCursor,
 		session,
 		tvdbAccess,
 		type MappingPreview,
@@ -79,6 +80,10 @@
 
 	let titleId = $state<number | undefined>(undefined);
 	let titleText = $state('');
+	let titleAttempted = $state(false);
+	const titleInvalid = $derived(
+		titleAttempted && (!Number.isSafeInteger(Number(titleText)) || Number(titleText) < 1)
+	);
 	let slotId = $state<number | undefined>(undefined);
 
 	const authority = createQuery(() => ({
@@ -103,9 +108,12 @@
 		staleTime: 0
 	}));
 	let extraRows = $state<SeriesWantedRow[]>([]);
-	let extraCursor = $state<string | undefined>(undefined);
+	// null: no extra page fetched yet (first-page cursor stands).
+	// { cursor }: last extra page's cursor; '' means exhausted, so the
+	// first-page cursor never resurrects into another Load more.
+	let extraState = $state<{ cursor: string } | null>(null);
 	const rows = $derived([...(wanted.data?.items ?? []), ...extraRows]);
-	const nextCursor = $derived(extraCursor ?? wanted.data?.nextCursor);
+	const nextCursor = $derived(wantedNextCursor(wanted.data?.nextCursor, extraState));
 
 	let scopePreview = $state<ScopePreview | null>(null);
 	let scopeBusy = $state(false);
@@ -129,7 +137,7 @@
 		scopePreview = null;
 		lastScopeOperation = null;
 		extraRows = [];
-		extraCursor = undefined;
+		extraState = null;
 	}
 
 	function deniedWord(error: unknown): string {
@@ -151,12 +159,13 @@
 	let tvdbBusy = $state(false);
 	let tvdbError = $state<string | null>(null);
 	async function doSaveTVDB(mode: 'project' | 'subscriber', pin: string) {
+		if (!tvdb.data) return;
 		tvdbBusy = true;
 		tvdbError = null;
 		try {
 			await saveTVDBAccess({
 				mode,
-				expectedRevision: tvdb.data?.revision ?? 0,
+				expectedRevision: tvdb.data.revision,
 				...(pin ? { pin } : {})
 			});
 			notice = m.tvdb_saved();
@@ -168,14 +177,16 @@
 		}
 	}
 	async function doClearTVDB() {
+		if (!tvdb.data) return;
 		tvdbBusy = true;
 		tvdbError = null;
 		try {
 			await saveTVDBAccess({
 				mode: 'project',
 				clearPin: true,
-				expectedRevision: tvdb.data?.revision ?? 0
+				expectedRevision: tvdb.data.revision
 			});
+			notice = m.tvdb_cleared();
 			void tvdb.refetch();
 		} catch (error) {
 			tvdbError = errorWord(error, m.series_error());
@@ -220,6 +231,7 @@
 
 	function openTitle(event: SubmitEvent) {
 		event.preventDefault();
+		titleAttempted = true;
 		const parsed = Number(titleText);
 		if (Number.isSafeInteger(parsed) && parsed >= 1) {
 			titleId = parsed;
@@ -232,7 +244,7 @@
 
 	async function refetchAll() {
 		extraRows = [];
-		extraCursor = undefined;
+		extraState = null;
 		await Promise.all([authority.refetch(), wanted.refetch()]);
 	}
 
@@ -244,7 +256,7 @@
 				cursor: nextCursor
 			});
 			extraRows = [...extraRows, ...page.items];
-			extraCursor = page.nextCursor;
+			extraState = { cursor: page.nextCursor ?? '' };
 		} catch (error) {
 			scopeError = errorWord(error, m.series_error());
 		}
@@ -319,10 +331,8 @@
 		scopeBusy = true;
 		scopeError = null;
 		try {
-			const follow = await followSeries(
-				titleId,
-				lastScopeOperation.scopeOperationId ?? lastScopeOperation.id
-			);
+			if (lastScopeOperation.scopeOperationId === undefined) return;
+			const follow = await followSeries(titleId, lastScopeOperation.scopeOperationId);
 			lastScopeOperation = null;
 			notice = m.series_operation_done({
 				action: follow.operation.action,
@@ -564,10 +574,11 @@
 				id="series-open-title"
 				label={m.series_open_title()}
 				value={titleText}
+				error={titleInvalid ? m.series_operation_invalid() : undefined}
 				oninput={(event) => (titleText = event.currentTarget.value)}
 				inputmode="numeric"
 			/>
-			<Button type="submit">{m.series_mapping_resolve()}</Button>
+			<Button type="submit" disabled={titleInvalid}>{m.series_open_submit()}</Button>
 		</form>
 
 		{#if notice}
