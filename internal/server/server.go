@@ -99,6 +99,9 @@ type Backend struct {
 	// Posters is the one bounded same-origin poster cache the image route
 	// serves. Nil builds it from Metadata and DB on Attach.
 	Posters *media.PosterCache
+	// Artwork is the private publication owner the descriptor and image routes
+	// serve.
+	Artwork *media.Publisher
 	// Indexer is the installation's configured source owner.
 	Indexer *indexer.Source
 	// Grab is the selected-work owner; GrabDrivers builds one configured
@@ -189,6 +192,8 @@ func newServer(dist fs.FS, base string) (*Server, error) {
 	_, apiRoutes := api.New(mux, s)
 	mux.HandleFunc("GET /img/{id}", s.poster)
 	apiRoutes = append(apiRoutes, api.Route{Pattern: "GET /img/{id}", Class: api.ClassPrincipal, Right: auth.RightLibraryRead})
+	mux.HandleFunc("GET /api/v1/artwork/{titleId}/{kind}/{name}", s.artworkImage)
+	apiRoutes = append(apiRoutes, api.Route{Pattern: "GET /api/v1/artwork/{titleId}/{kind}/{name}", Class: api.ClassPrincipal, Right: auth.RightLibraryRead})
 	for _, r := range apiRoutes {
 		routes[r.Pattern] = r
 	}
@@ -1036,6 +1041,94 @@ func (s *Server) MovieEligibility(ctx context.Context, titleIDs []int64) (map[in
 		return nil, api.NewProblem(503, "recovering")
 	}
 	return b.Metadata.MovieEligibility(ctx, titleIDs)
+}
+
+// artworkSource is the one provider adapter private publication fetches
+// through. Only a kind the stored projection actually states is requested; the
+// original size is never a member of the set.
+type artworkSource struct{ metadata *metadata.Client }
+
+func (a artworkSource) Artwork(ctx context.Context, kind media.Kind, source media.SourceCandidate) ([]byte, error) {
+	// AC-003 backdrop remains a scoped decision: the admitted provider client
+	// only reads the two poster tiers, so a backdrop is refused rather than
+	// fabricated from a poster or an unsupported size.
+	if kind != media.KindPoster || source.Provider != "tmdb" {
+		return nil, &media.ArtworkError{Reason: media.ReasonArtworkNotFound, Params: map[string]string{"reason": "source_unsupported"}}
+	}
+	return a.metadata.Artwork(ctx, source.Path, 500)
+}
+
+// ArtworkDescriptor reads one title's current private publication. The API
+// operation is thin; publication, encoding and the current pointer belong to
+// the media owner.
+func (s *Server) ArtworkDescriptor(ctx context.Context, titleID int64, kind media.Kind) (media.Descriptor, error) {
+	b := s.backend.Load()
+	if b == nil || b.Artwork == nil {
+		return media.Descriptor{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	if kind != media.KindPoster {
+		// AC-003 backdrop stays a scoped unbuilt checkpoint: the admitted
+		// provider client only reads the two poster tiers, so the real
+		// composition refuses instead of deriving a backdrop from poster_path.
+		return media.Descriptor{}, &media.ArtworkError{Reason: media.ReasonArtworkNotFound,
+			Params: map[string]string{"reason": "source_unsupported"}}
+	}
+	return b.Artwork.Descriptor(ctx, titleID, kind)
+}
+
+// artworkImage serves one immutable final representation or one separate
+// short-lived provider JPEG. The guard resolved the current principal first;
+// this handler re-checks the read right, and the publisher checks applicable
+// source rights before any byte or conditional identity.
+func (s *Server) artworkImage(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		api.WriteProblem(w, api.NewProblem(http.StatusUnauthorized, "unauthenticated"), nil)
+		return
+	}
+	if !principal.Has(auth.RightLibraryRead) {
+		api.WriteProblem(w, api.NewProblem(http.StatusForbidden, "forbidden"), nil)
+		return
+	}
+	titleID, err := strconv.ParseInt(r.PathValue("titleId"), 10, 64)
+	if err != nil || titleID < 1 {
+		api.WriteProblem(w, api.NewProblem(http.StatusBadRequest, "validation_failed"), nil)
+		return
+	}
+	kind, ok := media.ParseKind(r.PathValue("kind"))
+	if !ok {
+		api.WriteProblem(w, api.NewProblem(http.StatusBadRequest, "validation_failed"), nil)
+		return
+	}
+	name := r.PathValue("name")
+	if len(name) < 1 || len(name) > 128 {
+		api.WriteProblem(w, api.NewProblem(http.StatusBadRequest, "validation_failed"), nil)
+		return
+	}
+	b := s.backend.Load()
+	if b == nil || b.Artwork == nil {
+		api.WriteProblem(w, api.NewProblem(http.StatusServiceUnavailable, "recovering"), nil)
+		return
+	}
+	image, err := b.Artwork.Serve(r.Context(), titleID, kind, name)
+	if err != nil {
+		writeArtworkProblem(w, err)
+		return
+	}
+	w.Header().Set("ETag", image.ETag)
+	w.Header().Set("Cache-Control", image.CacheControl)
+	if r.Header.Get("If-None-Match") == image.ETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", image.ContentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(image.Bytes)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(image.Bytes)
+}
+
+func writeArtworkProblem(w http.ResponseWriter, err error) {
+	api.WriteArtworkProblem(w, err)
 }
 
 // posterSource asks the provider for one admitted pre-sized tier of the exact

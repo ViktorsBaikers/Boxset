@@ -47,6 +47,7 @@ type Effects struct {
 	Hub      *events.Hub
 	Indexer  *indexer.Source
 	Posters  *media.PosterCache
+	Artwork  *media.Publisher
 	Grab     *grab.Service
 	Spool    *grab.Spool
 	Clients  *client.ConfigService
@@ -111,6 +112,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	var source *indexer.Source
 	var provider *metadata.Client
 	var posters *media.PosterCache
+	var artwork *media.Publisher
 	machine := queue.NewMachine(db)
 	machine.Now = now
 	var configuredDrivers *clientDrivers
@@ -288,6 +290,26 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		posterSource{metadata: provider}, posterRights{metadata: provider},
 		64<<20, media.MaxPosterBytes,
 	)
+	// Private artwork publication shares this installation's store, provider
+	// client and data directory: one fetch/encode owner, not a second client.
+	cacheRoot := filepath.Join(cfg.DataDir, "cache", "artwork")
+	// Attempt custody and staging are operational state, not rebuildable cache:
+	// Clear traverses only the artwork byte namespace.
+	runtimeRoot := filepath.Join(cfg.DataDir, "cache", "artwork-runtime")
+	attempts, err := media.NewAttempts(filepath.Join(runtimeRoot, "attempts"))
+	if err != nil {
+		return nil, fmt.Errorf("server: artwork attempts: %w", err)
+	}
+	budget := media.NewBudget(2 * media.PreparationCost())
+	runner := &media.Runner{
+		StageRoot: filepath.Join(runtimeRoot, "staging"), Attempts: attempts, Budget: budget,
+		WorkerReservation: media.PreparationCost(), Timeout: 2 * time.Minute,
+	}
+	artwork, err = media.NewPublisher(db, cacheRoot, cfg.URLBase,
+		posterRights{metadata: provider}, artworkSource{metadata: provider}, runner)
+	if err != nil {
+		return nil, fmt.Errorf("server: artwork publisher: %w", err)
+	}
 	return &Effects{
 		DB:       db,
 		Jobs:     runtime,
@@ -300,6 +322,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Hub:      hub,
 		Indexer:  source,
 		Posters:  posters,
+		Artwork:  artwork,
 		Grab:     grabs,
 		Spool:    spool,
 		Clients:  configs,

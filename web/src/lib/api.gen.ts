@@ -72,6 +72,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/artwork/{titleId}/{kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a title's published artwork */
+        get: operations["getArtwork"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/corrections": {
         parameters: {
             query?: never;
@@ -786,6 +803,37 @@ export interface components {
             kind: string;
             /** Format: int64 */
             sizeBytes?: number;
+        };
+        ArtworkDescriptor: {
+            clearEpoch: string;
+            /** @enum {string} */
+            kind: "poster" | "backdrop" | "still" | "profile" | "logo";
+            revision: string;
+            source?: components["schemas"]["ArtworkSource"];
+            /** @enum {string} */
+            state: "final" | "temporary" | "generated" | "pending" | "failed" | "uncertain";
+            titleId: string;
+            variants: components["schemas"]["ArtworkVariant"][];
+        };
+        ArtworkSource: {
+            attributionLinkId: string;
+            attributionText: string;
+            /** @enum {string} */
+            provider: "tmdb" | "tvdb" | "anilist";
+            providerId: string;
+            sourceRevision: string;
+        };
+        ArtworkVariant: {
+            /** @enum {string} */
+            codec: "avif" | "jpeg";
+            contentSha256: string;
+            /** Format: int32 */
+            height: number;
+            /** Format: int32 */
+            recipeVersion: number;
+            url: string;
+            /** Format: int32 */
+            width: number;
         };
         BlocklistEntry: {
             /** Format: int64 */
@@ -2311,6 +2359,92 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getArtwork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                titleId: string;
+                kind: "poster" | "backdrop" | "still" | "profile" | "logo";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtworkDescriptor"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

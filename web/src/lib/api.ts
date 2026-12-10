@@ -17,6 +17,10 @@ export type MovieDetail = components['schemas']['MovieDetail'];
 export type MoviePage = components['schemas']['MoviePage'];
 export type Library = components['schemas']['Library'];
 export type MovieReason = components['schemas']['MovieDetail']['reasons'][number];
+export type ArtworkDescriptor = components['schemas']['ArtworkDescriptor'];
+export type ArtworkSource = components['schemas']['ArtworkSource'];
+export type ArtworkVariant = components['schemas']['ArtworkVariant'];
+export type ArtworkKind = ArtworkDescriptor['kind'];
 export type MovieTag = components['schemas']['Tag'];
 export type MetadataStatus = components['schemas']['MetadataStatus'];
 export type Indexer = components['schemas']['Indexer'];
@@ -246,6 +250,27 @@ export async function movie(id: number, signal?: AbortSignal): Promise<MovieDeta
 	try {
 		result = await client.GET('/api/v1/movies/{id}', {
 			params: { path: { id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Reads one title's current private artwork publication. The descriptor names
+// the immutable image URLs; the image bytes are never fetched here.
+export async function artwork(
+	titleId: string,
+	kind: ArtworkKind,
+	signal?: AbortSignal
+): Promise<ArtworkDescriptor> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/artwork/{titleId}/{kind}', {
+			params: { path: { titleId, kind } },
 			cache: 'no-store',
 			signal
 		});

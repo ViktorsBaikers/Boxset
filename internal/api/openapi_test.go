@@ -186,6 +186,10 @@ var expected = map[string]struct {
 		"422": {"validation_failed"},
 		"500": {"internal_error"},
 	}},
+	"GET /api/v1/artwork/{titleId}/{kind}": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"artwork_unavailable"},
+		"409": {"artwork_stale"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"GET /api/v1/libraries": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"500": {"internal_error"}, "503": {"draining", "recovering"},

@@ -243,6 +243,155 @@ func (c *PosterCache) removeFromOrder(key posterKey) {
 	}
 }
 
+// DescriptorState is the closed publication state of one artwork role. Only a
+// complete final generation is labelled final; a separate short-lived provider
+// JPEG is temporary, and every other state names absent bytes honestly.
+type DescriptorState string
+
+const (
+	StateFinal     DescriptorState = "final"
+	StateTemporary DescriptorState = "temporary"
+	StateGenerated DescriptorState = "generated"
+	StatePending   DescriptorState = "pending"
+	StateFailed    DescriptorState = "failed"
+	StateUncertain DescriptorState = "uncertain"
+)
+
+// DescriptorSource is the admitted provider identity behind one publication.
+// It never carries a URL or a credential.
+type DescriptorSource struct {
+	Provider          string
+	ProviderID        string
+	SourceRevision    string
+	AttributionText   string
+	AttributionLinkID string
+}
+
+// DescriptorVariant is one verified published output. The URL is the immutable
+// same-origin route of exactly these bytes.
+type DescriptorVariant struct {
+	Width         uint32
+	Height        uint32
+	Codec         Codec
+	RecipeVersion uint32
+	ContentSHA256 string
+	URL           string
+}
+
+// Descriptor is one title's published artwork state.
+type Descriptor struct {
+	TitleID    int64
+	Kind       Kind
+	Revision   int64
+	ClearEpoch int64
+	State      DescriptorState
+	Source     *DescriptorSource
+	Variants   []DescriptorVariant
+}
+
+// ArtworkError is one stable, non-secret publication refusal.
+type ArtworkError struct {
+	Reason string
+	Params map[string]string
+}
+
+func (e *ArtworkError) Error() string {
+	if len(e.Params) == 0 {
+		return "media: " + e.Reason
+	}
+	return fmt.Sprintf("media: %s %v", e.Reason, e.Params)
+}
+
+const (
+	ReasonArtworkNotFound = "artwork_not_found"
+	ReasonArtworkRights   = "artwork_rights_unavailable"
+	ReasonArtworkCorrupt  = "artwork_corrupt"
+	ReasonArtworkStale    = "artwork_stale"
+)
+
+// SourceCandidate is one admitted provider pre-sized representation. Width is
+// the provider's own tier, never an original or an unapproved width.
+type SourceCandidate struct {
+	Provider string
+	ID       string
+	Revision string
+	Path     string
+	Width    int
+}
+
+// sourceWidth returns the provider tier this owner requests for a kind. TMDB's
+// original size is never a member of the set.
+func sourceWidth(kind Kind) int {
+	switch kind {
+	case KindPoster:
+		return 500
+	case KindBackdrop:
+		return 1280
+	case KindStill:
+		return 300
+	case KindProfile:
+		return 185
+	case KindLogo:
+		return 400
+	default:
+		return 0
+	}
+}
+
+// chooseSource applies the fixed provider preference: TMDB pre-sized first,
+// then a kind-appropriate TVDB or AniList representation. An absent path or a
+// width this owner does not request is not a source.
+func chooseSource(kind Kind, candidates []SourceCandidate) (SourceCandidate, bool) {
+	want := sourceWidth(kind)
+	for _, provider := range []string{"tmdb", "tvdb", "anilist"} {
+		for _, candidate := range candidates {
+			if candidate.Provider != provider || candidate.Path == "" || candidate.Width != want {
+				continue
+			}
+			if candidate.ID == "" {
+				continue
+			}
+			return candidate, true
+		}
+	}
+	return SourceCandidate{}, false
+}
+
+// ArtworkSource fetches one admitted provider representation. The adapter
+// builds the provider URL from the candidate path and width; the publisher
+// never receives a URL.
+type ArtworkSource interface {
+	Artwork(ctx context.Context, kind Kind, source SourceCandidate) ([]byte, error)
+}
+
+// KindName is the stable descriptor name of a kind.
+func KindName(kind Kind) string {
+	switch kind {
+	case KindPoster:
+		return "poster"
+	case KindBackdrop:
+		return "backdrop"
+	case KindStill:
+		return "still"
+	case KindProfile:
+		return "profile"
+	case KindLogo:
+		return "logo"
+	default:
+		return ""
+	}
+}
+
+// ParseKind reads one stable descriptor name.
+func ParseKind(name string) (Kind, bool) {
+	for _, kind := range []Kind{KindPoster, KindBackdrop, KindStill, KindProfile, KindLogo} {
+		if KindName(kind) == name {
+			return kind, true
+		}
+	}
+	return 0, false
+}
+
 // ValidatePoster admits only a complete JPEG under the encoded byte cap. The
 // provider bytes are returned as-is, but the full stream is decoded through the
 // shared image limits so a truncated body cannot be cached or served.
