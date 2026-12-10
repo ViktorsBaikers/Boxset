@@ -43,3 +43,28 @@ current production source, harness, schema or fixture bytes changed. Only a
 complete eligible run that meets the recorded budget prints `MOVIE-COST-PASS`.
 
 The judge has no authority to infer acceptance from the acquisition output.
+
+## Retained movie-loop proof entry
+
+`scripts/movie-proof.sh` is the fixed host entry (repository root only):
+`bootstrap` exports the compiled `deploy/dev/redact` helper and the
+codec-built fixture to `docs/spikes/movie-proof/.host/` through the
+containerized host-redact build (never host Go/Bun); `check-journey <id>`
+and `check-loop <id>` dispatch the same helper's read-only retained readers
+(`movie check-journey|check-loop <root> <32lowerhex-id>`) over
+`internal/movieproof`, the sole codec: closed 9-component timing
+(start/end/duration/domain/phase/outcome/assistance/receipt), 5 fixed host
+phases, 9 active-setup gaps, immutable actual/fixture origin in
+identity+terminal, and distinct AC-022/AC-023 verdicts. Fixture origin
+refuses (`fixture_origin`, no GATE); relabelled, partial, torn or
+mode-mismatched retained sets refuse untouched. A reader GATE proves
+custody-trusted form and hash-binding only (0600/0700 same-owner custody,
+manifest-bound hashes), NOT execution provenance: a fully synthetic
+coherent set passes the form checks by design (the test fixture proves
+this) and must never be cited as MP-RUN or original-loop evidence. A
+supervisor-held signature is future MP-RUN work. `run` refuses
+(`admission_required`): MP-RUN (real isolated qBit at the pinned
+`internal/proof/qbit.image` reference, admitted ffprobe/K02/H09, fresh
+resource/legal authority) executes only under separate root authorization
+after MP-HOST/MP-ENTRY/MP-CHILD/P010/P-WIRE. No child Docker socket, mount
+or public port is introduced by these entries.

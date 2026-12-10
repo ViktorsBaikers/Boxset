@@ -295,3 +295,48 @@ and examples. Without a root it answers `root_required`; an unavailable or chang
 root answers a bounded reason instead of invented examples. A current example only
 uses already admitted facts, and a folder example carries the real current folder
 association without a child filename.
+
+## Retained movie proof (MP-HOST / MP-ENTRY / MP-RUN)
+
+All commands run from the repository root. The retained original for one run
+lives at `docs/spikes/movie-proof/<32lowerhex-run-id>/` (owner-only); fixture
+mechanics under `.host/entry-fixture` never count as a runtime result.
+
+Bootstrap (separately admitted, build-only; never an acceptance check)
+exports the compiled helper plus the codec-built fixture through the
+containerized host-redact pattern — host Go/Bun are never used:
+
+```sh
+sh scripts/movie-proof.sh bootstrap
+```
+
+Read-only native readers (each is bounded to 30s, takes exactly one
+32lowerhex run id, refuses absent/extra/path/uppercase ids, never builds or
+touches Docker/providers, and prints a GATE only for a complete `actual`
+original in form — fixture origin refuses with `fixture_origin`). A GATE
+proves custody-trusted form and hash-binding only (0600/0700 same-owner
+custody, manifest-bound hashes), NOT execution provenance: a fully
+synthetic coherent set passes the form checks by design (the test fixture
+proves this) and must never be cited as MP-RUN or original-loop evidence.
+A supervisor-held signature is future MP-RUN work.
+
+```sh
+sh scripts/movie-proof.sh check-journey "$MOVIE_PROOF_RUN_ID"   # AC-022
+sh scripts/movie-proof.sh check-loop "$MOVIE_PROOF_RUN_ID"      # AC-023
+```
+
+The actual HOST entry proof exercises the production shell against the same
+exported helper and fixture (SHA-bound copy, dispatch mutants RED/GREEN):
+
+```sh
+sh scripts/dev-run-test.sh --movie-proof-entry-self-check
+```
+
+Acquisition is separate and root-gated. `sh scripts/movie-proof.sh run`
+refuses with `admission_required` until MP-HOST, MP-ENTRY, MP-CHILD, P010 and
+P-WIRE pass and the pinned qBit image (`internal/proof/qbit.image`), ffprobe
+asset, K02/H09 admission, and fresh resource/legal/browser authority are
+admitted by root. Timing is the closed 9-component host journey (5 phases,
+9 gaps, bridge-inclusive import; child clocks never subtract host clocks).
+Offline/fixture success is never MP-RUN completion, and neither is a
+synthetic coherent set passing the reader form checks.
