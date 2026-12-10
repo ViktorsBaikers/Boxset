@@ -501,59 +501,69 @@ func (c *Client) interrupted(ctx context.Context, attempts int) error {
 // send spends and exchanges on the permit it takes instead, and the park retakes
 // the attempt's own before returning.
 func (c *Client) send(ctx context.Context, op Op, park func(context.Context, func(context.Context) error) error) (Response, error) {
-	hop := op.URL
-	if c.isForbidden(hop.Hostname()) {
-		return Response{}, &Error{Reason: ReasonHostForbidden, Params: map[string]string{"host": canonicalHost(hop.Hostname())}}
+	// A guarded read (Safe:false, non-mutation method) never merges, but it
+	// follows validated redirect hops like a safe read: each hop is a fresh
+	// spend and exchange, so BeforeSend rechecks per hop.
+	follow := op.ResponseBody == nil && !isMutation(op.Method)
+	credentialQuery := ""
+	if op.Target.Credential != nil {
+		credentialQuery = op.Target.Credential.Query
 	}
 	deliver := func(sctx context.Context) (Response, error) {
-		if err := c.spend(sctx, op, hop, time.Time{}, 0, nil); err != nil {
-			return Response{}, err
-		}
-		response, err := c.exchange(sctx, op, hop, approvedOrigin(op.Target.Origin), 0)
-		if err != nil {
-			var refusal *Error
-			if errors.As(err, &refusal) {
+		hop := cloneURL(op.URL)
+		sent := 0
+		for {
+			if c.isForbidden(hop.Hostname()) {
+				return Response{}, &Error{Reason: ReasonHostForbidden, Params: map[string]string{"host": canonicalHost(hop.Hostname())}, Attempts: sent}
+			}
+			if err := c.spend(sctx, op, hop, time.Time{}, sent, nil); err != nil {
+				return Response{}, err
+			}
+			response, err := c.exchange(sctx, op, hop, approvedOrigin(op.Target.Origin), sent)
+			if err != nil {
+				var refusal *Error
+				if errors.As(err, &refusal) {
+					return Response{}, refusal
+				}
+				if isMutation(op.Method) {
+					return Response{}, mutationFailure(err, canonicalHost(hop.Hostname()), sent+1)
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return Response{}, ctxErr
+				}
+				var sink *streamSinkFailure
+				if errors.As(err, &sink) {
+					return Response{}, err
+				}
+				var refused *ingest.Error
+				if errors.As(err, &refused) {
+					return Response{}, err
+				}
+				return Response{}, exchangeFailure(canonicalHost(hop.Hostname()), sent+1)
+			}
+			sent++
+			if op.ResponseBody != nil {
+				if isRedirect(response.status) || (response.status >= 200 && response.status < 300) {
+					return Response{Status: response.status, Header: response.header, Body: response.body}, nil
+				}
+				return Response{}, statusError(response.status, false, sent)
+			}
+			if follow && isRedirect(response.status) {
+				if sent >= maxWireRequests {
+					return Response{}, wireBudget(sent)
+				}
+				next, refusal := nextHop(hop, response.header, sent, credentialQuery)
+				if refusal != nil {
+					return Response{}, refusal
+				}
+				hop = next
+				continue
+			}
+			if refusal := mutationStatus(response.status, sent, canonicalHost(hop.Hostname())); refusal != nil {
 				return Response{}, refusal
 			}
-			if isMutation(op.Method) {
-				// A mutation that got as far as the wire may already have been
-				// applied, whatever ended the exchange.
-				return Response{}, mutationFailure(err, canonicalHost(hop.Hostname()), 1)
-			}
-			// A read applies nothing: the sink's own refusal, or the caller's
-			// cancellation, reaches the caller unchanged instead of an unknown
-			// mutation outcome. Any other streamed-read error is a transport
-			// failure whose raw text may hold the credential-bearing URL, so it
-			// becomes the redacted read classification.
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return Response{}, ctxErr
-			}
-			var sink *streamSinkFailure
-			if errors.As(err, &sink) {
-				return Response{}, err
-			}
-			var refused *ingest.Error
-			if errors.As(err, &refused) {
-				// A body this client refused keeps its own reason for any read,
-				// streamed or buffered.
-				return Response{}, err
-			}
-			return Response{}, exchangeFailure(canonicalHost(hop.Hostname()), 1)
+			return Response{Status: response.status, Header: response.header, Body: response.body}, nil
 		}
-		if op.ResponseBody != nil {
-			// A streamed download is a read: a redirect is the caller's evidence
-			// to classify (an admitted magnet, for example), and every other
-			// status keeps the read's own words. The streamed body never arrives
-			// as the ordinary Body string.
-			if isRedirect(response.status) || (response.status >= 200 && response.status < 300) {
-				return Response{Status: response.status, Header: response.header, Body: response.body}, nil
-			}
-			return Response{}, statusError(response.status, false, 1)
-		}
-		if refusal := mutationStatus(response.status, 1, canonicalHost(hop.Hostname())); refusal != nil {
-			return Response{}, refusal
-		}
-		return Response{Status: response.status, Header: response.header, Body: response.body}, nil
 	}
 	if park == nil {
 		return deliver(ctx)

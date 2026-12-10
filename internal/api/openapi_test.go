@@ -211,6 +211,16 @@ var expected = map[string]struct {
 		"400": {"cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"409": {"cursor_stale"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"POST /api/v1/movies/{id}/search": {ClassPrincipal, auth.RightLibraryManage, "202", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"},
+		"404": {"movie_not_found"}, "409": {"revision_conflict", "request_conflict"}, "413": {"body_too_large"},
+		"422": {"validation_failed", "capability_unsupported", "source_unhealthy"}, "429": {"budget_exhausted"}, "500": {"internal_error"}, "503": {"draining", "recovering", "dependency_unavailable"},
+	}},
+	"GET /api/v1/movies/{id}/searches/{searchId}": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"movie_not_found", "search_not_found"}, "409": {"cursor_stale"}, "422": {"validation_failed"}, "500": {"internal_error"},
+		"503": {"draining", "recovering", "dependency_unavailable"},
+	}},
 	"GET /api/v1/movies/{id}": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"404": {"movie_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"recovering"},

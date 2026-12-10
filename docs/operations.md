@@ -9,15 +9,15 @@ directory's lifetime lock, and prints a fixed reason code on failure.
 
 `BOXSET_DATA_DIR` (default `/config`) holds:
 
-| Path | What it is | Removed by |
-| --- | --- | --- |
-| `boxset.db` | the SQLite database (WAL mode) | only a restore replaces it, after the recovery copy exists |
-| `boxset.lock` | the lifetime lock: one server, one stopped command | nothing |
-| `backups/pre-migration-<from>-<UTC>.db` | the snapshots published before a migration; the newest three are kept | retention |
-| `restore.journal` | the record of a restore that has not finished | the restore itself, once reconciliation committed |
-| `recovery/restore-<UTC>.db` | the copy of the database a restore replaced | nothing, ever |
-| `keys/<key_id>.key` | one 32-byte key per file, named by its SHA-256 | nothing, ever |
-| `setup-token` | the first-admin token while setup is open | the first-admin flow |
+| Path                                    | What it is                                                            | Removed by                                                 |
+| --------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `boxset.db`                             | the SQLite database (WAL mode)                                        | only a restore replaces it, after the recovery copy exists |
+| `boxset.lock`                           | the lifetime lock: one server, one stopped command                    | nothing                                                    |
+| `backups/pre-migration-<from>-<UTC>.db` | the snapshots published before a migration; the newest three are kept | retention                                                  |
+| `restore.journal`                       | the record of a restore that has not finished                         | the restore itself, once reconciliation committed          |
+| `recovery/restore-<UTC>.db`             | the copy of the database a restore replaced                           | nothing, ever                                              |
+| `keys/<key_id>.key`                     | one 32-byte key per file, named by its SHA-256                        | nothing, ever                                              |
+| `setup-token`                           | the first-admin token while setup is open                             | the first-admin flow                                       |
 
 Nothing in Boxset deletes a key file, a key version or a recovery copy. A key file
 that no record names is ignored, and an operator may move a misplaced one aside.
@@ -27,23 +27,22 @@ that no record names is ignored, and an operator may move a misplaced one aside.
 `GET /ping` reports the lifecycle state in `X-Boxset-State`. An authenticated
 `GET /api/v1/system/status` reports the state and, while recovering, the reason.
 
-| State | Meaning | What answers |
-| --- | --- | --- |
-| `starting` | the lock is held, the store is not open yet | `/ping` only |
-| `recovering` | the installation cannot authorize anyone yet | `/ping`, and a current credential's own status outside `restore_in_progress` |
-| `ready` | current authority decides every protected request | everything |
-| `draining` | a stop is in progress | reads only; writes answer 503 `draining` |
+| State        | Meaning                                           | What answers                                                                 |
+| ------------ | ------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `starting`   | the lock is held, the store is not open yet       | `/ping` only                                                                 |
+| `recovering` | the installation cannot authorize anyone yet      | `/ping`, and a current credential's own status outside `restore_in_progress` |
+| `ready`      | current authority decides every protected request | everything                                                                   |
+| `draining`   | a stop is in progress                             | reads only; writes answer 503 `draining`                                     |
 
 `recovering` reasons:
 
-| Reason | Cause | Recovery |
-| --- | --- | --- |
-| `key_missing` | a record names a key file that is not there | `boxset key import FILE` with the matching key, or `boxset secret reenter` for that record |
-| `key_mismatch` | a key file exists but does not hold the bytes its name promises | restore the right file from a backup of `keys/`, or re-enter the affected records |
-| `restore_in_progress` | a `restore.journal` could not be completed | read the start log, fix what it names, and start again |
+| Reason                | Cause                                                           | Recovery                                                                                   |
+| --------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `key_missing`         | a record names a key file that is not there                     | `boxset key import FILE` with the matching key, or `boxset secret reenter` for that record |
+| `key_mismatch`        | a key file exists but does not hold the bytes its name promises | restore the right file from a backup of `keys/`, or re-enter the affected records          |
+| `restore_in_progress` | a `restore.journal` could not be completed                      | read the start log, fix what it names, and start again                                     |
 
-While a reason is reported, login answers 503 and every protected route answers 401 or
-503. A `key_missing` or `key_mismatch` installation still answers one request to a
+While a reason is reported, login answers 503 and every protected route answers 401 or 503. A `key_missing` or `key_mismatch` installation still answers one request to a
 current credential, its own status read, so an operator can see the reason there. A
 `restore_in_progress` installation serves no credential at all, because every one of
 them was issued at or below the epoch the pending restore is about to pass; the start
@@ -62,15 +61,15 @@ docker start boxset
 
 The command is refused, with nothing changed, when:
 
-| Reason | Exit | Means |
-| --- | --- | --- |
-| `lock_held` | 3 | a server (or another stopped command) uses the directory |
-| `restore_in_progress` | 3 | a journal from an unfinished restore is present |
-| `restore_unsupported` | 3 | this platform cannot make a restore durable (Windows) |
-| `snapshot_invalid` | 2 | the file is not a database this binary can restore |
-| `snapshot_newer` | 2 | a newer Boxset wrote it; use that version |
-| `installation_mismatch` | 2 | the snapshot belongs to another installation |
-| `authorization_state_unavailable` | 2 | the current database holds no identity or access state to restore over |
+| Reason                            | Exit | Means                                                                  |
+| --------------------------------- | ---- | ---------------------------------------------------------------------- |
+| `lock_held`                       | 3    | a server (or another stopped command) uses the directory               |
+| `restore_in_progress`             | 3    | a journal from an unfinished restore is present                        |
+| `restore_unsupported`             | 3    | this platform cannot make a restore durable (Windows)                  |
+| `snapshot_invalid`                | 2    | the file is not a database this binary can restore                     |
+| `snapshot_newer`                  | 2    | a newer Boxset wrote it; use that version                              |
+| `installation_mismatch`           | 2    | the snapshot belongs to another installation                           |
+| `authorization_state_unavailable` | 2    | the current database holds no identity or access state to restore over |
 
 On success it prints `restored epoch=<N> recovery=<path>`. Keep that path: it is the
 previous state, and the only way back is a second `restore --from` it.
@@ -142,13 +141,13 @@ inventory comes from the server; values are validated against it, and the respon
 reports only the presence of a certificate pin and the names of stored credential
 fields. A credential or pin value is never returned.
 
-| Operation | Route |
-| --- | --- |
-| field inventory for one `kind` or one configured client | `GET /api/v1/settings/clients/schema` |
-| read one client | `GET /api/v1/settings/clients/{id}` |
-| add a client | `POST /api/v1/settings/clients` |
-| edit, rotate a credential, or re-pin | `PATCH /api/v1/settings/clients/{id}` |
-| test | `POST /api/v1/settings/clients/{id}/test` |
+| Operation                                               | Route                                     |
+| ------------------------------------------------------- | ----------------------------------------- |
+| field inventory for one `kind` or one configured client | `GET /api/v1/settings/clients/schema`     |
+| read one client                                         | `GET /api/v1/settings/clients/{id}`       |
+| add a client                                            | `POST /api/v1/settings/clients`           |
+| edit, rotate a credential, or re-pin                    | `PATCH /api/v1/settings/clients/{id}`     |
+| test                                                    | `POST /api/v1/settings/clients/{id}/test` |
 
 The add and edit bodies carry `requestId` (32 lowercase hex), the admitted schema
 revision and digest, the field mask, the non-secret values and one action per
@@ -173,14 +172,14 @@ No pin means normal certificate-chain verification.
 
 Interactive search and grab are `library:manage` operations:
 
-| Operation | Route |
-| --- | --- |
-| search one indexer | `POST /api/v1/releases/search` |
-| grab one release | `POST /api/v1/grabs` |
-| reconcile one grab | `POST /api/v1/grabs/{id}` |
-| selected download and members | `GET /api/v1/selected-work/{id}` |
-| remove one selected member | `POST /api/v1/selected-work/removals` |
-| record one accepted correction | `POST /api/v1/corrections` |
+| Operation                      | Route                                 |
+| ------------------------------ | ------------------------------------- |
+| search one indexer             | `POST /api/v1/releases/search`        |
+| grab one release               | `POST /api/v1/grabs`                  |
+| reconcile one grab             | `POST /api/v1/grabs/{id}`             |
+| selected download and members  | `GET /api/v1/selected-work/{id}`      |
+| remove one selected member     | `POST /api/v1/selected-work/removals` |
+| record one accepted correction | `POST /api/v1/corrections`            |
 
 Search answers per source with `complete` or `unavailable`; one source's failure
 never hides another's results. One answer carries at most the first 500 releases in
@@ -200,6 +199,23 @@ execution against the authenticated actor) and never resend the grab.
 Artifacts stream to `<data-dir>/spool`, are validated by the bounded NZB/torrent
 decoders, and are uploaded from the sealed file. A refused artifact leaves no spool
 file, no intent and no client add.
+
+Automatic wanted search covers monitored movies that are missing or below
+their cutoff (`POST /api/v1/movies/{id}/search`, `library:manage`). The
+request carries `slotId`, `mode: "automatic"`, an optional
+`expectedRevision`, and a 32-hex `requestId`. Acceptance rechecks the
+current slot state in the writer and commits the replay claim plus one
+campaign query per enabled, tested indexer before any send; repeating the
+same `requestId` with the same payload returns the original checkpoint with
+no new physical send (across restarts too), and a changed payload is
+`409 request_conflict`. Each query keeps the shared per-query physical
+ledger (at most three sends); the retained releases are then decided by the
+usual engine pass. The checkpoint states per query stay truthful: a partial,
+unavailable or exhausted leg never reads as `no_result`, which requires
+every query complete with zero results. Read the retained page with
+`GET /api/v1/movies/{id}/searches/{searchId}` (at most 500 releases per
+page, cursor continuation). Adding a movie with `searchOnAdd` runs the same
+automatic acceptance. The per-indexer interactive search above is unchanged.
 
 ## Tracking downloads and activity
 
@@ -240,10 +256,10 @@ Each poll retries any item left `import_pending` by a crash, so a restart resume
 the import instead of waiting for a new completion; a failed pass is logged and does
 not stop the other clients.
 
-| Operation | Route |
-| --- | --- |
-| tracked queue | `GET /api/v1/activity/queue` |
-| history | `GET /api/v1/activity/history` |
+| Operation        | Route                            |
+| ---------------- | -------------------------------- |
+| tracked queue    | `GET /api/v1/activity/queue`     |
+| history          | `GET /api/v1/activity/history`   |
 | active blocklist | `GET /api/v1/activity/blocklist` |
 
 All three are `library:manage` keyset reads: `after` and `limit` page the queue and
@@ -279,5 +295,3 @@ and examples. Without a root it answers `root_required`; an unavailable or chang
 root answers a bounded reason instead of invented examples. A current example only
 uses already admitted facts, and a folder example carries the real current folder
 association without a child filename.
-
-

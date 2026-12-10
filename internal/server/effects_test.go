@@ -5043,3 +5043,691 @@ func TestTorrentPotatoConsumerDispatch(t *testing.T) {
 		t.Fatalf("refused torrentpotato search sent: %d->%d", before, sends)
 	}
 }
+
+// automaticSearchFixture builds one monitored missing movie and one tested
+// indexer whose feed the test counts. It returns the installation, the owner
+// cookie and the physical send counter.
+func automaticSearchFixture(t *testing.T) (*installation, *http.Cookie, *atomic.Int64) {
+	t.Helper()
+	in, cookie := signedIn(t, "")
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO library (id, name, default_monitored, default_naming_language, default_search_language, default_profile)
+			VALUES (1, 'Movies', 1, 'en', 'en', 'HD-1080p')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:603', 'movie', 'The Matrix')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			VALUES (9, 1, 'movie', 'movie', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', 0)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO library_title (library_id, title_id) VALUES (1, 1)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO movie_membership (library_id, title_id, added_at) VALUES (1, 1, 0)`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO movie_policy (title_id, profile, monitored, minimum_availability, revision, created_at)
+			VALUES (1, 'HD-1080p', 1, 'released', 1, 0)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int64
+	feed := `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<item><title>Good.Movie.2024.1080p.WEB-DL</title><link>https://peer/1</link><guid>g-1</guid>
+<newznab:attr name="size" value="1000"/><newznab:attr name="tmdbid" value="603"/></item>
+<item><title>Bad Item</title></item>
+</channel></rss>`
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = fmt.Fprint(w, feed)
+	}))
+	t.Cleanup(peer.Close)
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+		Now:     func() time.Time { return time.Unix(1000, 0) },
+		After: func(time.Duration) <-chan time.Time {
+			ready := make(chan time.Time, 1)
+			ready <- time.Unix(1000, 0)
+			return ready
+		},
+	})
+	source := indexer.New(in.db, client, secret.New(in.db, t.TempDir()), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	inInput := indexer.SaveInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: peer.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}
+	saved, err := source.Save(t.Context(), inInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		return storedb.New(tx).UpsertIndexerStatus(t.Context(), storedb.UpsertIndexerStatusParams{
+			SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inInput.ID, inInput.ExpectedRevision, inInput.APIKey, inInput.Enabled = saved.ID, saved.ConfigRevision, "", true
+	if _, err := source.Save(t.Context(), inInput); err != nil {
+		t.Fatal(err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1000, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := *in.s.backend.Load()
+	backend.Indexer = source
+	backend.Decision = decision.NewEngine(parser, func() time.Time { return time.Unix(1000, 0) })
+	in.s.Attach(backend)
+	return in, cookie, &calls
+}
+
+func automaticSearchBody(t *testing.T, in *installation, cookie *http.Cookie, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return request(in.h, "POST", "/api/v1/movies/1/search", body, "Cookie", cookie.Name+"="+cookie.Value)
+}
+
+// TestAutomaticSearch proves the automatic leg end to end: acceptance runs
+// the frozen query, the decision engine decides the retained releases, the
+// result page joins the exact search, and an unmonitored slot refuses with
+// no physical send.
+func TestAutomaticSearch(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	resp := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`)
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("automatic search = %d %s, want 202", resp.Code, resp.Body.String())
+	}
+	var checkpoint struct {
+		ID      int64  `json:"id"`
+		State   string `json:"state"`
+		Outcome string `json:"outcome"`
+		Queries []struct {
+			State       string `json:"state"`
+			ResultCount int    `json:"resultCount"`
+		} `json:"queries"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.State != "complete" || checkpoint.Outcome != "results" || len(checkpoint.Queries) != 1 || checkpoint.Queries[0].State != "complete" || checkpoint.Queries[0].ResultCount != 1 {
+		t.Fatalf("checkpoint = %+v", checkpoint)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends = %d, want 1", calls.Load())
+	}
+	var passes int
+	if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM decision_pass WHERE title_id = 1`).Scan(&passes)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if passes != 1 {
+		t.Fatalf("decision passes = %d, want the engine pass over the retained release", passes)
+	}
+	page := request(in.h, "GET", fmt.Sprintf("/api/v1/movies/1/searches/%d", checkpoint.ID), "", "Cookie", cookie.Name+"="+cookie.Value)
+	if page.Code != http.StatusOK {
+		t.Fatalf("search page = %d %s, want 200", page.Code, page.Body.String())
+	}
+	var resultPage struct {
+		Total      int                     `json:"total"`
+		Items      []struct{ Name string } `json:"items"`
+		Checkpoint struct{ State string }  `json:"checkpoint"`
+	}
+	if err := json.Unmarshal(page.Body.Bytes(), &resultPage); err != nil {
+		t.Fatal(err)
+	}
+	if resultPage.Total != 1 || len(resultPage.Items) != 1 || resultPage.Items[0].Name != "Good.Movie.2024.1080p.WEB-DL" || resultPage.Checkpoint.State != "complete" {
+		t.Fatalf("result page = %+v", resultPage)
+	}
+	// Cross-title and unknown searches stay undisclosed 404s.
+	if got := request(in.h, "GET", fmt.Sprintf("/api/v1/movies/2/searches/%d", checkpoint.ID), "", "Cookie", cookie.Name+"="+cookie.Value); got.Code != http.StatusNotFound {
+		t.Fatalf("cross-title search page = %d, want 404", got.Code)
+	}
+	// Unmonitoring the slot refuses a fresh acceptance before any send.
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE slot SET monitored = 0 WHERE id = 9`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","requestId":"fedcba9876543210fedcba9876543210"}`); got.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("unmonitored automatic search = %d %s, want 422", got.Code, got.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends after refusal = %d, want still 1", calls.Load())
+	}
+}
+
+// TestSearchCampaignReplay proves the durable replay claim: the same
+// requestId returns the original checkpoint with zero additional physical
+// sends across a source restart, and a changed payload conflicts.
+func TestSearchCampaignReplay(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	body := `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`
+	first := automaticSearchBody(t, in, cookie, body)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first search = %d %s, want 202", first.Code, first.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends = %d, want 1", calls.Load())
+	}
+	second := automaticSearchBody(t, in, cookie, body)
+	if second.Code != http.StatusAccepted || second.Body.String() != first.Body.String() {
+		t.Fatalf("replay = %d %s, want the original checkpoint", second.Code, second.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends after replay = %d, want zero refill", calls.Load())
+	}
+	// A restarted source owner over the same store replays the same receipt.
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+		Now:     func() time.Time { return time.Unix(1000, 0) },
+	})
+	backend := *in.s.backend.Load()
+	backend.Indexer = indexer.New(in.db, client, secret.New(in.db, t.TempDir()), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	in.s.Attach(backend)
+	restarted := automaticSearchBody(t, in, cookie, body)
+	if restarted.Code != http.StatusAccepted || restarted.Body.String() != first.Body.String() {
+		t.Fatalf("restart replay = %d %s, want the original checkpoint", restarted.Code, restarted.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends after restart replay = %d, want zero refill", calls.Load())
+	}
+	changed := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","expectedRevision":99,"requestId":"0123456789abcdef0123456789abcdef"}`)
+	if changed.Code != http.StatusConflict {
+		t.Fatalf("changed-payload replay = %d %s, want 409", changed.Code, changed.Body.String())
+	}
+	var changedProblem struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(changed.Body.Bytes(), &changedProblem); err != nil || changedProblem.Code != "request_conflict" {
+		t.Fatalf("changed-payload code = %+v, %v, want request_conflict", changedProblem, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends after conflict = %d, want still 1", calls.Load())
+	}
+}
+
+// addAutomaticSource registers one more tested, enabled indexer on the
+// fixture installation, served at url.
+func addAutomaticSource(t *testing.T, in *installation, key, name, url string) indexer.Indexer {
+	t.Helper()
+	source := in.s.backend.Load().Indexer
+	inInput := indexer.SaveInput{
+		Key: key, Name: name, Kind: "newznab", BaseURL: url, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}
+	saved, err := source.Save(t.Context(), inInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		return storedb.New(tx).UpsertIndexerStatus(t.Context(), storedb.UpsertIndexerStatusParams{
+			SourceID: int64(saved.ID), State: "ok", ConfigRevision: saved.ConfigRevision,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inInput.ID, inInput.ExpectedRevision, inInput.APIKey, inInput.Enabled = saved.ID, saved.ConfigRevision, "", true
+	enabled, err := source.Save(t.Context(), inInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return enabled
+}
+
+func automaticExec(t *testing.T, in *installation, query string, args ...any) {
+	t.Helper()
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), query, args...)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type automaticCheckpointBody struct {
+	ID      int64  `json:"id"`
+	State   string `json:"state"`
+	Outcome string `json:"outcome"`
+	Queries []struct {
+		State       string `json:"state"`
+		ResultCount int    `json:"resultCount"`
+		Reason      string `json:"reason"`
+	} `json:"queries"`
+}
+
+// TestAutomaticSearchCutoffAndRevision proves a cutoff-unmet slot runs the
+// decision pass, a current title revision accepts, and a stale one conflicts
+// with zero sends.
+func TestAutomaticSearchCutoffAndRevision(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	automaticExec(t, in, `UPDATE slot SET media_state = 'upgrade' WHERE id = 9`)
+	automaticExec(t, in, `UPDATE title SET revision = 7 WHERE id = 1`)
+	resp := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","expectedRevision":7,"requestId":"0123456789abcdef0123456789abcdef"}`)
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("cutoff automatic search = %d %s, want 202", resp.Code, resp.Body.String())
+	}
+	var passes int
+	if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM decision_pass WHERE title_id = 1`).Scan(&passes)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if passes != 1 {
+		t.Fatalf("decision passes = %d, want 1 for the cutoff cell", passes)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends = %d, want 1", calls.Load())
+	}
+	stale := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","expectedRevision":6,"requestId":"fedcba9876543210fedcba9876543210"}`)
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("stale revision search = %d %s, want 409", stale.Code, stale.Body.String())
+	}
+	var problem struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(stale.Body.Bytes(), &problem); err != nil || problem.Code != "revision_conflict" {
+		t.Fatalf("stale revision problem = %+v, %v, want revision_conflict", problem, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends after stale conflict = %d, want still 1", calls.Load())
+	}
+}
+
+// TestAutomaticSearchResumeAfterInterrupt proves a replayed requestId after
+// an interrupted run (one query still pending, slot since unmonitored)
+// resumes only the unfinished query with zero sends to the finished peer and
+// resolves the original receipt.
+func TestAutomaticSearchResumeAfterInterrupt(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	var calls2 atomic.Int64
+	feed2 := `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<item><title>Second.Movie.2024.1080p.WEB-DL</title><link>https://peer/2</link><guid>g-2</guid>
+<newznab:attr name="size" value="1000"/><newznab:attr name="tmdbid" value="603"/></item>
+</channel></rss>`
+	peer2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls2.Add(1)
+		_, _ = fmt.Fprint(w, feed2)
+	}))
+	t.Cleanup(peer2.Close)
+	addAutomaticSource(t, in, "second", "Second", peer2.URL)
+	body := `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`
+	first := automaticSearchBody(t, in, cookie, body)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first search = %d %s, want 202", first.Code, first.Body.String())
+	}
+	if calls.Load() != 1 || calls2.Load() != 1 {
+		t.Fatalf("sends = %d/%d, want 1/1", calls.Load(), calls2.Load())
+	}
+	var secondQuery int64
+	if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT id FROM indexer_query ORDER BY id LIMIT 1 OFFSET 1`).Scan(&secondQuery)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	automaticExec(t, in, `UPDATE indexer_query SET state = 'pending', result_count = 0, physical_used = 0 WHERE id = ?`, secondQuery)
+	automaticExec(t, in, `DELETE FROM indexer_physical_attempt WHERE query_id = ?`, secondQuery)
+	automaticExec(t, in, `UPDATE slot SET monitored = 0 WHERE id = 9`)
+	resumed := automaticSearchBody(t, in, cookie, body)
+	if resumed.Code != http.StatusAccepted {
+		t.Fatalf("resume replay = %d %s, want 202 original receipt", resumed.Code, resumed.Body.String())
+	}
+	var checkpoint automaticCheckpointBody
+	if err := json.Unmarshal(resumed.Body.Bytes(), &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.State != "complete" || checkpoint.Outcome != "results" || len(checkpoint.Queries) != 2 {
+		t.Fatalf("resumed checkpoint = %+v, want complete/results over both queries", checkpoint)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("finished peer sends after resume = %d, want unchanged 1", calls.Load())
+	}
+	if calls2.Load() != 2 {
+		t.Fatalf("pending peer sends after resume = %d, want 2 (original + resumed)", calls2.Load())
+	}
+	var decided int
+	if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM decision_candidate WHERE pass_id = (SELECT max(id) FROM decision_pass WHERE title_id = 1)`).Scan(&decided)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if decided != 2 {
+		t.Fatalf("resumed decision candidates = %d, want 2 (both peers' releases)", decided)
+	}
+}
+
+// TestAutomaticSearchDecisionFailure proves a missing decision engine is
+// surfaced as decision_failed on the checkpoint, never a silent complete.
+func TestAutomaticSearchDecisionFailure(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	backend := *in.s.backend.Load()
+	backend.Decision = nil
+	in.s.Attach(backend)
+	resp := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`)
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("decision-failed search = %d %s, want 202", resp.Code, resp.Body.String())
+	}
+	var checkpoint automaticCheckpointBody
+	if err := json.Unmarshal(resp.Body.Bytes(), &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.State != "decision_failed" || checkpoint.Outcome != "decision_failed" {
+		t.Fatalf("checkpoint = %+v, want decision_failed state and outcome, never complete", checkpoint)
+	}
+	if len(checkpoint.Queries) != 1 || checkpoint.Queries[0].State != "decision_failed" || checkpoint.Queries[0].Reason != "decision_failed" {
+		t.Fatalf("queries = %+v, want decision_failed with reason present", checkpoint.Queries)
+	}
+	// GET live recompute and same-requestId replay must both keep reading
+	// decision_failed (persisted reason), never a silent complete.
+	page := request(in.h, "GET", fmt.Sprintf("/api/v1/movies/1/searches/%d", checkpoint.ID), "", "Cookie", cookie.Name+"="+cookie.Value)
+	if page.Code != http.StatusOK {
+		t.Fatalf("decision-failed page = %d %s, want 200", page.Code, page.Body.String())
+	}
+	var resultPage struct {
+		Checkpoint automaticCheckpointBody `json:"checkpoint"`
+	}
+	if err := json.Unmarshal(page.Body.Bytes(), &resultPage); err != nil {
+		t.Fatal(err)
+	}
+	if resultPage.Checkpoint.State != "decision_failed" || resultPage.Checkpoint.Outcome != "decision_failed" {
+		t.Fatalf("GET checkpoint = %+v, want decision_failed, never complete", resultPage.Checkpoint)
+	}
+	replay := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`)
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("decision-failed replay = %d %s, want 202", replay.Code, replay.Body.String())
+	}
+	var replayed automaticCheckpointBody
+	if err := json.Unmarshal(replay.Body.Bytes(), &replayed); err != nil {
+		t.Fatal(err)
+	}
+	if replayed.State != "decision_failed" || replayed.Outcome != "decision_failed" {
+		t.Fatalf("replay checkpoint = %+v, want decision_failed, never complete", replayed)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends after GET+replay = %d, want zero refill beyond the first", calls.Load())
+	}
+}
+
+// TestAutomaticSearchReceiptFailureSurfaces proves a failed final receipt
+// write surfaces as an error instead of a swallowed checkpoint.
+func TestAutomaticSearchReceiptFailureSurfaces(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	peer2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		automaticExec(t, in, `DELETE FROM library_movie_action WHERE operation_kind = 'movie_search'`)
+		_, _ = fmt.Fprint(w, `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel></channel></rss>`)
+	}))
+	t.Cleanup(peer2.Close)
+	addAutomaticSource(t, in, "second", "Second", peer2.URL)
+	resp := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`)
+	if resp.Code == http.StatusAccepted {
+		t.Fatalf("receipt-failed search = %d %s, want a surfaced error, not a checkpoint", resp.Code, resp.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("first peer sends = %d, want 1", calls.Load())
+	}
+}
+
+// TestAutomaticSearchExhaustedBudget proves a persistently failing peer ends
+// exhausted within the physical budget, never no_result.
+func TestAutomaticSearchExhaustedBudget(t *testing.T) {
+	in, cookie, _ := automaticSearchFixture(t)
+	var badCalls atomic.Int64
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		badCalls.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(bad.Close)
+	automaticExec(t, in, `UPDATE indexer_config SET base_url = ? WHERE key = 'news'`, bad.URL)
+	resp := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`)
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("exhausted search = %d %s, want 202", resp.Code, resp.Body.String())
+	}
+	var checkpoint automaticCheckpointBody
+	if err := json.Unmarshal(resp.Body.Bytes(), &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.State != "exhausted" || checkpoint.Outcome == "no_result" {
+		t.Fatalf("checkpoint = %+v, want exhausted and never no_result", checkpoint)
+	}
+	if badCalls.Load() != 3 {
+		t.Fatalf("physical sends = %d, want exactly the 3-per-query budget", badCalls.Load())
+	}
+}
+
+// TestAutomaticSearchMultiSourceGetJoin proves the GET page for the first
+// search id joins every source's retained items with the full checkpoint.
+func TestAutomaticSearchMultiSourceGetJoin(t *testing.T) {
+	in, cookie, _ := automaticSearchFixture(t)
+	feed2 := `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+<item><title>Second.Movie.2024.1080p.WEB-DL</title><link>https://peer/2</link><guid>g-2</guid>
+<newznab:attr name="size" value="1000"/><newznab:attr name="tmdbid" value="603"/></item>
+</channel></rss>`
+	peer2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, feed2)
+	}))
+	t.Cleanup(peer2.Close)
+	addAutomaticSource(t, in, "second", "Second", peer2.URL)
+	resp := automaticSearchBody(t, in, cookie, `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`)
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("multi-source search = %d %s, want 202", resp.Code, resp.Body.String())
+	}
+	var checkpoint automaticCheckpointBody
+	if err := json.Unmarshal(resp.Body.Bytes(), &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if len(checkpoint.Queries) != 2 {
+		t.Fatalf("checkpoint queries = %+v, want both sources", checkpoint.Queries)
+	}
+	page := request(in.h, "GET", fmt.Sprintf("/api/v1/movies/1/searches/%d", checkpoint.ID), "", "Cookie", cookie.Name+"="+cookie.Value)
+	if page.Code != http.StatusOK {
+		t.Fatalf("joined page = %d %s, want 200", page.Code, page.Body.String())
+	}
+	var joined struct {
+		Total int `json:"total"`
+		Items []struct {
+			Name string `json:"name"`
+		} `json:"items"`
+		Checkpoint automaticCheckpointBody `json:"checkpoint"`
+	}
+	if err := json.Unmarshal(page.Body.Bytes(), &joined); err != nil {
+		t.Fatal(err)
+	}
+	if joined.Total != 2 || len(joined.Items) != 2 {
+		t.Fatalf("joined page = %+v, want both sources' items", joined)
+	}
+	names := map[string]bool{}
+	for _, item := range joined.Items {
+		names[item.Name] = true
+	}
+	if !names["Good.Movie.2024.1080p.WEB-DL"] || !names["Second.Movie.2024.1080p.WEB-DL"] {
+		t.Fatalf("joined items = %v, want both peers' releases", names)
+	}
+	if len(joined.Checkpoint.Queries) != 2 {
+		t.Fatalf("joined checkpoint queries = %+v, want both sources", joined.Checkpoint.Queries)
+	}
+}
+
+// TestAutomaticSearchPendingSourceVanished proves an already-accepted
+// campaign whose second source is disabled mid-run returns its live
+// aggregate checkpoint with zero sends to the vanished source instead of
+// 422 source_unhealthy, and the same-requestId replay does the same.
+func TestAutomaticSearchPendingSourceVanished(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	var calls2 atomic.Int64
+	peer2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls2.Add(1)
+		_, _ = fmt.Fprint(w, `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel></channel></rss>`)
+	}))
+	t.Cleanup(peer2.Close)
+	addAutomaticSource(t, in, "second", "Second", peer2.URL)
+	body := `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`
+	first := automaticSearchBody(t, in, cookie, body)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("accepted search = %d %s, want 202", first.Code, first.Body.String())
+	}
+	// Reset the second query to pending and vanish its source, then replay.
+	var secondQuery int64
+	if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT id FROM indexer_query ORDER BY id LIMIT 1 OFFSET 1`).Scan(&secondQuery)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	automaticExec(t, in, `UPDATE indexer_query SET state = 'pending', result_count = 0, physical_used = 0 WHERE id = ?`, secondQuery)
+	automaticExec(t, in, `DELETE FROM indexer_physical_attempt WHERE query_id = ?`, secondQuery)
+	automaticExec(t, in, `UPDATE indexer_config SET enabled = 0 WHERE key = 'second'`)
+	before1, before2 := calls.Load(), calls2.Load()
+	replay := automaticSearchBody(t, in, cookie, body)
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("pending replay after source vanished = %d %s, want 202 live aggregate, not 422", replay.Code, replay.Body.String())
+	}
+	var checkpoint automaticCheckpointBody
+	if err := json.Unmarshal(replay.Body.Bytes(), &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if len(checkpoint.Queries) != 2 {
+		t.Fatalf("replay checkpoint queries = %+v, want both queries in the live aggregate", checkpoint.Queries)
+	}
+	if calls.Load() != before1 || calls2.Load() != before2 {
+		t.Fatalf("sends after vanished-source replay = %d/%d, want unchanged %d/%d", calls.Load(), calls2.Load(), before1, before2)
+	}
+}
+
+// TestAutomaticSearchDecisionFailedBeatsPendingVanished proves a campaign
+// with one decision_failed peer and one pending peer whose source vanished
+// reads decision_failed on GET and on replay, with zero refill sends.
+func TestAutomaticSearchDecisionFailedBeatsPendingVanished(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	backend := *in.s.backend.Load()
+	backend.Decision = nil
+	in.s.Attach(backend)
+	var calls2 atomic.Int64
+	peer2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls2.Add(1)
+		_, _ = fmt.Fprint(w, `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel></channel></rss>`)
+	}))
+	t.Cleanup(peer2.Close)
+	addAutomaticSource(t, in, "second", "Second", peer2.URL)
+	body := `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`
+	first := automaticSearchBody(t, in, cookie, body)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("accepted search = %d %s, want 202 decision_failed", first.Code, first.Body.String())
+	}
+	var firstID int64
+	var firstCheckpoint automaticCheckpointBody
+	if err := json.Unmarshal(first.Body.Bytes(), &firstCheckpoint); err != nil {
+		t.Fatal(err)
+	}
+	firstID = firstCheckpoint.ID
+	var secondQuery int64
+	if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT id FROM indexer_query ORDER BY id LIMIT 1 OFFSET 1`).Scan(&secondQuery)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	automaticExec(t, in, `UPDATE indexer_query SET state = 'pending', result_count = 0, physical_used = 0, reason = '' WHERE id = ?`, secondQuery)
+	automaticExec(t, in, `DELETE FROM indexer_physical_attempt WHERE query_id = ?`, secondQuery)
+	automaticExec(t, in, `UPDATE indexer_config SET enabled = 0 WHERE key = 'second'`)
+	before1, before2 := calls.Load(), calls2.Load()
+	page := request(in.h, "GET", fmt.Sprintf("/api/v1/movies/1/searches/%d", firstID), "", "Cookie", cookie.Name+"="+cookie.Value)
+	if page.Code != http.StatusOK {
+		t.Fatalf("decision-failed mixed page = %d %s, want 200", page.Code, page.Body.String())
+	}
+	var resultPage struct {
+		Checkpoint automaticCheckpointBody `json:"checkpoint"`
+	}
+	if err := json.Unmarshal(page.Body.Bytes(), &resultPage); err != nil {
+		t.Fatal(err)
+	}
+	if resultPage.Checkpoint.State != "decision_failed" || resultPage.Checkpoint.Outcome != "decision_failed" {
+		t.Fatalf("GET checkpoint = %+v, want decision_failed despite pending peer", resultPage.Checkpoint)
+	}
+	replay := automaticSearchBody(t, in, cookie, body)
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("decision-failed mixed replay = %d %s, want 202", replay.Code, replay.Body.String())
+	}
+	var replayed automaticCheckpointBody
+	if err := json.Unmarshal(replay.Body.Bytes(), &replayed); err != nil {
+		t.Fatal(err)
+	}
+	if replayed.State != "decision_failed" || replayed.Outcome != "decision_failed" {
+		t.Fatalf("replay checkpoint = %+v, want decision_failed, never running/pending", replayed)
+	}
+	if calls.Load() != before1 || calls2.Load() != before2 {
+		t.Fatalf("sends after GET+replay = %d/%d, want unchanged %d/%d (zero refill)", calls.Load(), calls2.Load(), before1, before2)
+	}
+}
+
+// TestAutomaticSearchPendingSourceConfigRevisionLost is the
+// config-revision-loss variant: bumping config_revision (not disabling)
+// between acceptance and replay returns the live aggregate, no 422, zero sends.
+func TestAutomaticSearchPendingSourceConfigRevisionLost(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	var calls2 atomic.Int64
+	peer2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls2.Add(1)
+		_, _ = fmt.Fprint(w, `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel></channel></rss>`)
+	}))
+	t.Cleanup(peer2.Close)
+	addAutomaticSource(t, in, "second", "Second", peer2.URL)
+	body := `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`
+	first := automaticSearchBody(t, in, cookie, body)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("accepted search = %d %s, want 202", first.Code, first.Body.String())
+	}
+	var secondQuery int64
+	if err := in.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT id FROM indexer_query ORDER BY id LIMIT 1 OFFSET 1`).Scan(&secondQuery)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	automaticExec(t, in, `UPDATE indexer_query SET state = 'pending', result_count = 0, physical_used = 0 WHERE id = ?`, secondQuery)
+	automaticExec(t, in, `DELETE FROM indexer_physical_attempt WHERE query_id = ?`, secondQuery)
+	automaticExec(t, in, `UPDATE indexer_config SET config_revision = config_revision + 1 WHERE key = 'second'`)
+	before1, before2 := calls.Load(), calls2.Load()
+	replay := automaticSearchBody(t, in, cookie, body)
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("config-revision-loss replay = %d %s, want 202 live aggregate, not 422", replay.Code, replay.Body.String())
+	}
+	var checkpoint automaticCheckpointBody
+	if err := json.Unmarshal(replay.Body.Bytes(), &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if len(checkpoint.Queries) != 2 {
+		t.Fatalf("replay checkpoint queries = %+v, want both queries in the live aggregate", checkpoint.Queries)
+	}
+	if calls.Load() != before1 || calls2.Load() != before2 {
+		t.Fatalf("sends after config-revision-loss replay = %d/%d, want unchanged %d/%d", calls.Load(), calls2.Load(), before1, before2)
+	}
+}
+
+// TestSearchCampaignReplayAfterSourceDisabled proves the probe path: a
+// completed campaign replays its original checkpoint under the same
+// requestId even after its source is disabled, with zero new sends.
+func TestSearchCampaignReplayAfterSourceDisabled(t *testing.T) {
+	in, cookie, calls := automaticSearchFixture(t)
+	body := `{"slotId":9,"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`
+	first := automaticSearchBody(t, in, cookie, body)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first search = %d %s, want 202", first.Code, first.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends = %d, want 1", calls.Load())
+	}
+	automaticExec(t, in, `UPDATE indexer_config SET enabled = 0 WHERE key = 'news'`)
+	replay := automaticSearchBody(t, in, cookie, body)
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("replay after disable = %d %s, want 202 original checkpoint", replay.Code, replay.Body.String())
+	}
+	if replay.Body.String() != first.Body.String() {
+		t.Fatalf("replay = %s, want the original checkpoint %s", replay.Body.String(), first.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends after replay = %d, want zero refill", calls.Load())
+	}
+}

@@ -59,6 +59,7 @@ type Effects struct {
 	Placer   *fileplace.Placer
 	Identify *identify.Importer
 	Log      *slog.Logger
+	Decision *decision.Engine
 }
 
 // NewEffects builds the composition around an open store and the installation's
@@ -331,6 +332,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Placer:   placer,
 		Identify: importer,
 		Log:      log,
+		Decision: engine,
 	}, nil
 }
 

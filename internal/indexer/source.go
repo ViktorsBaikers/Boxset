@@ -42,6 +42,60 @@ type ReleaseRef struct {
 	Revision int64     `json:"revision"`
 }
 
+// SearchPlan is one frozen automatic search: every query is accepted before
+// any send, so a restart or replay resumes the same rows and spends nothing
+// twice. Each query runs on its own configured source; the decision engine
+// is the server's step after this owner, never a callback into it.
+type SearchPlan struct {
+	RequestID string
+	Mode      string // automatic
+	Queries   []QueryStep
+}
+
+// QueryStep is one frozen query of a SearchPlan: the source, the admitted
+// search mode that source declared, and the exact query text.
+type QueryStep struct {
+	SourceID SourceID
+	Mode     string
+	Query    string
+}
+
+// QueryCheckpoint is one query's retained state inside a SearchCheckpoint.
+type QueryCheckpoint struct {
+	QueryID      QueryID  `json:"queryId"`
+	SearchID     SearchID `json:"searchId"`
+	SourceID     SourceID `json:"sourceId"`
+	State        string   `json:"state"`
+	ResultCount  int      `json:"resultCount"`
+	PhysicalUsed uint32   `json:"physicalUsed"`
+	Reason       string   `json:"reason,omitempty"`
+}
+
+// SearchCheckpoint is the durable truth of one accepted search. Outcome is
+// set only at a terminal state; a complete search with zero results is
+// no_result, and an outage, partial or exhausted search never reads as one.
+type SearchCheckpoint struct {
+	ID               SearchID          `json:"id"`
+	Revision         int64             `json:"revision"`
+	State            string            `json:"state"`
+	Outcome          string            `json:"outcome,omitempty"`
+	CompletedQueries uint32            `json:"completedQueries"`
+	TotalQueries     uint32            `json:"totalQueries"`
+	PhysicalReserved uint32            `json:"physicalReserved"`
+	PhysicalFinished uint32            `json:"physicalFinished"`
+	Searches         []SearchID        `json:"searches,omitempty"`
+	Queries          []QueryCheckpoint `json:"queries"`
+}
+
+// SearchResultPage is one retained page of a search across its sources.
+type SearchResultPage struct {
+	SearchID   SearchID  `json:"searchId"`
+	Revision   int64     `json:"revision"`
+	Items      []Release `json:"items"`
+	Total      int       `json:"total"`
+	NextCursor *int64    `json:"nextCursor,omitempty"`
+}
+
 // ErrSourceNotFound is a source id no configured row names.
 var ErrSourceNotFound = errors.New("indexer: source_not_found")
 

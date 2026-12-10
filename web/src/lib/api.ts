@@ -49,6 +49,11 @@ export type ClientPatchBody = components['schemas']['ClientPatchBody'];
 export type Release = components['schemas']['Release'];
 export type ReleaseSearchInput = components['schemas']['ReleaseSearchInput'];
 export type ReleaseSearchResult = components['schemas']['ReleaseSearchResult'];
+export type SearchCheckpoint = components['schemas']['SearchCheckpoint'];
+export type SearchResultPage = components['schemas']['SearchResultPage'];
+export type ReleaseSummary = components['schemas']['ReleaseSummary'];
+export type SearchMovieInput =
+	paths['/api/v1/movies/{id}/search']['post']['requestBody']['content']['application/json'];
 export type GrabInput = components['schemas']['GrabInput'];
 export type GrabResult = components['schemas']['GrabResult'];
 export type MovieManagement = components['schemas']['MovieManagement'];
@@ -852,6 +857,45 @@ export async function searchReleases(
 	try {
 		result = await client.POST('/api/v1/releases/search', {
 			body: { indexerId, query },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+export async function searchMovieReleases(
+	movieId: number,
+	body: SearchMovieInput,
+	signal?: AbortSignal
+): Promise<SearchCheckpoint> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/movies/{id}/search', {
+			params: { path: { id: movieId } },
+			body,
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function getMovieSearch(
+	movieId: number,
+	searchId: number,
+	limit = 50,
+	cursor?: string,
+	signal?: AbortSignal
+): Promise<SearchResultPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/movies/{id}/searches/{searchId}', {
+			params: { path: { id: movieId, searchId }, query: { limit, cursor } },
+			cache: 'no-store',
 			signal
 		});
 	} catch {

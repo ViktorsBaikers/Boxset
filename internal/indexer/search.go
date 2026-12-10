@@ -322,9 +322,12 @@ func (s *Source) readAccepted(ctx context.Context, row storedb.IndexerConfig, or
 	ledger := &ledger{source: s, searchID: searchID, queryID: queryID, sourceID: SourceID(row.ID),
 		key: row.Key, configRevision: row.ConfigRevision, secretID: secretID, secretVersion: secretVersion, guard: wrappedGuard}
 	ledger.ordinal.Store(nextAttempt)
+	// Guarded/ledger reads never merge flights: a follower must not share a
+	// leader's response without its own guard and ledger check. Retries are
+	// owned by the caller's loop and the durable attempt ordinal.
 	op := outbound.Op{
 		Name: opName, Target: &outbound.Target{ID: row.Key, Origin: origin, Private: privateHost(origin.Host), Credential: credential},
-		Method: "GET", URL: endpoint, Safe: true, ConfigRevision: row.ConfigRevision,
+		Method: "GET", URL: endpoint, Safe: !follow && guard == nil, ConfigRevision: row.ConfigRevision,
 		Budget:     outbound.Budget{Indexer: row.Key, Policy: policyOf(row)},
 		BeforeSend: ledger.beforeSend,
 	}
@@ -433,6 +436,401 @@ func (s *Source) acceptSearch(ctx context.Context, tx *sql.Tx, plan searchPlan) 
 		return 0, err
 	}
 	return SearchID(searchID), nil
+}
+
+// AcceptSearch commits one frozen automatic plan in the caller's transaction:
+// one search and its one query per step, on the existing campaign ledger.
+// Every source is rechecked current, enabled and usable here, so a source
+// that changed since the plan was built refuses the whole acceptance and no
+// row or physical budget is spent. No transport happens in this method.
+func (s *Source) AcceptSearch(ctx context.Context, tx *sql.Tx, plan SearchPlan) (SearchCheckpoint, error) {
+	if tx == nil || plan.Mode != "automatic" || len(plan.Queries) == 0 || len(plan.Queries) > 500 {
+		return SearchCheckpoint{}, ErrInvalidInput
+	}
+	q := storedb.New(tx)
+	var accepted SearchCheckpoint
+	for _, step := range plan.Queries {
+		if step.SourceID <= 0 || strings.TrimSpace(step.Query) == "" || len(step.Query) > 512 {
+			return SearchCheckpoint{}, ErrInvalidInput
+		}
+		row, err := q.GetIndexer(ctx, int64(step.SourceID))
+		if err != nil {
+			return SearchCheckpoint{}, ErrSourceNotFound
+		}
+		if row.Kind == btnKind || row.Kind == filelistKind || row.Kind == hdbitKind || row.Kind == ptpKind || row.Kind == torrentpotatoKind {
+			return SearchCheckpoint{}, ErrCapabilityUnsupported
+		}
+		mode := "movie"
+		if row.Kind == "torznab" {
+			mode = "text"
+		}
+		if step.Mode != mode {
+			return SearchCheckpoint{}, ErrInvalidInput
+		}
+		status, err := q.GetIndexerStatus(ctx, row.ID)
+		if err != nil || row.Enabled == 0 || status.State != "ok" || status.ConfigRevision != row.ConfigRevision {
+			return SearchCheckpoint{}, ErrSourceUnhealthy
+		}
+		declared, err := s.storedModeStateTx(ctx, tx, row, mode)
+		if err != nil {
+			return SearchCheckpoint{}, err
+		}
+		if declared == "unsupported" {
+			return SearchCheckpoint{}, ErrCapabilityUnsupported
+		}
+		searchID, err := q.InsertIndexerSearch(ctx, storedb.InsertIndexerSearchParams{
+			SourceID: row.ID, Mode: "automatic", AcceptedAt: s.now().Unix(), TotalQueries: 1,
+		})
+		if err != nil {
+			return SearchCheckpoint{}, err
+		}
+		campaign, err := q.GetCampaign(ctx, storedb.GetCampaignParams{SourceID: row.ID, Kind: "search"})
+		if errors.Is(err, sql.ErrNoRows) {
+			campaignID, insertErr := q.InsertCampaign(ctx, storedb.InsertCampaignParams{
+				SourceID: row.ID, Kind: "search", CreatedAt: s.now().Unix(), UpdatedAt: s.now().Unix(),
+			})
+			if insertErr != nil {
+				return SearchCheckpoint{}, insertErr
+			}
+			campaign = storedb.IndexerCampaign{ID: campaignID, SourceID: row.ID, Kind: "search", State: "idle", Revision: 1}
+		} else if err != nil {
+			return SearchCheckpoint{}, err
+		}
+		if err := markCampaign(ctx, tx, campaign.ID, "running", s.now().Unix()); err != nil {
+			return SearchCheckpoint{}, err
+		}
+		queryID, err := q.InsertIndexerQuery(ctx, storedb.InsertIndexerQueryParams{
+			SearchID: searchID, CampaignID: sql.NullInt64{Int64: campaign.ID, Valid: true},
+			Mode: step.Mode, Query: step.Query,
+		})
+		if err != nil {
+			return SearchCheckpoint{}, err
+		}
+		accepted.Searches = append(accepted.Searches, SearchID(searchID))
+		accepted.Queries = append(accepted.Queries, QueryCheckpoint{
+			QueryID: QueryID(queryID), SearchID: SearchID(searchID), SourceID: SourceID(row.ID), State: "pending",
+		})
+	}
+	accepted.ID = accepted.Searches[0]
+	accepted.Revision = 1
+	accepted.State = "accepted"
+	accepted.TotalQueries = uint32(len(plan.Queries))
+	return accepted, nil
+}
+
+// AutomaticQueries freezes the query set for one automatic search: every
+// enabled newznab/torznab source tested ok at its current configuration, in
+// priority order. Dedicated kinds keep their own interactive paths and are
+// never frozen into an automatic plan.
+func (s *Source) AutomaticQueries(ctx context.Context, query string) ([]QueryStep, error) {
+	if strings.TrimSpace(query) == "" || len(query) > 512 {
+		return nil, ErrInvalidInput
+	}
+	var steps []QueryStep
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		rows, err := q.ListIndexers(ctx)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.Enabled == 0 || (row.Kind != "newznab" && row.Kind != "torznab") {
+				continue
+			}
+			status, err := q.GetIndexerStatus(ctx, row.ID)
+			if err != nil || status.State != "ok" || status.ConfigRevision != row.ConfigRevision {
+				continue
+			}
+			mode := "movie"
+			if row.Kind == "torznab" {
+				mode = "text"
+			}
+			declared, err := s.storedModeStateTx(ctx, tx, row, mode)
+			if err != nil {
+				return err
+			}
+			if declared == "unsupported" {
+				continue
+			}
+			steps = append(steps, QueryStep{SourceID: SourceID(row.ID), Mode: mode, Query: query})
+		}
+		return nil
+	})
+	return steps, err
+}
+
+// Checkpoint reads one accepted search's durable checkpoint. The aggregate
+// over a multi-source plan is AggregateCheckpoint of each search's own.
+func (s *Source) Checkpoint(ctx context.Context, id SearchID) (SearchCheckpoint, error) {
+	var checkpoint SearchCheckpoint
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		var err error
+		checkpoint, err = s.checkpointTx(ctx, tx, id)
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return SearchCheckpoint{}, ErrSourceNotFound
+		}
+		return SearchCheckpoint{}, err
+	}
+	return checkpoint, nil
+}
+
+func (s *Source) checkpointTx(ctx context.Context, tx *sql.Tx, id SearchID) (SearchCheckpoint, error) {
+	q := storedb.New(tx)
+	row, err := q.GetIndexerSearch(ctx, int64(id))
+	if err != nil {
+		return SearchCheckpoint{}, err
+	}
+	queries, err := q.ListSearchQueries(ctx, row.ID)
+	if err != nil {
+		return SearchCheckpoint{}, err
+	}
+	checkpoint := SearchCheckpoint{
+		ID: SearchID(row.ID), Revision: row.Revision, Searches: []SearchID{SearchID(row.ID)},
+		TotalQueries: uint32(row.TotalQueries), CompletedQueries: uint32(row.CompletedQueries),
+		PhysicalReserved: uint32(row.PhysicalReserved), PhysicalFinished: uint32(row.PhysicalFinished),
+		Queries: make([]QueryCheckpoint, 0, len(queries)),
+	}
+	for _, query := range queries {
+		checkpoint.Queries = append(checkpoint.Queries, QueryCheckpoint{
+			QueryID: QueryID(query.ID), SearchID: SearchID(row.ID), SourceID: SourceID(row.SourceID),
+			State: query.State, ResultCount: int(query.ResultCount),
+			PhysicalUsed: uint32(query.PhysicalUsed), Reason: query.Reason,
+		})
+	}
+	checkpoint.State, checkpoint.Outcome = aggregateState(row.State, checkpoint.Queries)
+	return checkpoint, nil
+}
+
+func terminalQuery(state string) bool {
+	switch state {
+	case "complete", "unavailable", "exhausted", "cancelled", "decision_failed":
+		return true
+	}
+	return false
+}
+
+// aggregateState derives the truthful campaign state from its queries: an
+// outage, exhaustion or cancellation is never reported as a clean complete
+// or no_result, and no_result requires every query complete with no results.
+func aggregateState(searchState string, queries []QueryCheckpoint) (string, string) {
+	complete, results, exhausted := 0, 0, 0
+	for _, query := range queries {
+		if query.State == "decision_failed" || query.Reason == "decision_failed" {
+			return "decision_failed", "decision_failed"
+		}
+	}
+	for _, query := range queries {
+		if !terminalQuery(query.State) {
+			if searchState == "accepted" && complete == 0 {
+				return "accepted", ""
+			}
+			return "running", ""
+		}
+		switch query.State {
+		case "complete":
+			complete++
+			results += query.ResultCount
+		case "exhausted":
+			exhausted++
+		}
+	}
+	switch {
+	case complete == len(queries):
+		if results == 0 {
+			return "complete", "no_result"
+		}
+		return "complete", "results"
+	case complete > 0:
+		return "partial", "partial"
+	case exhausted == len(queries) && len(queries) > 0:
+		return "exhausted", "exhausted"
+	default:
+		return "unavailable", "unavailable"
+	}
+}
+
+// AggregateCheckpoint folds per-search checkpoints into the one campaign
+// checkpoint an automatic acceptance returns and replays.
+func AggregateCheckpoint(parts []SearchCheckpoint) SearchCheckpoint {
+	if len(parts) == 0 {
+		return SearchCheckpoint{Queries: []QueryCheckpoint{}}
+	}
+	out := SearchCheckpoint{ID: parts[0].ID, Queries: []QueryCheckpoint{}, Searches: []SearchID{}}
+	for _, part := range parts {
+		out.Searches = append(out.Searches, part.Searches...)
+		out.Queries = append(out.Queries, part.Queries...)
+		out.CompletedQueries += part.CompletedQueries
+		out.TotalQueries += part.TotalQueries
+		out.PhysicalReserved += part.PhysicalReserved
+		out.PhysicalFinished += part.PhysicalFinished
+		if part.Revision > out.Revision {
+			out.Revision = part.Revision
+		}
+	}
+	out.State, out.Outcome = aggregateState("", out.Queries)
+	if out.State == "running" && out.CompletedQueries == 0 {
+		// A folded checkpoint whose searches never started still reads
+		// accepted only when every part says so.
+		allAccepted := true
+		for _, part := range parts {
+			if part.State != "accepted" {
+				allAccepted = false
+			}
+		}
+		if allAccepted {
+			out.State = "accepted"
+		}
+	}
+	return out
+}
+
+// SearchAccepted runs one already-accepted query on its durable ledger. A
+// terminal query sends nothing and returns its retained releases; a pending
+// or interrupted one resumes on the same physical attempt rows, so a restart
+// never refills or duplicates a spent send. The caller owns the decision
+// pass over the returned releases.
+func (s *Source) SearchAccepted(ctx context.Context, searchID SearchID, queryID QueryID) (RSSResult, error) {
+	return s.SearchAcceptedGuard(ctx, searchID, queryID, nil)
+}
+
+// SearchAcceptedGuard is SearchAccepted with a caller guard rechecked before
+// every physical reservation, plus a fresh enabled/current source recheck
+// before any send. A refusal is typed and sends nothing.
+func (s *Source) SearchAcceptedGuard(ctx context.Context, searchID SearchID, queryID QueryID, guard func(context.Context) error) (RSSResult, error) {
+	var row storedb.IndexerConfig
+	var queryText, queryState string
+	sourceUsable := false
+	if err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		search, err := q.GetIndexerSearch(ctx, int64(searchID))
+		if err != nil {
+			return err
+		}
+		query, err := q.GetIndexerQuery(ctx, int64(queryID))
+		if err != nil {
+			return err
+		}
+		if query.SearchID != int64(searchID) {
+			return ErrInvalidInput
+		}
+		queryText, queryState = query.Query, query.State
+		row, err = q.GetIndexer(ctx, search.SourceID)
+		if err != nil {
+			return err
+		}
+		status, statusErr := q.GetIndexerStatus(ctx, search.SourceID)
+		if statusErr == nil {
+			sourceUsable = usable(row, status)
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RSSResult{}, ErrSourceNotFound
+		}
+		return RSSResult{}, err
+	}
+	if terminalQuery(queryState) && queryState != "unavailable" {
+		releases, err := s.retainedReleases(ctx, searchID)
+		if err != nil {
+			return RSSResult{}, err
+		}
+		return RSSResult{SearchID: searchID, Releases: releases, State: queryState}, nil
+	}
+	if !sourceUsable {
+		return RSSResult{SearchID: searchID, State: "unavailable"}, ErrSourceUnhealthy
+	}
+	if row.Kind == btnKind || row.Kind == filelistKind || row.Kind == hdbitKind || row.Kind == ptpKind || row.Kind == torrentpotatoKind {
+		return RSSResult{}, ErrCapabilityUnsupported
+	}
+	credential, err := s.credential(ctx, row)
+	if err != nil {
+		return RSSResult{}, err
+	}
+	origin, _, base, err := originOf(row)
+	if err != nil {
+		return RSSResult{}, err
+	}
+	endpoint := newznabSearchQuery(apiURL(base, row.ApiPath), queryText, 0)
+	return s.readAccepted(ctx, row, origin, endpoint, "indexer.search", nil, false, searchID, queryID, credential, guard, true)
+}
+
+func (s *Source) retainedReleases(ctx context.Context, searchID SearchID) ([]Release, error) {
+	var releases []Release
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := storedb.New(tx).ListSearchResults(ctx, int64(searchID))
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			var release Release
+			if err := json.Unmarshal([]byte(row.Body), &release); err != nil {
+				return err
+			}
+			releases = append(releases, release)
+		}
+		return nil
+	})
+	if releases == nil {
+		releases = []Release{}
+	}
+	return releases, err
+}
+
+// SearchResults pages the retained releases of several accepted searches in
+// plan order. Offset is the number already delivered; the total is the sum
+// of the queries' retained result counts, so a page never invents a count.
+func (s *Source) SearchResults(ctx context.Context, searchIDs []SearchID, offset, limit int64) (SearchResultPage, error) {
+	if len(searchIDs) == 0 || limit <= 0 || limit > 500 || offset < 0 {
+		return SearchResultPage{}, ErrInvalidInput
+	}
+	page := SearchResultPage{SearchID: searchIDs[0], Items: []Release{}}
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		var skipped int64
+		// Total spans every search first; a full early page must not hide
+		// later searches from the count or the cursor.
+		for _, id := range searchIDs {
+			queries, err := q.ListSearchQueries(ctx, int64(id))
+			if err != nil {
+				return err
+			}
+			for _, query := range queries {
+				page.Total += int(query.ResultCount)
+			}
+		}
+		for _, id := range searchIDs {
+			rows, err := q.ListSearchResults(ctx, int64(id))
+			if err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if skipped < offset {
+					skipped++
+					continue
+				}
+				if int64(len(page.Items)) >= limit {
+					return nil
+				}
+				var release Release
+				if err := json.Unmarshal([]byte(row.Body), &release); err != nil {
+					return err
+				}
+				page.Items = append(page.Items, release)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return SearchResultPage{}, err
+	}
+	if offset+int64(len(page.Items)) < int64(page.Total) {
+		next := offset + int64(len(page.Items))
+		page.NextCursor = &next
+	}
+	return page, nil
 }
 
 // AcceptFollow implements library.FollowSearch. It loads the retained work,

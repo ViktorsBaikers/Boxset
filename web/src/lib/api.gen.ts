@@ -416,6 +416,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/movies/{id}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run an automatic wanted search */
+        post: operations["searchMovieReleases"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/movies/{id}/searches/{searchId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read an automatic search result page */
+        get: operations["getMovieSearch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/movies/{id}/tags": {
         parameters: {
             query?: never;
@@ -811,6 +845,7 @@ export interface components {
             libraryId: number;
             monitored: boolean;
             profile: string;
+            searchOnAdd?: boolean;
             /** Format: int64 */
             tmdbId: number;
         };
@@ -1843,6 +1878,21 @@ export interface components {
             source?: string;
             tvdb?: components["schemas"]["FactInt64"];
         };
+        QueryCheckpoint: {
+            /** Format: int32 */
+            physicalUsed: number;
+            /** Format: int64 */
+            queryId: number;
+            reason?: string;
+            /** Format: int64 */
+            resultCount: number;
+            /** Format: int64 */
+            searchId: number;
+            /** Format: int64 */
+            sourceId: number;
+            /** @enum {string} */
+            state: "pending" | "in_flight" | "complete" | "unavailable" | "exhausted" | "cancelled" | "decision_failed";
+        };
         QueueItem: {
             clientId: string;
             /** Format: int64 */
@@ -1955,6 +2005,25 @@ export interface components {
             /** @enum {string} */
             state: "complete" | "unavailable";
         };
+        ReleaseSummary: {
+            /** Format: int64 */
+            id: number;
+            indexerName?: string;
+            key: string;
+            name: string;
+            /** @enum {string} */
+            protocol: "torrent" | "usenet";
+            /** Format: int64 */
+            queryId: number;
+            /** Format: int64 */
+            revision: number;
+            /** Format: int64 */
+            searchId: number;
+            /** Format: int64 */
+            sizeBytes: number;
+            /** Format: int64 */
+            sourceId: number;
+        };
         RemovalInput: {
             /** @enum {string} */
             effect: "record_only" | "record_and_payload";
@@ -2002,6 +2071,35 @@ export interface components {
         SaveMetadataBody: {
             key: string;
         };
+        SearchCheckpoint: {
+            /** Format: int32 */
+            completedQueries: number;
+            /** Format: int64 */
+            id: number;
+            /** @enum {string} */
+            outcome?: "results" | "no_result" | "partial" | "unavailable" | "exhausted" | "cancelled" | "decision_failed";
+            /** Format: int32 */
+            physicalFinished: number;
+            /** Format: int32 */
+            physicalReserved: number;
+            queries: components["schemas"]["QueryCheckpoint"][];
+            /** Format: int64 */
+            revision: number;
+            searches?: number[] | null;
+            /** @enum {string} */
+            state: "accepted" | "running" | "partial" | "complete" | "unavailable" | "exhausted" | "cancelled" | "reconciling" | "decision_failed";
+            /** Format: int32 */
+            totalQueries: number;
+        };
+        SearchMovieBody: {
+            /** Format: int64 */
+            expectedRevision?: number;
+            /** @enum {string} */
+            mode: "automatic";
+            requestId: string;
+            /** Format: int64 */
+            slotId?: number;
+        };
         SearchResult: {
             overview: string;
             posterPath: string;
@@ -2010,6 +2108,17 @@ export interface components {
             tmdbId: number;
             /** Format: int64 */
             year?: number;
+        };
+        SearchResultPage: {
+            checkpoint: components["schemas"]["SearchCheckpoint"];
+            items: components["schemas"]["ReleaseSummary"][];
+            nextCursor?: string;
+            /** Format: int64 */
+            revision: number;
+            /** Format: int64 */
+            searchId: number;
+            /** Format: int64 */
+            total: number;
         };
         SelectionRef: {
             /** Format: int64 */
@@ -4815,6 +4924,220 @@ export interface operations {
             };
             /** @description Request Entity Too Large */
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    searchMovieReleases: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SearchMovieBody"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchCheckpoint"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getMovieSearch: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: number;
+                searchId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchResultPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

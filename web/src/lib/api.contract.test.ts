@@ -12,7 +12,9 @@ import type {
 	movieManagement,
 	renamePreview,
 	namingSettings,
-	wantedMovies
+	wantedMovies,
+	searchMovieReleases,
+	getMovieSearch
 } from './api';
 
 type Equals<A, B> =
@@ -60,6 +62,32 @@ export const contract: [
 	Equals<Awaited<ReturnType<typeof wantedMovies>>, Schemas['MoviePage']>,
 	Equals<Parameters<typeof wantedMovies>[1], 'missing' | 'cutoff_unmet'>,
 	Equals<Schemas['MoviePage']['collectionRevision'], number>,
+	Equals<Awaited<ReturnType<typeof searchMovieReleases>>, Schemas['SearchCheckpoint']>,
+	Equals<Awaited<ReturnType<typeof getMovieSearch>>, Schemas['SearchResultPage']>,
+	Equals<Parameters<typeof searchMovieReleases>[1]['mode'], 'automatic'>,
+	Equals<
+		Schemas['SearchCheckpoint']['state'],
+		| 'accepted'
+		| 'running'
+		| 'partial'
+		| 'complete'
+		| 'unavailable'
+		| 'exhausted'
+		| 'cancelled'
+		| 'reconciling'
+		| 'decision_failed'
+	>,
+	Equals<
+		Schemas['SearchCheckpoint']['outcome'],
+		| 'results'
+		| 'no_result'
+		| 'partial'
+		| 'unavailable'
+		| 'exhausted'
+		| 'cancelled'
+		| 'decision_failed'
+		| undefined
+	>,
 	Equals<Schemas['MoviePage']['changed'], boolean>,
 	Equals<Schemas['NamingExample']['basis'], 'synthetic' | 'current'>,
 	// The import review and its accepted correction projection are generated from
@@ -74,6 +102,11 @@ export const contract: [
 		'succeeded' | 'failed' | 'remaining_fault' | 'reconciling'
 	>
 ] = [
+	true,
+	true,
+	true,
+	true,
+	true,
 	true,
 	true,
 	true,

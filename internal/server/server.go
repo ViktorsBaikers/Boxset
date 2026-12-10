@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
@@ -118,6 +119,9 @@ type Backend struct {
 	// placement protocol over it.
 	Roots  *fileplace.Registry
 	Placer *fileplace.Placer
+	// Decision is the release decision engine the automatic search runs after
+	// its sources answer. Nil skips the pass; the search truth is unaffected.
+	Decision *decision.Engine
 }
 
 // Server is one http.Server with the recorded runtime bounds and a lifecycle state.
@@ -945,6 +949,556 @@ func (s *Server) ListWantedMovies(ctx context.Context, _ auth.Actor, q api.Movie
 		out.NextCursor = &cursor
 	}
 	return out, nil
+}
+
+// SearchMovieReleases accepts one automatic wanted search, runs its frozen
+// queries and decides the retained releases. Acceptance commits the replay
+// claim, the campaign rows and the original checkpoint in one transaction
+// before any physical send; a replayed requestId returns that checkpoint
+// with zero additional sends, and a changed payload is a conflict.
+func (s *Server) SearchMovieReleases(ctx context.Context, actor auth.Actor, titleID int64, req api.SearchMovieRequest) (api.SearchCheckpoint, error) {
+	b := s.backend.Load()
+	if b == nil || b.DB == nil || b.Indexer == nil {
+		return api.SearchCheckpoint{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	if titleID <= 0 || req.Mode != "automatic" || len(req.RequestID) != 32 {
+		return api.SearchCheckpoint{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	payload, _ := json.Marshal(struct {
+		TitleID          int64  `json:"titleId"`
+		SlotID           int64  `json:"slotId"`
+		Mode             string `json:"mode"`
+		ExpectedRevision int64  `json:"expectedRevision"`
+	}{titleID, req.SlotID, req.Mode, req.ExpectedRevision})
+	// Replay first: an accepted campaign resolves from its durable receipt
+	// before any title, configuration or state gate can refuse it.
+	if stored, err := s.probeMovieSearch(ctx, b, actor, titleID, req, string(payload)); err != nil {
+		return api.SearchCheckpoint{}, err
+	} else if stored != nil {
+		searches := stored.Searches
+		if len(searches) == 0 {
+			searches = []int64{stored.ID}
+		}
+		ids := make([]indexer.SearchID, 0, len(searches))
+		for _, id := range searches {
+			ids = append(ids, indexer.SearchID(id))
+		}
+		aggregate, err := s.aggregateSearch(ctx, b, ids)
+		if err != nil {
+			return api.SearchCheckpoint{}, err
+		}
+		return s.runAcceptedQueries(ctx, b, actor, titleID, req, aggregate, true)
+	}
+	// The frozen query text needs the current title name; read it before the
+	// writer so the plan is built from one snapshot and rechecked inside it.
+	var queryText string
+	if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		var name string
+		if err := tx.QueryRowContext(ctx, `SELECT name FROM title WHERE id = ?`, titleID).Scan(&name); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return api.NewProblem(http.StatusNotFound, "movie_not_found")
+			}
+			return err
+		}
+		queryText = name
+		for len(queryText) > 480 {
+			_, size := utf8.DecodeLastRuneInString(queryText)
+			queryText = queryText[:len(queryText)-size]
+		}
+		return nil
+	}); err != nil {
+		return api.SearchCheckpoint{}, err
+	}
+	if strings.TrimSpace(queryText) == "" {
+		return api.SearchCheckpoint{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	steps, err := b.Indexer.AutomaticQueries(ctx, queryText)
+	if err != nil {
+		if errors.Is(err, indexer.ErrCapabilityUnsupported) {
+			return api.SearchCheckpoint{}, api.NewProblem(http.StatusUnprocessableEntity, "capability_unsupported")
+		}
+		return api.SearchCheckpoint{}, err
+	}
+	if len(steps) == 0 {
+		return api.SearchCheckpoint{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	var accepted indexer.SearchCheckpoint
+	var replay *api.SearchCheckpoint
+	if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+		installation, requestKey, stored, err := s.beginMovieSearch(ctx, tx, actor, titleID, req, string(payload))
+		if err != nil {
+			return err
+		}
+		if stored != nil {
+			replay = stored
+			_ = installation
+			_ = requestKey
+			return nil
+		}
+		// Writer-current recheck: the read cursor is not authority. The
+		// selected slot must still be monitored, missing or below cutoff,
+		// and still a member somewhere.
+		states, err := decision.ReadMovieStates(ctx, tx, []int64{titleID})
+		if err != nil {
+			return err
+		}
+		if len(states) != 1 {
+			return api.NewProblem(http.StatusNotFound, "movie_not_found")
+		}
+		state := states[0]
+		if req.SlotID > 0 && req.SlotID != state.SlotID {
+			return api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+		}
+		// Title revision and name are re-read inside this writer: a rename
+		// after the plan snapshot re-freezes the query text here, and a
+		// stale expected revision conflicts before any acceptance.
+		var txName string
+		var txRevision int64
+		if err := tx.QueryRowContext(ctx, `SELECT name, revision FROM title WHERE id = ?`, titleID).Scan(&txName, &txRevision); err != nil {
+			return err
+		}
+		if req.ExpectedRevision > 0 && req.ExpectedRevision != txRevision {
+			return api.NewProblem(http.StatusConflict, "revision_conflict")
+		}
+		for len(txName) > 480 {
+			_, size := utf8.DecodeLastRuneInString(txName)
+			txName = txName[:len(txName)-size]
+		}
+		if strings.TrimSpace(txName) == "" {
+			return api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+		}
+		if txName != queryText {
+			for i := range steps {
+				steps[i].Query = txName
+			}
+		}
+		if !state.Monitored || (state.MediaState != "missing" && state.MediaState != "upgrade") {
+			return api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+		}
+		var member int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM movie_membership WHERE title_id = ?`, titleID).Scan(&member); err != nil {
+			return err
+		}
+		if member == 0 {
+			return api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+		}
+		accepted, err = b.Indexer.AcceptSearch(ctx, tx, indexer.SearchPlan{
+			RequestID: req.RequestID, Mode: "automatic", Queries: steps,
+		})
+		if err != nil {
+			return err
+		}
+		body, _ := json.Marshal(apiSearchCheckpoint(accepted))
+		_, err = tx.ExecContext(ctx, `UPDATE library_movie_action
+			SET result_kind = 'search_checkpoint', result_body = ?, result_revision = 1, updated_at = strftime('%s','now')
+			WHERE installation_id = ? AND operation_kind = 'movie_search' AND request_id = ?`,
+			string(body), installation, requestKey)
+		return err
+	}); err != nil {
+		if errors.Is(err, indexer.ErrCapabilityUnsupported) {
+			return api.SearchCheckpoint{}, api.NewProblem(http.StatusUnprocessableEntity, "capability_unsupported")
+		}
+		if errors.Is(err, indexer.ErrSourceUnhealthy) {
+			return api.SearchCheckpoint{}, api.NewProblem(http.StatusUnprocessableEntity, "source_unhealthy")
+		}
+		return api.SearchCheckpoint{}, err
+	}
+	if replay != nil {
+		searches := replay.Searches
+		if len(searches) == 0 {
+			searches = []int64{replay.ID}
+		}
+		ids := make([]indexer.SearchID, 0, len(searches))
+		for _, id := range searches {
+			ids = append(ids, indexer.SearchID(id))
+		}
+		aggregate, err := s.aggregateSearch(ctx, b, ids)
+		if err != nil {
+			return api.SearchCheckpoint{}, err
+		}
+		return s.runAcceptedQueries(ctx, b, actor, titleID, req, aggregate, true)
+	}
+	return s.runAcceptedQueries(ctx, b, actor, titleID, req, accepted, false)
+}
+
+// probeMovieSearch resolves an already-accepted campaign by request key and
+// payload digest before any acceptance gate. A changed payload conflicts; no
+// row means a fresh acceptance may proceed.
+func (s *Server) probeMovieSearch(ctx context.Context, b *Backend, actor auth.Actor, titleID int64, req api.SearchMovieRequest, payload string) (*api.SearchCheckpoint, error) {
+	var stored *api.SearchCheckpoint
+	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		if _, err := actor.Recheck(ctx, storedb.New(tx), auth.RightLibraryManage, time.Now().UTC(), s); err != nil {
+			return err
+		}
+		var installation string
+		if err := tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation); err != nil {
+			return err
+		}
+		principal, _ := auth.PrincipalFrom(ctx)
+		requestKey := actionRequestKey(actor.Credential(), principal.Key(), req.RequestID)
+		var digest, body string
+		err := tx.QueryRowContext(ctx, `SELECT payload_digest, COALESCE(result_body, '')
+			FROM library_movie_action WHERE installation_id = ? AND operation_kind = 'movie_search' AND request_id = ?`,
+			installation, requestKey).Scan(&digest, &body)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if digest != sha256Hex(payload) {
+			return api.NewProblem(http.StatusConflict, "request_conflict")
+		}
+		if body == "" {
+			return nil
+		}
+		var checkpoint api.SearchCheckpoint
+		if err := json.Unmarshal([]byte(body), &checkpoint); err != nil {
+			return err
+		}
+		stored = &checkpoint
+		return nil
+	})
+	return stored, err
+}
+
+func terminalMovieQuery(state string) bool {
+	switch state {
+	case "complete", "unavailable", "exhausted", "cancelled", "decision_failed":
+		return true
+	}
+	return false
+}
+
+func (s *Server) sourceUsable(ctx context.Context, b *Backend, sourceID int64) bool {
+	usableNow := false
+	_ = b.DB.Read(ctx, func(tx *sql.Tx) error {
+		row, err := storedb.New(tx).GetIndexer(ctx, sourceID)
+		if err != nil {
+			return err
+		}
+		status, err := storedb.New(tx).GetIndexerStatus(ctx, sourceID)
+		if err != nil {
+			return err
+		}
+		usableNow = row.Enabled == 1 && status.State == "ok" && status.ConfigRevision == row.ConfigRevision
+		return nil
+	})
+	return usableNow
+}
+
+// runAcceptedQueries executes only the unfinished queries of one accepted
+// campaign, rechecking actor authority and source currency before every
+// send, then decides the retained releases and records the final receipt.
+// A guard refusal stops the loop typed; a decision failure is persisted as
+// decision_failed on the queries that produced releases.
+// queryAttempts counts spent physical attempts of one query.
+func (s *Server) queryAttempts(ctx context.Context, b *Backend, queryID int64) int64 {
+	var spent int64
+	_ = b.DB.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM indexer_physical_attempt WHERE query_id = ?`, queryID).Scan(&spent)
+	})
+	return spent
+}
+
+func (s *Server) runAcceptedQueries(ctx context.Context, b *Backend, actor auth.Actor, titleID int64, req api.SearchMovieRequest, initial indexer.SearchCheckpoint, resume bool) (api.SearchCheckpoint, error) {
+	var guardErr error
+	guard := func(gctx context.Context) error {
+		if guardErr != nil {
+			return guardErr
+		}
+		err := b.DB.Read(gctx, func(tx *sql.Tx) error {
+			_, err := actor.Recheck(gctx, storedb.New(tx), auth.RightLibraryManage, time.Now().UTC(), s)
+			return err
+		})
+		if err != nil {
+			guardErr = err
+		}
+		return err
+	}
+	var releases []indexer.Release
+	releaseQueries := map[int64]bool{}
+	ranAny := false
+	for _, query := range initial.Queries {
+		if terminalMovieQuery(query.State) {
+			if resume && query.State == "complete" {
+				if retained, err := b.Indexer.SearchAccepted(ctx, query.SearchID, query.QueryID); err == nil && len(retained.Releases) > 0 {
+					releases = append(releases, retained.Releases...)
+					releaseQueries[int64(query.QueryID)] = true
+				}
+			}
+			continue
+		}
+		if !s.sourceUsable(ctx, b, int64(query.SourceID)) {
+			// The campaign is already accepted: a source that vanished or was
+			// disabled since acceptance sends nothing and the live aggregate
+			// checkpoint is returned below. Only pre-acceptance refusal 422s.
+			continue
+		}
+		ranAny = true
+		for range 4 {
+			result, runErr := b.Indexer.SearchAcceptedGuard(ctx, query.SearchID, query.QueryID, guard)
+			releases = append(releases, result.Releases...)
+			if len(result.Releases) > 0 {
+				releaseQueries[int64(query.QueryID)] = true
+			}
+			if guardErr != nil {
+				break
+			}
+			if errors.Is(runErr, indexer.ErrSourceUnhealthy) {
+				break
+			}
+			if result.State != "unavailable" || s.queryAttempts(ctx, b, int64(query.QueryID)) > 3 {
+				break
+			}
+		}
+		if guardErr != nil {
+			break
+		}
+	}
+	if guardErr != nil {
+		return api.SearchCheckpoint{}, guardErr
+	}
+	decideFailed := false
+	if ranAny && len(releases) > 0 {
+		if b.Decision == nil {
+			decideFailed = true
+		} else {
+			candidates := make([]decision.Release, 0, len(releases))
+			for _, release := range releases {
+				candidates = append(candidates, decision.Release{
+					Ref: release.Ref.Key, Title: release.Title, Protocol: release.Protocol,
+					IndexerPriority: release.IndexerPriority,
+					Seeders:         release.Seeders.Value, Peers: release.Peers.Value,
+					AgeDays: release.AgeDays, SizeBytes: release.SizeBytes,
+				})
+			}
+			if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+				_, err := b.Decision.Decide(ctx, tx, decision.DecideRequest{TitleID: titleID, Releases: candidates})
+				return err
+			}); err != nil {
+				decideFailed = true
+				if b.Log != nil {
+					b.Log.Warn("automatic search decision failed", "reason", "decision_failed")
+				}
+			}
+		}
+	}
+	if decideFailed {
+		if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+			for queryID := range releaseQueries {
+				if _, err := tx.ExecContext(ctx, `UPDATE indexer_query SET reason = 'decision_failed' WHERE id = ? AND state = 'complete'`, queryID); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return api.SearchCheckpoint{}, err
+		}
+	}
+	aggregate, err := s.aggregateSearch(ctx, b, initial.Searches)
+	if err != nil {
+		return api.SearchCheckpoint{}, err
+	}
+	out := apiSearchCheckpoint(aggregate)
+	// A replay whose live aggregate already reads decision_failed (persisted
+	// reason from the deciding run) must keep that body, never running/pending.
+	if decideFailed || aggregate.State == "decision_failed" {
+		out.State = "decision_failed"
+		out.Outcome = "decision_failed"
+		for i := range out.Queries {
+			if releaseQueries[out.Queries[i].QueryID] || out.Queries[i].Reason == "decision_failed" {
+				out.Queries[i].State = "decision_failed"
+				out.Queries[i].Reason = "decision_failed"
+			}
+		}
+	}
+	body, _ := json.Marshal(out)
+	if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
+		principal, _ := auth.PrincipalFrom(ctx)
+		requestKey := actionRequestKey(actor.Credential(), principal.Key(), req.RequestID)
+		var installation string
+		if err := tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation); err != nil {
+			return err
+		}
+		state := "pending"
+		if aggregate.Outcome != "" || decideFailed || aggregate.State == "decision_failed" {
+			state = "complete"
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE library_movie_action
+			SET state = ?, result_body = ?, updated_at = strftime('%s','now')
+			WHERE installation_id = ? AND operation_kind = 'movie_search' AND request_id = ?`,
+			state, string(body), installation, requestKey)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("automatic search receipt update matched %d rows", n)
+		}
+		return nil
+	}); err != nil {
+		return api.SearchCheckpoint{}, err
+	}
+	return out, nil
+}
+
+// GetMovieSearch reads one retained search page joined to its exact title and
+// the live aggregate checkpoint of every source query in the campaign.
+func (s *Server) GetMovieSearch(ctx context.Context, actor auth.Actor, titleID, searchID int64, q api.SearchPageQuery) (api.SearchResultPage, error) {
+	b := s.backend.Load()
+	if b == nil || b.DB == nil || b.Indexer == nil {
+		return api.SearchResultPage{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	if titleID <= 0 || searchID <= 0 || q.Limit <= 0 || q.Limit > 500 || q.Offset < 0 {
+		return api.SearchResultPage{}, api.NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	var stored api.SearchCheckpoint
+	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		if _, err := actor.Recheck(ctx, storedb.New(tx), auth.RightLibraryManage, time.Now().UTC(), s); err != nil {
+			return err
+		}
+		var body string
+		var rowTitle sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT title_id, COALESCE(result_body, '')
+			FROM library_movie_action
+			WHERE operation_kind = 'movie_search' AND state IN ('pending', 'complete')
+			  AND CAST(json_extract(result_body, '$.id') AS INTEGER) = ?`, searchID).Scan(&rowTitle, &body)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return api.NewProblem(http.StatusNotFound, "search_not_found")
+			}
+			return err
+		}
+		if !rowTitle.Valid || rowTitle.Int64 != titleID || body == "" {
+			return api.NewProblem(http.StatusNotFound, "search_not_found")
+		}
+		return json.Unmarshal([]byte(body), &stored)
+	})
+	if err != nil {
+		return api.SearchResultPage{}, err
+	}
+	searchIDs := make([]indexer.SearchID, 0, len(stored.Searches))
+	for _, id := range stored.Searches {
+		searchIDs = append(searchIDs, indexer.SearchID(id))
+	}
+	if len(searchIDs) == 0 {
+		searchIDs = []indexer.SearchID{indexer.SearchID(searchID)}
+	}
+	page, err := b.Indexer.SearchResults(ctx, searchIDs, q.Offset, int64(q.Limit))
+	if err != nil {
+		return api.SearchResultPage{}, err
+	}
+	aggregate, err := s.aggregateSearch(ctx, b, searchIDs)
+	if err != nil {
+		return api.SearchResultPage{}, err
+	}
+	if q.Revision > 0 && q.Revision != aggregate.Revision {
+		return api.SearchResultPage{}, api.NewProblem(http.StatusConflict, "cursor_stale")
+	}
+	out := api.SearchResultPage{
+		SearchID: searchID, Revision: aggregate.Revision, Total: page.Total,
+		Checkpoint: apiSearchCheckpoint(aggregate), Items: make([]api.ReleaseSummary, 0, len(page.Items)),
+	}
+	for _, release := range page.Items {
+		out.Items = append(out.Items, api.ReleaseSummary{
+			ID: int64(release.Ref.ID), SourceID: int64(release.Ref.SourceID),
+			SearchID: int64(release.Ref.SearchID), QueryID: int64(release.Ref.QueryID),
+			Key: release.Ref.Key, Revision: release.Ref.Revision, Name: release.Title,
+			Protocol: release.Protocol, SizeBytes: release.SizeBytes,
+			IndexerName: release.RetainedIndexerName(),
+		})
+	}
+	if page.NextCursor != nil {
+		out.NextCursor = api.EncodeSearchCursor(searchID, titleID, aggregate.Revision, *page.NextCursor)
+	}
+	return out, nil
+}
+
+func (s *Server) aggregateSearch(ctx context.Context, b *Backend, ids []indexer.SearchID) (indexer.SearchCheckpoint, error) {
+	parts := make([]indexer.SearchCheckpoint, 0, len(ids))
+	for _, id := range ids {
+		part, err := b.Indexer.Checkpoint(ctx, id)
+		if err != nil {
+			return indexer.SearchCheckpoint{}, err
+		}
+		parts = append(parts, part)
+	}
+	return indexer.AggregateCheckpoint(parts), nil
+}
+
+func apiSearchCheckpoint(in indexer.SearchCheckpoint) api.SearchCheckpoint {
+	out := api.SearchCheckpoint{
+		ID: int64(in.ID), Revision: in.Revision, State: in.State, Outcome: in.Outcome,
+		CompletedQueries: in.CompletedQueries, TotalQueries: in.TotalQueries,
+		PhysicalReserved: in.PhysicalReserved, PhysicalFinished: in.PhysicalFinished,
+		Queries: make([]api.QueryCheckpoint, 0, len(in.Queries)),
+	}
+	for _, id := range in.Searches {
+		out.Searches = append(out.Searches, int64(id))
+	}
+	for _, query := range in.Queries {
+		out.Queries = append(out.Queries, api.QueryCheckpoint{
+			QueryID: int64(query.QueryID), SearchID: int64(query.SearchID), SourceID: int64(query.SourceID),
+			State: query.State, ResultCount: query.ResultCount, PhysicalUsed: query.PhysicalUsed, Reason: query.Reason,
+		})
+	}
+	return out
+}
+
+// beginMovieSearch is beginMovieAction's replay claim for an automatic
+// search: the same request id with the same payload returns the retained
+// checkpoint, and a changed payload conflicts before any state recheck.
+func (s *Server) beginMovieSearch(ctx context.Context, tx *sql.Tx, actor auth.Actor, titleID int64, req api.SearchMovieRequest, payload string) (string, string, *api.SearchCheckpoint, error) {
+	if _, err := actor.Recheck(ctx, storedb.New(tx), auth.RightLibraryManage, time.Now().UTC(), s); err != nil {
+		return "", "", nil, err
+	}
+	var installation string
+	if err := tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation); err != nil {
+		return "", "", nil, err
+	}
+	principal, _ := auth.PrincipalFrom(ctx)
+	requestKey := actionRequestKey(actor.Credential(), principal.Key(), req.RequestID)
+	digest := sha256Hex(payload)
+	subjectKind := "credential"
+	if actor.Credential() == auth.CredentialLocalBypass {
+		subjectKind = "local_bypass"
+	}
+	var slot any
+	if req.SlotID > 0 {
+		slot = req.SlotID
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO library_movie_action
+		(installation_id, subject_kind, subject_id, operation_kind, request_id, payload_digest,
+		 title_id, slot_id, revision, state, created_at, updated_at)
+		VALUES (?, ?, NULL, 'movie_search', ?, ?, ?, ?, 1, 'pending', strftime('%s','now'), strftime('%s','now'))
+		ON CONFLICT (installation_id, operation_kind, request_id) DO NOTHING`,
+		installation, subjectKind, requestKey, digest, titleID, slot)
+	if err != nil {
+		return "", "", nil, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil || rows == 1 {
+		return installation, requestKey, nil, err
+	}
+	var storedDigest, body string
+	if err := tx.QueryRowContext(ctx, `SELECT payload_digest, COALESCE(result_body, '')
+		FROM library_movie_action WHERE installation_id = ? AND operation_kind = 'movie_search' AND request_id = ?`,
+		installation, requestKey).Scan(&storedDigest, &body); err != nil {
+		return "", "", nil, err
+	}
+	if storedDigest != digest {
+		return "", "", nil, api.NewProblem(http.StatusConflict, "request_conflict")
+	}
+	if body == "" {
+		return "", "", nil, library.ErrEffectConflict
+	}
+	var checkpoint api.SearchCheckpoint
+	if err := json.Unmarshal([]byte(body), &checkpoint); err != nil {
+		return "", "", nil, err
+	}
+	return installation, requestKey, &checkpoint, nil
 }
 
 // AddMovie adds one canonical movie and publishes its committed change.

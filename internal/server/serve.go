@@ -351,6 +351,7 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	backend.Queue = effects.Queue
 	backend.Roots = effects.Roots
 	backend.Placer = effects.Placer
+	backend.Decision = effects.Decision
 	backend.DB = db
 	srv.Attach(backend)
 

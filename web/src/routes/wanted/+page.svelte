@@ -2,13 +2,17 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import {
 		ApiError,
+		getMovieSearch,
 		indexers as listIndexers,
 		libraries as listLibraries,
+		searchMovieReleases,
 		searchReleases,
 		session,
 		wantedMovies,
 		type Movie,
-		type MovieWantedKind
+		type MovieWantedKind,
+		type SearchCheckpoint,
+		type SearchResultPage
 	} from '../../lib/api';
 	import Button from '../../lib/ui/Button.svelte';
 	import Status from '../../lib/ui/Status.svelte';
@@ -27,6 +31,7 @@
 	const canSearch = $derived(
 		rights.includes('library:manage') && rights.includes('providers:manage')
 	);
+	const canAutoSearch = $derived(rights.includes('library:manage'));
 
 	const libraries = createQuery(() => ({
 		queryKey: ['libraries'],
@@ -99,6 +104,124 @@
 			searchState = 'error';
 		} finally {
 			searching = null;
+		}
+	}
+	let autoSearching = $state<number | null>(null);
+	let autoCheckpoint = $state<SearchCheckpoint | null>(null);
+	let autoPage = $state<SearchResultPage | null>(null);
+	let autoTitle = $state('');
+	let autoPostError = $state<'denied' | 'failed' | null>(null);
+	let autoPageError = $state(false);
+	let autoMoreError = $state(false);
+	let autoMovie = $state<Movie | null>(null);
+	let autoLoadingMore = $state(false);
+
+	function queryWord(query: SearchCheckpoint['queries'][number]): string {
+		switch (query.state) {
+			case 'pending':
+				return m.wanted_auto_pending();
+			case 'in_flight':
+				return m.wanted_auto_running();
+			case 'complete':
+				return query.resultCount === 0 ? m.wanted_auto_no_result() : m.wanted_auto_complete();
+			case 'unavailable':
+				return m.wanted_auto_unavailable();
+			case 'exhausted':
+				return m.wanted_auto_exhausted();
+			case 'decision_failed':
+				return m.wanted_auto_decision_failed_query();
+			default:
+				return m.wanted_auto_cancelled();
+		}
+	}
+
+	function sourceName(sourceId: number): string {
+		return sourceList.find((source) => source.id === sourceId)?.name ?? `#${sourceId}`;
+	}
+
+	async function autoSearch(movie: Movie) {
+		if (autoSearching !== null) return;
+		autoSearching = movie.id;
+		autoTitle = movie.name;
+		autoMovie = movie;
+		autoCheckpoint = null;
+		autoPage = null;
+		autoPostError = null;
+		autoPageError = false;
+		autoMoreError = false;
+		try {
+			const requestId = crypto.randomUUID().replaceAll('-', '');
+			autoCheckpoint = await searchMovieReleases(movie.id, {
+				slotId: movie.slotId,
+				mode: 'automatic',
+				requestId
+			});
+		} catch (error) {
+			autoPostError = error instanceof ApiError && error.status === 403 ? 'denied' : 'failed';
+			return;
+		} finally {
+			autoSearching = null;
+		}
+		await retryAutoPage();
+	}
+
+	// A page (GET) failure never discards the accepted checkpoint: retry
+	// re-reads the retained page for that checkpoint instead of re-running.
+	async function retryAutoPage() {
+		if (!autoCheckpoint || !autoMovie || autoSearching !== null) return;
+		autoSearching = autoMovie.id;
+		try {
+			autoPage = await getMovieSearch(autoMovie.id, autoCheckpoint.id);
+			autoCheckpoint = autoPage.checkpoint;
+			autoPageError = false;
+		} catch {
+			autoPageError = true;
+		} finally {
+			autoSearching = null;
+		}
+	}
+
+	type AutoHeadline = { tone: 'neutral' | 'fault' | 'done'; text: string };
+
+	function autoHeadline(checkpoint: SearchCheckpoint): AutoHeadline {
+		switch (checkpoint.state) {
+			case 'complete':
+				return checkpoint.outcome === 'no_result'
+					? { tone: 'done', text: m.wanted_auto_no_result_headline({ title: autoTitle }) }
+					: { tone: 'done', text: m.wanted_auto_done({ title: autoTitle }) };
+			case 'accepted':
+				return { tone: 'neutral', text: m.wanted_auto_accepted({ title: autoTitle }) };
+			case 'running':
+				return { tone: 'neutral', text: m.wanted_auto_running_headline({ title: autoTitle }) };
+			case 'reconciling':
+				return { tone: 'neutral', text: m.wanted_auto_reconciling({ title: autoTitle }) };
+			case 'partial':
+				return { tone: 'fault', text: m.wanted_auto_partial({ title: autoTitle }) };
+			case 'unavailable':
+				return { tone: 'fault', text: m.wanted_auto_unavailable_headline({ title: autoTitle }) };
+			case 'exhausted':
+				return { tone: 'fault', text: m.wanted_auto_exhausted_headline({ title: autoTitle }) };
+			case 'cancelled':
+				return { tone: 'fault', text: m.wanted_auto_cancelled_headline({ title: autoTitle }) };
+			case 'decision_failed':
+				return { tone: 'fault', text: m.wanted_auto_decision_failed({ title: autoTitle }) };
+			default:
+				return { tone: 'fault', text: m.wanted_auto_unavailable_headline({ title: autoTitle }) };
+		}
+	}
+
+	async function loadMoreAuto() {
+		if (autoLoadingMore || !autoPage?.nextCursor || !autoCheckpoint || !autoMovie) return;
+		autoLoadingMore = true;
+		try {
+			const page = await getMovieSearch(autoMovie.id, autoCheckpoint.id, 50, autoPage.nextCursor);
+			autoPage = { ...page, items: [...(autoPage.items ?? []), ...page.items] };
+			autoCheckpoint = page.checkpoint;
+			autoMoreError = false;
+		} catch {
+			autoMoreError = true;
+		} finally {
+			autoLoadingMore = false;
 		}
 	}
 </script>
@@ -177,7 +300,7 @@
 				aria-label={m.wanted_title()}
 			>
 				{#each items as movie (movie.slotId)}
-					<li class="flex flex-wrap items-center justify-between gap-3 py-3">
+					<li class="flex min-w-0 flex-wrap items-center justify-between gap-3 py-3">
 						<div class="flex min-w-0 flex-col">
 							<a class="truncate text-body text-ink hover:underline" href="/movies/{movie.id}">
 								{movie.name || m.library_unavailable()}
@@ -203,6 +326,18 @@
 									{searching === movie.id ? m.wanted_searching() : m.wanted_search()}
 								</Button>
 							{/if}
+							{#if canAutoSearch}
+								<Button
+									variant="ghost"
+									aria-label={autoSearching === movie.id
+										? m.wanted_auto_searching_for_label({ title: movie.name })
+										: m.wanted_auto_search_for({ title: movie.name })}
+									disabled={autoSearching !== null}
+									onclick={() => void autoSearch(movie)}
+								>
+									{autoSearching === movie.id ? m.wanted_auto_searching() : m.wanted_auto_search()}
+								</Button>
+							{/if}
 						</div>
 					</li>
 				{/each}
@@ -218,6 +353,85 @@
 							? m.wanted_search_partial({ title: searchTitle })
 							: m.wanted_search_error()}
 				</Status>
+			{/if}
+			{#if autoSearching !== null}
+				<Status>{m.wanted_auto_searching_for({ title: autoTitle })}</Status>
+			{/if}
+			{#if autoCheckpoint}
+				<section
+					class="flex flex-col gap-2"
+					aria-label={m.wanted_auto_results({ title: autoTitle })}
+				>
+					<Status tone={autoHeadline(autoCheckpoint).tone}>
+						{autoHeadline(autoCheckpoint).text}
+					</Status>
+					<ul class="flex flex-col gap-1">
+						{#each autoCheckpoint.queries as query (query.queryId)}
+							<li class="min-w-0 break-all text-label text-ink-muted">
+								{sourceName(query.sourceId)}: {queryWord(query)} · {m.wanted_auto_results_count({
+									count: query.resultCount
+								})}
+							</li>
+						{/each}
+					</ul>
+					{#if autoPageError}
+						<Status tone="fault">{m.wanted_auto_page_error()}</Status>
+						<Button
+							variant="ghost"
+							aria-label={m.wanted_auto_retry_results_for({ title: autoTitle })}
+							disabled={autoSearching !== null}
+							onclick={() => void retryAutoPage()}>{m.wanted_auto_retry_results()}</Button
+						>
+					{/if}
+					{#if autoPage}
+						<p class="text-label text-ink" aria-live="polite">
+							{m.wanted_auto_results({ title: autoTitle })} · {m.wanted_auto_results_shown({
+								count: autoPage.items.length,
+								total: autoPage.total
+							})}
+						</p>
+						{#if autoPage.items.length > 0}
+							<ul class="flex flex-col gap-1">
+								{#each autoPage.items as item (item.id)}
+									<li class="min-w-0 break-all text-body text-ink">{item.name}</li>
+								{/each}
+							</ul>
+						{/if}
+						{#if autoPage.nextCursor}
+							<Button
+								variant="ghost"
+								disabled={autoLoadingMore}
+								aria-busy={autoLoadingMore}
+								aria-label={autoLoadingMore
+									? m.wanted_auto_searching_for_label({ title: autoTitle })
+									: m.wanted_auto_load_more_for({ title: autoTitle })}
+								onclick={() => void loadMoreAuto()}
+								>{autoLoadingMore ? m.wanted_auto_searching() : m.wanted_auto_load_more()}</Button
+							>
+						{/if}
+						{#if autoMoreError}
+							<Status tone="fault">{m.wanted_auto_more_error()}</Status>
+							<Button
+								variant="ghost"
+								aria-label={m.wanted_auto_retry_results_for({ title: autoTitle })}
+								disabled={autoLoadingMore}
+								onclick={() => void loadMoreAuto()}>{m.wanted_auto_retry_results()}</Button
+							>
+						{/if}
+					{/if}
+				</section>
+			{:else if autoPostError === 'denied'}
+				<Status tone="fault">{m.wanted_auto_denied()}</Status>
+			{:else if autoPostError === 'failed'}
+				<Status tone="fault">{m.wanted_search_error()}</Status>
+				{#if autoMovie}
+					<Button
+						variant="ghost"
+						aria-label={m.wanted_auto_retry_for({ title: autoTitle })}
+						disabled={autoSearching !== null}
+						onclick={() => autoMovie && void autoSearch(autoMovie)}>{m.wanted_auto_retry()}</Button
+					>
+				{/if}
 			{/if}
 			<nav class="flex justify-between gap-3" aria-label={m.wanted_kind_label()}>
 				{#if cursor}

@@ -1579,3 +1579,464 @@ func seedIndexerFollow(t *testing.T, db *store.DB, scopeID int64, occurrence str
 	}
 	return workID
 }
+
+// TestSearchCheckpoint proves an accepted automatic plan retains its pending
+// checkpoint before any send, and the checkpoint turns complete only after
+// the accepted query ran on its own ledger.
+func TestSearchCheckpoint(t *testing.T) {
+	source, db := attemptSource(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, feedXML)
+	}))
+	defer srv.Close()
+	saved := saveSource(t, source, srv.URL, true)
+	var accepted SearchCheckpoint
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		accepted, err = source.AcceptSearch(t.Context(), tx, SearchPlan{
+			RequestID: "0123456789abcdef0123456789abcdef", Mode: "automatic",
+			Queries: []QueryStep{{SourceID: saved.ID, Mode: "movie", Query: "The Matrix"}},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if accepted.ID <= 0 || accepted.State != "accepted" || accepted.TotalQueries != 1 || accepted.CompletedQueries != 0 {
+		t.Fatalf("accepted checkpoint = %+v", accepted)
+	}
+	if len(accepted.Queries) != 1 || accepted.Queries[0].State != "pending" || accepted.Queries[0].SourceID != saved.ID {
+		t.Fatalf("accepted queries = %+v", accepted.Queries)
+	}
+	result, err := source.SearchAccepted(t.Context(), accepted.ID, accepted.Queries[0].QueryID)
+	if err != nil || len(result.Releases) != 2 {
+		t.Fatalf("accepted search run = %+v, %v", result, err)
+	}
+	done, err := source.Checkpoint(t.Context(), accepted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.State != "complete" || done.Outcome != "results" || done.CompletedQueries != 1 || done.Queries[0].ResultCount != 2 {
+		t.Fatalf("finished checkpoint = %+v", done)
+	}
+	page, err := source.SearchResults(t.Context(), []SearchID{accepted.ID}, 0, 500)
+	if err != nil || page.Total != 2 || len(page.Items) != 2 || page.NextCursor != nil {
+		t.Fatalf("result page = total %d items %d next %v, %v", page.Total, len(page.Items), page.NextCursor, err)
+	}
+}
+
+// TestAutomaticSearch proves the frozen multi-source plan keeps per-source
+// truth: a complete source with results beside an unavailable one aggregates
+// to partial, never no_result, and an empty complete source alone is
+// no_result while an outage alone is unavailable.
+func TestAutomaticSearch(t *testing.T) {
+	run := func(t *testing.T, goodBody string, badStatus int) SearchCheckpoint {
+		t.Helper()
+		source, db := attemptSource(t)
+		good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, goodBody)
+		}))
+		defer good.Close()
+		saved := saveSource(t, source, good.URL, true)
+		queries := []QueryStep{{SourceID: saved.ID, Mode: "movie", Query: "The Matrix"}}
+		if badStatus != 0 {
+			bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "down", badStatus)
+			}))
+			defer bad.Close()
+			second := saveSourceKey(t, source, "badnews", "Bad News", bad.URL)
+			if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+				return storedb.New(tx).UpsertIndexerStatus(t.Context(), storedb.UpsertIndexerStatusParams{
+					SourceID: int64(second.ID), State: "ok", ConfigRevision: second.ConfigRevision,
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			in := SaveInput{ID: second.ID, Key: second.Key, Name: second.Name, Kind: second.Kind,
+				BaseURL: second.BaseURL, APIPath: second.APIPath, Enabled: true,
+				APILimit: second.APILimit, APIWindowSeconds: second.APIWindowSeconds,
+				GrabLimit: second.GrabLimit, GrabWindowSeconds: second.GrabWindowSeconds,
+				ExpectedRevision: second.ConfigRevision}
+			if _, err := source.Save(t.Context(), in); err != nil {
+				t.Fatal(err)
+			}
+			queries = append(queries, QueryStep{SourceID: second.ID, Mode: "movie", Query: "The Matrix"})
+		}
+		var accepted SearchCheckpoint
+		if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+			var err error
+			accepted, err = source.AcceptSearch(t.Context(), tx, SearchPlan{
+				RequestID: "0123456789abcdef0123456789abcdef", Mode: "automatic", Queries: queries,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var parts []SearchCheckpoint
+		for _, id := range accepted.Searches {
+			probe, err := source.Checkpoint(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = source.SearchAccepted(t.Context(), id, probe.Queries[0].QueryID)
+			finished, err := source.Checkpoint(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts = append(parts, finished)
+		}
+		return AggregateCheckpoint(parts)
+	}
+	emptyFeed := `<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel></channel></rss>`
+	t.Run("partial beside outage", func(t *testing.T) {
+		got := run(t, feedXML, http.StatusServiceUnavailable)
+		if got.State != "partial" || got.Outcome != "partial" {
+			t.Fatalf("aggregate = %+v, want partial/partial", got)
+		}
+		if len(got.Queries) != 2 || got.Queries[0].State != "complete" || got.Queries[1].State != "unavailable" {
+			t.Fatalf("per-source states = %+v, want complete beside exact unavailable", got.Queries)
+		}
+	})
+	t.Run("empty complete is no_result", func(t *testing.T) {
+		got := run(t, emptyFeed, 0)
+		if got.State != "complete" || got.Outcome != "no_result" {
+			t.Fatalf("aggregate = %+v, want complete/no_result", got)
+		}
+	})
+	t.Run("empty complete beside outage is partial", func(t *testing.T) {
+		got := run(t, emptyFeed, http.StatusServiceUnavailable)
+		if got.State != "partial" || got.Outcome != "partial" || got.Outcome == "no_result" {
+			t.Fatalf("aggregate = %+v, want partial/partial, never no_result", got)
+		}
+		if len(got.Queries) != 2 || got.Queries[1].State != "unavailable" {
+			t.Fatalf("per-source states = %+v, want exact unavailable peer", got.Queries)
+		}
+	})
+}
+
+// TestSearchAcceptedGuardRefusal proves a source disabled after acceptance
+// and a denying guard both refuse typed with zero sends for the later query.
+func TestSearchAcceptedGuardRefusal(t *testing.T) {
+	source, db := attemptSource(t)
+	var calls1, calls2 atomic.Int64
+	peer1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls1.Add(1)
+		_, _ = fmt.Fprint(w, feedXML)
+	}))
+	defer peer1.Close()
+	peer2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls2.Add(1)
+		_, _ = fmt.Fprint(w, feedXML)
+	}))
+	defer peer2.Close()
+	first := saveSource(t, source, peer1.URL, true)
+	second := saveSourceKey(t, source, "second", "Second", peer2.URL)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		return storedb.New(tx).UpsertIndexerStatus(t.Context(), storedb.UpsertIndexerStatusParams{
+			SourceID: int64(second.ID), State: "ok", ConfigRevision: second.ConfigRevision,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Save(t.Context(), SaveInput{ID: second.ID, Key: second.Key, Name: second.Name, Kind: second.Kind,
+		BaseURL: second.BaseURL, APIPath: second.APIPath, Enabled: true,
+		APILimit: second.APILimit, APIWindowSeconds: second.APIWindowSeconds,
+		GrabLimit: second.GrabLimit, GrabWindowSeconds: second.GrabWindowSeconds,
+		ExpectedRevision: second.ConfigRevision}); err != nil {
+		t.Fatal(err)
+	}
+	var accepted SearchCheckpoint
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		accepted, err = source.AcceptSearch(t.Context(), tx, SearchPlan{
+			RequestID: "0123456789abcdef0123456789abcdef", Mode: "automatic",
+			Queries: []QueryStep{
+				{SourceID: first.ID, Mode: "movie", Query: "The Matrix"},
+				{SourceID: second.ID, Mode: "movie", Query: "The Matrix"},
+			},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.SearchAccepted(t.Context(), accepted.Queries[0].SearchID, accepted.Queries[0].QueryID); err != nil {
+		t.Fatal(err)
+	}
+	if calls1.Load() != 1 {
+		t.Fatalf("first peer sends = %d, want 1", calls1.Load())
+	}
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE indexer_config SET enabled = 0 WHERE id = ?`, int64(second.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.SearchAcceptedGuard(t.Context(), accepted.Queries[1].SearchID, accepted.Queries[1].QueryID, nil); !errors.Is(err, ErrSourceUnhealthy) {
+		t.Fatalf("disabled source run err = %v, want ErrSourceUnhealthy", err)
+	}
+	if calls2.Load() != 0 {
+		t.Fatalf("disabled source sends = %d, want 0", calls2.Load())
+	}
+	// A denying guard sends nothing on a fresh pending query.
+	var again SearchCheckpoint
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		again, err = source.AcceptSearch(t.Context(), tx, SearchPlan{
+			RequestID: "0123456789abcdef0123456789abcdef", Mode: "automatic",
+			Queries: []QueryStep{{SourceID: first.ID, Mode: "movie", Query: "The Matrix"}},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	denied := errors.New("authority denied")
+	if _, err := source.SearchAcceptedGuard(t.Context(), again.Queries[0].SearchID, again.Queries[0].QueryID, func(context.Context) error { return denied }); err == nil {
+		t.Fatal("denying guard run succeeded, want refusal")
+	}
+	if calls1.Load() != 1 {
+		t.Fatalf("guard-denied sends = %d, want still 1", calls1.Load())
+	}
+	done, err := source.Checkpoint(t.Context(), again.Queries[0].SearchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(done.Queries) != 1 || done.Queries[0].State != "cancelled" {
+		t.Fatalf("guard-denied checkpoint = %+v, want cancelled query", done.Queries)
+	}
+}
+
+// TestSearchResultsMultiSearchPaging proves the total spans every search
+// before paging: a page filled by the first search still reports the exact
+// total and reaches the second search through the cursor.
+func TestSearchResultsMultiSearchPaging(t *testing.T) {
+	source, db := attemptSource(t)
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, feedXML)
+	}))
+	defer peer.Close()
+	first := saveSource(t, source, peer.URL, true)
+	second := saveSourceKey(t, source, "second", "Second", peer.URL)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		return storedb.New(tx).UpsertIndexerStatus(t.Context(), storedb.UpsertIndexerStatusParams{
+			SourceID: int64(second.ID), State: "ok", ConfigRevision: second.ConfigRevision,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Save(t.Context(), SaveInput{ID: second.ID, Key: second.Key, Name: second.Name, Kind: second.Kind,
+		BaseURL: second.BaseURL, APIPath: second.APIPath, Enabled: true,
+		APILimit: second.APILimit, APIWindowSeconds: second.APIWindowSeconds,
+		GrabLimit: second.GrabLimit, GrabWindowSeconds: second.GrabWindowSeconds,
+		ExpectedRevision: second.ConfigRevision}); err != nil {
+		t.Fatal(err)
+	}
+	var accepted SearchCheckpoint
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		accepted, err = source.AcceptSearch(t.Context(), tx, SearchPlan{
+			RequestID: "0123456789abcdef0123456789abcdef", Mode: "automatic",
+			Queries: []QueryStep{
+				{SourceID: first.ID, Mode: "movie", Query: "The Matrix"},
+				{SourceID: second.ID, Mode: "movie", Query: "The Matrix"},
+			},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range accepted.Queries {
+		if _, err := source.SearchAccepted(t.Context(), query.SearchID, query.QueryID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := source.SearchResults(t.Context(), accepted.Searches, 0, 3)
+	if err != nil || page.Total != 4 || len(page.Items) != 3 || page.NextCursor == nil || *page.NextCursor != 3 {
+		t.Fatalf("first page = total %d items %d next %v, %v, want total 4 items 3 next 3", page.Total, len(page.Items), page.NextCursor, err)
+	}
+	rest, err := source.SearchResults(t.Context(), accepted.Searches, 3, 3)
+	if err != nil || rest.Total != 4 || len(rest.Items) != 1 || rest.NextCursor != nil {
+		t.Fatalf("second page = total %d items %d next %v, %v, want total 4 items 1 no next", rest.Total, len(rest.Items), rest.NextCursor, err)
+	}
+}
+
+// TestAutomaticQueriesSkipsUnsupported proves a source that declared the
+// movie mode unsupported is filtered from the frozen plan, not frozen in.
+func TestAutomaticQueriesSkipsUnsupported(t *testing.T) {
+	source, db := attemptSource(t)
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, feedXML)
+	}))
+	defer peer.Close()
+	first := saveSource(t, source, peer.URL, true)
+	second := saveSourceKey(t, source, "second", "Second", peer.URL)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		return storedb.New(tx).UpsertIndexerStatus(t.Context(), storedb.UpsertIndexerStatusParams{
+			SourceID: int64(second.ID), State: "ok", ConfigRevision: second.ConfigRevision,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	enabled, err := source.Save(t.Context(), SaveInput{ID: second.ID, Key: second.Key, Name: second.Name, Kind: second.Kind,
+		BaseURL: second.BaseURL, APIPath: second.APIPath, Enabled: true,
+		APILimit: second.APILimit, APIWindowSeconds: second.APIWindowSeconds,
+		GrabLimit: second.GrabLimit, GrabWindowSeconds: second.GrabWindowSeconds,
+		ExpectedRevision: second.ConfigRevision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"searchModes":[{"mode":"movie","state":"unsupported"}]}`
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO indexer_capability (source_id, revision, config_revision, protocol, representation, page_limit, payload, tested_at)
+			VALUES (?, 1, ?, 'usenet', 'newznab', 100, ?, 0)`, int64(enabled.ID), enabled.ConfigRevision, payload)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	steps, err := source.AutomaticQueries(t.Context(), "The Matrix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 || steps[0].SourceID != first.ID {
+		t.Fatalf("steps = %+v, want only the supported source %d", steps, first.ID)
+	}
+}
+
+// TestAutomaticSearchOutageAloneExact proves a single-source outage reads
+// exact unavailable/unavailable, never no_result.
+func TestAutomaticSearchOutageAloneExact(t *testing.T) {
+	source, db := attemptSource(t)
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer bad.Close()
+	saved := saveSource(t, source, bad.URL, true)
+	var accepted SearchCheckpoint
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		accepted, err = source.AcceptSearch(t.Context(), tx, SearchPlan{
+			RequestID: "0123456789abcdef0123456789abcdef", Mode: "automatic",
+			Queries: []QueryStep{{SourceID: saved.ID, Mode: "movie", Query: "The Matrix"}},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = source.SearchAccepted(t.Context(), accepted.Queries[0].SearchID, accepted.Queries[0].QueryID)
+	done, err := source.Checkpoint(t.Context(), accepted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.State != "unavailable" || done.Outcome != "unavailable" {
+		t.Fatalf("outage checkpoint = %+v, want exact unavailable/unavailable", done)
+	}
+	if len(done.Queries) != 1 || done.Queries[0].State != "unavailable" {
+		t.Fatalf("outage queries = %+v, want exact unavailable", done.Queries)
+	}
+}
+
+// TestGuardedFlightsNeverMerge proves two actors racing the same source+URL
+// never share one flight: the follower's guard is revoked while the leader
+// is in flight, so the follower sends nothing and retains nothing while the
+// leader completes.
+func TestGuardedFlightsNeverMerge(t *testing.T) {
+	source, db := attemptSource(t)
+	var calls atomic.Int64
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		_, _ = fmt.Fprint(w, feedXML)
+	}))
+	defer peer.Close()
+	saved := saveSource(t, source, peer.URL, true)
+	accept := func() SearchCheckpoint {
+		t.Helper()
+		var accepted SearchCheckpoint
+		if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+			var err error
+			accepted, err = source.AcceptSearch(t.Context(), tx, SearchPlan{
+				RequestID: "0123456789abcdef0123456789abcdef", Mode: "automatic",
+				Queries: []QueryStep{{SourceID: saved.ID, Mode: "movie", Query: "The Matrix"}},
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return accepted
+	}
+	leader := accept()
+	follower := accept()
+	allow := func(context.Context) error { return nil }
+	revoked := errors.New("authority revoked")
+	followerChecked := make(chan struct{})
+	revokeNow := make(chan struct{})
+	var checkOnce sync.Once
+	followerGuard := func(context.Context) error {
+		checkOnce.Do(func() { close(followerChecked) })
+		<-revokeNow
+		return revoked
+	}
+	type outcome struct {
+		result RSSResult
+		err    error
+	}
+	leaderDone := make(chan outcome, 1)
+	go func() {
+		result, err := source.SearchAcceptedGuard(context.Background(), leader.Queries[0].SearchID, leader.Queries[0].QueryID, allow)
+		leaderDone <- outcome{result, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("leader never reached the peer")
+	}
+	followerDone := make(chan outcome, 1)
+	go func() {
+		result, err := source.SearchAcceptedGuard(context.Background(), follower.Queries[0].SearchID, follower.Queries[0].QueryID, followerGuard)
+		followerDone <- outcome{result, err}
+	}()
+	select {
+	case <-followerChecked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("follower guard never ran: its flight merged into the leader's")
+	}
+	close(revokeNow)
+	select {
+	case got := <-followerDone:
+		if got.err == nil {
+			t.Fatalf("revoked follower succeeded with %+v, want refusal", got.result)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("revoked follower never returned")
+	}
+	close(release)
+	select {
+	case got := <-leaderDone:
+		if got.err != nil || got.result.State != "complete" || len(got.result.Releases) == 0 {
+			t.Fatalf("leader = %+v, %v, want complete with releases", got.result, got.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("leader never returned")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("peer sends = %d, want exactly 1 (leader only)", calls.Load())
+	}
+	var attempts int
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT count(*) FROM indexer_physical_attempt WHERE query_id = ?`, int64(follower.Queries[0].QueryID)).Scan(&attempts)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 0 {
+		t.Fatalf("follower physical attempts = %d, want 0", attempts)
+	}
+	released, err := source.retainedReleases(t.Context(), follower.Queries[0].SearchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(released) != 0 {
+		t.Fatalf("follower retained releases = %d, want 0", len(released))
+	}
+}

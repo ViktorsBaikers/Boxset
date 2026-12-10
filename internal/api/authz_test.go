@@ -21,6 +21,8 @@ var movieAuthzRoutes = []struct {
 	{http.MethodGet, "/movies/1", "", auth.RightLibraryRead},
 	{http.MethodGet, "/movies/wanted?libraryId=1&kind=missing", "", auth.RightLibraryRead},
 	{http.MethodPost, "/movies/1/refresh", "", auth.RightLibraryManage},
+	{http.MethodPost, "/movies/1/search", `{"mode":"automatic","requestId":"0123456789abcdef0123456789abcdef"}`, auth.RightLibraryManage},
+	{http.MethodGet, "/movies/1/searches/5", "", auth.RightLibraryManage},
 	{http.MethodGet, "/metadata/search?q=matrix", "", auth.RightLibraryRead},
 	{http.MethodPost, "/movies", `{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","monitored":true}`, auth.RightLibraryManage},
 	{http.MethodPost, "/movies/1/tags", `{"name":"rewatch"}`, auth.RightLibraryManage},
@@ -66,7 +68,7 @@ func TestMovieRoutesRequireTheirOwnRight(t *testing.T) {
 			r := httptest.NewRequest(route.method, Prefix+route.target, strings.NewReader(route.body))
 			r.Header.Set("Content-Type", "application/json")
 			if principal {
-				r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: rights}))
+				r = r.WithContext(auth.WithActor(auth.WithPrincipal(r.Context(), auth.Principal{Rights: rights}), auth.Actor{}))
 			}
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, r)

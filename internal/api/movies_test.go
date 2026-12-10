@@ -21,25 +21,34 @@ import (
 
 type movieFake struct {
 	fakeService
-	detail      library.MovieDetail
-	libraries   []library.LibraryInfo
-	list        []library.MovieSummary
-	keyErr      error
-	facts       metadata.MovieFacts
-	added       library.AddMovieRequest
-	tagged      string
-	search      []metadata.SearchResult
-	more        bool
-	query       library.MovieQuery
-	decision    decision.MovieDecision
-	refreshErr  error
-	refreshReq  metadata.MovieRefreshRequest
-	eligibility map[int64]string
-	eligErr     error
-	eligNil     bool
-	addErr      error
-	wantedPage  MoviePage
-	wantedQuery MovieWantedQuery
+	detail           library.MovieDetail
+	libraries        []library.LibraryInfo
+	list             []library.MovieSummary
+	keyErr           error
+	facts            metadata.MovieFacts
+	added            library.AddMovieRequest
+	tagged           string
+	search           []metadata.SearchResult
+	more             bool
+	query            library.MovieQuery
+	decision         decision.MovieDecision
+	refreshErr       error
+	refreshReq       metadata.MovieRefreshRequest
+	eligibility      map[int64]string
+	eligErr          error
+	eligNil          bool
+	addErr           error
+	wantedPage       MoviePage
+	wantedQuery      MovieWantedQuery
+	searchCheckpoint SearchCheckpoint
+	searchPage       SearchResultPage
+	searchErr        error
+	searchTitleID    int64
+	searchReq        SearchMovieRequest
+	searchCalls      int
+	pageTitleID      int64
+	pageSearchID     int64
+	pageQuery        SearchPageQuery
 }
 
 func (f *movieFake) ListLibraries(context.Context) ([]library.LibraryInfo, error) {
@@ -54,6 +63,18 @@ func (f *movieFake) ListMovies(_ context.Context, q library.MovieQuery) ([]libra
 func (f *movieFake) ListWantedMovies(_ context.Context, _ auth.Actor, q MovieWantedQuery) (MoviePage, error) {
 	f.wantedQuery = q
 	return f.wantedPage, nil
+}
+func (f *movieFake) SearchMovieReleases(_ context.Context, _ auth.Actor, titleID int64, req SearchMovieRequest) (SearchCheckpoint, error) {
+	f.searchTitleID = titleID
+	f.searchReq = req
+	f.searchCalls++
+	return f.searchCheckpoint, f.searchErr
+}
+
+func (f *movieFake) GetMovieSearch(_ context.Context, _ auth.Actor, titleID, searchID int64, q SearchPageQuery) (SearchResultPage, error) {
+	f.pageTitleID, f.pageSearchID = titleID, searchID
+	f.pageQuery = q
+	return f.searchPage, f.searchErr
 }
 
 func (f *movieFake) AddMovie(_ context.Context, req library.AddMovieRequest) (library.MovieDetail, error) {
@@ -735,5 +756,150 @@ func TestExpiredProviderFieldsAreWithheldAtRead(t *testing.T) {
 	}
 	if detail.Name != "The Matrix" || detail.PosterPath != "/matrix.jpg" || detail.Year == nil || *detail.Year != 1999 {
 		t.Fatalf("restored detail = %+v", detail.Movie)
+	}
+}
+
+// TestAutomaticSearchWire proves the served automatic-search operations carry
+// the checkpoint and result page shapes, bind the page cursor to its search,
+// and refuse a foreign continuation.
+func TestAutomaticSearchWire(t *testing.T) {
+	f := &movieFake{
+		searchCheckpoint: SearchCheckpoint{
+			ID: 5, Revision: 3, State: "partial", Outcome: "partial",
+			CompletedQueries: 1, TotalQueries: 2, Searches: []int64{5, 6},
+			Queries: []QueryCheckpoint{
+				{QueryID: 11, SearchID: 5, SourceID: 2, State: "complete", ResultCount: 1},
+				{QueryID: 12, SearchID: 6, SourceID: 3, State: "unavailable", Reason: "feed_malformed"},
+			},
+		},
+		searchPage: SearchResultPage{
+			SearchID: 5, Revision: 3, Total: 1,
+			Items: []ReleaseSummary{{ID: 21, SourceID: 2, SearchID: 5, QueryID: 11, Key: "g-1", Name: "Good.Movie.2024.1080p", Protocol: "usenet"}},
+		},
+	}
+	f.searchPage.Checkpoint = f.searchCheckpoint
+	mux := http.NewServeMux()
+	New(mux, f)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := auth.WithActor(r.Context(), auth.Actor{})
+		ctx = auth.WithPrincipal(ctx, auth.Principal{Rights: []string{auth.RightLibraryManage}})
+		mux.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer ts.Close()
+	post := func(body string) (int, SearchCheckpoint) {
+		resp, err := http.Post(ts.URL+"/api/v1/movies/7/search", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var checkpoint SearchCheckpoint
+		if resp.StatusCode == http.StatusAccepted {
+			if err := json.NewDecoder(resp.Body).Decode(&checkpoint); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return resp.StatusCode, checkpoint
+	}
+	code, checkpoint := post(`{"slotId":9,"mode":"automatic","expectedRevision":4,"requestId":"0123456789abcdef0123456789abcdef"}`)
+	if code != http.StatusAccepted || checkpoint.ID != 5 || checkpoint.State != "partial" || checkpoint.Outcome != "partial" || len(checkpoint.Queries) != 2 || checkpoint.Queries[1].State != "unavailable" {
+		t.Fatalf("search wire = %d %+v", code, checkpoint)
+	}
+	if f.searchTitleID != 7 || f.searchReq.SlotID != 9 || f.searchReq.Mode != "automatic" || f.searchReq.ExpectedRevision != 4 || f.searchReq.RequestID != "0123456789abcdef0123456789abcdef" {
+		t.Fatalf("service request = title %d %+v", f.searchTitleID, f.searchReq)
+	}
+	if code, _ := post(`{"mode":"interactive","requestId":"0123456789abcdef0123456789abcdef"}`); code != http.StatusUnprocessableEntity {
+		t.Fatalf("interactive mode on the automatic operation = %d, want 422", code)
+	}
+	var page SearchResultPage
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7/searches/5", &page); code != http.StatusOK {
+		t.Fatalf("search page status = %d", code)
+	}
+	if page.SearchID != 5 || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Name != "Good.Movie.2024.1080p" || page.Checkpoint.State != "partial" {
+		t.Fatalf("search page = %+v", page)
+	}
+	if f.pageTitleID != 7 || f.pageSearchID != 5 || f.pageQuery.Offset != 0 {
+		t.Fatalf("page service call = title %d search %d %+v", f.pageTitleID, f.pageSearchID, f.pageQuery)
+	}
+	cursor := EncodeSearchCursor(5, 7, 3, 1)
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7/searches/5?cursor="+cursor, &page); code != http.StatusOK || f.pageQuery.Offset != 1 {
+		t.Fatalf("continuation = %d offset %d, want 200/1", code, f.pageQuery.Offset)
+	}
+	foreign := EncodeSearchCursor(6, 7, 3, 1)
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7/searches/5?cursor="+foreign, nil); code != http.StatusConflict {
+		t.Fatalf("foreign cursor = %d, want 409 cursor_stale", code)
+	}
+	foreignTitle := EncodeSearchCursor(5, 8, 3, 1)
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7/searches/5?cursor="+foreignTitle, nil); code != http.StatusConflict {
+		t.Fatalf("foreign-title cursor = %d, want 409 cursor_stale", code)
+	}
+	forged := EncodeSearchCursor(5, 7, 0, 1)
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7/searches/5?cursor="+forged, nil); code != http.StatusConflict {
+		t.Fatalf("forged zero-revision cursor = %d, want 409 cursor_stale", code)
+	}
+	forgedAtStart := EncodeSearchCursor(5, 7, 0, 0)
+	if code := getJSON(t, ts.URL+"/api/v1/movies/7/searches/5?cursor="+forgedAtStart, nil); code != http.StatusConflict {
+		t.Fatalf("forged zero-revision offset-0 cursor = %d, want 409 cursor_stale", code)
+	}
+}
+
+// TestSearchOnAddRunsAutomaticSearch proves search-on-add runs the automatic
+// search exactly once for a monitored add and never for an unmonitored one.
+func TestSearchOnAddRunsAutomaticSearch(t *testing.T) {
+	f := &movieFake{
+		detail:      library.MovieDetail{MovieSummary: summary("The Matrix")},
+		facts:       metadata.MovieFacts{TMDBID: 603, Title: "The Matrix"},
+		eligibility: map[int64]string{7: "current"},
+		searchCheckpoint: SearchCheckpoint{
+			ID: 5, Revision: 1, State: "complete", Outcome: "results",
+			CompletedQueries: 1, TotalQueries: 1, Searches: []int64{5},
+			Queries: []QueryCheckpoint{{QueryID: 11, SearchID: 5, SourceID: 2, State: "complete", ResultCount: 1}},
+		},
+	}
+	mux := http.NewServeMux()
+	New(mux, f)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := auth.WithActor(r.Context(), auth.Actor{})
+		ctx = auth.WithPrincipal(ctx, auth.Principal{Rights: []string{auth.RightLibraryRead, auth.RightLibraryManage}})
+		mux.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	t.Cleanup(ts.Close)
+	post := func(body string) int {
+		t.Helper()
+		resp, err := http.Post(ts.URL+"/api/v1/movies", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		return resp.StatusCode
+	}
+	if code := post(`{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","monitored":true,"searchOnAdd":true}`); code != http.StatusCreated {
+		t.Fatalf("monitored search-on-add status = %d, want 201", code)
+	}
+	if f.searchCalls != 1 || f.searchTitleID != 7 || f.searchReq.Mode != "automatic" || len(f.searchReq.RequestID) != 32 {
+		t.Fatalf("search-on-add calls = %d title %d req %+v, want exactly one automatic run", f.searchCalls, f.searchTitleID, f.searchReq)
+	}
+	if code := post(`{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","monitored":false,"searchOnAdd":true}`); code != http.StatusCreated {
+		t.Fatalf("unmonitored search-on-add status = %d, want 201", code)
+	}
+	if f.searchCalls != 1 {
+		t.Fatalf("search calls after unmonitored add = %d, want still 1 (no run)", f.searchCalls)
+	}
+	if code := post(`{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","monitored":true,"searchOnAdd":false}`); code != http.StatusCreated {
+		t.Fatalf("monitored no-search-on-add status = %d, want 201", code)
+	}
+	if f.searchCalls != 1 {
+		t.Fatalf("search calls after searchOnAdd=false add = %d, want still 1 (no run)", f.searchCalls)
+	}
+	if code := post(`{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","searchOnAdd":true}`); code != http.StatusUnprocessableEntity {
+		t.Fatalf("omitted-monitored search-on-add status = %d, want 422 (monitored is required, never defaults into a run)", code)
+	}
+	if f.searchCalls != 1 {
+		t.Fatalf("search calls after omitted-monitored add = %d, want still 1 (no run)", f.searchCalls)
+	}
+	if code := post(`{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","monitored":true}`); code != http.StatusCreated {
+		t.Fatalf("omitted-searchOnAdd monitored status = %d, want 201", code)
+	}
+	if f.searchCalls != 1 {
+		t.Fatalf("search calls after omitted-searchOnAdd add = %d, want still 1 (no run)", f.searchCalls)
 	}
 }

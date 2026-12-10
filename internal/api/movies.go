@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -247,6 +249,81 @@ type WantedMoviesOutput struct {
 	Body MoviePage
 }
 
+// MovieSearchService is the automatic wanted-search capability: accept and
+// run one frozen campaign, then read its retained result page. A composition
+// without it refuses, never fabricates a checkpoint.
+type MovieSearchService interface {
+	SearchMovieReleases(context.Context, auth.Actor, int64, SearchMovieRequest) (SearchCheckpoint, error)
+	GetMovieSearch(context.Context, auth.Actor, int64, int64, SearchPageQuery) (SearchResultPage, error)
+}
+
+// SearchMovieRequest is one automatic search acceptance. RequestID is the
+// caller's replay key: the same key with the same payload returns the
+// original checkpoint with no new physical send.
+type SearchMovieRequest struct {
+	SlotID           int64
+	Mode             string
+	ExpectedRevision int64
+	RequestID        string
+}
+
+// SearchPageQuery pages one retained search result set.
+type SearchPageQuery struct {
+	Limit    int
+	Offset   int64
+	Revision int64
+}
+
+// QueryCheckpoint is one source query's retained state.
+type QueryCheckpoint struct {
+	QueryID      int64  `json:"queryId" minimum:"1"`
+	SearchID     int64  `json:"searchId" minimum:"1"`
+	SourceID     int64  `json:"sourceId" minimum:"1"`
+	State        string `json:"state" enum:"pending,in_flight,complete,unavailable,exhausted,cancelled,decision_failed"`
+	ResultCount  int    `json:"resultCount" minimum:"0"`
+	PhysicalUsed uint32 `json:"physicalUsed" minimum:"0" maximum:"3"`
+	Reason       string `json:"reason,omitempty" maxLength:"64"`
+}
+
+// SearchCheckpoint is one accepted automatic search's durable truth. State
+// and Outcome stay distinct from no_result on every partial or outage leg.
+type SearchCheckpoint struct {
+	ID               int64             `json:"id" minimum:"1"`
+	Revision         int64             `json:"revision" minimum:"1"`
+	State            string            `json:"state" enum:"accepted,running,partial,complete,unavailable,exhausted,cancelled,reconciling,decision_failed"`
+	Outcome          string            `json:"outcome,omitempty" enum:"results,no_result,partial,unavailable,exhausted,cancelled,decision_failed"`
+	CompletedQueries uint32            `json:"completedQueries" minimum:"0"`
+	TotalQueries     uint32            `json:"totalQueries" minimum:"0"`
+	PhysicalReserved uint32            `json:"physicalReserved" minimum:"0"`
+	PhysicalFinished uint32            `json:"physicalFinished" minimum:"0"`
+	Searches         []int64           `json:"searches,omitempty"`
+	Queries          []QueryCheckpoint `json:"queries" nullable:"false"`
+}
+
+// SearchResultPage is one retained page of an accepted search.
+type SearchResultPage struct {
+	SearchID   int64            `json:"searchId" minimum:"1"`
+	Revision   int64            `json:"revision" minimum:"1"`
+	Items      []ReleaseSummary `json:"items" nullable:"false"`
+	Total      int              `json:"total" minimum:"0"`
+	NextCursor string           `json:"nextCursor,omitempty"`
+	Checkpoint SearchCheckpoint `json:"checkpoint"`
+}
+
+// ReleaseSummary is one retained release as the search page serves it.
+type ReleaseSummary struct {
+	ID          int64  `json:"id" minimum:"0"`
+	SourceID    int64  `json:"sourceId" minimum:"1"`
+	SearchID    int64  `json:"searchId" minimum:"1"`
+	QueryID     int64  `json:"queryId" minimum:"1"`
+	Key         string `json:"key" maxLength:"256"`
+	Revision    int64  `json:"revision" minimum:"0"`
+	Name        string `json:"name"`
+	Protocol    string `json:"protocol" enum:"torrent,usenet"`
+	SizeBytes   int64  `json:"sizeBytes" minimum:"0"`
+	IndexerName string `json:"indexerName,omitempty"`
+}
+
 // wantedCursor binds the exact query a continuation belongs to. It carries no
 // secret and no management predicate: only the addressed query and the last
 // emitted numeric tuple.
@@ -322,10 +399,11 @@ type AddMovieInput struct {
 }
 
 type AddMovieBody struct {
-	TMDBID    int64  `json:"tmdbId" minimum:"1"`
-	LibraryID int64  `json:"libraryId" minimum:"1"`
-	Profile   string `json:"profile" minLength:"1" maxLength:"64"`
-	Monitored bool   `json:"monitored"`
+	TMDBID      int64  `json:"tmdbId" minimum:"1"`
+	LibraryID   int64  `json:"libraryId" minimum:"1"`
+	Profile     string `json:"profile" minLength:"1" maxLength:"64"`
+	Monitored   bool   `json:"monitored"`
+	SearchOnAdd bool   `json:"searchOnAdd,omitempty"`
 }
 
 type SearchInput struct {
@@ -451,6 +529,132 @@ func (h *handlers) getWantedMovies(ctx context.Context, in *WantedMoviesInput) (
 	return &WantedMoviesOutput{Body: page}, nil
 }
 
+type SearchMovieInput struct {
+	ID   int64 `path:"id" minimum:"1"`
+	Body SearchMovieBody
+}
+
+type SearchMovieBody struct {
+	SlotID           int64  `json:"slotId,omitempty" minimum:"0"`
+	Mode             string `json:"mode" enum:"automatic"`
+	ExpectedRevision int64  `json:"expectedRevision,omitempty" minimum:"0"`
+	RequestID        string `json:"requestId" pattern:"^[0-9a-f]{32}$"`
+}
+
+type SearchMovieOutput struct {
+	Body SearchCheckpoint
+}
+
+type GetMovieSearchInput struct {
+	ID       int64  `path:"id" minimum:"1"`
+	SearchID int64  `path:"searchId" minimum:"1"`
+	Limit    int    `query:"limit" minimum:"1" maximum:"500" default:"50"`
+	Cursor   string `query:"cursor" maxLength:"8192"`
+}
+
+type GetMovieSearchOutput struct {
+	Body SearchResultPage
+}
+
+// searchCursor binds one result-page continuation to its search, title and
+// revision plus offset.
+type searchCursor struct {
+	V        int   `json:"v"`
+	SearchID int64 `json:"s"`
+	TitleID  int64 `json:"t"`
+	Revision int64 `json:"r"`
+	Offset   int64 `json:"o"`
+}
+
+func encodeSearchCursor(searchID, titleID, revision, offset int64) string {
+	raw, _ := json.Marshal(searchCursor{V: 1, SearchID: searchID, TitleID: titleID, Revision: revision, Offset: offset})
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// EncodeSearchCursor is the opaque continuation of one search result page.
+func EncodeSearchCursor(searchID, titleID, revision, offset int64) string {
+	return encodeSearchCursor(searchID, titleID, revision, offset)
+}
+
+func decodeSearchCursor(raw string, searchID, titleID int64) (int64, int64, error) {
+	if raw == "" {
+		return 0, 0, nil
+	}
+	if len(raw) > 8192 {
+		return 0, 0, errors.New("cursor_invalid")
+	}
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return 0, 0, errors.New("cursor_invalid")
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	var cursor searchCursor
+	if err := decoder.Decode(&cursor); err != nil || cursor.V != 1 || cursor.Offset < 0 || cursor.Revision < 0 {
+		return 0, 0, errors.New("cursor_invalid")
+	}
+	if cursor.SearchID != searchID || cursor.TitleID != titleID {
+		return 0, 0, errors.New("cursor_stale")
+	}
+	// Search revisions are always >= 1 (indexer_search CHECK), so a bound
+	// cursor carrying revision 0 is hand-forged, never a live continuation.
+	if cursor.Revision == 0 {
+		return 0, 0, errors.New("cursor_stale")
+	}
+	return cursor.Offset, cursor.Revision, nil
+}
+
+func (h *handlers) searchMovieReleases(ctx context.Context, in *SearchMovieInput) (*SearchMovieOutput, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieSearchService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "credential_invalid")
+	}
+	if in.Body.Mode != "automatic" {
+		return nil, NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	checkpoint, err := svc.SearchMovieReleases(ctx, actor, in.ID, SearchMovieRequest{
+		SlotID: in.Body.SlotID, Mode: in.Body.Mode,
+		ExpectedRevision: in.Body.ExpectedRevision, RequestID: in.Body.RequestID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &SearchMovieOutput{Body: checkpoint}, nil
+}
+
+func (h *handlers) getMovieSearch(ctx context.Context, in *GetMovieSearchInput) (*GetMovieSearchOutput, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MovieSearchService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "credential_invalid")
+	}
+	offset, revision, err := decodeSearchCursor(in.Cursor, in.SearchID, in.ID)
+	if err != nil {
+		if err.Error() == "cursor_stale" {
+			return nil, NewProblem(http.StatusConflict, "cursor_stale")
+		}
+		return nil, NewProblem(http.StatusBadRequest, "cursor_invalid")
+	}
+	page, err := svc.GetMovieSearch(ctx, actor, in.ID, in.SearchID, SearchPageQuery{Limit: in.Limit, Offset: offset, Revision: revision})
+	if err != nil {
+		return nil, err
+	}
+	return &GetMovieSearchOutput{Body: page}, nil
+}
+
 func (h *handlers) addMovie(ctx context.Context, in *AddMovieInput) (*MovieOutput, error) {
 	if err := movieManager(ctx); err != nil {
 		return nil, err
@@ -476,6 +680,21 @@ func (h *handlers) addMovie(ctx context.Context, in *AddMovieInput) (*MovieOutpu
 	})
 	if err != nil {
 		return nil, movieProblem(err)
+	}
+	// Search-on-add runs the same automatic acceptance the Wanted leg uses,
+	// with a server-generated request id. The add already committed, so a
+	// refused search never rewrites that truth; it simply starts no campaign.
+	if in.Body.SearchOnAdd && in.Body.Monitored {
+		if searchSvc, ok := h.svc.(MovieSearchService); ok {
+			if actor, ok := auth.ActorFrom(ctx); ok {
+				var raw [16]byte
+				if _, err := rand.Read(raw[:]); err == nil {
+					_, _ = searchSvc.SearchMovieReleases(ctx, actor, detail.ID, SearchMovieRequest{
+						Mode: "automatic", RequestID: hex.EncodeToString(raw[:]),
+					})
+				}
+			}
+		}
 	}
 	body := apiMovieDetail(detail)
 	items := []Movie{body.Movie}
@@ -874,6 +1093,16 @@ func movieOperations(h *handlers) []operation {
 			op:       huma.Operation{OperationID: "getWantedMovies", Method: http.MethodGet, Path: Prefix + "/movies/wanted", Summary: "Page wanted movies", Tags: []string{"movies"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getWantedMovies) }, class: ClassPrincipal, right: auth.RightLibraryRead,
 			errors: map[int][]string{400: {"cursor_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 409: {"cursor_stale"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "searchMovieReleases", Method: http.MethodPost, Path: Prefix + "/movies/{id}/search", Summary: "Run an automatic wanted search", Tags: []string{"movies"}, DefaultStatus: http.StatusAccepted, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.searchMovieReleases) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"movie_not_found"}, 409: {"revision_conflict", "request_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed", "capability_unsupported", "source_unhealthy"}, 429: {"budget_exhausted"}, 503: {"draining", "recovering", "dependency_unavailable"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "getMovieSearch", Method: http.MethodGet, Path: Prefix + "/movies/{id}/searches/{searchId}", Summary: "Read an automatic search result page", Tags: []string{"movies"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getMovieSearch) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{400: {"cursor_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"movie_not_found", "search_not_found"}, 409: {"cursor_stale"}, 422: {"validation_failed"}, 503: {"draining", "recovering", "dependency_unavailable"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "getMovie", Method: http.MethodGet, Path: Prefix + "/movies/{id}", Summary: "Read a movie", Tags: []string{"movies"}},
