@@ -3878,9 +3878,9 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	if got := countPrefix(retentionTable, "BC-"); got != retainChildLeaves {
 		t.Fatalf("child leaves = %d, want %d", got, retainChildLeaves)
 	}
-	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 918 {
-		t.Fatalf("compatibility/operations/index = %d/%d/%d, want 713/205/918",
-			len(retentionTable), len(retentionOperations), len(retentionByID))
+	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 948 || len(retentionLibraryTable) != retainLibraryLeaves {
+		t.Fatalf("compatibility/operations/index/library = %d/%d/%d/%d, want 713/205/948/30",
+			len(retentionTable), len(retentionOperations), len(retentionByID), len(retentionLibraryTable))
 	}
 	if leaf, ok := lookupRetention("BD-RETAIN-FINAL:retention:terminal:unlink:pending_predecessor:status"); !ok || leaf.Decision != "retain" {
 		t.Fatalf("pending predecessor unlink = %+v, %v", leaf, ok)
@@ -4721,8 +4721,24 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	}
 	if status, out := retentionRun(t, nil, expectedPublication, "-bench-retain", "leaves"); status != 0 {
 		t.Fatal("leaves failed")
-	} else if got := strings.Count(out, "\n"); got != retainTotalLeaves {
-		t.Fatalf("leaves printed %d, want %d", got, retainTotalLeaves)
+	} else {
+		// Printed partition: the closure table keeps its 618/95/713 print;
+		// the separately registered Library leaves print beside it.
+		var host, child, library int
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			switch {
+			case strings.HasPrefix(line, "BD-"):
+				host++
+			case strings.HasPrefix(line, "BC-LR:"):
+				library++
+			case strings.HasPrefix(line, "BC-"):
+				child++
+			}
+		}
+		if host != retainHostLeaves || child != retainChildLeaves || library != retainLibraryLeaves {
+			t.Fatalf("printed partition host/child/library = %d/%d/%d, want %d/%d/%d",
+				host, child, library, retainHostLeaves, retainChildLeaves, retainLibraryLeaves)
+		}
 	}
 }
 
@@ -7178,4 +7194,158 @@ func (output *retentionOutput) Close() error {
 		return syscall.ENOSPC
 	}
 	return nil
+}
+
+// TestLibraryRetention consumes one actual Library native stage-read source
+// record through the sole validator/encoder: ten-member source, seven-key
+// nested failure, occurrence with the eight-member inline result, the
+// nineteen-member event and the thirteen-member terminal. The bare seven-key
+// failure as a source report and a legal-ID alias both refuse, and a
+// duplicate cleanup sequence refuses the terminal.
+func TestLibraryRetention(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retained")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	identity := retentionIdentityFixture(strings.Repeat("a", 32))
+	expected := retentionExpectedFixture(t, identity)
+	if err := retentionActionFixture(t, realRetainOps(), expected).initRetention(dir, identity); err != nil {
+		t.Fatal(err)
+	}
+	leaf, ok := lookupRetention("BC-LR:execution:native_stage:library_reader:stream:read")
+	if !ok || leaf.Decision != "access" || leaf.Family != "BC-LR" {
+		t.Fatalf("stage_read leaf = %+v, %v", leaf, ok)
+	}
+	source := retainSourceRecord{
+		Failure: retainFailure{BoundaryID: "BC-LR:execution:native_stage:library_reader:stream:read",
+			Stage: "execution", Resource: "native_stage", Emitter: "library_reader",
+			Predicate: "stream", Check: "read", Reason: "native_stage_read"},
+		Family: "child", Outcome: "failed", Status: "native_stage_read",
+		Observation: 1, Operation: 1, Completed: 1,
+		OriginalExit: exitValue{Unavailable: true}, ProducerExit: exitValue{Unavailable: true},
+		SinkExit: exitValue{Unavailable: true}}
+	result := json.RawMessage(`{"schema":1,"representation":"inline","attempt_id":"` +
+		strings.Repeat("a", 32) + `","exit":1,"exit_known":true,"timed_out":false,"timeout_known":true,"completion":"tree_quiescent"}`)
+	occurrence := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(source), SourceResult: result}
+	// Same-bytes link: these are the exact bytes the native CLI writes to
+	// stderr for this fault (asserted byte-for-byte in TestLibraryStageCLI).
+	wantSource := `{"failure":{"boundary_id":"BC-LR:execution:native_stage:library_reader:stream:read","stage":"execution","resource":"native_stage","emitter":"library_reader","predicate":"stream","check":"read","reason":"native_stage_read"},"family":"child","outcome":"failed","status":"native_stage_read","observation":1,"operation":1,"completed":1,"original_exit":"unavailable","producer_exit":"unavailable","sink_exit":"unavailable"}`
+	if string(occurrence.Source) != wantSource {
+		t.Fatalf("source bytes drifted:\n got %s\nwant %s", occurrence.Source, wantSource)
+	}
+	countKeys := func(data []byte) int {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		return len(m)
+	}
+	if countKeys(occurrence.Source) != 10 {
+		t.Fatalf("source keys = %d, want 10", countKeys(occurrence.Source))
+	}
+	var failureOnly map[string]json.RawMessage
+	if err := json.Unmarshal(occurrence.Source, &failureOnly); err != nil {
+		t.Fatal(err)
+	}
+	var failureFields map[string]json.RawMessage
+	if err := json.Unmarshal(failureOnly["failure"], &failureFields); err != nil {
+		t.Fatal(err)
+	}
+	if len(failureFields) != 7 {
+		t.Fatalf("failure keys = %d, want 7", len(failureFields))
+	}
+	if countKeys(occurrence.SourceResult) != 8 {
+		t.Fatalf("source_result keys = %d, want 8", countKeys(occurrence.SourceResult))
+	}
+	if _, _, err := decodeRetainSourceOccurrence(encodeJSON(occurrence), identity, expected); err != nil {
+		t.Fatalf("occurrence refused: %v", err)
+	}
+	bare := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(source.Failure), SourceResult: result}
+	if _, _, err := decodeRetainSourceOccurrence(encodeJSON(bare), identity, expected); err == nil {
+		t.Fatal("bare seven-key source report accepted")
+	}
+	alias := source
+	alias.Failure.BoundaryID = "BC-LR:prepare:native_inputs:library_reader:inventory:case"
+	alias.Failure.Stage = "prepare"
+	alias.Failure.Resource = "native_inputs"
+	alias.Failure.Predicate = "inventory"
+	alias.Failure.Check = "visit"
+	alias.Failure.Reason = "native_input_case"
+	aliasOccurrence := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(alias), SourceResult: result}
+	if _, _, err := decodeRetainSourceOccurrence(encodeJSON(aliasOccurrence), identity, expected); err == nil {
+		t.Fatal("legal-ID alias accepted")
+	}
+	checkpoint := retainDiagnostic{Schema: 1, Attempt: identity.Attempt, Run: identity.Run,
+		Image: identity.Image, Inputs: identity.Inputs, Protocol: identity.Protocol,
+		Fixture: identity.Fixture, Build: identity.Build, State: "failed", Stage: "after",
+		Operation: 1, Completed: 1, ChildExit: exitValue{Value: 7}, Failure: encodeJSON(source.Failure),
+		OriginalSources: []json.RawMessage{encodeJSON(occurrence)}, SourcePrimary: 1}
+	id, err := retentionActionFixture(t, realRetainOps(), expected).acceptDiagnostic(dir, encodeJSON(checkpoint), 7, nil)
+	if err != nil || id != source.Failure.BoundaryID {
+		t.Fatalf("source admission = %q, %v", id, err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, order, err := decodeEvent(bytes.TrimSuffix(body, []byte("\n")), identity, expected)
+	if err != nil || order != 1 || countKeys(bytes.TrimSuffix(body, []byte("\n"))) != 19 ||
+		event.BoundaryID != source.Failure.BoundaryID || !event.OriginalExit.Unavailable {
+		t.Fatalf("source event = %+v, %v", event, err)
+	}
+	terminal := retainTerminal{Schema: 1, Generation: 1, State: "failed",
+		Primary: mapPrimary(identity.Attempt, 1), Cleanup: []json.RawMessage{mapPrimary(identity.Attempt, 1)},
+		LastStage: "after", LastOperation: 1, ChildExit: exitValue{Value: 7},
+		ArtifactState: "durable", WorkState: "private_retained", EventCount: 1}
+	if err := retentionActionFixture(t, realRetainOps(), expected).finalizeRetention(dir, terminal); err != nil {
+		t.Fatal(err)
+	}
+	store, err := retentionActionFixture(t, realRetainOps(), expected).openRetainStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	materialized, _, readErr := store.terminal()
+	closeErr := store.close()
+	if readErr != nil || closeErr != nil || materialized.ChildExit != (exitValue{Value: 7}) ||
+		!bytes.Equal(materialized.Primary, encodeJSON(event)) {
+		t.Fatalf("terminal reopen = %+v, %v, %v", materialized, readErr, closeErr)
+	}
+	dupTerminal := terminal
+	dupTerminal.Cleanup = []json.RawMessage{mapPrimary(identity.Attempt, 1), mapPrimary(identity.Attempt, 1)}
+	if _, err := decodeTerminal(encodeJSON(dupTerminal), identity, expected); err == nil {
+		t.Fatal("duplicate cleanup sequence accepted")
+	}
+	// Failed cleanup: the refused terminal changes nothing; the finalized
+	// terminal reopens intact from the store.
+	store2, err := retentionActionFixture(t, realRetainOps(), expected).openRetainStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, _, readErr := store2.terminal()
+	closeErr = store2.close()
+	if readErr != nil || closeErr != nil || !bytes.Equal(again.Primary, encodeJSON(event)) || again.ChildExit != (exitValue{Value: 7}) {
+		t.Fatalf("reopen after failed cleanup = %+v, %v, %v", again, readErr, closeErr)
+	}
+	scratch := filepath.Join(dir, "scratch.tmp")
+	if err := os.WriteFile(scratch, []byte("work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(scratch); err != nil {
+		t.Fatal(err)
+	}
+	keep, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+	if err != nil || countKeys(bytes.TrimSuffix(keep, []byte("\n"))) != 19 {
+		t.Fatalf("retained event after cleanup = %v", err)
+	}
+	// Successful cleanup of unrelated work: the retained event and terminal
+	// still reopen.
+	store3, err := retentionActionFixture(t, realRetainOps(), expected).openRetainStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, _, readErr = store3.terminal()
+	closeErr = store3.close()
+	if readErr != nil || closeErr != nil || !bytes.Equal(again.Primary, encodeJSON(event)) {
+		t.Fatalf("reopen after successful cleanup = %+v, %v, %v", again, readErr, closeErr)
+	}
 }

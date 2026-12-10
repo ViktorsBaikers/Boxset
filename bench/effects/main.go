@@ -63,6 +63,9 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if libraryStageRequested(args) {
+		return runLibraryStageArgs(args, os.Stdin, stdout, stderr, "/closure-identity.json")
+	}
 	fs := flag.NewFlagSet("bencheffects", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	out := fs.String("out", "", "measure: directory that receives samples.jsonl")

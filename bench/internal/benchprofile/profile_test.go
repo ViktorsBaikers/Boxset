@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"flag"
+	"fmt"
+	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -919,4 +921,339 @@ func TestRunnerEmittedRecordSet(t *testing.T) {
 	if recs[0].Host.Observations != 1 || recs[2].Host.Observations != 1 || recs[1].Host.Observations != 1 {
 		t.Fatalf("observation counts = %d/%d/%d", recs[0].Host.Observations, recs[1].Host.Observations, recs[2].Host.Observations)
 	}
+}
+
+func libraryTestSource() Source {
+	files := []File{{Path: "main.go", Mode: 420, Bytes: 10, SHA256: strings.Repeat("a", 64)}}
+	data, _ := json.Marshal(files)
+	return Source{Kind: "git", Identity: strings.Repeat("c", 40), ArchiveSHA256: strings.Repeat("b", 64),
+		SourceSHA256: sha256Hex(data), Files: files}
+}
+
+func libraryTestBuild() Build {
+	return Build{GoVersion: "go1.27.2", GOOS: "linux", GOARCH: "amd64", Compiler: "gc", Trimpath: true,
+		GOMAXPROCS: 4, Tags: []string{}, Modules: []Module{}, ModulesHash: sha256Hex([]byte("[]"))}
+}
+
+const libraryTestRun = "bench-20261017T101500Z"
+
+var libraryTestBinary = strings.Repeat("e", 64)
+
+func libraryTestInputs() LibraryInputs {
+	head := libraryTestSource()
+	return LibraryInputs{
+		Schema: 1, Kind: "library", Run: libraryTestRun,
+		ProtocolSHA256: strings.Repeat("a", 64), MapSHA256: strings.Repeat("b", 64),
+		FixtureRecipeSHA256: strings.Repeat("c", 64), FixtureDigest: strings.Repeat("d", 64),
+		GeneratedAPISHA256: strings.Repeat("f", 64), EmbeddedShellSHA256: strings.Repeat("1", 64),
+		ToolchainSHA256: strings.Repeat("2", 64), ProfileDigest: strings.Repeat("3", 64),
+		Head: head, Base: json.RawMessage(`"none"`),
+		Builds: []BuildArtifact{{Role: "head", Leaf: "samples/head.bin", SourceSHA256: head.SourceSHA256,
+			OverlaySHA256: strings.Repeat("4", 64), BinarySHA256: libraryTestBinary, Build: libraryTestBuild()}},
+		BrowserIdentity: strings.Repeat("5", 64),
+		ProducerBindings: []ProducerBinding{{OwnerSlug: "restoration", SliceID: "SLICE-004",
+			AcceptedCheckpoint: strings.Repeat("6", 40), ContractSHA256: strings.Repeat("7", 64), TestSHA256: strings.Repeat("8", 64)}},
+		Cases: []LibraryCase{
+			{ID: "Q01", Profile: "reference", Cache: "cold", Visits: 2, Samples: 10},
+			{ID: "Q07", Profile: "one-core", Cache: "warm", Visits: 3, Samples: 100},
+		},
+		Artifacts:           []ArtifactRef{},
+		BaselineDisposition: "first_candidate",
+		BaselineArtifact:    json.RawMessage(`"none"`),
+	}
+}
+
+func libraryTestStage(state string, at int64) *queue.StageObservation {
+	return &queue.StageObservation{SelectedWorkID: 11, SlotID: 22, Stage: queue.StageDownload,
+		State: state, ObservedAt: at}
+}
+
+func libraryTestObservation() LibraryObservation {
+	return LibraryObservation{Case: "Q07", Visit: 1, Sequence: 1, ProcessRunID: libraryTestRun,
+		Operation: "import", StartNS: 1000, EndNS: 1000, Status: "unknown", Stage: libraryTestStage(queue.StageStarted, 1000)}
+}
+
+func libraryTestHostRecords(t *testing.T) []Record {
+	t.Helper()
+	base, err := DecodeRecord([]byte(v2Before))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]Record, 3)
+	for i, stage := range RecordStages {
+		out[i] = base
+		out[i].Stage = stage
+	}
+	return out
+}
+
+func libraryTestRecordSet(t *testing.T, in LibraryInputs) LibraryRecordSet {
+	t.Helper()
+	obs := []LibraryObservation{libraryTestObservation()}
+	arts := []ArtifactRef{}
+	return LibraryRecordSet{
+		InputsSHA256: in.SHA256(), Run: in.Run, ExecutedBuilds: []string{libraryTestBinary},
+		HostRecords: libraryTestHostRecords(t), Observations: obs, ArtifactObjects: arts,
+		Terminal: LibraryTerminal{Complete: true, Records: 1, Objects: 0,
+			PayloadSHA256: LibraryPayloadSHA256(obs), RawInventorySHA256: LibraryInventorySHA256(arts)},
+	}
+}
+
+// TestLibraryStageRecord: the Library inputs and record set decode strictly,
+// an observation's stage is the queue's own object, and identity, order and
+// terminal mutants refuse at the decoder or the binding.
+func TestLibraryStageRecord(t *testing.T) {
+	in := libraryTestInputs()
+	data, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeLibraryInputs(data)
+	if err != nil {
+		t.Fatalf("DecodeLibraryInputs = %v", err)
+	}
+	if got.SHA256() != in.SHA256() || len(got.Cases) != 2 || got.Cases[1].ID != "Q07" {
+		t.Fatalf("decoded inputs = %+v", got)
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*LibraryInputs)
+	}{
+		{"unknown case", func(v *LibraryInputs) { v.Cases[0].ID = "Q13" }},
+		{"bad profile", func(v *LibraryInputs) { v.Cases[0].Profile = "many" }},
+		{"bad cache", func(v *LibraryInputs) { v.Cases[0].Cache = "hot" }},
+		{"zero visits", func(v *LibraryInputs) { v.Cases[0].Visits = 0 }},
+		{"short hash", func(v *LibraryInputs) { v.ProtocolSHA256 = "abc" }},
+		{"base with first candidate", func(v *LibraryInputs) { v.Base = json.RawMessage(`{}`) }},
+		{"build source mismatch", func(v *LibraryInputs) { v.Builds[0].SourceSHA256 = strings.Repeat("9", 64) }},
+	} {
+		t.Run("inputs/"+tc.name, func(t *testing.T) {
+			v := in
+			v.Cases = append([]LibraryCase(nil), in.Cases...)
+			v.Builds = append([]BuildArtifact(nil), in.Builds...)
+			tc.mut(&v)
+			b, _ := json.Marshal(v)
+			if _, err := DecodeLibraryInputs(b); err == nil {
+				t.Fatalf("mutant %s accepted", tc.name)
+			}
+		})
+	}
+	obs := libraryTestObservation()
+	odata, _ := json.Marshal(obs)
+	gotObs, err := DecodeLibraryObservation(odata)
+	if err != nil || gotObs.Stage == nil || *gotObs.Stage != *obs.Stage {
+		t.Fatalf("DecodeLibraryObservation = %+v, %v", gotObs, err)
+	}
+	bare := obs
+	bare.Stage = nil
+	bare.Status = "success"
+	bdata, _ := json.Marshal(bare)
+	if _, err := DecodeLibraryObservation(bdata); err != nil {
+		t.Fatalf("stageless observation refused: %v", err)
+	}
+	for _, tc := range []struct{ name, data string }{
+		{"unknown key", strings.Replace(string(odata), `"case":"Q07"`, `"case":"Q07","extra":1`, 1)},
+		{"missing counters key", strings.Replace(string(odata), `"probes":0,`, ``, 1)},
+		{"null status", strings.Replace(string(odata), `"status":"unknown"`, `"status":null`, 1)},
+		{"duplicate case", strings.Replace(string(odata), `"case":"Q07"`, `"case":"Q07","case":"Q01"`, 1)},
+		{"stage extra field", strings.Replace(string(odata), `"observedAt":1000`, `"observedAt":1000,"member":1`, 1)},
+		{"stage status mismatch", strings.Replace(string(odata), `"status":"unknown"`, `"status":"success"`, 1)},
+		{"bad case", strings.Replace(string(odata), `"case":"Q07"`, `"case":"Q99"`, 1)},
+		{"end before start", strings.Replace(string(odata), `"end_ns":1000`, `"end_ns":999`, 1)},
+		{"nonzero counters on stage", strings.Replace(string(odata), `"probes":0`, `"probes":1`, 1)},
+	} {
+		t.Run("observation/"+tc.name, func(t *testing.T) {
+			if _, err := DecodeLibraryObservation([]byte(tc.data)); err == nil {
+				t.Fatalf("mutant %s accepted: %s", tc.name, tc.data)
+			}
+		})
+	}
+	rs := libraryTestRecordSet(t, in)
+	rdata, _ := json.Marshal(rs)
+	gotRS, err := DecodeLibraryRecordSet(rdata)
+	if err != nil {
+		t.Fatalf("DecodeLibraryRecordSet = %v", err)
+	}
+	if err := gotRS.BindInputs(in); err != nil {
+		t.Fatalf("BindInputs = %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*LibraryRecordSet)
+	}{
+		{"foreign inputs digest", func(v *LibraryRecordSet) { v.InputsSHA256 = strings.Repeat("9", 64) }},
+		{"foreign build", func(v *LibraryRecordSet) { v.ExecutedBuilds = []string{strings.Repeat("9", 64)} }},
+		{"undeclared visit", func(v *LibraryRecordSet) { v.Observations[0].Visit = 99 }},
+		{"foreign process", func(v *LibraryRecordSet) { v.Observations[0].ProcessRunID = "bench-20261017T101501Z" }},
+		{"foreign host run", func(v *LibraryRecordSet) {
+			v.HostRecords = append([]Record(nil), v.HostRecords...)
+			v.HostRecords[0].Run = "bench-20261017T101501Z"
+		}},
+	} {
+		t.Run("binding/"+tc.name, func(t *testing.T) {
+			v := rs
+			v.Observations = []LibraryObservation{rs.Observations[0]}
+			tc.mut(&v)
+			v.Terminal.PayloadSHA256 = LibraryPayloadSHA256(v.Observations)
+			if err := v.BindInputs(in); err == nil {
+				t.Fatalf("mutant %s accepted", tc.name)
+			}
+		})
+	}
+	t.Run("recordset/duplicate sequence", func(t *testing.T) {
+		v := rs
+		v.Observations = []LibraryObservation{obs, obs}
+		v.Terminal.Records = 2
+		v.Terminal.PayloadSHA256 = LibraryPayloadSHA256(v.Observations)
+		b, _ := json.Marshal(v)
+		if _, err := DecodeLibraryRecordSet(b); err == nil {
+			t.Fatal("duplicate sequence accepted")
+		}
+	})
+	t.Run("recordset/terminal count", func(t *testing.T) {
+		v := rs
+		v.Terminal.Records = 2
+		b, _ := json.Marshal(v)
+		if _, err := DecodeLibraryRecordSet(b); err == nil {
+			t.Fatal("terminal count accepted")
+		}
+	})
+	t.Run("recordset/host order", func(t *testing.T) {
+		v := rs
+		v.HostRecords = []Record{rs.HostRecords[1], rs.HostRecords[0], rs.HostRecords[2]}
+		b, _ := json.Marshal(v)
+		if _, err := DecodeLibraryRecordSet(b); err == nil {
+			t.Fatal("host order accepted")
+		}
+	})
+}
+
+// TestLibraryProfile: each admitted profile variant creates, reads back and
+// emits a binding record set; an unadmitted profile refuses.
+// Scope honesty: these cohorts exercise the profile enum and the
+// create/readback/emission wire only. They observe no runner, GOMAXPROCS or
+// cgroup facts (SPIKE-003 absent), so any AC-028 effective-profile claim
+// stays with the runner slice, not this test.
+func TestLibraryProfile(t *testing.T) {
+	for _, profile := range []string{"reference", "one-core", "tight"} {
+		t.Run(profile, func(t *testing.T) {
+			in := libraryTestInputs()
+			in.Cases = []LibraryCase{{ID: "Q01", Profile: profile, Cache: "cold", Visits: 2, Samples: 10}}
+			data, _ := json.Marshal(in)
+			got, err := DecodeLibraryInputs(data)
+			if err != nil {
+				t.Fatalf("create/readback %s: %v", profile, err)
+			}
+			if got.Cases[0].Profile != profile {
+				t.Fatalf("profile = %s, want %s", got.Cases[0].Profile, profile)
+			}
+			rs := libraryTestRecordSet(t, got)
+			rs.Observations[0].Case = "Q01"
+			rs.Terminal.PayloadSHA256 = LibraryPayloadSHA256(rs.Observations)
+			rdata, _ := json.Marshal(rs)
+			gotRS, err := DecodeLibraryRecordSet(rdata)
+			if err != nil {
+				t.Fatalf("emit/readback %s: %v", profile, err)
+			}
+			if err := gotRS.BindInputs(got); err != nil {
+				t.Fatalf("bind %s: %v", profile, err)
+			}
+		})
+	}
+	t.Run("refusal", func(t *testing.T) {
+		in := libraryTestInputs()
+		in.Cases = []LibraryCase{{ID: "Q01", Profile: "many-cores", Cache: "cold", Visits: 2, Samples: 10}}
+		data, _ := json.Marshal(in)
+		if _, err := DecodeLibraryInputs(data); err == nil {
+			t.Fatal("unadmitted profile accepted")
+		}
+	})
+	t.Run("comparison required accepts", func(t *testing.T) {
+		in := libraryTestInputs()
+		in.BaselineDisposition = "comparison_required"
+		in.Base = json.RawMessage(mustMarshalJSON(t, libraryTestSource()))
+		in.BaselineArtifact = json.RawMessage(mustMarshalJSON(t, ArtifactRef{Run: libraryTestRun, Leaf: "inputs.json", SHA256: strings.Repeat("8", 64)}))
+		data, _ := json.Marshal(in)
+		if _, err := DecodeLibraryInputs(data); err != nil {
+			t.Fatalf("comparison_required refused: %v", err)
+		}
+	})
+	t.Run("comparison required rejects absent base", func(t *testing.T) {
+		in := libraryTestInputs()
+		in.BaselineDisposition = "comparison_required"
+		data, _ := json.Marshal(in)
+		if _, err := DecodeLibraryInputs(data); err == nil {
+			t.Fatal("comparison_required with none base accepted")
+		}
+	})
+	fmt.Println("LIBRARY-PROFILE-PASS")
+}
+
+func mustMarshalJSON(t *testing.T, v any) string {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// TestLibraryArtifact: artifact objects emit and read back bound to the
+// terminal inventory; bad hashes, duplicate leaves, traversal leaves and
+// terminal mutants refuse.
+func TestLibraryArtifact(t *testing.T) {
+	in := libraryTestInputs()
+	ref := ArtifactRef{Run: libraryTestRun, Leaf: "samples/trace.bin", SHA256: strings.Repeat("9", 64)}
+	rs := libraryTestRecordSet(t, in)
+	rs.ArtifactObjects = []ArtifactRef{ref}
+	rs.Terminal.Objects = 1
+	rs.Terminal.RawInventorySHA256 = LibraryInventorySHA256(rs.ArtifactObjects)
+	data, _ := json.Marshal(rs)
+	got, err := DecodeLibraryRecordSet(data)
+	if err != nil {
+		t.Fatalf("DecodeLibraryRecordSet = %v", err)
+	}
+	if len(got.ArtifactObjects) != 1 || got.ArtifactObjects[0] != ref {
+		t.Fatalf("artifacts = %+v", got.ArtifactObjects)
+	}
+	if err := got.BindInputs(in); err != nil {
+		t.Fatalf("BindInputs = %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*LibraryRecordSet)
+	}{
+		{"bad hash", func(v *LibraryRecordSet) { v.ArtifactObjects[0].SHA256 = "xyz" }},
+		{"duplicate leaf", func(v *LibraryRecordSet) {
+			v.ArtifactObjects = []ArtifactRef{ref, ref}
+			v.Terminal.Objects = 2
+		}},
+		{"traversal leaf", func(v *LibraryRecordSet) { v.ArtifactObjects[0].Leaf = "../escape.bin" }},
+		{"inventory mismatch", func(v *LibraryRecordSet) { v.Terminal.RawInventorySHA256 = strings.Repeat("7", 64) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := rs
+			v.ArtifactObjects = append([]ArtifactRef(nil), rs.ArtifactObjects...)
+			tc.mut(&v)
+			if tc.name != "inventory mismatch" {
+				v.Terminal.RawInventorySHA256 = LibraryInventorySHA256(v.ArtifactObjects)
+			}
+			b, _ := json.Marshal(v)
+			if _, err := DecodeLibraryRecordSet(b); err == nil {
+				t.Fatalf("mutant %s accepted", tc.name)
+			}
+		})
+	}
+	t.Run("terminal duplicate key", func(t *testing.T) {
+		bad := strings.Replace(string(data), `"terminal":{"complete":true`, `"terminal":{"complete":true,"complete":true`, 1)
+		if _, err := DecodeLibraryRecordSet([]byte(bad)); err == nil {
+			t.Fatal("duplicate terminal key accepted")
+		}
+	})
+	t.Run("terminal null field", func(t *testing.T) {
+		bad := strings.Replace(string(data), `"records":1`, `"records":null`, 1)
+		if _, err := DecodeLibraryRecordSet([]byte(bad)); err == nil {
+			t.Fatal("null terminal field accepted")
+		}
+	})
 }

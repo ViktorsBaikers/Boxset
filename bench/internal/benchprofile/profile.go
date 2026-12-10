@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"io"
 	"os"
 	"path/filepath"
@@ -1158,4 +1159,651 @@ func DecodeBaselineManifest(data []byte) (BaselineManifest, error) {
 		return m, err
 	}
 	return m, nil
+}
+
+// Library wire inputs and record set: the strict documents a Library run
+// declares before action and the observations it retains after. They reuse
+// the closure Source, Build, BuildArtifact and ArtifactRef types above; the
+// stage field of an observation is the queue's own StageObservation, never a
+// copied shadow of it.
+
+const (
+	LibraryInputsMax    = 33554432
+	LibraryRecordMax    = 65536
+	LibrarySamplesMax   = 33554432
+	LibraryObsMax       = 100000
+	LibraryCasesMax     = 256
+	LibraryBindingsMax  = 64
+	LibraryArtifactsMax = 128
+)
+
+// ProducerBinding is one admitted producer's checkpoint binding.
+type ProducerBinding struct {
+	OwnerSlug          string `json:"owner_slug"`
+	SliceID            string `json:"slice_id"`
+	AcceptedCheckpoint string `json:"accepted_checkpoint"`
+	ContractSHA256     string `json:"contract_sha256"`
+	TestSHA256         string `json:"test_sha256"`
+}
+
+// LibraryCase is one predeclared Library case with its frozen inventory.
+type LibraryCase struct {
+	ID      string `json:"id"`
+	Profile string `json:"profile"`
+	Cache   string `json:"cache"`
+	Visits  int64  `json:"visits"`
+	Samples int64  `json:"samples"`
+}
+
+// LibraryInputs is the frozen Library input bundle written before action.
+// Base and BaselineArtifact each hold either their object or the literal
+// string "none", according to BaselineDisposition.
+type LibraryInputs struct {
+	Schema              int64             `json:"schema"`
+	Kind                string            `json:"kind"`
+	Run                 string            `json:"run"`
+	ProtocolSHA256      string            `json:"protocol_sha256"`
+	MapSHA256           string            `json:"map_sha256"`
+	FixtureRecipeSHA256 string            `json:"fixture_recipe_sha256"`
+	FixtureDigest       string            `json:"fixture_digest"`
+	GeneratedAPISHA256  string            `json:"generated_api_sha256"`
+	EmbeddedShellSHA256 string            `json:"embedded_shell_sha256"`
+	ToolchainSHA256     string            `json:"toolchain_sha256"`
+	ProfileDigest       string            `json:"profile_digest"`
+	Head                Source            `json:"head"`
+	Base                json.RawMessage   `json:"base"`
+	Builds              []BuildArtifact   `json:"builds"`
+	BrowserIdentity     string            `json:"browser_identity"`
+	ProducerBindings    []ProducerBinding `json:"producer_bindings"`
+	Cases               []LibraryCase     `json:"cases"`
+	Artifacts           []ArtifactRef     `json:"artifacts"`
+	BaselineDisposition string            `json:"baseline_disposition"`
+	BaselineArtifact    json.RawMessage   `json:"baseline_artifact"`
+}
+
+// LibraryCounters are the actual counters a stage observation carries. The
+// live queue stage carries none, so a stage record's counters stay zero:
+// absence is recorded as zero counters, never invented work.
+type LibraryCounters struct {
+	ReadBytes    int64 `json:"read_bytes"`
+	WrittenBytes int64 `json:"written_bytes"`
+	Probes       int64 `json:"probes"`
+	Syncs        int64 `json:"syncs"`
+}
+
+// LibraryObservation is one Library observation. Stage is the sole optional
+// producer stage field and stays absent on non-stage observations.
+type LibraryObservation struct {
+	Case         string                  `json:"case"`
+	Visit        int64                   `json:"visit"`
+	Sequence     int64                   `json:"sequence"`
+	ProcessRunID string                  `json:"process_run_id"`
+	Operation    string                  `json:"operation"`
+	StartNS      int64                   `json:"start_ns"`
+	EndNS        int64                   `json:"end_ns"`
+	Status       string                  `json:"status"`
+	Counters     LibraryCounters         `json:"counters"`
+	Stage        *queue.StageObservation `json:"stage,omitempty"`
+}
+
+// LibraryTerminal closes a record set: complete, with the counts and digests
+// of exactly the observations and artifact objects retained beside it.
+type LibraryTerminal struct {
+	Complete           bool   `json:"complete"`
+	Records            int64  `json:"records"`
+	Objects            int64  `json:"objects"`
+	PayloadSHA256      string `json:"payload_sha256"`
+	RawInventorySHA256 string `json:"raw_inventory_sha256"`
+}
+
+// LibraryRecordSet is one complete Library record set bound to its inputs.
+type LibraryRecordSet struct {
+	InputsSHA256    string               `json:"inputs_sha256"`
+	Run             string               `json:"run"`
+	ExecutedBuilds  []string             `json:"executed_builds"`
+	HostRecords     []Record             `json:"host_records"`
+	Observations    []LibraryObservation `json:"observations"`
+	ArtifactObjects []ArtifactRef        `json:"artifact_objects"`
+	Terminal        LibraryTerminal      `json:"terminal"`
+	samplesBytes    int64
+	samplesCount    int
+	samplesInit     bool
+}
+
+// ValidLibraryCaseID reports whether s is one fixed case Q01..Q12.
+func ValidLibraryCaseID(s string) bool {
+	if len(s) != 3 || s[0] != 'Q' || s[1] < '0' || s[1] > '1' {
+		return false
+	}
+	if s[1] == '0' {
+		return s[2] >= '1' && s[2] <= '9'
+	}
+	return s[2] >= '0' && s[2] <= '2'
+}
+
+func libraryToken(s string, max int) bool {
+	if s == "" || len(s) > max {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func libraryArtifactValid(a ArtifactRef) bool {
+	if !ValidRunName(a.Run) || !closureHash(a.SHA256) || a.Leaf == "" || len(a.Leaf) > 256 ||
+		strings.HasPrefix(a.Leaf, "/") || strings.ContainsAny(a.Leaf, "\\\n\r") {
+		return false
+	}
+	for _, part := range strings.Split(a.Leaf, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func libraryInputsValid(in LibraryInputs) error {
+	bad := Invalid("library_inputs_malformed")
+	if in.Schema != 1 || in.Kind != "library" || !ValidRunName(in.Run) {
+		return bad
+	}
+	for _, h := range []string{in.ProtocolSHA256, in.MapSHA256, in.FixtureRecipeSHA256, in.FixtureDigest,
+		in.GeneratedAPISHA256, in.EmbeddedShellSHA256, in.ToolchainSHA256, in.ProfileDigest, in.BrowserIdentity} {
+		if !closureHash(h) {
+			return bad
+		}
+	}
+	if !closureSourceValid(in.Head) {
+		return bad
+	}
+	baseSource := ""
+	switch in.BaselineDisposition {
+	case "comparison_required":
+		if !validClosureSourceRaw(in.Base) {
+			return bad
+		}
+		var base Source
+		if err := json.Unmarshal(in.Base, &base); err != nil {
+			return bad
+		}
+		baseSource = base.SourceSHA256
+		var ref ArtifactRef
+		if err := closureDecode(in.BaselineArtifact, &ref, reflect.TypeFor[ArtifactRef](), 65536, "library_inputs"); err != nil || !libraryArtifactValid(ref) {
+			return bad
+		}
+	case "first_candidate":
+		if string(in.Base) != `"none"` || string(in.BaselineArtifact) != `"none"` {
+			return bad
+		}
+	default:
+		return bad
+	}
+	if len(in.Builds) == 0 || len(in.Builds) > 64 {
+		return bad
+	}
+	seenBuild := map[string]bool{}
+	for _, b := range in.Builds {
+		if !libraryToken(b.Role, 64) || seenBuild[b.Role] || b.Leaf == "" || len(b.Leaf) > 256 ||
+			(b.SourceSHA256 != in.Head.SourceSHA256 && b.SourceSHA256 != baseSource) ||
+			!closureHash(b.SourceSHA256) || !closureHash(b.OverlaySHA256) || !closureHash(b.BinarySHA256) ||
+			!closureBuildValid(b.Build) {
+			return bad
+		}
+		seenBuild[b.Role] = true
+	}
+	if len(in.ProducerBindings) > LibraryBindingsMax {
+		return bad
+	}
+	for _, p := range in.ProducerBindings {
+		if !libraryToken(p.OwnerSlug, 64) || !libraryToken(p.SliceID, 64) ||
+			(!IsLowerHex(p.AcceptedCheckpoint, 40) && !closureHash(p.AcceptedCheckpoint)) ||
+			!closureHash(p.ContractSHA256) || !closureHash(p.TestSHA256) {
+			return bad
+		}
+	}
+	if len(in.Cases) == 0 || len(in.Cases) > LibraryCasesMax {
+		return bad
+	}
+	seenCase := map[string]bool{}
+	for _, c := range in.Cases {
+		switch c.Profile {
+		case "reference", "one-core", "tight":
+		default:
+			return bad
+		}
+		switch c.Cache {
+		case "cold", "warm", "restore", "miss", "public_shell":
+		default:
+			return bad
+		}
+		if !ValidLibraryCaseID(c.ID) || seenCase[c.ID] || c.Visits < 1 || c.Visits > LibraryObsMax ||
+			c.Samples < 1 || c.Samples > LibrarySamplesMax {
+			return bad
+		}
+		seenCase[c.ID] = true
+	}
+	if len(in.Artifacts) > LibraryArtifactsMax {
+		return bad
+	}
+	seenLeaf := map[string]bool{}
+	for _, a := range in.Artifacts {
+		if !libraryArtifactValid(a) || seenLeaf[a.Leaf] {
+			return bad
+		}
+		seenLeaf[a.Leaf] = true
+	}
+	return nil
+}
+
+// SHA256 is the canonical digest of the inputs: the digest a record set
+// binds itself to.
+func (in LibraryInputs) SHA256() string {
+	data, err := json.Marshal(in)
+	if err != nil {
+		return ""
+	}
+	return sha256Hex(data)
+}
+
+// Case returns the one predeclared case with id.
+func (in LibraryInputs) Case(id string) (LibraryCase, bool) {
+	for _, c := range in.Cases {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return LibraryCase{}, false
+}
+
+// DecodeLibraryInputs strictly decodes one frozen Library input bundle.
+func DecodeLibraryInputs(data []byte) (LibraryInputs, error) {
+	var in LibraryInputs
+	if err := closureDecode(data, &in, reflect.TypeFor[LibraryInputs](), LibraryInputsMax, "library_inputs"); err != nil {
+		return in, err
+	}
+	if err := libraryInputsValid(in); err != nil {
+		return in, err
+	}
+	return in, nil
+}
+
+// scanLibraryObject returns the members of one JSON object: no duplicate
+// key, no null value and nothing after the object.
+func scanLibraryObject(data []byte, reason string) (map[string]json.RawMessage, error) {
+	bad := Invalid(reason + "_malformed")
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, bad
+	}
+	seen := make(map[string]json.RawMessage)
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, bad
+		}
+		k, ok := kt.(string)
+		if !ok {
+			return nil, bad
+		}
+		if _, dup := seen[k]; dup {
+			return nil, bad
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return nil, bad
+		}
+		seen[k] = raw
+	}
+	if tok, err = dec.Token(); err != nil || tok != json.Delim('}') {
+		return nil, bad
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, Invalid(reason + "_trailing")
+	}
+	return seen, nil
+}
+
+func libraryKeysExact(seen map[string]json.RawMessage, keys []string, reason string) error {
+	if len(seen) != len(keys) {
+		return Invalid(reason + "_incomplete")
+	}
+	for _, k := range keys {
+		if _, ok := seen[k]; !ok {
+			return Invalid(reason + "_incomplete")
+		}
+	}
+	return nil
+}
+
+func libraryStrictUnmarshal(data []byte, v any, reason string) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return Invalid(reason + "_malformed")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Invalid(reason + "_trailing")
+	}
+	return nil
+}
+
+var libraryObservationKeys = []string{"case", "visit", "sequence", "process_run_id", "operation", "start_ns", "end_ns", "status", "counters"}
+
+// DecodeLibraryObservation strictly decodes one observation: exactly the
+// observation keys, the stage key only with the queue stage object, and no
+// null, duplicate or trailing bytes anywhere.
+func DecodeLibraryObservation(data []byte) (LibraryObservation, error) {
+	var obs LibraryObservation
+	if len(data) > LibraryRecordMax {
+		return obs, Invalid("library_observation_oversized")
+	}
+	seen, err := scanLibraryObject(data, "library_observation")
+	if err != nil {
+		return obs, err
+	}
+	for k := range seen {
+		if k == "stage" {
+			continue
+		}
+		found := false
+		for _, want := range libraryObservationKeys {
+			found = found || k == want
+		}
+		if !found {
+			return obs, Invalid("library_observation_unexpected")
+		}
+	}
+	for _, k := range libraryObservationKeys {
+		if _, ok := seen[k]; !ok {
+			return obs, Invalid("library_observation_incomplete")
+		}
+	}
+	counters, err := scanLibraryObject(seen["counters"], "library_observation")
+	if err != nil {
+		return obs, err
+	}
+	if err := libraryKeysExact(counters, []string{"read_bytes", "written_bytes", "probes", "syncs"}, "library_observation"); err != nil {
+		return obs, err
+	}
+	if raw, ok := seen["stage"]; ok {
+		stageSeen, err := scanLibraryObject(raw, "library_observation")
+		if err != nil {
+			return obs, err
+		}
+		for k := range stageSeen {
+			switch k {
+			case "selectedWorkId", "slotId", "stage", "state", "reason", "observedAt":
+			default:
+				return obs, Invalid("library_observation_unexpected")
+			}
+		}
+		for _, k := range []string{"selectedWorkId", "slotId", "stage", "state", "observedAt"} {
+			if _, ok := stageSeen[k]; !ok {
+				return obs, Invalid("library_observation_incomplete")
+			}
+		}
+	}
+	if err := libraryStrictUnmarshal(data, &obs, "library_observation"); err != nil {
+		return obs, err
+	}
+	if err := obs.validShape(); err != nil {
+		return obs, err
+	}
+	return obs, nil
+}
+
+func (o LibraryObservation) validShape() error {
+	bad := Invalid("library_observation_malformed")
+	if !ValidLibraryCaseID(o.Case) || o.Visit < 1 || o.Visit > 4294967295 || o.Sequence < 1 || o.Sequence > LibraryObsMax ||
+		o.ProcessRunID == "" || len(o.ProcessRunID) > 128 || strings.ContainsAny(o.ProcessRunID, " \n\r\t") ||
+		!libraryToken(o.Operation, 64) || o.StartNS < 0 || o.EndNS < o.StartNS ||
+		o.Counters.ReadBytes < 0 || o.Counters.WrittenBytes < 0 || o.Counters.Probes < 0 || o.Counters.Syncs < 0 {
+		return bad
+	}
+	switch o.Status {
+	case "success", "failed", "unknown":
+	default:
+		return bad
+	}
+	if o.Stage != nil {
+		if o.Counters.ReadBytes != 0 || o.Counters.WrittenBytes != 0 || o.Counters.Probes != 0 || o.Counters.Syncs != 0 {
+			return bad
+		}
+		if err := queue.ValidateStage(*o.Stage); err != nil {
+			return Invalid("stage_identity_invalid")
+		}
+		want := map[string]string{queue.StageFinished: "success", queue.StageFailed: "failed", queue.StageStarted: "unknown"}[o.Stage.State]
+		if o.StartNS != o.Stage.ObservedAt || o.EndNS != o.Stage.ObservedAt || o.Status != want {
+			return bad
+		}
+	}
+	return nil
+}
+
+// LibraryPayloadSHA256 is the digest of the canonical observation lines a
+// terminal closes over.
+func LibraryPayloadSHA256(obs []LibraryObservation) string {
+	h := sha256.New()
+	for _, o := range obs {
+		data, err := json.Marshal(o)
+		if err != nil {
+			return ""
+		}
+		h.Write(data)
+		h.Write([]byte("\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// SamplesBytes is the running retained size of the observations: computed
+// once, then maintained by NoteAppended, so appends never remarshal the set.
+func (rs *LibraryRecordSet) SamplesBytes() int64 {
+	if rs.samplesInit && rs.samplesCount == len(rs.Observations) {
+		return rs.samplesBytes
+	}
+	var total int64
+	for _, o := range rs.Observations {
+		data, err := json.Marshal(o)
+		if err != nil {
+			continue
+		}
+		total += int64(len(data)) + 1
+	}
+	rs.samplesBytes, rs.samplesCount, rs.samplesInit = total, len(rs.Observations), true
+	return total
+}
+
+// NoteAppended records one appended observation's encoded size. External
+// appends invalidate the cache by count and force one recompute.
+func (rs *LibraryRecordSet) NoteAppended(n int64) {
+	if rs.samplesInit && rs.samplesCount == len(rs.Observations)-1 {
+		rs.samplesBytes += n
+		rs.samplesCount++
+	}
+}
+
+// LibraryInventorySHA256 is the digest of the canonical artifact objects a
+// terminal closes over.
+func LibraryInventorySHA256(refs []ArtifactRef) string {
+	if refs == nil {
+		refs = []ArtifactRef{}
+	}
+	data, err := json.Marshal(refs)
+	if err != nil {
+		return ""
+	}
+	return sha256Hex(data)
+}
+
+func (rs LibraryRecordSet) validShape() error {
+	bad := Invalid("library_record_set_malformed")
+	if !closureHash(rs.InputsSHA256) || !ValidRunName(rs.Run) || len(rs.ExecutedBuilds) == 0 || len(rs.ExecutedBuilds) > LibraryBindingsMax ||
+		len(rs.HostRecords) != 3 || len(rs.Observations) > LibraryObsMax || len(rs.ArtifactObjects) > LibraryArtifactsMax {
+		return bad
+	}
+	seenBuild := map[string]bool{}
+	for _, b := range rs.ExecutedBuilds {
+		if !closureHash(b) || seenBuild[b] {
+			return bad
+		}
+		seenBuild[b] = true
+	}
+	for i, h := range rs.HostRecords {
+		if h.Stage != stages[i] {
+			return bad
+		}
+		if err := h.validShape(); err != nil {
+			return bad
+		}
+	}
+	streams := map[string]int64{}
+	total := 0
+	for _, o := range rs.Observations {
+		if err := o.validShape(); err != nil {
+			return err
+		}
+		data, err := json.Marshal(o)
+		if err != nil || len(data) > LibraryRecordMax {
+			return Invalid("library_record_set_oversized")
+		}
+		total += len(data) + 1
+		key := o.Case + "|" + o.ProcessRunID + "|" + o.Operation + "|" + itoa(o.Visit)
+		if prev, ok := streams[key]; ok && o.Sequence <= prev {
+			return Invalid("stage_order_invalid")
+		}
+		streams[key] = o.Sequence
+	}
+	if total > LibrarySamplesMax {
+		return Invalid("library_record_set_oversized")
+	}
+	seenLeaf := map[string]bool{}
+	for _, a := range rs.ArtifactObjects {
+		if !libraryArtifactValid(a) || seenLeaf[a.Leaf] {
+			return bad
+		}
+		seenLeaf[a.Leaf] = true
+	}
+	t := rs.Terminal
+	if !t.Complete || t.Records != int64(len(rs.Observations)) || t.Objects != int64(len(rs.ArtifactObjects)) ||
+		t.PayloadSHA256 != LibraryPayloadSHA256(rs.Observations) || t.RawInventorySHA256 != LibraryInventorySHA256(rs.ArtifactObjects) {
+		return bad
+	}
+	return nil
+}
+
+func itoa(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+// BindInputs requires the set to name one frozen input bundle: its digest,
+// run, executed builds and every observation's case and visit.
+func (rs LibraryRecordSet) BindInputs(in LibraryInputs) error {
+	if rs.InputsSHA256 != in.SHA256() || rs.Run != in.Run {
+		return Invalid("stage_identity_invalid")
+	}
+	allowed := map[string]bool{}
+	for _, b := range in.Builds {
+		allowed[b.BinarySHA256] = true
+	}
+	for _, b := range rs.ExecutedBuilds {
+		if !allowed[b] {
+			return Invalid("stage_identity_invalid")
+		}
+	}
+	for _, h := range rs.HostRecords {
+		if h.Run != in.Run {
+			return Invalid("stage_identity_invalid")
+		}
+	}
+	for _, o := range rs.Observations {
+		c, ok := in.Case(o.Case)
+		if !ok || o.Visit < 1 || o.Visit > c.Visits {
+			return Invalid("stage_identity_invalid")
+		}
+		if o.ProcessRunID != in.Run {
+			return Invalid("stage_identity_invalid")
+		}
+	}
+	return rs.validShape()
+}
+
+// DecodeLibraryRecordSet strictly decodes one complete Library record set.
+func DecodeLibraryRecordSet(data []byte) (LibraryRecordSet, error) {
+	var rs LibraryRecordSet
+	if len(data) > LibrarySamplesMax {
+		return rs, Invalid("library_record_set_oversized")
+	}
+	seen, err := scanLibraryObject(data, "library_record_set")
+	if err != nil {
+		return rs, err
+	}
+	if err := libraryKeysExact(seen, []string{"inputs_sha256", "run", "executed_builds", "host_records", "observations", "artifact_objects", "terminal"}, "library_record_set"); err != nil {
+		return rs, err
+	}
+	type wire struct {
+		InputsSHA256    string            `json:"inputs_sha256"`
+		Run             string            `json:"run"`
+		ExecutedBuilds  []string          `json:"executed_builds"`
+		HostRecords     []json.RawMessage `json:"host_records"`
+		Observations    []json.RawMessage `json:"observations"`
+		ArtifactObjects []ArtifactRef     `json:"artifact_objects"`
+		Terminal        LibraryTerminal   `json:"terminal"`
+	}
+	var w wire
+	if err := libraryStrictUnmarshal(data, &w, "library_record_set"); err != nil {
+		return rs, err
+	}
+	if err := closureDecode(seen["terminal"], &rs.Terminal, reflect.TypeFor[LibraryTerminal](), 65536, "library_record_set"); err != nil {
+		return rs, err
+	}
+	if err := closureDecode(seen["artifact_objects"], &rs.ArtifactObjects, reflect.TypeFor[[]ArtifactRef](), LibrarySamplesMax, "library_record_set"); err != nil {
+		return rs, err
+	}
+	rs.InputsSHA256, rs.Run, rs.ExecutedBuilds, rs.ArtifactObjects, rs.Terminal = w.InputsSHA256, w.Run, w.ExecutedBuilds, w.ArtifactObjects, w.Terminal
+	if rs.ExecutedBuilds == nil || rs.ArtifactObjects == nil {
+		return rs, Invalid("library_record_set_malformed")
+	}
+	for _, raw := range w.HostRecords {
+		rec, err := DecodeRecord(raw)
+		if err != nil {
+			return rs, Invalid("library_record_set_malformed")
+		}
+		rs.HostRecords = append(rs.HostRecords, rec)
+	}
+	rs.Observations = []LibraryObservation{}
+	for _, raw := range w.Observations {
+		obs, err := DecodeLibraryObservation(raw)
+		if err != nil {
+			return rs, err
+		}
+		rs.Observations = append(rs.Observations, obs)
+	}
+	if err := rs.validShape(); err != nil {
+		return rs, err
+	}
+	return rs, nil
 }

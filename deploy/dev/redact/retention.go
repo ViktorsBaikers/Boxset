@@ -34,6 +34,7 @@ const (
 	retainHostLeaves     = 618
 	retainChildLeaves    = 95
 	retainTotalLeaves    = 713
+	retainLibraryLeaves  = 30
 	retainMaxRecord      = 2048
 	retainMaxEvents      = 256
 	retainMaxEventsBytes = 262144
@@ -262,6 +263,40 @@ BC-SAMPLES	serialize	checkpoint	replace	safe_diagnostic	write=checkpoint complet
 // retentionPendingTSV is the one base/Wanted row beyond the original 712-leaf
 // map: the predecessor retirement of a successful pending successor.
 const retentionPendingTSV = `BD-RETAIN-FINAL	retention	terminal	unlink	pending_predecessor	status=exact proven pending predecessor unlink fails after successful exchange and successor directory-Sync	retain`
+
+// retentionLibraryTSV is the finite Library native-provider table: the
+// thirty BC-LR leaves the read-only native stage reader emits, each with its
+// table-fixed offline decision. Registration here is their only membership.
+const retentionLibraryTSV = `BC-LR	prepare	native_cli	library_cli	contract	parse=malformed or unknown flag or flag-value parse fails	parser
+BC-LR	prepare	native_cli	library_cli	contract	conflict=duplicate or mixed mode or positional or output option rejected	parser
+BC-LR	prepare	native_cli	library_cli	contract	case=parsed case outside the fixed Q01..Q12 vocabulary	parser
+BC-LR	prepare	native_cli	library_cli	contract	visit=parsed visit zero or overflow or noncanonical positive uint32 rejected	parser
+BC-LR	prepare	native_inputs	library_reader	contract	read=actual first-record read fails	access
+BC-LR	prepare	native_inputs	library_reader	contract	framing=absent or partial first LF record rejected	parser
+BC-LR	prepare	native_inputs	library_reader	contract	shape=canonical LibraryInputs decoder rejects the input fields	parser
+BC-LR	prepare	native_stdin	library_reader	bounded	bytes=total stdin exceeds its byte cap	protocol
+BC-LR	prepare	native_inputs	library_reader	inventory	case=legal CLI case absent from the frozen inputs inventory	identity
+BC-LR	prepare	native_inputs	library_reader	inventory	visit=visit outside the selected frozen case inventory	identity
+BC-LR	prepare	native_identity	library_reader	binding	read=fixed authoritative identity reader fails	access
+BC-LR	prepare	native_identity	library_reader	binding	shape=identity decoder rejects malformed or duplicate or over-cap identity	parser
+BC-LR	prepare	native_identity	library_reader	binding	acquisition=authoritative identity differs in run or attempt or image or inputs or protocol or fixture or build	identity
+BC-LR	prepare	native_identity	library_reader	binding	producer=producer checkpoint or contract or executed-build binding differs	identity
+BC-LR	execution	native_stage	library_reader	stream	read=actual stage read fails after a valid first record and identity	access
+BC-LR	execution	native_stage	library_reader	stream	framing=partial or trailing non-LF stage record rejected	parser
+BC-LR	execution	native_stage	library_reader	stream	shape=canonical stage decoder rejects malformed or duplicate fields	parser
+BC-LR	execution	native_stage	library_reader	bounded	record=stage record exceeds its byte cap	protocol
+BC-LR	execution	native_stage	library_reader	bounded	count=stage count exceeds its finite inventory	protocol
+BC-LR	execution	native_stage	library_reader	inventory	empty=EOF without a positive stage inventory rejected	protocol
+BC-LR	execution	native_adapter	library_adapter	stage	identity=adapter rejects wrong operation or member or publication or process or input or case binding	identity
+BC-LR	execution	native_adapter	library_adapter	stage	order=adapter rejects duplicate or regressing sequence or missing edge or illegal completion	protocol
+BC-LR	execution	native_adapter	library_adapter	stage	clock=adapter rejects an invalid same-process interval or cross-process pairing	identity
+BC-LR	execution	native_adapter	library_adapter	stage	bounds=adapter rejects counter or aggregate bound overflow	protocol
+BC-LR	execution	native_adapter	library_adapter	stage	evidence=adapter rejects missing task or all-obligation or handoff evidence	protocol
+BC-LR	execution	native_adapter	library_reader	dispatch	failure=adapter invocation operational failure outside the five classified validation errors	child
+BC-LR	serialize	native_stdout	library_writer	record	encode=canonical serialization call propagates without alternate output	protocol
+BC-LR	serialize	native_stdout	library_writer	bounded	record=encoded observation exceeds its byte cap	protocol
+BC-LR	serialize	native_stdout	library_writer	bounded	bytes=encoded output aggregate exceeds its byte cap	protocol
+BC-LR	serialize	native_stdout	library_writer	stream	write=actual stdout write fails or short-writes	transport`
 
 const retentionOperationTSV = `BD-RETAIN-WRITE	retention	diagnostics	close	store_root	status=owned store directory release fails	retain
 BD-AUTHORITY	prepare	manifest,p,h,q,r,w1,w2,w3,w4,w5,w6,w7,runner	close	construction_handles	status=owned no-follow construction handle release fails	retain
@@ -515,8 +550,9 @@ func expandRetention(rows []retentionRow) ([]retentionLeaf, error) {
 var (
 	retentionRows      = mustRetentionRows()
 	retentionTable     = mustRetentionLeaves(retentionRows)
+	retentionLibraryTable = mustRetentionLibraryLeaves()
 	retentionOperations = mustRetentionOperations()
-	retentionByID      = retentionIndex(retentionTable, retentionOperations)
+	retentionByID      = retentionIndex(retentionTable, retentionOperations, retentionLibraryTable)
 	retentionDecisions = map[string]bool{
 		"prepare": true, "access": true, "parser": true, "identity": true, "eligibility": true,
 		"protocol": true, "child": true, "transport": true, "terminal": true, "cleanup": true,
@@ -529,7 +565,7 @@ var (
 	retentionOutcomes = map[string]bool{
 		"failed": true, "unavailable": true, "ineligible": true, "interrupted": true,
 	}
-	retentionStages = retentionStageSet(retentionTable)
+	retentionStages = retentionStageSet(append(append([]retentionLeaf{}, retentionTable...), retentionLibraryTable...))
 )
 
 // observation_auto is a private input spelling; retained events use observation.
@@ -578,6 +614,24 @@ func mustRetentionOperations() []retentionLeaf {
 	leaves, err := expandRetention(rows)
 	if err != nil {
 		panic(err)
+	}
+	return leaves
+}
+
+// mustRetentionLibraryLeaves expands the separately registered Library
+// native-provider table. It is indexed beside the closure table for lookup
+// but never counted in the closure 618/95/713 partition.
+func mustRetentionLibraryLeaves() []retentionLeaf {
+	rows, err := parseRetentionRows(retentionLibraryTSV)
+	if err != nil {
+		panic(err)
+	}
+	leaves, err := expandRetention(rows)
+	if err != nil {
+		panic(err)
+	}
+	if len(leaves) != retainLibraryLeaves || countPrefix(leaves, "BC-LR") != retainLibraryLeaves {
+		panic("library native-provider leaf count drifted")
 	}
 	return leaves
 }
@@ -2476,6 +2530,9 @@ func runRetainWithOps(args []string, environ []string, stdin io.Reader, stdout i
 		}
 		for _, l := range retentionTable {
 			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision) // the exit status is the report
+		}
+		for _, l := range retentionLibraryTable {
+			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision)
 		}
 		return exitOK
 	case "check":
