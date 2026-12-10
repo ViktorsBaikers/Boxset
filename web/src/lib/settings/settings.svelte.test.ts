@@ -373,6 +373,31 @@ test('a ptp indexer keeps its kind on enable', async () => {
 	expect(input.kind).toBe('ptp');
 });
 
+test('a torrentpotato indexer keeps its kind and profile on enable', async () => {
+	const potatoIndexer = {
+		...structuredClone(configuredIndexer),
+		kind: 'torrentpotato',
+		name: 'TorrentPotato',
+		enabled: false,
+		sizeUnit: 'binary_mebibytes',
+		sourceContractDigest: '4c02087e22a490117ef9862b1a8342e87b7c9978'
+	};
+	api.indexers.mockResolvedValue([potatoIndexer]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.updateIndexer.mockResolvedValue({ ...potatoIndexer, enabled: true });
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.click(page.getByRole('button', { name: 'Enable TorrentPotato' }));
+	await expect.element(page.getByText('Saved TorrentPotato.')).toBeVisible();
+	const input = api.updateIndexer.mock.calls[0][1] as {
+		kind: string;
+		sizeUnit?: string;
+		sourceContractDigest?: string;
+	};
+	expect(input.kind).toBe('torrentpotato');
+	expect(input.sizeUnit).toBe('binary_mebibytes');
+	expect(input.sourceContractDigest).toBe('4c02087e22a490117ef9862b1a8342e87b7c9978');
+});
+
 test('enabling a failed indexer names the test failure', async () => {
 	api.indexers.mockResolvedValue([{ ...structuredClone(configuredIndexer), enabled: false }]);
 	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));

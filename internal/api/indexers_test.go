@@ -101,6 +101,23 @@ func (f *ptpIndexerFake) TestPTPIndexer(context.Context, int64) (IndexerCapabili
 	return IndexerCapability{Protocol: "torrent", Representation: "ptp"}, IndexerStatus{State: "ok"}, nil
 }
 
+// torrentpotatoIndexerFake is the torrentpotato arm of the route harness: it
+// proves the test route dispatches to TestTorrentPotatoIndexer, not the feed
+// Test.
+type torrentpotatoIndexerFake struct {
+	*indexerFake
+	err   error
+	calls int
+}
+
+func (f *torrentpotatoIndexerFake) TestTorrentPotatoIndexer(context.Context, int64) (IndexerCapability, IndexerStatus, error) {
+	f.calls++
+	if f.err != nil {
+		return IndexerCapability{}, IndexerStatus{State: "failed"}, f.err
+	}
+	return IndexerCapability{Protocol: "torrent", Representation: "torrentpotato"}, IndexerStatus{State: "ok"}, nil
+}
+
 func indexerServer(t *testing.T, svc *indexerFake, rights ...string) *httptest.Server {
 	t.Helper()
 	return indexerServerWith(t, svc, rights...)
@@ -413,7 +430,7 @@ func TestBTNFieldSchemaAndProblems(t *testing.T) {
 			apiKeyKind = field.Kind
 		}
 	}
-	if len(kindOptions) != 6 || kindOptions[2] != "btn" || kindOptions[3] != "filelist" || kindOptions[4] != "hdbit" || kindOptions[5] != "ptp" {
+	if len(kindOptions) != 7 || kindOptions[2] != "btn" || kindOptions[3] != "filelist" || kindOptions[4] != "hdbit" || kindOptions[5] != "ptp" || kindOptions[6] != "torrentpotato" {
 		t.Fatalf("kind options = %v", kindOptions)
 	}
 	if apiKeyKind != "secret" {
@@ -471,7 +488,7 @@ func TestHDBitsFieldSchemaAndProblems(t *testing.T) {
 			kindOptions = field.Options
 		}
 	}
-	if len(kindOptions) != 6 || kindOptions[5] != "ptp" {
+	if len(kindOptions) != 7 || kindOptions[5] != "ptp" || kindOptions[6] != "torrentpotato" {
 		t.Fatalf("kind options = %v, want ptp offered", kindOptions)
 	}
 	if kinds["username"] != "secret" || kinds["passkey"] != "secret" {
@@ -535,6 +552,64 @@ func TestPTPTestRoute(t *testing.T) {
 		var problem Problem
 		if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &problem); code != want.status || problem.Code != want.code {
 			t.Fatalf("refused ptp test = %d %+v, want %d %s", code, problem, want.status, want.code)
+		}
+	}
+}
+
+// TestTorrentPotatoFieldSchemaAndProblems proves the schema-driven form
+// offers the torrentpotato kind with its digest-bound sizeUnit options and
+// write-only username/passkey fields, and the TorrentPotato refusals map to
+// their typed HTTP problems.
+func TestTorrentPotatoFieldSchemaAndProblems(t *testing.T) {
+	kinds := map[string]string{}
+	var unitOptions []string
+	for _, field := range IndexerFieldSchema() {
+		kinds[field.Name] = field.Kind
+		if field.Name == "sizeUnit" {
+			unitOptions = field.Options
+		}
+	}
+	if len(unitOptions) != 2 || unitOptions[0] != "binary_mebibytes" || unitOptions[1] != "decimal_megabytes" {
+		t.Fatalf("sizeUnit options = %v, want the admitted closed pair", unitOptions)
+	}
+	if kinds["username"] != "secret" || kinds["passkey"] != "secret" || kinds["sourceContractDigest"] != "text" {
+		t.Fatalf("torrentpotato fields = username %q passkey %q digest %q", kinds["username"], kinds["passkey"], kinds["sourceContractDigest"])
+	}
+	for err, want := range map[error]struct {
+		status int
+		code   string
+	}{
+		indexer.ErrTorrentPotatoAuth:           {http.StatusUnprocessableEntity, "provider_auth_failed"},
+		indexer.ErrTorrentPotatoQuota:          {http.StatusTooManyRequests, "provider_quota_exceeded"},
+		indexer.ErrTorrentPotatoProfileUnknown: {http.StatusUnprocessableEntity, "capability_unsupported"},
+	} {
+		problem, ok := indexerProblem(err).(*Problem)
+		if !ok || problem.Status != want.status || problem.Code != want.code {
+			t.Fatalf("problem for %v = %+v, want %d %s", err, indexerProblem(err), want.status, want.code)
+		}
+	}
+}
+
+// TestTorrentPotatoTestRoute proves the live test route dispatches to the
+// torrentpotato arm and maps its refusals to their typed problems.
+func TestTorrentPotatoTestRoute(t *testing.T) {
+	fake := &torrentpotatoIndexerFake{indexerFake: &indexerFake{}}
+	ts := indexerServerWith(t, fake, auth.RightProvidersManage)
+	var test IndexerTest
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &test); code != 200 || test.Capabilities.Representation != "torrentpotato" || fake.calls != 1 {
+		t.Fatalf("torrentpotato test = %d %+v calls %d, want 200 torrentpotato via the torrentpotato arm", code, test, fake.calls)
+	}
+	for err, want := range map[error]struct {
+		status int
+		code   string
+	}{
+		indexer.ErrTorrentPotatoAuth:  {http.StatusUnprocessableEntity, "provider_auth_failed"},
+		indexer.ErrTorrentPotatoQuota: {http.StatusTooManyRequests, "provider_quota_exceeded"},
+	} {
+		fake.err = err
+		var problem Problem
+		if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &problem); code != want.status || problem.Code != want.code {
+			t.Fatalf("refused torrentpotato test = %d %+v, want %d %s", code, problem, want.status, want.code)
 		}
 	}
 }

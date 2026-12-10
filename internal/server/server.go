@@ -562,6 +562,8 @@ func (s *Server) SearchIndexer(ctx context.Context, id int64, query string) (ind
 		result, err = b.Indexer.HDBitsQuery(ctx, indexer.SourceID(id), indexer.HDBitsFilter{Text: query})
 	case "ptp":
 		result, err = b.Indexer.PTPQuery(ctx, indexer.SourceID(id), indexer.PTPFilter{Text: query})
+	case "torrentpotato":
+		result, err = b.Indexer.TorrentPotatoQuery(ctx, indexer.SourceID(id), indexer.TorrentPotatoFilter{Text: query})
 	default:
 		result, err = b.Indexer.Search(ctx, indexer.SourceID(id), query)
 	}
@@ -1306,6 +1308,7 @@ func (s *Server) SaveIndexer(ctx context.Context, in api.IndexerInput, id int64)
 	saved, err := b.Indexer.Save(ctx, indexer.SaveInput{
 		ID: indexer.SourceID(id), Key: in.Key, Name: in.Name, Kind: in.Kind, BaseURL: in.BaseURL,
 		APIPath: in.APIPath, APIKey: in.APIKey, Username: in.Username, Passkey: in.Passkey, Enabled: in.Enabled,
+		SizeUnit: in.SizeUnit, SourceContractDigest: in.SourceContractDigest,
 		APILimit: in.APILimit, APIWindowSeconds: in.APIWindowSeconds,
 		GrabLimit: in.GrabLimit, GrabWindowSeconds: in.GrabWindowSeconds, ExpectedRevision: in.ExpectedRevision,
 	})

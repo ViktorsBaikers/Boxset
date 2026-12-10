@@ -367,4 +367,57 @@ func TestM06ProviderSchema(t *testing.T) {
 			t.Fatal("untested ptp search was sent")
 		}
 	})
+
+	t.Run("torrentpotato representation dispatch and stored capability", func(t *testing.T) {
+		captured := &potatoCaptured{}
+		srv := potatoServer(t, captured, func(q url.Values) (int, string) { return 0, potatoEnvelope(potatoEntry(int64(9), nil)) })
+		defer srv.Close()
+		source, db := potatoTestSource(t)
+		saved := savePotato(t, source, srv.URL)
+		caps, _, err := source.Test(t.Context(), saved.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enabled := enablePotato(t, source, saved)
+		result, err := source.Search(t.Context(), enabled.ID, "neutral")
+		if err != nil || result.State != "complete" {
+			t.Fatalf("dispatched torrentpotato search = %+v err %v, want a complete TorrentPotato answer", result, err)
+		}
+		if captured.method != "GET" || captured.path != "/" || captured.query.Get("search") != "neutral" {
+			t.Fatalf("torrentpotato search reached the feed path: %s %s %s", captured.method, captured.path, captured.raw)
+		}
+		if captured.auth != potatoWantAuth || strings.Contains(captured.raw, "apikey") || strings.Contains(captured.raw, potatoPass) {
+			t.Fatalf("torrentpotato search credential placement wrong: auth %q query %q", captured.auth, captured.raw)
+		}
+		if len(result.Releases) != 1 || result.Releases[0].SizeBytes != 2097152 {
+			t.Fatalf("dispatched releases = %+v, want one exact binary-converted row", result.Releases)
+		}
+		var capability storedb.IndexerCapability
+		if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+			row, err := storedb.New(tx).GetIndexerCapability(t.Context(), int64(saved.ID))
+			capability = row
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var storedCaps Capabilities
+		if err := json.Unmarshal([]byte(capability.Payload), &storedCaps); err != nil {
+			t.Fatal(err)
+		}
+		if storedCaps.Representation != "torrentpotato" || caps.Representation != "torrentpotato" || capability.Representation != "torrentpotato" {
+			t.Fatalf("representation = %q %q", storedCaps.Representation, capability.Representation)
+		}
+		if storedCaps.Protocol != "torrent" || storedCaps.SizeUnit != potatoBinaryProfile.SizeUnit || storedCaps.SourceContractDigest != potatoBinaryProfile.SourceContractDigest {
+			t.Fatalf("stored caps = %+v", storedCaps)
+		}
+		rawSource, _ := potatoTestSource(t)
+		raw := savePotato(t, rawSource, srv.URL)
+		before := captured.count
+		if _, err := rawSource.Search(t.Context(), raw.ID, "neutral"); !errors.Is(err, ErrSourceDisabled) {
+			t.Fatalf("untested torrentpotato search err = %v, want ErrSourceDisabled", err)
+		}
+		if captured.count != before {
+			t.Fatal("untested torrentpotato search was sent")
+		}
+	})
 }

@@ -4927,3 +4927,119 @@ func TestPTPConsumerDispatch(t *testing.T) {
 		t.Fatalf("refused ptp search sent: %d->%d", before, sends)
 	}
 }
+
+// TestTorrentPotatoConsumerDispatch proves one TorrentPotato source reaches
+// every consumer arm (SearchIndexer, the queue machine re-search closure,
+// TestTorrentPotatoIndexer and the RSS pass) over Basic-auth search GETs only
+// with zero feed GETs, and that a caps-absent or stale-capability source
+// refuses typed without a send.
+func TestTorrentPotatoConsumerDispatch(t *testing.T) {
+	ctx := t.Context()
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("potato-user:secret-pass"))
+	var sends, feedGets int
+	var lastMethod, lastPath string
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sends++
+		lastMethod, lastPath = r.Method, r.URL.Path
+		if r.URL.Query().Get("search") == "" && r.URL.Query().Get("imdbid") == "" {
+			feedGets++
+		}
+		if r.Header.Get("Authorization") != wantAuth || strings.Contains(r.URL.RawQuery, "secret-pass") || strings.Contains(r.URL.RawQuery, "apikey") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"results":[{"release_name":"Neutral.Movie.7.1080p","download_url":"magnet:?xt=urn:btih:ABCDEF0123","details_url":"https://peer.test/details/7","size":2,"publish_date":"2024-01-02 03:04:05","seeders":7,"leechers":3}]}`)
+	}))
+	defer stub.Close()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := indexer.New(db, outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	}), secret.New(db, dir), indexer.Config{})
+	server, err := newServer(fakeDist(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Attach(Backend{DB: db, Indexer: source})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "torrentpotato", Name: "TorrentPotato Tracker", Kind: "torrentpotato", BaseURL: stub.URL, APIPath: "/api",
+		Username: "potato-user", Passkey: "secret-pass",
+		SizeUnit: "binary_mebibytes", SourceContractDigest: "4c02087e22a490117ef9862b1a8342e87b7c9978",
+		APILimit: 100, APIWindowSeconds: 3600, GrabLimit: 10, GrabWindowSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := sends
+	if _, err := server.SearchIndexer(ctx, int64(saved.ID), "neutral"); !errors.Is(err, indexer.ErrSourceDisabled) {
+		t.Fatalf("caps-absent torrentpotato search err = %v, want ErrSourceDisabled", err)
+	}
+	if sends != before {
+		t.Fatalf("caps-absent torrentpotato search sent: %d->%d", before, sends)
+	}
+	if _, _, err := source.Test(ctx, saved.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := source.Get(ctx, saved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled, err := source.Save(ctx, indexer.SaveInput{
+		ID: got.ID, Key: got.Key, Name: got.Name, Kind: got.Kind, BaseURL: got.BaseURL,
+		APIPath: got.APIPath, Enabled: true, SizeUnit: got.SizeUnit, SourceContractDigest: got.SourceContractDigest,
+		APILimit: got.APILimit, APIWindowSeconds: got.APIWindowSeconds,
+		GrabLimit: got.GrabLimit, GrabWindowSeconds: got.GrabWindowSeconds,
+		ExpectedRevision: got.ConfigRevision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := server.SearchIndexer(ctx, int64(enabled.ID), "neutral")
+	if err != nil || len(result.Releases) != 1 {
+		t.Fatalf("SearchIndexer = %+v err %v, want one TorrentPotato release", result, err)
+	}
+	if result.Releases[0].SizeBytes != 2097152 {
+		t.Fatalf("converted size = %d, want exact binary mebibytes", result.Releases[0].SizeBytes)
+	}
+	if err := indexerSearch(source)(ctx, int64(enabled.ID), "neutral"); err != nil {
+		t.Fatalf("machine re-search err = %v", err)
+	}
+	caps, _, err := server.TestTorrentPotatoIndexer(ctx, int64(enabled.ID))
+	if err != nil || caps.Representation != "torrentpotato" || caps.SizeUnit != "binary_mebibytes" {
+		t.Fatalf("TestTorrentPotatoIndexer caps = %+v err %v, want torrentpotato binary profile", caps, err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1705028645, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := decision.NewEngine(parser, func() time.Time { return time.Unix(1705028645, 0) })
+	outcome := rssHandler(func() *indexer.Source { return source }, db, engine, parser).Run(ctx, nil)
+	if outcome.Result != jobs.Succeeded {
+		t.Fatalf("rss outcome = %+v, want succeeded", outcome)
+	}
+	if lastMethod != "GET" || lastPath != "/" {
+		t.Fatalf("rss wire = %s %s, want GET /", lastMethod, lastPath)
+	}
+	if feedGets != 0 {
+		t.Fatalf("torrentpotato consumer made %d feed GETs without a search form, want 0", feedGets)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE indexer_status SET config_revision = config_revision + 1 WHERE source_id = ?`, int64(enabled.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before = sends
+	if _, err := server.SearchIndexer(ctx, int64(enabled.ID), "neutral"); !errors.Is(err, indexer.ErrSourceDisabled) {
+		t.Fatalf("stale-capability torrentpotato search err = %v, want ErrSourceDisabled", err)
+	}
+	if sends != before {
+		t.Fatalf("refused torrentpotato search sent: %d->%d", before, sends)
+	}
+}

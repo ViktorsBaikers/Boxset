@@ -97,6 +97,9 @@ func (s *Source) Test(ctx context.Context, id SourceID) (Capabilities, Status, e
 	if row.Kind == ptpKind {
 		return s.PTPTest(ctx, id)
 	}
+	if row.Kind == torrentpotatoKind {
+		return s.TorrentPotatoTest(ctx, id)
+	}
 	caps, err := s.test(ctx, row)
 	if err != nil {
 		status, _ := s.recordTest(ctx, row, nil, err)
@@ -243,6 +246,9 @@ func (s *Source) RSS(ctx context.Context, id SourceID, storedMinutes int, park f
 	if row.Kind == ptpKind {
 		return s.PTPRSS(ctx, id, storedMinutes, park)
 	}
+	if row.Kind == torrentpotatoKind {
+		return s.TorrentPotatoRSS(ctx, id, storedMinutes, park)
+	}
 	if row.Enabled == 0 {
 		return RSSResult{}, ErrSourceDisabled
 	}
@@ -381,7 +387,7 @@ func (s *Source) acceptSearch(ctx context.Context, tx *sql.Tx, plan searchPlan) 
 	if err != nil {
 		return 0, ErrSourceNotFound
 	}
-	if row.Kind == btnKind || row.Kind == filelistKind || row.Kind == hdbitKind || row.Kind == ptpKind {
+	if row.Kind == btnKind || row.Kind == filelistKind || row.Kind == hdbitKind || row.Kind == ptpKind || row.Kind == torrentpotatoKind {
 		return 0, ErrCapabilityUnsupported
 	}
 	status, err := q.GetIndexerStatus(ctx, row.ID)
@@ -523,7 +529,7 @@ func (s *Source) RunFollow(ctx context.Context, workID int64, guard func(context
 		if err := tx.QueryRowContext(ctx, `SELECT kind FROM indexer_config WHERE id = ?`, search.SourceID).Scan(&kind); err != nil {
 			return fmt.Errorf("%w: follow source", ErrRevisionConflict)
 		}
-		if kind == btnKind || kind == filelistKind || kind == hdbitKind || kind == ptpKind {
+		if kind == btnKind || kind == filelistKind || kind == hdbitKind || kind == ptpKind || kind == torrentpotatoKind {
 			return ErrCapabilityUnsupported
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT id, query FROM indexer_query WHERE search_id = ? ORDER BY id LIMIT 1`, searchID).
@@ -585,7 +591,7 @@ func (s *Source) RunFollow(ctx context.Context, workID int64, guard func(context
 		}
 		return RSSResult{}, err
 	}
-	if row.Kind == btnKind || row.Kind == filelistKind || row.Kind == hdbitKind || row.Kind == ptpKind {
+	if row.Kind == btnKind || row.Kind == filelistKind || row.Kind == hdbitKind || row.Kind == ptpKind || row.Kind == torrentpotatoKind {
 		return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, ErrCapabilityUnsupported
 	}
 	var status storedb.IndexerStatus
@@ -1281,6 +1287,9 @@ func (s *Source) Search(ctx context.Context, id SourceID, text string) (RSSResul
 	if row.Kind == ptpKind {
 		return s.PTPQuery(ctx, id, PTPFilter{Text: text})
 	}
+	if row.Kind == torrentpotatoKind {
+		return s.TorrentPotatoQuery(ctx, id, TorrentPotatoFilter{Text: text})
+	}
 	if row.Enabled == 0 {
 		return RSSResult{}, ErrSourceDisabled
 	}
@@ -1679,6 +1688,9 @@ func (s *Source) FetchArtifact(ctx context.Context, id ReleaseID, revision int64
 	}
 	if row.Kind == ptpKind {
 		return ArtifactFetch{}, fmt.Errorf("%w: ptp download auth unverified", ErrCapabilityUnsupported)
+	}
+	if row.Kind == torrentpotatoKind {
+		return ArtifactFetch{}, fmt.Errorf("%w: torrentpotato download auth unverified", ErrCapabilityUnsupported)
 	}
 	locator := strings.TrimSpace(artifact.Locator)
 	if artifact.Kind == "magnet" || strings.HasPrefix(strings.ToLower(locator), "magnet:") {

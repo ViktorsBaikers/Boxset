@@ -91,25 +91,30 @@ func Purpose(key string) string {
 // Indexer is one configured source as the API exposes it. It never carries the
 // API key: SecretID names the encrypted record and Masked is the only display.
 type Indexer struct {
-	ID                 SourceID `json:"id"`
-	Key                string   `json:"key"`
-	Name               string   `json:"name"`
-	Kind               string   `json:"kind"`
-	BaseURL            string   `json:"baseUrl"`
-	APIPath            string   `json:"apiPath"`
-	SecretID           int64    `json:"-"`
-	Masked             string   `json:"masked"`
-	Unreadable         bool     `json:"unreadable,omitempty"`
-	Enabled            bool     `json:"enabled"`
-	Priority           int      `json:"priority"`
-	ConfigRevision     int64    `json:"configRevision"`
-	CapabilityRevision int64    `json:"capabilityRevision"`
-	APILimit           uint32   `json:"apiLimit"`
-	APIWindowSeconds   uint32   `json:"apiWindowSeconds"`
-	GrabLimit          uint32   `json:"grabLimit"`
-	GrabWindowSeconds  uint32   `json:"grabWindowSeconds"`
-	CreatedAt          int64    `json:"createdAt"`
-	UpdatedAt          int64    `json:"updatedAt"`
+	ID      SourceID `json:"id"`
+	Key     string   `json:"key"`
+	Name    string   `json:"name"`
+	Kind    string   `json:"kind"`
+	BaseURL string   `json:"baseUrl"`
+	APIPath string   `json:"apiPath"`
+	// SizeUnit and SourceContractDigest carry the torrentpotato-only
+	// producer profile (empty for every other kind); the digest is public
+	// contract evidence, never a credential.
+	SizeUnit             string `json:"sizeUnit,omitempty"`
+	SourceContractDigest string `json:"sourceContractDigest,omitempty"`
+	SecretID             int64  `json:"-"`
+	Masked               string `json:"masked"`
+	Unreadable           bool   `json:"unreadable,omitempty"`
+	Enabled              bool   `json:"enabled"`
+	Priority             int    `json:"priority"`
+	ConfigRevision       int64  `json:"configRevision"`
+	CapabilityRevision   int64  `json:"capabilityRevision"`
+	APILimit             uint32 `json:"apiLimit"`
+	APIWindowSeconds     uint32 `json:"apiWindowSeconds"`
+	GrabLimit            uint32 `json:"grabLimit"`
+	GrabWindowSeconds    uint32 `json:"grabWindowSeconds"`
+	CreatedAt            int64  `json:"createdAt"`
+	UpdatedAt            int64  `json:"updatedAt"`
 }
 
 // SaveInput is one create or compare-and-swap edit. An empty APIKey keeps the
@@ -132,13 +137,20 @@ type SaveInput struct {
 	// entries from the admitted vocabulary. No column persists it yet (the
 	// HDBits codec precedent: validation ships, persistence waits for a
 	// migration slice), so it is validated here and never silently widened.
-	RequiredFlags     []string
-	Enabled           bool
-	APILimit          uint32
-	APIWindowSeconds  uint32
-	GrabLimit         uint32
-	GrabWindowSeconds uint32
-	ExpectedRevision  int64
+	RequiredFlags []string
+	// SizeUnit and SourceContractDigest are the torrentpotato-only producer
+	// profile, bound together by ValidateTorrentPotatoProfile. No column
+	// persists them yet; Save records the validated pair in the capability
+	// payload at the current configuration revision, and any later config
+	// edit makes that payload stale so the send refuses until retested.
+	SizeUnit             string
+	SourceContractDigest string
+	Enabled              bool
+	APILimit             uint32
+	APIWindowSeconds     uint32
+	GrabLimit            uint32
+	GrabWindowSeconds    uint32
+	ExpectedRevision     int64
 }
 
 // Status is one source's health.
@@ -171,6 +183,10 @@ type Capabilities struct {
 	// AnimeCategories names the advertised categories whose provider label
 	// carries the anime token. It is derived from that label, never a default.
 	AnimeCategories []int `json:"animeCategories,omitempty"`
+	// SizeUnit and SourceContractDigest are the torrentpotato-only producer
+	// profile the capability was recorded under. Empty for other kinds.
+	SizeUnit             string `json:"sizeUnit,omitempty"`
+	SourceContractDigest string `json:"sourceContractDigest,omitempty"`
 }
 
 // Mode is one search mode the source answered about. Params is the advertised
@@ -376,6 +392,19 @@ func (s *Source) saveTx(ctx context.Context, tx *sql.Tx, in SaveInput) (Indexer,
 			if err != nil {
 				return err
 			}
+			if in.Kind == torrentpotatoKind {
+				profile, profileErr := ValidateTorrentPotatoProfile(in.SizeUnit, in.SourceContractDigest)
+				if profileErr != nil {
+					return fmt.Errorf("%w: %v", ErrInvalidInput, profileErr)
+				}
+				if _, err := s.potatoStoreProfileTx(ctx, tx, row, profile); err != nil {
+					return err
+				}
+				row, err = q.GetIndexer(ctx, id)
+				if err != nil {
+					return err
+				}
+			}
 			out, err = s.view(ctx, tx, row)
 			return err
 		}
@@ -412,7 +441,13 @@ func (s *Source) saveTx(ctx context.Context, tx *sql.Tx, in SaveInput) (Indexer,
 				return err
 			}
 		}
-		unchanged := secretID == row.SecretID &&
+		profileUnchanged := true
+		if in.Kind == torrentpotatoKind {
+			stored, profileErr := potatoProfileOfTx(ctx, tx, row)
+			profileUnchanged = profileErr == nil && stored.SizeUnit == strings.TrimSpace(in.SizeUnit) &&
+				stored.SourceContractDigest == strings.TrimSpace(in.SourceContractDigest)
+		}
+		unchanged := profileUnchanged && secretID == row.SecretID &&
 			row.Name == in.Name && row.Kind == in.Kind &&
 			strings.TrimRight(row.BaseUrl, "/") == strings.TrimRight(in.BaseURL, "/") &&
 			row.ApiPath == normalizePath(in.APIPath) &&
@@ -451,6 +486,17 @@ func (s *Source) saveTx(ctx context.Context, tx *sql.Tx, in SaveInput) (Indexer,
 				return fmt.Errorf("%w: name %q already exists", ErrInvalidInput, in.Name)
 			}
 			return err
+		}
+		if in.Kind == torrentpotatoKind {
+			profile, profileErr := ValidateTorrentPotatoProfile(in.SizeUnit, in.SourceContractDigest)
+			if profileErr != nil {
+				return fmt.Errorf("%w: %v", ErrInvalidInput, profileErr)
+			}
+			revision, err := s.potatoStoreProfileTx(ctx, tx, updated, profile)
+			if err != nil {
+				return err
+			}
+			updated.CapabilityRevision = revision
 		}
 		if err := q.UpsertIndexerStatus(ctx, storedb.UpsertIndexerStatusParams{
 			SourceID: updated.ID, State: "unknown", Reason: "", ConfigRevision: updated.ConfigRevision,
@@ -498,8 +544,15 @@ func (s *Source) view(ctx context.Context, tx *sql.Tx, row storedb.IndexerConfig
 		// and the surface names the credential unreadable.
 		unreadable = true
 	}
+	profile := TorrentPotatoProfile{}
+	if row.Kind == torrentpotatoKind {
+		// Best effort like the mask above: a missing or stale payload leaves
+		// the profile empty here and refuses typed at send time instead.
+		profile, _ = potatoProfileOfTx(ctx, tx, row)
+	}
 	return Indexer{
 		ID: SourceID(row.ID), Key: row.Key, Name: row.Name, Kind: row.Kind,
+		SizeUnit: profile.SizeUnit, SourceContractDigest: profile.SourceContractDigest,
 		BaseURL: row.BaseUrl, APIPath: row.ApiPath, SecretID: row.SecretID, Masked: masked,
 		Unreadable: unreadable, Enabled: row.Enabled == 1, Priority: int(row.Priority),
 		ConfigRevision: row.ConfigRevision, CapabilityRevision: row.CapabilityRevision,
@@ -680,6 +733,10 @@ func validateSave(in SaveInput) error {
 		return errors.New("indexer: requiredFlags only apply to ptp")
 	case len(in.RequiredFlags) > maxPTPRequiredFlags:
 		return errors.New("indexer: requiredFlags over bound")
+	case (in.SizeUnit != "" || in.SourceContractDigest != "") && in.Kind != torrentpotatoKind:
+		return errors.New("indexer: sizeUnit and sourceContractDigest only apply to torrentpotato")
+	case in.Kind == torrentpotatoKind && (in.SizeUnit == "" || in.SourceContractDigest == ""):
+		return errors.New("indexer: torrentpotato needs sizeUnit and sourceContractDigest")
 	case in.BaseURL == "" || len(in.BaseURL) > 2048:
 		return errors.New("indexer: invalid base url")
 	case len(normalizePath(in.APIPath)) > 512:
@@ -696,6 +753,11 @@ func validateSave(in SaveInput) error {
 	if _, err := ValidatePTPRequiredFlags(in.RequiredFlags); err != nil {
 		return err
 	}
+	if in.Kind == torrentpotatoKind {
+		if _, err := ValidateTorrentPotatoProfile(in.SizeUnit, in.SourceContractDigest); err != nil {
+			return err
+		}
+	}
 	parsed, err := url.Parse(in.BaseURL)
 	if err != nil || parsed.User != nil || parsed.RawQuery != "" {
 		return errors.New("indexer: base url must not carry userinfo or a query")
@@ -706,7 +768,7 @@ func validateSave(in SaveInput) error {
 // pairKind reports whether a kind seals a username:passkey pair as one
 // credential instead of an api key.
 func pairKind(kind string) bool {
-	return kind == filelistKind || kind == hdbitKind || kind == ptpKind
+	return kind == filelistKind || kind == hdbitKind || kind == ptpKind || kind == torrentpotatoKind
 }
 
 func normalizePath(path string) string {

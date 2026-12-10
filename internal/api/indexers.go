@@ -14,40 +14,46 @@ import (
 // Indexer is one configured source as the settings surface reads it. The API key
 // never appears: masked names the retained credential only.
 type Indexer struct {
-	ID                 int64  `json:"id" minimum:"1"`
-	Key                string `json:"key" minLength:"1" maxLength:"128"`
-	Name               string `json:"name" minLength:"1" maxLength:"256"`
-	Kind               string `json:"kind" enum:"newznab,torznab,btn,filelist,hdbit,ptp"`
-	BaseURL            string `json:"baseUrl" minLength:"1" maxLength:"2048"`
-	APIPath            string `json:"apiPath" minLength:"1" maxLength:"512"`
-	Masked             string `json:"masked" maxLength:"32"`
-	Unreadable         bool   `json:"unreadable,omitempty"`
-	Enabled            bool   `json:"enabled"`
-	Priority           int    `json:"priority" minimum:"1" maximum:"1000"`
-	ConfigRevision     int64  `json:"configRevision" minimum:"1"`
-	CapabilityRevision int64  `json:"capabilityRevision" minimum:"0"`
-	APILimit           uint32 `json:"apiLimit" minimum:"1" maximum:"1000000"`
-	APIWindowSeconds   uint32 `json:"apiWindowSeconds" minimum:"1" maximum:"604800"`
-	GrabLimit          uint32 `json:"grabLimit" minimum:"1" maximum:"1000000"`
-	GrabWindowSeconds  uint32 `json:"grabWindowSeconds" minimum:"1" maximum:"604800"`
+	ID      int64  `json:"id" minimum:"1"`
+	Key     string `json:"key" minLength:"1" maxLength:"128"`
+	Name    string `json:"name" minLength:"1" maxLength:"256"`
+	Kind    string `json:"kind" enum:"newznab,torznab,btn,filelist,hdbit,ptp,torrentpotato"`
+	BaseURL string `json:"baseUrl" minLength:"1" maxLength:"2048"`
+	APIPath string `json:"apiPath" minLength:"1" maxLength:"512"`
+	// SizeUnit and SourceContractDigest are the torrentpotato-only producer
+	// profile; empty for every other kind.
+	SizeUnit             string `json:"sizeUnit,omitempty" enum:"decimal_megabytes,binary_mebibytes"`
+	SourceContractDigest string `json:"sourceContractDigest,omitempty" maxLength:"64"`
+	Masked               string `json:"masked" maxLength:"32"`
+	Unreadable           bool   `json:"unreadable,omitempty"`
+	Enabled              bool   `json:"enabled"`
+	Priority             int    `json:"priority" minimum:"1" maximum:"1000"`
+	ConfigRevision       int64  `json:"configRevision" minimum:"1"`
+	CapabilityRevision   int64  `json:"capabilityRevision" minimum:"0"`
+	APILimit             uint32 `json:"apiLimit" minimum:"1" maximum:"1000000"`
+	APIWindowSeconds     uint32 `json:"apiWindowSeconds" minimum:"1" maximum:"604800"`
+	GrabLimit            uint32 `json:"grabLimit" minimum:"1" maximum:"1000000"`
+	GrabWindowSeconds    uint32 `json:"grabWindowSeconds" minimum:"1" maximum:"604800"`
 }
 
 // IndexerInput is one create or CAS edit.
 type IndexerInput struct {
-	Key               string `json:"key,omitempty" maxLength:"128"`
-	Name              string `json:"name" minLength:"1" maxLength:"256"`
-	Kind              string `json:"kind" enum:"newznab,torznab,btn,filelist,hdbit,ptp"`
-	BaseURL           string `json:"baseUrl" minLength:"1" maxLength:"2048"`
-	APIPath           string `json:"apiPath,omitempty" maxLength:"512"`
-	APIKey            string `json:"apiKey,omitempty" maxLength:"512"`
-	Username          string `json:"username,omitempty" maxLength:"512"`
-	Passkey           string `json:"passkey,omitempty" maxLength:"512"`
-	Enabled           bool   `json:"enabled"`
-	APILimit          uint32 `json:"apiLimit" minimum:"1" maximum:"1000000"`
-	APIWindowSeconds  uint32 `json:"apiWindowSeconds" minimum:"1" maximum:"604800"`
-	GrabLimit         uint32 `json:"grabLimit" minimum:"1" maximum:"1000000"`
-	GrabWindowSeconds uint32 `json:"grabWindowSeconds" minimum:"1" maximum:"604800"`
-	ExpectedRevision  int64  `json:"expectedRevision,omitempty" minimum:"0"`
+	Key                  string `json:"key,omitempty" maxLength:"128"`
+	Name                 string `json:"name" minLength:"1" maxLength:"256"`
+	Kind                 string `json:"kind" enum:"newznab,torznab,btn,filelist,hdbit,ptp,torrentpotato"`
+	BaseURL              string `json:"baseUrl" minLength:"1" maxLength:"2048"`
+	APIPath              string `json:"apiPath,omitempty" maxLength:"512"`
+	APIKey               string `json:"apiKey,omitempty" maxLength:"512"`
+	Username             string `json:"username,omitempty" maxLength:"512"`
+	Passkey              string `json:"passkey,omitempty" maxLength:"512"`
+	SizeUnit             string `json:"sizeUnit,omitempty" enum:"decimal_megabytes,binary_mebibytes"`
+	SourceContractDigest string `json:"sourceContractDigest,omitempty" maxLength:"64"`
+	Enabled              bool   `json:"enabled"`
+	APILimit             uint32 `json:"apiLimit" minimum:"1" maximum:"1000000"`
+	APIWindowSeconds     uint32 `json:"apiWindowSeconds" minimum:"1" maximum:"604800"`
+	GrabLimit            uint32 `json:"grabLimit" minimum:"1" maximum:"1000000"`
+	GrabWindowSeconds    uint32 `json:"grabWindowSeconds" minimum:"1" maximum:"604800"`
+	ExpectedRevision     int64  `json:"expectedRevision,omitempty" minimum:"0"`
 }
 
 // IndexerID is one source addressed by id.
@@ -60,7 +66,7 @@ type IndexerID struct {
 // explicit rather than reading as an unmentioned capability.
 type IndexerCapability struct {
 	Protocol       string   `json:"protocol" enum:"torrent,usenet"`
-	Representation string   `json:"representation" enum:"newznab,torznab,rss,btn,filelist,hdbit,ptp"`
+	Representation string   `json:"representation" enum:"newznab,torznab,rss,btn,filelist,hdbit,ptp,torrentpotato"`
 	Version        string   `json:"version,omitempty"`
 	SearchModes    []string `json:"searchModes"`
 	// UnsupportedModes lists only modes the provider declared unavailable.
@@ -74,6 +80,10 @@ type IndexerCapability struct {
 	CategoryNames []string `json:"categoryNames,omitempty"`
 	// AnimeCategories are advertised categories whose own label names anime.
 	AnimeCategories []int `json:"animeCategories,omitempty"`
+	// SizeUnit and SourceContractDigest are the torrentpotato-only producer
+	// profile the capability was recorded under.
+	SizeUnit             string `json:"sizeUnit,omitempty" enum:"decimal_megabytes,binary_mebibytes"`
+	SourceContractDigest string `json:"sourceContractDigest,omitempty" maxLength:"64"`
 }
 
 // IndexerStatus is one source's recorded health.
@@ -311,6 +321,14 @@ type ptpIndexerTester interface {
 	TestPTPIndexer(ctx context.Context, id int64) (IndexerCapability, IndexerStatus, error)
 }
 
+// torrentpotatoIndexerTester is the optional TorrentPotato arm of TestIndexer.
+// The composition implements it beside the feed Test so a torrentpotato
+// source runs its recent-form exchange instead of the caps document it
+// does not have.
+type torrentpotatoIndexerTester interface {
+	TestTorrentPotatoIndexer(ctx context.Context, id int64) (IndexerCapability, IndexerStatus, error)
+}
+
 func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTestOutput, error) {
 	if _, err := indexerCaller(ctx); err != nil {
 		return nil, err
@@ -322,7 +340,9 @@ func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTest
 	var caps IndexerCapability
 	var status IndexerStatus
 	var err error
-	if ptpSvc, ok := svc.(ptpIndexerTester); ok {
+	if potatoSvc, ok := svc.(torrentpotatoIndexerTester); ok {
+		caps, status, err = potatoSvc.TestTorrentPotatoIndexer(ctx, in.ID)
+	} else if ptpSvc, ok := svc.(ptpIndexerTester); ok {
 		caps, status, err = ptpSvc.TestPTPIndexer(ctx, in.ID)
 	} else if hdbitSvc, ok := svc.(hdbitIndexerTester); ok {
 		caps, status, err = hdbitSvc.TestHDBitsIndexer(ctx, in.ID)
@@ -444,6 +464,8 @@ func indexerProblem(err error) error {
 		return NewProblem(http.StatusTooManyRequests, "provider_quota_exceeded")
 	case errors.Is(err, indexer.ErrPTPQuota):
 		return NewProblem(http.StatusTooManyRequests, "provider_quota_exceeded")
+	case errors.Is(err, indexer.ErrTorrentPotatoQuota):
+		return NewProblem(http.StatusTooManyRequests, "provider_quota_exceeded")
 	case errors.Is(err, indexer.ErrCapabilityUnsupported):
 		return NewProblem(http.StatusUnprocessableEntity, "capability_unsupported")
 	case errors.Is(err, indexer.ErrTestFailed):
@@ -515,12 +537,14 @@ func IndexerFieldSchema() []IndexerField {
 	return []IndexerField{
 		{Name: "key", Label: "Key", Kind: "text", Required: true},
 		{Name: "name", Label: "Name", Kind: "text", Required: true},
-		{Name: "kind", Label: "Kind", Kind: "text", Required: true, Options: []string{"newznab", "torznab", "btn", "filelist", "hdbit", "ptp"}},
+		{Name: "kind", Label: "Kind", Kind: "text", Required: true, Options: []string{"newznab", "torznab", "btn", "filelist", "hdbit", "ptp", "torrentpotato"}},
 		{Name: "baseUrl", Label: "Base URL", Kind: "text", Required: true},
 		{Name: "apiPath", Label: "API path", Kind: "text"},
 		{Name: "apiKey", Label: "API key", Kind: "secret"},
 		{Name: "username", Label: "Username", Kind: "secret"},
 		{Name: "passkey", Label: "Passkey", Kind: "secret"},
+		{Name: "sizeUnit", Label: "Size unit", Kind: "text", Options: indexer.TorrentPotatoSizeUnits()},
+		{Name: "sourceContractDigest", Label: "Source contract digest", Kind: "text"},
 		{Name: "enabled", Label: "Enabled", Kind: "boolean"},
 		{Name: "apiLimit", Label: "API limit", Kind: "number", Required: true},
 		{Name: "apiWindowSeconds", Label: "API window", Kind: "number", Required: true},
@@ -544,6 +568,7 @@ func IndexerSettingsOf(setting indexer.RSSSetting) IndexerSettings {
 func IndexerView(item indexer.Indexer) Indexer {
 	return Indexer{
 		ID: int64(item.ID), Key: item.Key, Name: item.Name, Kind: item.Kind,
+		SizeUnit: item.SizeUnit, SourceContractDigest: item.SourceContractDigest,
 		BaseURL: item.BaseURL, APIPath: item.APIPath, Masked: item.Masked, Unreadable: item.Unreadable,
 		Enabled: item.Enabled, Priority: item.Priority, ConfigRevision: item.ConfigRevision,
 		CapabilityRevision: item.CapabilityRevision, APILimit: item.APILimit,
@@ -601,6 +626,7 @@ func IndexerPullApplyView(result indexer.PullApplyResult) IndexerPullApplyResult
 func IndexerCapabilityView(caps indexer.Capabilities) IndexerCapability {
 	out := IndexerCapability{
 		Protocol: caps.Protocol, Representation: caps.Representation, Version: caps.Version,
+		SizeUnit: caps.SizeUnit, SourceContractDigest: caps.SourceContractDigest,
 		PageLimit: caps.PageLimit, PageDefault: caps.PageDefault, Categories: caps.Categories,
 		CategoryNames: caps.CategoryNames, AnimeCategories: caps.AnimeCategories,
 	}

@@ -730,7 +730,7 @@ func rssHandler(source func() *indexer.Source, db *store.DB, engine *decision.En
 				}
 				var result indexer.RSSResult
 				var err error
-				if configured.Kind == "btn" || configured.Kind == "filelist" || configured.Kind == "hdbit" || configured.Kind == "ptp" {
+				if configured.Kind == "btn" || configured.Kind == "filelist" || configured.Kind == "hdbit" || configured.Kind == "ptp" || configured.Kind == "torrentpotato" {
 					switch configured.Kind {
 					case "btn":
 						result, err = owner.BTNRSS(ctx, configured.ID, settings.Minutes, park)
@@ -738,6 +738,8 @@ func rssHandler(source func() *indexer.Source, db *store.DB, engine *decision.En
 						result, err = owner.HDBitsRSS(ctx, configured.ID, settings.Minutes, park)
 					case "ptp":
 						result, err = owner.PTPRSS(ctx, configured.ID, settings.Minutes, park)
+					case "torrentpotato":
+						result, err = owner.TorrentPotatoRSS(ctx, configured.ID, settings.Minutes, park)
 					default:
 						result, err = owner.FileListRSS(ctx, configured.ID, settings.Minutes, park)
 					}
@@ -865,6 +867,28 @@ func (s *Server) TestPTPIndexer(ctx context.Context, id int64) (api.IndexerCapab
 	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
 }
 
+// TestTorrentPotatoIndexer is the TorrentPotato arm of TestIndexer: a
+// torrentpotato source runs its recent-form exchange, every other kind
+// keeps the caps Test beside it.
+func (s *Server) TestTorrentPotatoIndexer(ctx context.Context, id int64) (api.IndexerCapability, api.IndexerStatus, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, api.NewProblem(503, "recovering")
+	}
+	configured, err := b.Indexer.Get(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	if configured.Kind != "torrentpotato" {
+		return s.TestIndexer(ctx, id)
+	}
+	caps, status, err := b.Indexer.TorrentPotatoTest(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
+}
+
 // indexerSearch is the queue machine's re-search arm: a btn source is
 // queried over its JSON-RPC arm, every other kind over the feed Search. A
 // failed configuration read refuses instead of falling through to either.
@@ -888,6 +912,10 @@ func indexerSearch(source *indexer.Source) func(ctx context.Context, sourceID in
 		}
 		if configured.Kind == "ptp" {
 			_, err := source.PTPQuery(ctx, indexer.SourceID(sourceID), indexer.PTPFilter{Text: query})
+			return err
+		}
+		if configured.Kind == "torrentpotato" {
+			_, err := source.TorrentPotatoQuery(ctx, indexer.SourceID(sourceID), indexer.TorrentPotatoFilter{Text: query})
 			return err
 		}
 		_, err = source.Search(ctx, indexer.SourceID(sourceID), query)

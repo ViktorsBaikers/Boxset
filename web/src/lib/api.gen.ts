@@ -1307,11 +1307,14 @@ export interface components {
             id: number;
             key: string;
             /** @enum {string} */
-            kind: "newznab" | "torznab" | "btn" | "filelist" | "hdbit" | "ptp";
+            kind: "newznab" | "torznab" | "btn" | "filelist" | "hdbit" | "ptp" | "torrentpotato";
             masked: string;
             name: string;
             /** Format: int64 */
             priority: number;
+            /** @enum {string} */
+            sizeUnit?: "decimal_megabytes" | "binary_mebibytes";
+            sourceContractDigest?: string;
             unreadable?: boolean;
         };
         IndexerCapability: {
@@ -1328,8 +1331,11 @@ export interface components {
             /** @enum {string} */
             protocol: "torrent" | "usenet";
             /** @enum {string} */
-            representation: "newznab" | "torznab" | "rss" | "btn" | "filelist" | "hdbit" | "ptp";
+            representation: "newznab" | "torznab" | "rss" | "btn" | "filelist" | "hdbit" | "ptp" | "torrentpotato";
             searchModes: string[] | null;
+            /** @enum {string} */
+            sizeUnit?: "decimal_megabytes" | "binary_mebibytes";
+            sourceContractDigest?: string;
             unsupportedModes?: string[] | null;
             version?: string;
         };
@@ -1358,9 +1364,12 @@ export interface components {
             grabWindowSeconds: number;
             key?: string;
             /** @enum {string} */
-            kind: "newznab" | "torznab" | "btn" | "filelist" | "hdbit" | "ptp";
+            kind: "newznab" | "torznab" | "btn" | "filelist" | "hdbit" | "ptp" | "torrentpotato";
             name: string;
             passkey?: string;
+            /** @enum {string} */
+            sizeUnit?: "decimal_megabytes" | "binary_mebibytes";
+            sourceContractDigest?: string;
             username?: string;
         };
         IndexerPull: {

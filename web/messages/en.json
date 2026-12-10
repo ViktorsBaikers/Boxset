@@ -126,6 +126,7 @@
 	"settings_indexers_filelist_note": "FileList is a torrent source reached by its JSON API. The username and passkey travel only as a credential to the configured origin and are never shown again.",
 	"settings_indexers_hdbit_note": "HDBits is a torrent source reached by its JSON API. The username and passkey travel only as a credential to the configured origin and are never shown again. Anime episode and special searches are not served and refuse instead of returning an empty result.",
 	"settings_indexers_ptp_note": "PassThePopcorn is a movie torrent source reached by its JSON API. The username and passkey travel only as a credential to the configured origin and are never shown again. Series and special searches are not served and refuse instead of returning an empty result.",
+	"settings_indexers_torrentpotato_note": "TorrentPotato is a movie torrent source reached by its JSON API. The username and passkey travel only as a credential to the configured origin and are never shown again. Choose the size unit and source contract digest the producer contract proves: sizes convert exactly from that unit, and an unproved unit refuses instead of guessing. Series and special searches are not served and refuse instead of returning an empty result.",
 	"settings_indexers_base_url": "Base URL",
 	"settings_indexers_api_path": "API path",
 	"settings_indexers_api_key": "API key",

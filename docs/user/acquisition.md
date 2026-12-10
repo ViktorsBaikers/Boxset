@@ -105,6 +105,26 @@ seeder count stays unknown. Zero matches in a successful body is a
 completed empty result. Downloading through this source refuses typed
 until its download credential placement is verified.
 
+## TorrentPotato
+
+A TorrentPotato source is a movie torrent source reached by its JSON API.
+The username and passkey travel only as a credential to the configured
+origin — never in a URL, a log or a saved row — and the form never shows
+them again. Search sends the title (plus the year when given), or the IMDb
+ID when one is given. Series and special searches refuse instead of
+returning an empty result.
+
+Sizes arrive in the producer's own unit, not bytes. Choose the size unit
+and the source contract digest your producer contract proves: decimal
+megabytes convert at exactly 1000000 bytes each and binary mebibytes at
+exactly 1048576, bound to the matching digest. An unproved unit, an
+unknown digest, or a unit that does not match its digest refuses instead
+of guessing a scale, and a size too large to convert exactly is refused
+rather than rounded or read as zero. A negative seeder count is the
+producer's unknown marker and stays unknown. Zero matches in a successful
+body is a completed empty result. Downloading through this source refuses
+typed until its download credential placement is verified.
+
 ## Pull from Prowlarr
 
 A Prowlarr pull is a preview, not a write. Boxset reads the manager's configured

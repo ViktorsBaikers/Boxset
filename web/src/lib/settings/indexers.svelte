@@ -50,6 +50,7 @@
 	const filelistKind = $derived(String(form.kind ?? '') === 'filelist');
 	const hdbitKind = $derived(String(form.kind ?? '') === 'hdbit');
 	const ptpKind = $derived(String(form.kind ?? '') === 'ptp');
+	const potatoKind = $derived(String(form.kind ?? '') === 'torrentpotato');
 	const torrentKind = $derived(String(form.kind ?? '') === 'torznab');
 	const kindOf = (value: string): IndexerInput['kind'] =>
 		value === 'torznab'
@@ -62,7 +63,9 @@
 						? 'hdbit'
 						: value === 'ptp'
 							? 'ptp'
-							: 'newznab';
+							: value === 'torrentpotato'
+								? 'torrentpotato'
+								: 'newznab';
 
 	// Every blank form starts from the same provider default, so the kind select
 	// always holds a valid value after add, save, cancel or a reload.
@@ -76,6 +79,8 @@
 			apiKey: '',
 			username: '',
 			passkey: '',
+			sizeUnit: '',
+			sourceContractDigest: '',
 			enabled: false,
 			apiLimit: 1,
 			apiWindowSeconds: 60,
@@ -197,6 +202,8 @@
 			apiKey: value('apiKey', ''),
 			username: value('username', ''),
 			passkey: value('passkey', ''),
+			sizeUnit: value('sizeUnit', '') as IndexerInput['sizeUnit'],
+			sourceContractDigest: value('sourceContractDigest', ''),
 			// A new source has no Test yet, so it cannot start enabled; the row
 			// action enables it after a successful Test.
 			enabled: false,
@@ -231,6 +238,8 @@
 			apiKey: '',
 			username: '',
 			passkey: '',
+			sizeUnit: item.sizeUnit ?? '',
+			sourceContractDigest: item.sourceContractDigest ?? '',
 			enabled: item.enabled,
 			apiLimit: item.apiLimit,
 			apiWindowSeconds: item.apiWindowSeconds,
@@ -265,6 +274,8 @@
 			value('apiKey') !== '' ||
 			value('username') !== '' ||
 			value('passkey') !== '' ||
+			value('sizeUnit') !== (item.sizeUnit ?? '') ||
+			value('sourceContractDigest') !== (item.sourceContractDigest ?? '') ||
 			Number(value('apiLimit')) !== item.apiLimit ||
 			Number(value('apiWindowSeconds')) !== item.apiWindowSeconds ||
 			Number(value('grabLimit')) !== item.grabLimit ||
@@ -399,6 +410,8 @@
 				apiKey: '',
 				username: '',
 				passkey: '',
+				sizeUnit: item.sizeUnit,
+				sourceContractDigest: item.sourceContractDigest,
 				enabled: true,
 				apiLimit: item.apiLimit,
 				apiWindowSeconds: item.apiWindowSeconds,
@@ -840,6 +853,9 @@
 				{/if}
 				{#if ptpKind}
 					<p class="text-data text-ink-muted">{m.settings_indexers_ptp_note()}</p>
+				{/if}
+				{#if potatoKind}
+					<p class="text-data text-ink-muted">{m.settings_indexers_torrentpotato_note()}</p>
 				{/if}
 				<div class="flex flex-wrap gap-3">
 					<Button type="submit" variant="primary" disabled={saving}>
