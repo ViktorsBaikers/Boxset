@@ -333,25 +333,70 @@ sh scripts/dev-run-test.sh --movie-proof-entry-self-check
 ```
 
 Acquisition is separate and root-gated. `sh scripts/movie-proof.sh run`
-refuses with `admission_required` until MP-HOST, MP-ENTRY, MP-CHILD, P010 and
-P-WIRE pass and the pinned qBit image (`internal/proof/qbit.image`), ffprobe
-asset, K02/H09 admission, and fresh resource/legal/browser authority are
-admitted by root. Timing is the closed 9-component host journey (5 phases,
-9 gaps, bridge-inclusive import; child clocks never subtract host clocks).
+performs wave-1 admission (pinned qBit image, K02 probe) and then the
+wave-2a FIXTURE-origin supervisor lifecycle: it builds the
+`internal/proof` integration binary through the containerized
+`proof-export` Docker stage (never host Go), exports it to
+`docs/spikes/movie-proof/.host/movie-proof.test`, and the helper
+(`movie run <root>`, only behind the shell's `BOXSET_MOVIEPROOF_ADMITTED=1`
+marker) runs disposable containers: a scratch-derived runner image
+(`boxset-movie-proof-runner:local` from the proof-export stage; proof
+binary baked in at `/movie-proof.test` as PID1 hold — `scratch` itself
+is a reserved image name, and no host mount enters the runner), network
+none, user 1000:1000, cap-drop ALL, no-new-privileges, log-driver none,
+no mounts (the `/tmp/inbox` directory is baked into the image; a tmpfs
+there would hide `docker cp`'d files from exec processes) driving the
+CONTROL-ONLY fixture child
+(`TestMovieProofChildControl`: newline-JSON challenge/sequence frames
+readiness/checkpoint/payload/final over docker exec) and one qBit
+companion joining the runner network namespace (`--network
+container:<runner-id>`, same restrictions, staged `<=8KiB` config with a
+PBKDF2 password hash, API login readiness, API shutdown cleanup). A
+canonical one-member archive of a synthetic `<=1MiB` payload is
+strict-parsed host-side before the plain bridged file is `docker cp`'d
+to the runner inbox and receipt-validated by the child. Evidence
+(`identity.json` fixture origin + empty journal synced before any
+effect, 0700 root, held lock) is published through the same retained
+path; success prints `movie-proof: supervisor_ok origin=fixture` and
+exits 0, failure exits nonzero with `supervisor_failed <emit-id>` and a
+failed retained terminal. Readers keep refusing GATE on fixture origin
+(`fixture_origin`, exit 3) — a successful wave-2a run is mechanics
+only, never MP-RUN. The real child journey against a live server
+(metadata/add/search/grab/import receipts) and any actual-origin
+publication remain wave-2b, requiring fresh MP-RUN authorization.
+The runner image is pinned by ID: the shell captures
+`docker image inspect {{.Id}}` after building
+`boxset-movie-proof-runner:local` and passes it as
+`BOXSET_MOVIEPROOF_RUNNER_IMAGE_ID`; the supervisor requires inspect
+`.Image` to equal that ID exactly and the container cmdline to match
+exactly (no substring checks). Identity `ToolSHA256` binds the exported
+binary file hash; the image-ID pin binds the image actually run.
+Identity `RunnerID`/`CompanionID` are pre-effect placeholder digests
+`Digest(runID+role)` (identity is synced before any container exists);
+actual docker IDs are bound in the journal and re-verified by exact-ID
+inspect before every mutating batch (config copy, start, payload copy,
+login/shutdown exec, stop/kill/rm). A binding mismatch retains the
+container as a residual instead of mutating it. The helper also
+self-verifies before the lifecycle (running binary + codec source
+hashes against the manifest-bound env hashes, qBit image ID against
+`qbit.image` pin): `BOXSET_MOVIEPROOF_ADMITTED=1` alone is only a hint.
+Timing is the closed 9-component host journey (5 phases, 9 gaps,
+bridge-inclusive import; child clocks never subtract host clocks).
 Offline/fixture success is never MP-RUN completion, and neither is a
 synthetic coherent set passing the reader form checks.
 
-`run` admission (wave-1, not MP-RUN): before the terminal
-`admission_required` refusal, the entry verifies the pinned qBit image
-digest (`docker image inspect` Id versus `internal/proof/qbit.image`) and
-the pinned ffprobe asset (`internal/proof/ffprobe.pin`: absolute path,
-exact version, sha256) by calling the helper's `probe-check` dispatch on
-`testdata/import/movie.mp4`. Success prints `admission_ok` and still ends
-`admission_required` (exit 9); any failure prints
+`run` admission (wave-1, retained): before the supervisor lifecycle, the
+entry verifies the pinned qBit image digest (`docker image inspect` Id
+versus `internal/proof/qbit.image`) and the pinned ffprobe asset
+(`internal/proof/ffprobe.pin`: absolute path, exact version, sha256) by
+calling the helper's `probe-check` dispatch on
+`testdata/import/movie.mp4`. Success prints `admission_ok` and proceeds
+to the wave-2a supervisor; any admission failure prints
 `admission_refused <token>` (`image_missing`, `ffprobe_pin_missing`,
-`ffprobe_pin_malformed`, `ffprobe_asset_missing`, `ffprobe_asset_mismatch`,
-`playlist_rejected`, `probe_path_rejected`, `probe_failed`) and the same
-terminal refusal. The 24-byte stub fixture is not valid media, so a
+`ffprobe_pin_malformed`, `ffprobe_asset_missing`,
+`ffprobe_asset_mismatch`, `playlist_rejected`, `probe_path_rejected`,
+`probe_failed`) and the helper's terminal `admission_required` refusal
+(exit 9, unchanged). The 24-byte stub fixture is not valid media, so a
 verified asset surfaces as structured `invalid_media` from `probe-check`
 — that token is admission evidence for the asset, never a probe success.
 `probe-check` maps the K02/H09 discipline: the symlink-resolved input must
@@ -364,6 +409,21 @@ once, hashed, and exec'd via that fd (`/dev/fd/3`, no PATH lookup, no
 pathname re-exec) with minimal environment (`PATH=/usr/bin:/bin`,
 `TZ=UTC`, `LANG=C`), its own process group, a 30s kill-group timeout,
 64 KiB capped output, `-protocol_whitelist file`, and the input as an
-inherited seekable fd (`/dev/fd/4`). Supervisor lifecycle
-and the real acquisition loop remain wave-2; nothing here claims MP-RUN
-or a GATE.
+inherited seekable fd (`/dev/fd/4`).
+
+Wave-2a empirical container facts (pinned
+`qbittorrentofficial/qbittorrent-nox:5.3.0-2@sha256:5c859d65…`):
+the image ships `curl` and `sh`; its stock entrypoint needs a writable
+`/config`, so the companion bypasses it with an `sh -c` entrypoint that
+stages the config into the tmpfs profile before `exec qbittorrent-nox`.
+`docker cp` into a created (not started) container needs an existing
+parent directory, hence staging at `/staged.conf` in the writable layer;
+tmpfs mounts are fresh on every start. The WebUI password hash format is
+`Password_PBKDF2="@ByteArray(base64(salt16):base64(pbkdf2-sha512-100000-dk64))"`
+(colon-separated; concatenated salt||key hashes are rejected with 401).
+Correct login returns HTTP 204 on `/api/v2/auth/login`,
+`/api/v2/app/version` returns the version, and `/api/v2/app/shutdown`
+returns 200; qBit rewrites its config but preserves the staged
+username/hash. No log scraping is used. The real acquisition loop
+(actual child journey, actual origin) remains wave-2b under separate
+MP-RUN authorization; nothing here claims MP-RUN or a GATE.
