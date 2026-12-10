@@ -13,6 +13,11 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 )
 
+// ErrProjectionSyncFailed names a post-commit Wanted projection sync failure:
+// the underlying commit succeeded, but the read projection could not be
+// rebuilt, so the caller hears a typed degradation instead of a silent pass.
+var ErrProjectionSyncFailed = errors.New("api: projection_sync_failed")
+
 // SeriesService is the native series capability behind the series operations:
 // add, authority, scoped Wanted, scope preview/apply, durable Follow, the
 // reviewed mapping flow, source refresh and the TVDB settings channel. A
@@ -811,6 +816,8 @@ func seriesProblem(err error) error {
 		return NewProblem(http.StatusConflict, "metadata_key_unreadable")
 	case errors.Is(err, metadata.ErrKeyInvalid):
 		return NewProblem(http.StatusUnprocessableEntity, "metadata_key_invalid")
+	case errors.Is(err, ErrProjectionSyncFailed):
+		return NewProblem(http.StatusServiceUnavailable, "projection_sync_failed")
 	case errors.Is(err, metadata.ErrTVDBRevisionConflict):
 		return NewProblem(http.StatusConflict, "revision_conflict")
 	case errors.Is(err, metadata.ErrTVDBProjectKeyMissing):
@@ -962,7 +969,7 @@ func seriesOperations(h *handlers) []operation {
 		409: {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		410: {"rights_unavailable"}, 413: {"body_too_large"},
 		422: {"validation_failed", "metadata_key_invalid", "page_too_large"}, 502: {"upstream_unavailable"},
-		503: {"draining", "recovering", "dependency_unavailable"},
+		503: {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}
 	return []operation{
 		{

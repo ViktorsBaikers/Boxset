@@ -11,7 +11,7 @@
 
 	const destinations = ['home', 'library', 'search', 'activity', 'more'] as const;
 	const seriesHref = resolve('/series');
-	const seriesActive = $derived(page.url.pathname.endsWith('/series'));
+	const seriesActive = $derived(page.url.pathname === seriesHref);
 	type Destination = (typeof destinations)[number];
 	const labels: Record<Destination, string> = {
 		home: m.shell_tab_home(),
@@ -157,6 +157,7 @@
 						'flex items-center gap-3 rounded-control px-3 py-2 text-control font-medium text-rail-muted',
 						'transition-colors motion-reduce:transition-none hover:bg-rail-hi hover:text-rail-ink',
 						'focus-visible:[outline-color:var(--color-focus-on-rail)]',
+						'aria-[current=page]:bg-rail-hi aria-[current=page]:text-rail-ink',
 						compact && 'justify-center px-2.5 py-2.5'
 					]}
 				>

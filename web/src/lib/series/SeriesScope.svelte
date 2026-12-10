@@ -63,6 +63,7 @@
 	let preset = $state<Preset>('all');
 	let tick = $state(Date.now());
 	$effect(() => {
+		if (!preview) return;
 		const timer = setInterval(() => (tick = Date.now()), 1000);
 		return () => clearInterval(timer);
 	});

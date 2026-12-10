@@ -672,5 +672,6 @@
 	"tvdb_mode_project": "Project key",
 	"tvdb_mode_subscriber": "Subscriber PIN",
 	"tvdb_save_project": "Save project mode",
-	"tvdb_cleared": "PIN removed."
+	"tvdb_cleared": "PIN removed.",
+	"series_title_invalid": "Enter a positive title ID."
 }

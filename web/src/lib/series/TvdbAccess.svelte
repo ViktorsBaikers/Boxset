@@ -50,15 +50,17 @@
 					<option value="subscriber">{m.tvdb_mode_subscriber()}</option>
 				</select>
 			</label>
-			<Field
-				id="series-tvdb-pin"
-				label={m.tvdb_pin_label()}
-				type="password"
-				autocomplete="off"
-				value={pin}
-				error={pinMissing ? m.series_field_required() : undefined}
-				oninput={(event) => (pin = event.currentTarget.value)}
-			/>
+			{#if mode === 'subscriber'}
+				<Field
+					id="series-tvdb-pin"
+					label={m.tvdb_pin_label()}
+					type="password"
+					autocomplete="off"
+					value={pin}
+					error={pinMissing ? m.series_field_required() : undefined}
+					oninput={(event) => (pin = event.currentTarget.value)}
+				/>
+			{/if}
 			<Button variant="primary" type="submit" disabled={busy || pinMissing}>
 				{mode === 'subscriber' ? m.tvdb_save() : m.tvdb_save_project()}
 			</Button>

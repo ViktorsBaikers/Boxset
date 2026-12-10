@@ -397,6 +397,14 @@ func TestSeriesIntegrationTVDBRevisionConflict(t *testing.T) {
 	if _, err := w.s.SaveTVDBAccess(ctx, api.TVDBAccessRequest{Mode: "subscriber", PIN: "pin-two", ExpectedRevision: 0}); !errors.Is(err, metadata.ErrTVDBRevisionConflict) {
 		t.Fatalf("second stale save err = %v, want tvdb revision conflict", err)
 	}
+	if _, err := w.s.SaveTVDBAccess(ctx, api.TVDBAccessRequest{Mode: "project", ExpectedRevision: 99}); err == nil {
+		t.Fatal("stale mode-only save accepted")
+	} else {
+		var problem *api.Problem
+		if !errors.As(err, &problem) || problem.Code != "revision_conflict" || problem.Status != 409 {
+			t.Fatalf("stale mode-only save err = %v, want 409 revision_conflict", err)
+		}
+	}
 }
 
 func TestSeriesIntegrationFollowThroughDelegate(t *testing.T) {

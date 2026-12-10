@@ -185,6 +185,9 @@ func (c *Client) ClearTVDBPIN(ctx context.Context, expectedRevision int64) (TVDB
 			}
 			return nil
 		}
+		if err != nil {
+			return err
+		}
 		if version != expectedRevision {
 			return ErrTVDBRevisionConflict
 		}

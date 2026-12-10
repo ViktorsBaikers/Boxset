@@ -407,7 +407,7 @@ var expected = map[string]struct {
 		"409": {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		"410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "page_too_large"}, "500": {"internal_error"},
-		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}},
 	"GET /api/v1/series/{id}/operations/{operationId}": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
@@ -437,7 +437,7 @@ var expected = map[string]struct {
 		"409": {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		"410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "page_too_large"}, "500": {"internal_error"},
-		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}},
 	"POST /api/v1/series/{id}/scope/apply": {ClassPrincipal, auth.RightLibraryManage, "202", map[string][]string{
 		"400": {"body_invalid", "secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"},
@@ -446,7 +446,7 @@ var expected = map[string]struct {
 		"409": {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		"410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "page_too_large"}, "500": {"internal_error"},
-		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}},
 	"POST /api/v1/series/{id}/follow": {ClassPrincipal, auth.RightLibraryManage, "202", map[string][]string{
 		"400": {"body_invalid", "secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"},
@@ -455,7 +455,7 @@ var expected = map[string]struct {
 		"409": {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		"410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "page_too_large"}, "500": {"internal_error"},
-		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}},
 	"POST /api/v1/series/{id}/mapping/preview": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"},
@@ -464,7 +464,7 @@ var expected = map[string]struct {
 		"409": {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		"410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "page_too_large"}, "500": {"internal_error"},
-		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}},
 	"GET /api/v1/series/{id}/mapping/result": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
@@ -487,7 +487,7 @@ var expected = map[string]struct {
 		"409": {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		"410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "page_too_large"}, "500": {"internal_error"},
-		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}},
 	"POST /api/v1/series/{id}/mapping/apply": {ClassPrincipal, auth.RightLibraryManage, "202", map[string][]string{
 		"400": {"body_invalid", "secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"},
@@ -496,7 +496,7 @@ var expected = map[string]struct {
 		"409": {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		"410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "page_too_large"}, "500": {"internal_error"},
-		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}},
 	"POST /api/v1/series/{id}/refresh": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"},
@@ -505,7 +505,7 @@ var expected = map[string]struct {
 		"409": {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		"410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "page_too_large"}, "500": {"internal_error"},
-		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}},
 	"GET /api/v1/settings/metadata/tvdb": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
 		"400": {"secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
@@ -521,7 +521,7 @@ var expected = map[string]struct {
 		"409": {"revision_conflict", "preview_stale", "preview_not_ready", "refresh_stale", "metadata_key_missing", "metadata_key_unreadable", "tvdb_project_key_missing", "request_conflict"},
 		"410": {"rights_unavailable"}, "413": {"body_too_large"},
 		"422": {"validation_failed", "metadata_key_invalid", "page_too_large"}, "500": {"internal_error"},
-		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable"},
+		"502": {"upstream_unavailable"}, "503": {"draining", "recovering", "dependency_unavailable", "projection_sync_failed"},
 	}},
 }
 

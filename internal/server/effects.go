@@ -1469,14 +1469,17 @@ func (s *Server) WantedSeries(ctx context.Context, q library.WantedQuery) (libra
 // the membership that just committed.
 func syncSeriesWanted(ctx context.Context, b *Backend, titleID, slotID int64) error {
 	if b.DB == nil {
-		return api.NewProblem(503, "recovering")
+		return api.ErrProjectionSyncFailed
 	}
 	if slotID < 1 {
 		return library.ErrNotFound
 	}
-	return b.DB.Write(ctx, func(tx *sql.Tx) error {
+	if err := b.DB.Write(ctx, func(tx *sql.Tx) error {
 		return library.SyncSeriesWantedProjection(ctx, tx, titleID, slotID, time.Now().Unix(), installZone(nil).String())
-	})
+	}); err != nil {
+		return fmt.Errorf("%w: %v", api.ErrProjectionSyncFailed, err)
+	}
+	return nil
 }
 
 // Manage is asserted here because the HTTP handler already required
@@ -1758,8 +1761,13 @@ func (s *Server) SaveTVDBAccess(ctx context.Context, req api.TVDBAccessRequest) 
 	if req.PIN != "" {
 		return b.Metadata.SaveTVDBPIN(ctx, req.PIN, req.ExpectedRevision)
 	}
-	// No credential change: the requested mode must already hold, or the write
-	// is refused explicitly rather than answered as a silent no-op success.
+	// No credential change: the expected revision must still match, or this
+	// mode-only save conflicts instead of answering as a silent success.
+	if req.ExpectedRevision != current.Revision {
+		return metadata.TVDBAccess{}, api.NewProblem(409, "revision_conflict")
+	}
+	// The requested mode must already hold, or the write is refused
+	// explicitly rather than answered as a silent no-op success.
 	if req.Mode == "subscriber" && !current.PINConfigured {
 		return metadata.TVDBAccess{}, api.NewProblem(422, "validation_failed")
 	}

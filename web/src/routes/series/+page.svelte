@@ -166,7 +166,7 @@
 			await saveTVDBAccess({
 				mode,
 				expectedRevision: tvdb.data.revision,
-				...(pin ? { pin } : {})
+				...(mode === 'subscriber' && pin ? { pin } : {})
 			});
 			notice = m.tvdb_saved();
 			void tvdb.refetch();
@@ -574,7 +574,7 @@
 				id="series-open-title"
 				label={m.series_open_title()}
 				value={titleText}
-				error={titleInvalid ? m.series_operation_invalid() : undefined}
+				error={titleInvalid ? m.series_title_invalid() : undefined}
 				oninput={(event) => (titleText = event.currentTarget.value)}
 				inputmode="numeric"
 			/>
