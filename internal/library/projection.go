@@ -246,6 +246,15 @@ func (l *Library) DeleteTitle(ctx context.Context, id TitleID) error {
 		if kept {
 			return fmt.Errorf("%w: title %d", ErrTitleHasFiles, id)
 		}
+		for _, q := range []string{
+			`DELETE FROM series_follow_work WHERE title_id = ?`,
+			`DELETE FROM series_operation WHERE title_id = ?`,
+			`DELETE FROM scope_operation WHERE title_id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, int64(id)); err != nil {
+				return err
+			}
+		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM title WHERE id = ?`, int64(id))
 		return err
 	})

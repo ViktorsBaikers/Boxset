@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -700,5 +701,108 @@ func TestSeriesScopePreviewReopenAndWinner(t *testing.T) {
 	w.exec(t, `UPDATE series_authority SET mapping_revision = 2 WHERE title_id = 1`)
 	if _, err := w.apply(t, w.lib, c, "scope-map"); !errors.Is(err, ErrScopeStale) {
 		t.Fatalf("changed mapping apply = %v, want ErrScopeStale", err)
+	}
+}
+
+func TestSeriesScopeDeleteTitlePurge(t *testing.T) {
+	w := newScopeWorld(t)
+	ctx := t.Context()
+	for _, e := range []scopeEpisodeSeed{
+		{id: 100, season: 1, number: 1, precision: AirUnknown, state: stateMissing},
+		{id: 101, season: 1, number: 2, precision: AirUnknown, state: stateMissing},
+	} {
+		w.episode(t, e)
+	}
+	w.rollup(t)
+	w.exec(t, `INSERT INTO title (id, metadata_id, kind, name) VALUES (2, 'tmdb:202', 'series', 'Sibling Show')`)
+	w.exec(t, `INSERT INTO series_authority (title_id, revision, state, selected_provider, selected_order, mapping_revision, source_health) VALUES (2, 3, 'active', 'tmdb', 'tmdb_default', 1, '{"state":"current"}')`)
+	w.exec(t, `INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language) VALUES (20, 2, 'hd', 'HD', 'HD-1080p', 1, 'local', 1, 'en', 'en')`)
+	w.exec(t, `INSERT INTO episode (id, title_id, ord, season, number, air_precision) VALUES (200, 2, 200, 1, 1, 'unknown')`)
+	w.exec(t, `INSERT INTO slot_episode (slot_id, episode_id, title_id, ord, monitored, state, size_bytes) VALUES (20, 200, 2, 200, 0, 'missing', 0)`)
+	w.exec(t, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes) VALUES (20, 'media', 'Sibling Show/S01E01.mkv', 10)`)
+	w.exec(t, `UPDATE title_rollup SET episodes = 1, spine_full = 1 WHERE slot_id = 20`)
+	previewA := w.preview(t, w.hd, PresetAll, TargetScope{Kind: TargetSeries, MappingRevision: 1}, 0, "req-purge-a")
+	if _, err := w.apply(t, w.lib, previewA, "scope-purge-a"); err != nil {
+		t.Fatalf("apply A: %v", err)
+	}
+	previewB, err := w.lib.PreviewScope(ctx, ScopePrincipal{Subject: "owner", Manage: true}, 2, ScopeChange{
+		SlotID: 20, Target: TargetScope{Kind: TargetSeries, MappingRevision: 1}, Preset: PresetAll,
+		FutureRule: FutureRule{Kind: FutureNone}, EvaluationZone: "UTC", RequestID: "req-purge-b",
+	})
+	if err != nil {
+		t.Fatalf("preview B: %v", err)
+	}
+	if _, err := w.lib.ApplyScope(ctx, ScopePrincipal{Subject: "owner", Manage: true}, 2,
+		int64(previewB.ID), previewB.Revision, "scope-purge-b"); err != nil {
+		t.Fatalf("apply B: %v", err)
+	}
+	for _, tc := range []struct {
+		title, slot int64
+		preview     ScopePreview
+		occurrence  string
+		request     string
+	}{
+		{1, 10, previewA, strings.Repeat("a", 32), "follow-dispatch-a"},
+		{1, 11, previewA, strings.Repeat("c", 32), "follow-dispatch-a-uhd"},
+		{2, 20, previewB, strings.Repeat("b", 32), "follow-dispatch-b"},
+	} {
+		w.exec(t, `INSERT INTO series_follow_work (revision, scope_id, scope_revision, title_id, slot_id, mapping_revision, occurrence, state) VALUES (1, ?, ?, ?, ?, 1, ?, 'due')`,
+			int64(tc.preview.ID), tc.preview.Revision, tc.title, tc.slot, tc.occurrence)
+		w.exec(t, `INSERT INTO series_operation (revision, title_id, slot_id, action, state, applied, total, request_id, created_at, updated_at) VALUES (1, ?, ?, 'series_follow.dispatch', 'pending', 0, 1, ?, 1000, 1000)`,
+			tc.title, tc.slot, tc.request)
+	}
+	counts := func(title int64) map[string]int64 {
+		return map[string]int64{
+			"scope_operation":      w.count(t, `SELECT count(*) FROM scope_operation WHERE title_id = ?`, title),
+			"scope_operation_item": w.count(t, `SELECT count(*) FROM scope_operation_item WHERE title_id = ?`, title),
+			"series_follow_work":   w.count(t, `SELECT count(*) FROM series_follow_work WHERE title_id = ?`, title),
+			"series_operation":     w.count(t, `SELECT count(*) FROM series_operation WHERE title_id = ?`, title),
+			"series_scope_policy":  w.count(t, `SELECT count(*) FROM series_scope_policy WHERE title_id = ?`, title),
+		}
+	}
+	beforeA, beforeB := counts(1), counts(2)
+	for name, n := range beforeA {
+		if n == 0 {
+			t.Fatalf("fixture A %s = 0, want seeded rows", name)
+		}
+	}
+	w.exec(t, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes) VALUES (10, 'media', 'Scope Show/S01E01.mkv', 10)`)
+	if err := w.lib.DeleteTitle(ctx, TitleID(1)); !errors.Is(err, ErrTitleHasFiles) {
+		t.Fatalf("DeleteTitle with files = %v, want ErrTitleHasFiles", err)
+	}
+	for name, want := range beforeA {
+		if got := counts(1)[name]; got != want {
+			t.Fatalf("refused delete purged %s: %d -> %d", name, want, got)
+		}
+	}
+	w.exec(t, `DELETE FROM file WHERE slot_id = 10`)
+	if err := w.lib.DeleteTitle(ctx, TitleID(1)); err != nil {
+		t.Fatalf("DeleteTitle purge: %v", err)
+	}
+	for name, n := range counts(1) {
+		if n != 0 {
+			t.Errorf("orphan %s for deleted title = %d, want 0", name, n)
+		}
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM title WHERE id = 1`,
+		`SELECT count(*) FROM slot WHERE title_id = 1`,
+		`SELECT count(*) FROM episode WHERE title_id = 1`,
+		`SELECT count(*) FROM slot_episode WHERE title_id = 1`,
+	} {
+		if got := w.count(t, q); got != 0 {
+			t.Errorf("%s = %d after purge, want 0", q, got)
+		}
+	}
+	for name, want := range beforeB {
+		if got := counts(2)[name]; got != want {
+			t.Errorf("sibling %s = %d, want unchanged %d", name, got, want)
+		}
+	}
+	if got := w.count(t, `SELECT count(*) FROM file WHERE slot_id = 20`); got != 1 {
+		t.Errorf("sibling files = %d, want 1", got)
+	}
+	if err := w.lib.DeleteTitle(ctx, TitleID(1)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("repeat DeleteTitle = %v, want ErrNotFound", err)
 	}
 }
