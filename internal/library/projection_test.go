@@ -795,6 +795,70 @@ func TestDeleteTitleRefusesWithFiles(t *testing.T) {
 	requireOracle(t, w.db)
 }
 
+// TestDeleteTitleMappingGenerationPurge: a title with a prepared mapping
+// generation (its prepare series_operation plus entry and decision rows) is
+// deleted whole; the sibling's generation is untouched, a refused delete
+// purges nothing, and a repeat delete is ErrNotFound.
+func TestDeleteTitleMappingGenerationPurge(t *testing.T) {
+	w := newScopeWorld(t)
+	ctx := t.Context()
+	w.exec(t, `INSERT INTO title (id, metadata_id, kind, name) VALUES (2, 'tmdb:202', 'series', 'Sibling Show')`)
+	w.exec(t, `INSERT INTO series_authority (title_id, revision, state, selected_provider, selected_order, mapping_revision, source_health) VALUES (2, 3, 'active', 'tmdb', 'tmdb_default', 1, '{"state":"current"}')`)
+	w.exec(t, `INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language) VALUES (20, 2, 'hd', 'HD', 'HD-1080p', 1, 'local', 1, 'en', 'en')`)
+	seed := func(title, opID, genID int64, request string) {
+		w.exec(t, `INSERT INTO series_operation (id, revision, title_id, action, state, applied, total, request_id, created_at, updated_at) VALUES (?, 1, ?, 'series_mapping.prepare', 'pending', 0, 1, ?, 1000, 1000)`, opID, title, request)
+		w.exec(t, `INSERT INTO mapping_generation (id, revision, title_id, base_authority_revision, base_mapping_revision, source_digest, active, prepare_operation_id) VALUES (?, 1, ?, 1, 1, ?, 0, ?)`, genID, title, strings.Repeat("a", 64), opID)
+		w.exec(t, `INSERT INTO mapping_entry (generation_id, generation_revision, id, ordinal, disposition, evidence) VALUES (?, 1, 1, 0, 'matched', '{}')`, genID)
+		w.exec(t, `INSERT INTO mapping_decision (generation_id, generation_revision, entry_id, decision, decided_at) VALUES (?, 1, 1, 'pending', 1000)`, genID)
+	}
+	genA, genB := int64(1), int64(2)
+	seed(1, 1, genA, "prepare-a")
+	seed(2, 2, genB, "prepare-b")
+	counts := func(title, genID int64) map[string]int64 {
+		return map[string]int64{
+			"series_operation":   w.count(t, `SELECT count(*) FROM series_operation WHERE title_id = ?`, title),
+			"mapping_generation": w.count(t, `SELECT count(*) FROM mapping_generation WHERE title_id = ?`, title),
+			"mapping_entry":      w.count(t, `SELECT count(*) FROM mapping_entry WHERE generation_id = ?`, genID),
+			"mapping_decision":   w.count(t, `SELECT count(*) FROM mapping_decision WHERE generation_id = ?`, genID),
+		}
+	}
+	beforeA, beforeB := counts(1, genA), counts(2, genB)
+	for name, n := range beforeA {
+		if n == 0 {
+			t.Fatalf("fixture A %s = 0, want seeded rows", name)
+		}
+	}
+	w.exec(t, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes) VALUES (10, 'media', 'Scope Show/S01E01.mkv', 10)`)
+	if err := w.lib.DeleteTitle(ctx, TitleID(1)); !errors.Is(err, ErrTitleHasFiles) {
+		t.Fatalf("DeleteTitle with files = %v, want ErrTitleHasFiles", err)
+	}
+	for name, want := range beforeA {
+		if got := counts(1, genA)[name]; got != want {
+			t.Fatalf("refused delete purged %s: %d -> %d", name, want, got)
+		}
+	}
+	w.exec(t, `DELETE FROM file WHERE slot_id = 10`)
+	if err := w.lib.DeleteTitle(ctx, TitleID(1)); err != nil {
+		t.Fatalf("DeleteTitle mapping purge: %v", err)
+	}
+	for name, n := range counts(1, genA) {
+		if n != 0 {
+			t.Errorf("orphan %s for deleted title = %d, want 0", name, n)
+		}
+	}
+	if got := w.count(t, `SELECT count(*) FROM title WHERE id = 1`); got != 0 {
+		t.Errorf("deleted title rows = %d, want 0", got)
+	}
+	for name, want := range beforeB {
+		if got := counts(2, genB)[name]; got != want {
+			t.Errorf("sibling %s = %d, want unchanged %d", name, got, want)
+		}
+	}
+	if err := w.lib.DeleteTitle(ctx, TitleID(1)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("repeat DeleteTitle = %v, want ErrNotFound", err)
+	}
+}
+
 func airEpisode(air Air) EpisodeSpec {
 	air.Evidence = testEvidence()
 	return EpisodeSpec{Air: air, Provider: ProviderRef{Provider: "tmdb", ID: "1"}, Evidence: testEvidence()}

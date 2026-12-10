@@ -246,7 +246,12 @@ func (l *Library) DeleteTitle(ctx context.Context, id TitleID) error {
 		if kept {
 			return fmt.Errorf("%w: title %d", ErrTitleHasFiles, id)
 		}
+		// Leaf-first within this transaction: mapping_generation RESTRICTs
+		// its prepare series_operation, so generations go first (entries
+		// and decisions follow by CASCADE); series_follow_work RESTRICTs
+		// scope_operation and slot, so it precedes those purges.
 		for _, q := range []string{
+			`DELETE FROM mapping_generation WHERE title_id = ?`,
 			`DELETE FROM series_follow_work WHERE title_id = ?`,
 			`DELETE FROM series_operation WHERE title_id = ?`,
 			`DELETE FROM scope_operation WHERE title_id = ?`,
