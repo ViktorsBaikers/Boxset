@@ -454,26 +454,75 @@ func (l *Library) SetSlotEpisode(ctx context.Context, c SlotEpisodeChange) error
 // setSlotEpisode is SetSlotEpisode inside the caller's transaction: the row
 // and its slot's rollup change together.
 func setSlotEpisode(ctx context.Context, tx *sql.Tx, c SlotEpisodeChange) error {
-	var titleID, monitored, size, revision int64
+	titleID, delta, changed, err := setSlotEpisodeRow(ctx, tx, c)
+	if err != nil || !changed {
+		return err
+	}
+	return applyRollup(ctx, tx, titleID, int64(c.SlotID), delta)
+}
+
+// setSlotEpisodeRow writes one slot_episode row inside the caller's
+// transaction and returns the rollup count delta it adds; changed is false
+// when the stored values already match and nothing was written. The caller
+// applies the rollup, alone or coalesced with sibling changes.
+func setSlotEpisodeRow(ctx context.Context, tx *sql.Tx, c SlotEpisodeChange) (titleID int64, delta counts, changed bool, err error) {
+	var monitored, size, revision int64
 	var state string
-	err := tx.QueryRowContext(ctx, qSlotEpisodeRow, int64(c.SlotID), int64(c.EpisodeID)).
+	err = tx.QueryRowContext(ctx, qSlotEpisodeRow, int64(c.SlotID), int64(c.EpisodeID)).
 		Scan(&titleID, &monitored, &state, &size, &revision)
 	if err != nil {
-		return notFound(err, fmt.Sprintf("slot %d episode %d", c.SlotID, c.EpisodeID))
+		return 0, counts{}, false, notFound(err, fmt.Sprintf("slot %d episode %d", c.SlotID, c.EpisodeID))
 	}
 	if c.ExpectedRevision > 0 && c.ExpectedRevision != revision {
-		return fmt.Errorf("%w: slot %d episode %d revision %d, want %d",
+		return 0, counts{}, false, fmt.Errorf("%w: slot %d episode %d revision %d, want %d",
 			ErrIdentityConflict, c.SlotID, c.EpisodeID, revision, c.ExpectedRevision)
 	}
 	if monitored == int64(b2i(c.Monitored)) && state == c.State && size == c.SizeBytes {
-		return nil
+		return titleID, counts{}, false, nil
 	}
 	if _, err := tx.ExecContext(ctx, qSlotEpisodeSet,
 		b2i(c.Monitored), c.State, c.SizeBytes, int64(c.SlotID), int64(c.EpisodeID)); err != nil {
-		return err
+		return 0, counts{}, false, err
 	}
-	delta := markCounts(int64(b2i(c.Monitored)), c.State, c.SizeBytes).minus(markCounts(monitored, state, size))
-	return applyRollup(ctx, tx, titleID, int64(c.SlotID), delta)
+	delta = markCounts(int64(b2i(c.Monitored)), c.State, c.SizeBytes).minus(markCounts(monitored, state, size))
+	return titleID, delta, true, nil
+}
+
+// setSlotEpisodes writes many slot_episode changes inside the caller's
+// transaction, coalescing each affected slot to one applyRollup: rows are
+// written first, their deltas summed per slot, and the rollup applied once.
+// A slot whose changes are all already stored gets no rollup update.
+func setSlotEpisodes(ctx context.Context, tx *sql.Tx, changes []SlotEpisodeChange) error {
+	type pending struct {
+		title   int64
+		delta   counts
+		changed bool
+	}
+	bySlot := make(map[int64]*pending, len(changes))
+	var order []int64
+	for _, c := range changes {
+		titleID, delta, changed, err := setSlotEpisodeRow(ctx, tx, c)
+		if err != nil {
+			return err
+		}
+		p, ok := bySlot[int64(c.SlotID)]
+		if !ok {
+			p = &pending{title: titleID}
+			bySlot[int64(c.SlotID)] = p
+			order = append(order, int64(c.SlotID))
+		}
+		p.delta = p.delta.plus(delta)
+		p.changed = p.changed || changed
+	}
+	for _, slotID := range order {
+		p := bySlot[slotID]
+		if p.changed {
+			if err := applyRollup(ctx, tx, p.title, slotID, p.delta); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // SetMovieSlot sets the media state and size of a movie slot. A call that

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ViktorsBaikers/Boxset/internal/searchtext"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -247,10 +248,172 @@ func oracleCheck(ctx context.Context, q oracleQueryer) error {
 	return fmt.Errorf("%d rollups differ from the full recompute:\n%s%s", total, strings.Join(diffs, "\n"), more)
 }
 
-// requireOracle fails unless the store's rollups equal the recompute inside one snapshot.
+// requireOracle fails unless the store's rollups equal the recompute. The
+// recompute and the stored read share one Read transaction, so both see
+// the same snapshot.
 func requireOracle(t *testing.T, db *store.DB) {
 	t.Helper()
 	if err := db.Read(t.Context(), func(tx *sql.Tx) error { return oracleCheck(t.Context(), tx) }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// searchOracleIDs recomputes a long-term search answer from the base rows
+// alone: term, name and alias pass through the spec transform
+// (searchtext.NormalizeQuery / Normalize: trim, NFC, lowercase), and a
+// title matches when its normalized name or a visible alias (manual set,
+// or the active generation's set) contains the normalized term. It reads
+// title and title_alias, never the term index, and it is only claimed for
+// terms of at least three codepoints over plain names, where the
+// documented contains-a-literal-phrase semantics apply.
+func searchOracleIDs(ctx context.Context, q oracleQueryer, term string) ([]TitleID, error) {
+	needle, err := searchtext.NormalizeQuery(term)
+	if err != nil {
+		return nil, err
+	}
+	names := map[int64]string{}
+	if err := oracleCollect(ctx, q, `SELECT id, name FROM title WHERE name IS NOT NULL`, func(r *sql.Rows) error {
+		var id int64
+		var name string
+		if err := r.Scan(&id, &name); err != nil {
+			return err
+		}
+		n, err := searchtext.Normalize(name)
+		if err != nil {
+			return err
+		}
+		names[id] = n
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	visible := map[int64][]string{}
+	if err := oracleCollect(ctx, q, `SELECT title_id, alias FROM title_alias WHERE generation_id IS NULL
+		OR generation_id IN (SELECT id FROM alias_generation WHERE state = 'active')`, func(r *sql.Rows) error {
+		var id int64
+		var alias string
+		if err := r.Scan(&id, &alias); err != nil {
+			return err
+		}
+		n, err := searchtext.Normalize(alias)
+		if err != nil {
+			return err
+		}
+		visible[id] = append(visible[id], n)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	var out []TitleID
+	for id, name := range names {
+		hit := strings.Contains(name, needle)
+		for _, a := range visible[id] {
+			hit = hit || strings.Contains(a, needle)
+		}
+		if hit {
+			out = append(out, TitleID(id))
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// requireSearchOracle fails unless Search equals the base-row recompute for
+// term. The oracle is computed from one Read snapshot; Search is read
+// separately afterwards. The fixture only mutates between steps, so the
+// two reads see the same committed state.
+func requireSearchOracle(t *testing.T, l *Library, db *store.DB, term string) {
+	t.Helper()
+	var want []TitleID
+	if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		want, err = searchOracleIDs(t.Context(), tx, term)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := l.Search(t.Context(), term, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("search %q = %v, base-row oracle = %v", term, got, want)
+	}
+}
+
+// TestSearchOracleMatchesAfterBatchWrites: enroll, alias, rename and delete
+// batches keep the term index equal to the independent base-row recompute
+// after every step, and the actual reader (Search) agrees with it.
+func TestSearchOracleMatchesAfterBatchWrites(t *testing.T) {
+	w := newS2World(t)
+	ctx := t.Context()
+	enroll := func(meta, name string, aliases ...string) TitleID {
+		t.Helper()
+		r, err := w.lib.AddMembership(ctx, MembershipRequest{LibraryID: w.libs["Movies"], MetadataID: meta, Kind: "movie", Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(aliases) > 0 {
+			if err := w.lib.SetAliases(ctx, r.TitleID, nil, aliases); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return r.TitleID
+	}
+	enroll("tmdb:801", "Harbor Lights")
+	mountain := enroll("tmdb:802", "Mountain Vista")
+	quiet := enroll("tmdb:803", "Quiet Field", "Harbor Annex")
+	var gen GenerationID
+
+	steps := []struct {
+		name string
+		op   func()
+	}{
+		{"enroll batch", func() {}},
+		{"rename brings harbor into a name", func() {
+			if err := w.lib.RenameTitle(ctx, mountain, "Mountain Harbor"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"alias removal drops the alias-only hit", func() {
+			if err := w.lib.SetAliases(ctx, quiet, nil, []string{"Meadow Annex"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"staging generation alias stays invisible", func() {
+			var err error
+			gen, err = w.lib.StageGeneration(ctx, "tmdb")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.lib.SetAliases(ctx, quiet, &gen, []string{"Harbor Generation"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"activating the generation makes its alias visible", func() {
+			if err := w.lib.ActivateGeneration(ctx, gen); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"delete removes the title", func() {
+			if err := w.lib.DeleteTitle(ctx, mountain); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, s := range steps {
+		s.op()
+		requireSearchOracle(t, w.lib, w.db, "harbor")
+		requireSearchOracle(t, w.lib, w.db, "vista")
+		requireSearchOracle(t, w.lib, w.db, "nomatchterm")
+		requireSearchOracle(t, w.lib, w.db, "generation")
+	}
+	if got, err := w.lib.Search(ctx, "generation", 50); err != nil || !slices.Contains(got, quiet) {
+		t.Fatalf("activated generation alias search = %v, %v; want quiet title %d", got, err, quiet)
+	}
+	// Positive control: after the batch, harbor still finds the enrolled title.
+	got, err := w.lib.Search(ctx, "harbor", 50)
+	if err != nil || len(got) == 0 {
+		t.Fatalf("harbor search after batch = %v, %v; want a hit", got, err)
 	}
 }

@@ -538,6 +538,7 @@ func (l *Library) ApplyScope(ctx context.Context, principal ScopePrincipal, titl
 			if current.Applied != out.Applied {
 				return fmt.Errorf("%w: concurrent membership progress", ErrScopeConflict)
 			}
+			changes := make([]SlotEpisodeChange, 0, len(batch))
 			for _, id := range batch {
 				var monitored, size int64
 				var state string
@@ -550,12 +551,15 @@ func (l *Library) ApplyScope(ctx context.Context, principal ScopePrincipal, titl
 				if monitored == int64(b2i(want)) {
 					continue
 				}
-				if err := setSlotEpisode(ctx, tx, SlotEpisodeChange{
+				changes = append(changes, SlotEpisodeChange{
 					SlotID: SlotID(payload.Change.SlotID), EpisodeID: EpisodeID(id),
 					Monitored: want, State: state, SizeBytes: size,
-				}); err != nil {
-					return err
-				}
+				})
+			}
+			// One slot per batch: rows land together and the slot's rollup is
+			// applied once for the whole batch, not once per changed mark.
+			if err := setSlotEpisodes(ctx, tx, changes); err != nil {
+				return err
 			}
 			res, err := tx.ExecContext(ctx, `UPDATE series_operation SET applied = applied + ?, updated_at = ?
 				WHERE id = ? AND title_id = ? AND applied = ?`,

@@ -166,6 +166,62 @@ var crashScenarios = map[string]crashScenario{
 			return errors.New("crash scenario was not killed")
 		})
 	},
+	// changes episode state on two slots of one series and a movie slot in
+	// one transaction, checks the rollups equal the recompute inside the
+	// open transaction, and waits. args: series slot, second series slot,
+	// movie slot.
+	"batch-slot-state": func(ctx context.Context, l *Library, args []string, ready func(tx *sql.Tx)) error {
+		series, err := strconv.ParseInt(args[0], 10, 64)
+		if err != nil {
+			return err
+		}
+		second, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil {
+			return err
+		}
+		movie, err := strconv.ParseInt(args[2], 10, 64)
+		if err != nil {
+			return err
+		}
+		return l.db.Write(ctx, func(tx *sql.Tx) error {
+			var before int64
+			if err := tx.QueryRowContext(ctx, `SELECT sum(revision) FROM title_rollup`).Scan(&before); err != nil {
+				return err
+			}
+			first, err := slotEpisodeIDTx(ctx, tx, SlotID(series), 1, 1)
+			if err != nil {
+				return err
+			}
+			other, err := slotEpisodeIDTx(ctx, tx, SlotID(second), 1, 2)
+			if err != nil {
+				return err
+			}
+			for _, c := range []SlotEpisodeChange{
+				{SlotID: SlotID(series), EpisodeID: first, Monitored: true, State: "on_disk", SizeBytes: 41},
+				{SlotID: SlotID(second), EpisodeID: other, Monitored: true, State: "live", SizeBytes: 0},
+			} {
+				if err := setSlotEpisode(ctx, tx, c); err != nil {
+					return err
+				}
+			}
+			if err := setMovieSlot(ctx, tx, MovieSlotChange{SlotID: SlotID(movie), State: "on_disk", SizeBytes: 13}); err != nil {
+				return err
+			}
+			if err := oracleCheck(ctx, tx); err != nil {
+				return err
+			}
+			var after int64
+			if err := tx.QueryRowContext(ctx, `SELECT sum(revision) FROM title_rollup`).Scan(&after); err != nil {
+				return err
+			}
+			if after <= before {
+				return errors.New("batch-slot-state scenario moved no rollup")
+			}
+			ready(tx)
+			time.Sleep(2 * time.Minute)
+			return errors.New("crash scenario was not killed")
+		})
+	},
 }
 
 const (
@@ -533,5 +589,78 @@ func TestKilledActivationLeavesNoIntent(t *testing.T) {
 	}
 	if n := queryInt(t, db, `SELECT count(*) FROM alias_generation WHERE state = 'active' AND id = ?`, int64(staging)); n != 1 {
 		t.Fatalf("the replay did not activate the staging generation")
+	}
+}
+
+// A writer killed inside a multi-slot batch (two series slots and a movie
+// slot in one transaction, oracle-equal inside the open transaction) leaves
+// base rows and rollups as they were and still oracle-equal after reopen;
+// replaying the batch through the public writers lands it whole.
+func TestKilledBatchWriterLeavesNoPartialRows(t *testing.T) {
+	w := applyS2(t)
+	ctx := t.Context()
+	hd, uhd := w.slotID("tvdb:9001", "hd"), w.slotID("tvdb:9001", "uhd")
+	movie := w.slotID("tmdb:603", "hd")
+	requireOracle(t, w.db)
+	queries := []string{`SELECT * FROM slot_episode`, `SELECT id, media_state, size_bytes FROM slot`, rollupDumpQuery}
+	snapshot := func(db *store.DB) [][]string {
+		var out [][]string
+		for _, q := range queries {
+			out = append(out, dump(t, db, q))
+		}
+		return out
+	}
+	before := snapshot(w.db)
+	seriesTitle, movieTitle := w.titles["tvdb:9001"], w.titles["tmdb:603"]
+	hdBefore := rollupOf(t, w.lib, seriesTitle, hd)
+	uhdBefore := rollupOf(t, w.lib, seriesTitle, uhd)
+	movieBefore := rollupOf(t, w.lib, movieTitle, movie)
+
+	killChild(t, "batch-slot-state", dbPath(t, w.db),
+		strconv.FormatInt(int64(hd), 10), strconv.FormatInt(int64(uhd), 10), strconv.FormatInt(int64(movie), 10))
+
+	db, err := store.Open(ctx, dbPath(t, w.db), store.Options{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	after := snapshot(db)
+	for i, q := range queries {
+		if !slices.Equal(before[i], after[i]) {
+			t.Fatalf("killed batch left rows of %q: before %v after %v", q, before[i], after[i])
+		}
+	}
+	requireOracle(t, db)
+	l2 := New(db)
+	if got := rollupOf(t, l2, seriesTitle, hd); got != hdBefore {
+		t.Fatalf("hd rollup after reopen = %+v, want unchanged %+v", got, hdBefore)
+	}
+	if got := rollupOf(t, l2, seriesTitle, uhd); got != uhdBefore {
+		t.Fatalf("uhd rollup after reopen = %+v, want unchanged %+v", got, uhdBefore)
+	}
+	if got := rollupOf(t, l2, movieTitle, movie); got != movieBefore {
+		t.Fatalf("movie rollup after reopen = %+v, want unchanged %+v", got, movieBefore)
+	}
+
+	// Replay lands all three writes, each moving exactly one revision.
+	l := New(db)
+	if err := l.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: hd, EpisodeID: slotEpisodeID(t, l, hd, 1, 1), Monitored: true, State: "on_disk", SizeBytes: 41}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSlotEpisode(ctx, SlotEpisodeChange{SlotID: uhd, EpisodeID: slotEpisodeID(t, l, uhd, 1, 2), Monitored: true, State: "live"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetMovieSlot(ctx, MovieSlotChange{SlotID: movie, State: "on_disk", SizeBytes: 13}); err != nil {
+		t.Fatal(err)
+	}
+	requireOracle(t, db)
+	if got := rollupOf(t, l, seriesTitle, hd); got.Revision != hdBefore.Revision+1 || got.SizeBytes != 41 || got.OnDisk != 1 {
+		t.Fatalf("hd rollup after replay = %+v, want revision %d, 41 bytes (the one on-disk mark resized 1000->41), 1 on disk", got, hdBefore.Revision+1)
+	}
+	if got := rollupOf(t, l, seriesTitle, uhd); got.Revision != uhdBefore.Revision+1 || got.Monitored != uhdBefore.Monitored+1 {
+		t.Fatalf("uhd rollup after replay = %+v, want revision %d and monitored %d", got, uhdBefore.Revision+1, uhdBefore.Monitored+1)
+	}
+	if got := rollupOf(t, l, movieTitle, movie); got.Revision != movieBefore.Revision+1 || got.Spine != "F" || got.OnDisk != 1 || got.SizeBytes != 13 {
+		t.Fatalf("movie rollup after replay = %+v, want revision %d, spine F, 1 on disk, 13 bytes", got, movieBefore.Revision+1)
 	}
 }

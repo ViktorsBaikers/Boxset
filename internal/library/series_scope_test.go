@@ -809,10 +809,14 @@ func TestSeriesScopeDeleteTitlePurge(t *testing.T) {
 
 // Edge predicates the eight-preset fixture cannot reach: specials-only
 // series, a numbering whose first present season is not 1, and the
-// zone-ahead side of the future civil-date boundary.
+// zone-ahead side of the future civil-date boundary. The boundary is
+// 2026-05-10 20:00 UTC — civil 2026-05-10 in UTC but 2026-05-11 in
+// Pacific/Auckland — so the Auckland episode dated 05-11 falls on the
+// boundary civil date in its source zone (excluded) while a
+// zone-ignoring UTC read would place it the day after (included) and fail.
 func TestSeriesScopePresetEdges(t *testing.T) {
 	w := newScopeWorld(t)
-	boundary := time.Date(2026, 5, 10, 2, 0, 0, 0, time.UTC).Unix()
+	boundary := time.Date(2026, 5, 10, 20, 0, 0, 0, time.UTC).Unix()
 	w.episode(t, scopeEpisodeSeed{id: 700, season: 0, number: 1, precision: AirUnknown, state: stateMissing})
 	target := TargetScope{Kind: TargetSeries, MappingRevision: 1}
 	for _, preset := range []string{PresetAll, PresetFuture, PresetMissing, PresetExisting,
@@ -825,8 +829,8 @@ func TestSeriesScopePresetEdges(t *testing.T) {
 
 	w.episode(t, scopeEpisodeSeed{id: 701, season: 2, number: 1, precision: AirUnknown, state: stateMissing})
 	w.episode(t, scopeEpisodeSeed{id: 702, season: 2, number: 2, precision: AirDate, date: "2026-05-11", state: stateMissing})
-	w.episode(t, scopeEpisodeSeed{id: 703, season: 2, number: 3, precision: AirDate, date: "2026-05-10", zone: "Pacific/Auckland", state: stateMissing})
-	w.episode(t, scopeEpisodeSeed{id: 704, season: 2, number: 4, precision: AirDate, date: "2026-05-11", zone: "Pacific/Auckland", state: stateMissing})
+	w.episode(t, scopeEpisodeSeed{id: 703, season: 2, number: 3, precision: AirDate, date: "2026-05-11", zone: "Pacific/Auckland", state: stateMissing})
+	w.episode(t, scopeEpisodeSeed{id: 704, season: 2, number: 4, precision: AirDate, date: "2026-05-12", zone: "Pacific/Auckland", state: stateMissing})
 	w.episode(t, scopeEpisodeSeed{id: 705, season: 5, number: 1, precision: AirInstant, utc: boundary - 1, state: stateMissing})
 	for _, tc := range []struct {
 		preset string
@@ -841,5 +845,64 @@ func TestSeriesScopePresetEdges(t *testing.T) {
 		if got := scopeItemIDs(preview); !slices.Equal(got, tc.want) {
 			t.Fatalf("%s = %v, want %v", tc.preset, got, tc.want)
 		}
+	}
+}
+
+// The membership batch coalesces same-slot marks: applying a preset that
+// monitors three episodes of one slot in one transaction moves that
+// slot's rollup revision exactly once, leaves the sibling slot untouched,
+// and replaying the same changes through the batch writer writes nothing.
+func TestSeriesScopeMembershipBatchCoalescesRollup(t *testing.T) {
+	w := newScopeWorld(t)
+	pinWAL(t, w.db)
+	for i := range 3 {
+		w.episode(t, scopeEpisodeSeed{
+			id: int64(801 + i), season: 1, number: i + 1,
+			precision: AirUnknown, state: stateMissing, monitored: false,
+		})
+	}
+	w.rollup(t)
+	hdBefore := w.count(t, `SELECT revision FROM title_rollup WHERE slot_id = 10`)
+	uhdBefore := w.count(t, `SELECT revision FROM title_rollup WHERE slot_id = 11`)
+	preview := w.preview(t, w.hd, PresetAll, TargetScope{Kind: TargetSeries, MappingRevision: 1}, 0, "req-coalesce")
+	frames := framesOf(t, w.db, func() {
+		if _, err := w.apply(t, w.lib, preview, "scope-coalesce"); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+	})
+	t.Logf("membership batch of 3 marks on one slot: %d WAL frames", frames)
+	if frames == 0 {
+		t.Fatal("a real membership change wrote no WAL frame: the frame probe is blind")
+	}
+	if got := w.count(t, `SELECT revision FROM title_rollup WHERE slot_id = 10`); got != hdBefore+1 {
+		t.Errorf("hd rollup revision %d -> %d, want exactly +1 for the batch transaction", hdBefore, got)
+	}
+	if got := w.count(t, `SELECT revision FROM title_rollup WHERE slot_id = 11`); got != uhdBefore {
+		t.Errorf("uhd rollup revision %d -> %d, want untouched", uhdBefore, got)
+	}
+	if got := w.count(t, `SELECT count(*) FROM slot_episode WHERE slot_id = 10 AND monitored = 1`); got != 3 {
+		t.Errorf("hd monitored rows = %d, want 3", got)
+	}
+	if got := w.count(t, `SELECT monitored FROM title_rollup WHERE slot_id = 10`); got != 3 {
+		t.Errorf("hd rollup monitored = %d, want 3", got)
+	}
+
+	// Replaying the same three changes through the batch writer is a no-op.
+	changes := []SlotEpisodeChange{
+		{SlotID: w.hd, EpisodeID: 801, Monitored: true, State: stateMissing},
+		{SlotID: w.hd, EpisodeID: 802, Monitored: true, State: stateMissing},
+		{SlotID: w.hd, EpisodeID: 803, Monitored: true, State: stateMissing},
+	}
+	if got := framesOf(t, w.db, func() {
+		if err := w.db.Write(t.Context(), func(tx *sql.Tx) error {
+			return setSlotEpisodes(t.Context(), tx, changes)
+		}); err != nil {
+			t.Fatalf("replay batch: %v", err)
+		}
+	}); got != 0 {
+		t.Errorf("replayed batch wrote %d WAL frames, want 0", got)
+	}
+	if got := w.count(t, `SELECT revision FROM title_rollup WHERE slot_id = 10`); got != hdBefore+1 {
+		t.Errorf("hd rollup revision after replay = %d, want %d", got, hdBefore+1)
 	}
 }
