@@ -39,6 +39,7 @@ SELFCHECK_ONLY=0
 WIRE_CHECK=0
 MOVIE_CHECK=0
 RETAIN_CHECK=0
+LIBRARY_CHECK=0
 case "${1:-}" in
 --tools-failure | --benchmark-evidence)
 	printf 'DEV-RUN-TEST-UNOWNED: %s is owned by a later slice and is not implemented here\n' "$1" >&2
@@ -46,7 +47,7 @@ case "${1:-}" in
 	;;
 --classifier-self-check)
 	if [ $# != 1 ]; then
-		printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check]\n' >&2
+		printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check|--library-stage-self-check]\n' >&2
 		exit 2
 	fi
 	SELFCHECK_ONLY=1
@@ -59,13 +60,17 @@ case "${1:-}" in
 	[ $# = 1 ] || exit 2
 	RETAIN_CHECK=1
 	;;
+--library-stage-self-check)
+	[ $# = 1 ] || exit 2
+	LIBRARY_CHECK=1
+	;;
 --movie-proof-entry-self-check)
 	[ $# = 1 ] || exit 2
 	MOVIE_CHECK=1
 	;;
 '') ;;
 *)
-	printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check]\n' >&2
+	printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check|--library-stage-self-check]\n' >&2
 	exit 2
 	;;
 esac
@@ -178,7 +183,11 @@ if [ "$MOVIE_CHECK" = 1 ]; then
 	cp "$MP_TMP/ffprobe.pin.bak" "$MP_ISO/internal/proof/ffprobe.pin" || exit 1
 	MP_CASES=$((MP_CASES + 1))
 	mp_run run
-	case "$MP_OUT" in *admission_required*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: run-admission out=%s\n' "$MP_OUT" >&2 ;; esac
+	# Terminal outcome honesty: unadmitted -> admission_required; admitted
+	# in the iso -> supervisor_failed (no proof-binary inputs by design).
+	# supervisor_ok in the iso is always a FAIL: it cannot build the binary.
+	case "$MP_OUT" in *admission_required*|*supervisor_failed*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: run-admission out=%s\n' "$MP_OUT" >&2 ;; esac
+	case "$MP_OUT" in *supervisor_ok*) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: run-supervisor-ok out=%s\n' "$MP_OUT" >&2 ;; esac
 	case "$MP_OUT" in *GATE*) MP_FAIL=1 ;; esac
 	MP_REF=$(cat "$MP_ISO/internal/proof/qbit.image" 2>/dev/null)
 	MP_WANT=${MP_REF##*@sha256:}
@@ -191,11 +200,90 @@ if [ "$MOVIE_CHECK" = 1 ]; then
 	else
 		case "$MP_OUT" in *"admission_refused image_missing"*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: run-refused out=%s\n' "$MP_OUT" >&2 ;; esac
 	fi
-	[ "$MP_ST" = 9 ] || MP_FAIL=1
+	[ "$MP_ST" != 0 ] || MP_FAIL=1
 	trap - EXIT HUP INT TERM
 	rm -rf "$MP_TMP" || exit 1
 	[ "$MP_FAIL" = 0 ] || exit 1
 	printf 'MOVIE-PROOF-ENTRY-PASS cases=%s\n' "$MP_CASES"
+	exit 0
+fi
+
+# LS-ENTRY: Library native stage provider self-check. Runs the portable and
+# identity-bound provider tests (fault-reader stage_read control included),
+# the built binary's argv refusals, the sole-retainer consumption test, and
+# a cleanup survival/refusal pair over the retained source record. No
+# acquisition and no workload are started.
+if [ "$LIBRARY_CHECK" = 1 ]; then
+	LS_ROOT=$(pwd -P)
+	LS_TMP=$(mktemp -d) || exit 1
+	chmod 0700 "$LS_TMP" || exit 1
+	trap 'rm -rf "$LS_TMP"' EXIT HUP INT TERM
+	LS_FAIL=0
+	LS_CASES=0
+	ls_bad() {
+		LS_FAIL=1
+		printf 'LIBRARY-STAGE-HOST-FAIL: %s %s\n' "$1" "$2" >&2
+	}
+	if command -v go >/dev/null 2>&1; then
+		(cd "$LS_ROOT" && CGO_ENABLED=0 go test -count=1 -timeout 600s -v ./bench/internal/benchprofile ./bench/effects -run 'TestLibraryStage|TestLibraryProtocol') >"$LS_TMP/gotest.log" 2>&1
+		LS_ST=$?
+		LS_CASES=$((LS_CASES + 1))
+		[ "$LS_ST" = 0 ] || ls_bad "provider tests exit" "status=$LS_ST"
+		for _ls_name in TestLibraryStageRecord TestLibraryStageAdapter TestLibraryProtocol TestLibraryStageCLI; do
+			LS_CASES=$((LS_CASES + 1))
+			grep -Fq -- "--- PASS: $_ls_name " "$LS_TMP/gotest.log" || ls_bad "missing positive" "$_ls_name"
+			grep -Fq -- "--- PASS: $_ls_name" "$LS_TMP/gotest.log" || ls_bad "missing positive" "$_ls_name"
+		done
+		LS_CLI_SUB=$(grep -c -- '--- PASS: TestLibraryStageCLI/' "$LS_TMP/gotest.log" || true)
+		LS_CASES=$((LS_CASES + 1))
+		[ "$LS_CLI_SUB" -eq 16 ] || ls_bad "cli subtests" "count=$LS_CLI_SUB want=16"
+		grep -Fq -- '--- PASS: TestLibraryStageBranches ' "$LS_TMP/gotest.log" || ls_bad "missing positive" "TestLibraryStageBranches"
+		(cd "$LS_ROOT" && CGO_ENABLED=0 go test -count=1 -timeout 600s -v ./deploy/dev/redact -run '^TestLibraryRetention$') >"$LS_TMP/retention.log" 2>&1
+		LS_ST=$?
+		LS_CASES=$((LS_CASES + 1))
+		{ [ "$LS_ST" = 0 ] && grep -Fq -- '--- PASS: TestLibraryRetention' "$LS_TMP/retention.log"; } || ls_bad "retention consumption" "status=$LS_ST"
+		(cd "$LS_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$LS_TMP/bencheffects" ./bench/effects) >"$LS_TMP/build.log" 2>&1 || ls_bad "binary build" "see build.log"
+	else
+		ls_bad "go toolchain" "missing"
+	fi
+	if [ -x "$LS_TMP/bencheffects" ]; then
+		# argv refusal on the real binary: fixed case vocabulary, relation 2.
+		LS_CASES=$((LS_CASES + 1))
+		printf '' | "$LS_TMP/bencheffects" -library-stage-read -library-case Q99 -library-visit 1 >"$LS_TMP/out" 2>"$LS_TMP/err"
+		LS_ST=$?
+		{ [ "$LS_ST" = 2 ] && grep -Fq 'BC-LR:prepare:native_cli:library_cli:contract:case' "$LS_TMP/err" && grep -Fq '"reason":"native_cli_case"' "$LS_TMP/err"; } || ls_bad "binary case refusal" "status=$LS_ST err=$(cat "$LS_TMP/err")"
+		# Duplicate flag conflict on the real binary.
+		LS_CASES=$((LS_CASES + 1))
+		printf '' | "$LS_TMP/bencheffects" -library-stage-read -library-case Q07 -library-case Q07 -library-visit 1 >"$LS_TMP/out" 2>"$LS_TMP/err"
+		LS_ST=$?
+		{ [ "$LS_ST" = 2 ] && grep -Fq '"reason":"native_cli_conflict"' "$LS_TMP/err"; } || ls_bad "binary conflict refusal" "status=$LS_ST err=$(cat "$LS_TMP/err")"
+		# Outer driver pattern: the native relation exit is retained verbatim
+		# in the checkpoint, the driver itself exits 7.
+		LS_CASES=$((LS_CASES + 1))
+		(
+			printf '' | "$LS_TMP/bencheffects" -library-stage-read -library-case Q99 -library-visit 1 >"$LS_TMP/out2" 2>"$LS_TMP/err2"
+			printf 'native=%s\n' "$?" >"$LS_TMP/native-status"
+			cat "$LS_TMP/err2" >"$LS_TMP/checkpoint-source.json"
+			exit 7
+		)
+		LS_OUTER=$?
+		{ [ "$LS_OUTER" = 7 ] && [ "$(cat "$LS_TMP/native-status")" = "native=2" ] && grep -Fq 'native_cli_case' "$LS_TMP/checkpoint-source.json"; } || ls_bad "outer exit pattern" "outer=$LS_OUTER native=$(cat "$LS_TMP/native-status" 2>/dev/null)"
+		# Real binary framing and shape refusals over stdin (relation 3).
+		# Cleanup/refusal custody over the same produced bytes is proven by
+		# the retainer test above (TestLibraryRetention), not re-claimed here.
+		LS_CASES=$((LS_CASES + 1))
+		printf '{"schema":1' | "$LS_TMP/bencheffects" -library-stage-read -library-case Q07 -library-visit 1 >"$LS_TMP/out" 2>"$LS_TMP/err"
+		LS_ST=$?
+		{ [ "$LS_ST" = 3 ] && grep -Fq '"reason":"native_input_framing"' "$LS_TMP/err"; } || ls_bad "binary framing refusal" "status=$LS_ST err=$(cat "$LS_TMP/err")"
+		LS_CASES=$((LS_CASES + 1))
+		printf '{}\n' | "$LS_TMP/bencheffects" -library-stage-read -library-case Q07 -library-visit 1 >"$LS_TMP/out" 2>"$LS_TMP/err"
+		LS_ST=$?
+		{ [ "$LS_ST" = 3 ] && grep -Fq '"reason":"native_input_shape"' "$LS_TMP/err"; } || ls_bad "binary shape refusal" "status=$LS_ST err=$(cat "$LS_TMP/err")"
+	fi
+	trap - EXIT HUP INT TERM
+	rm -rf "$LS_TMP" || exit 1
+	[ "$LS_FAIL" = 0 ] || exit 1
+	printf 'LIBRARY-STAGE-HOST-PASS cases=%s cli_subtests=%s\n' "$LS_CASES" "${LS_CLI_SUB:-0}"
 	exit 0
 fi
 
@@ -5427,15 +5515,55 @@ EOF
 		}
 	}' "$_br_annex" | LC_ALL=C sort >"$_br/expected"
 	"$R" -bench-retain leaves | LC_ALL=C sort >"$_br/actual"
-	_br_leaves=$(wc -l <"$_br/actual" | tr -d ' ')
-	_br_host=$(awk -F: '$1 ~ /^BD-/' "$_br/actual" | wc -l | tr -d ' ')
-	_br_child=$(awk -F: '$1 ~ /^BC-/' "$_br/actual" | wc -l | tr -d ' ')
-	_br_missing=$(LC_ALL=C comm -23 "$_br/expected" "$_br/actual" | wc -l | tr -d ' ')
-	_br_extra=$(LC_ALL=C comm -13 "$_br/expected" "$_br/actual" | wc -l | tr -d ' ')
-	_br_dup=$(cut -f1 "$_br/actual" | uniq -d | wc -l | tr -d ' ')
-	[ "$_br_leaves" = 713 ] && [ "$_br_host" = 618 ] && [ "$_br_child" = 95 ] &&
+	grep -v '^BC-LR:' "$_br/actual" >"$_br/actual-closure" || exit 1
+	grep '^BC-LR:' "$_br/actual" >"$_br/actual-library" || true
+	# Printed closure partition stays 618/95/713; BC-LR is counted beside it.
+	_br_leaves=$(wc -l <"$_br/actual-closure" | tr -d ' ')
+	_br_host=$(awk -F: '$1 ~ /^BD-/' "$_br/actual-closure" | wc -l | tr -d ' ')
+	_br_child=$(awk -F: '$1 ~ /^BC-/' "$_br/actual-closure" | wc -l | tr -d ' ')
+	cat >"$_br/library-expected" <<'LibraryExpectedEOF'
+BC-LR:prepare:native_cli:library_cli:contract:parse	parser
+BC-LR:prepare:native_cli:library_cli:contract:conflict	parser
+BC-LR:prepare:native_cli:library_cli:contract:case	parser
+BC-LR:prepare:native_cli:library_cli:contract:visit	parser
+BC-LR:prepare:native_inputs:library_reader:contract:read	access
+BC-LR:prepare:native_inputs:library_reader:contract:framing	parser
+BC-LR:prepare:native_inputs:library_reader:contract:shape	parser
+BC-LR:prepare:native_stdin:library_reader:bounded:bytes	protocol
+BC-LR:prepare:native_inputs:library_reader:inventory:case	identity
+BC-LR:prepare:native_inputs:library_reader:inventory:visit	identity
+BC-LR:prepare:native_identity:library_reader:binding:read	access
+BC-LR:prepare:native_identity:library_reader:binding:shape	parser
+BC-LR:prepare:native_identity:library_reader:binding:acquisition	identity
+BC-LR:prepare:native_identity:library_reader:binding:producer	identity
+BC-LR:execution:native_stage:library_reader:stream:read	access
+BC-LR:execution:native_stage:library_reader:stream:framing	parser
+BC-LR:execution:native_stage:library_reader:stream:shape	parser
+BC-LR:execution:native_stage:library_reader:bounded:record	protocol
+BC-LR:execution:native_stage:library_reader:bounded:count	protocol
+BC-LR:execution:native_stage:library_reader:inventory:empty	protocol
+BC-LR:execution:native_adapter:library_adapter:stage:identity	identity
+BC-LR:execution:native_adapter:library_adapter:stage:order	protocol
+BC-LR:execution:native_adapter:library_adapter:stage:clock	identity
+BC-LR:execution:native_adapter:library_adapter:stage:bounds	protocol
+BC-LR:execution:native_adapter:library_adapter:stage:evidence	protocol
+BC-LR:execution:native_adapter:library_reader:dispatch:failure	child
+BC-LR:serialize:native_stdout:library_writer:record:encode	protocol
+BC-LR:serialize:native_stdout:library_writer:bounded:record	protocol
+BC-LR:serialize:native_stdout:library_writer:bounded:bytes	protocol
+BC-LR:serialize:native_stdout:library_writer:stream:write	transport
+LibraryExpectedEOF
+	LC_ALL=C sort -o "$_br/library-expected" "$_br/library-expected"
+	_br_lr=$(wc -l <"$_br/actual-library" | tr -d ' ')
+	_br_lr_missing=$(LC_ALL=C comm -23 "$_br/library-expected" "$_br/actual-library" | wc -l | tr -d ' ')
+	_br_lr_extra=$(LC_ALL=C comm -13 "$_br/library-expected" "$_br/actual-library" | wc -l | tr -d ' ')
+	_br_missing=$(LC_ALL=C comm -23 "$_br/expected" "$_br/actual-closure" | wc -l | tr -d ' ')
+	_br_extra=$(LC_ALL=C comm -13 "$_br/expected" "$_br/actual-closure" | wc -l | tr -d ' ')
+	_br_dup=$(cut -f1 "$_br/actual-closure" | uniq -d | wc -l | tr -d ' ')
+	[ "$_br_leaves" = 713 ] && [ "$_br_host" = 618 ] && [ "$_br_child" = 95 ] && [ "$_br_lr" = 30 ] &&
+		[ "$_br_lr_missing" = 0 ] && [ "$_br_lr_extra" = 0 ] &&
 		[ "$_br_missing" = 0 ] && [ "$_br_extra" = 0 ] && [ "$_br_dup" = 0 ] ||
-		_br_bad "annex inventory" "leaves=$_br_leaves host=$_br_host child=$_br_child missing=$_br_missing extra=$_br_extra duplicates=$_br_dup"
+		_br_bad "annex inventory" "leaves=$_br_leaves host=$_br_host child=$_br_child library=$_br_lr library_missing=$_br_lr_missing library_extra=$_br_lr_extra missing=$_br_missing extra=$_br_extra duplicates=$_br_dup"
 
 	# One fixture per shell-owned host leaf. The inventory is the annex's own
 	# expansion: the four pre-boundary BD-INPUTS rows are accounted separately,
@@ -6227,17 +6355,49 @@ original-workload-output' ] || return 1
 	if [ "$_br_native_green" = 1 ] && [ "$_br_native_red" = 3 ]; then
 		printf 'BENCH-RETENTION-NATIVE-TRANSPORT-PASS cases=4 green=%s red=%s\n' "$_br_native_green" "$_br_native_red"
 	fi
+	# Library native-stage cohort: the identity-bound provider tests and the
+	# sole-retainer consumption test run in this same HOST arm. Their markers
+	# print only when every named test passes here.
+	_ls_ok=0
+	if command -v go >/dev/null 2>&1; then
+		(cd "$SRC" && CGO_ENABLED=0 go test -count=1 -timeout 600s -v ./bench/internal/benchprofile ./bench/effects -run 'TestLibraryStage|TestLibraryProtocol|TestLibraryProfile|TestLibraryArtifact') >"$_br/library.log" 2>&1
+		_ls_st=$?
+		_ls_ok=1
+		[ "$_ls_st" = 0 ] || _ls_ok=0
+		for _ls_name in TestLibraryStageCLI TestLibraryStageBranches TestLibraryStageAdapter TestLibraryProtocol TestLibraryProfile TestLibraryArtifact; do
+			grep -Fq -- "--- PASS: $_ls_name " "$_br/library.log" || _ls_ok=0
+		done
+		grep -Fq 'LIBRARY-PROFILE-PASS' "$_br/library.log" || _ls_ok=0
+		(cd "$SRC" && CGO_ENABLED=0 go test -count=1 -timeout 600s -v ./deploy/dev/redact -run '^TestLibraryRetention$') >"$_br/library-retention.log" 2>&1
+		_ls_st=$?
+		{ [ "$_ls_st" = 0 ] && grep -Fq -- '--- PASS: TestLibraryRetention' "$_br/library-retention.log"; } || _ls_ok=0
+	else
+		_ls_ok=0
+	fi
+	[ "$_ls_ok" = 1 ] || _br_bad "library cohort" "go provider/retainer tests did not all pass"
 	if [ "$_br_fail" != 0 ]; then
-		printf 'BENCH-RETENTION-FAIL failed=%s leaves=%s shell=%s host=%s child=%s missing=%s extra=%s duplicates=%s\n' \
-			"$_br_fail" "$_br_leaves" "$_br_shell" "$_br_host" "$_br_child" "$_br_missing" "$_br_extra" "$_br_dup" >&2
+		printf 'BENCH-RETENTION-FAIL failed=%s leaves=%s shell=%s host=%s child=%s missing=%s extra=%s duplicates=%s library=%s\n' \
+			"$_br_fail" "$_br_leaves" "$_br_shell" "$_br_host" "$_br_child" "$_br_missing" "$_br_extra" "$_br_dup" "${_br_lr:-0}" >&2
 		exit 1
 	fi
 	# The legacy line labels the declared historical corpus; faults is the honest
 	# reached current count, never the fabricated full-corpus reach.
-	printf 'BENCH-RETENTION-LEAVES-PASS leaves=%s faults=%s host=%s child=%s missing=0 extra=0 duplicates=%s collisions_rejected=%s pre_boundary=%s\n' \
-		"$_br_shell" "$_br_reached" "$_br_host" "$_br_child" "$_br_dup" "$_br_collisions" "$_br_preboundary"
+	_br_leaves_line=$(printf 'BENCH-RETENTION-LEAVES-PASS leaves=%s faults=%s host=%s child=%s missing=0 extra=0 duplicates=%s collisions_rejected=%s pre_boundary=%s library=%s' \
+		"$_br_shell" "$_br_reached" "$_br_host" "$_br_child" "$_br_dup" "$_br_collisions" "$_br_preboundary" "${_br_lr:-0}")
+	case "$_br_leaves_line" in
+	*'child=95 missing=0 extra=0'*'pre_boundary=4 library=30') ;;
+	*) printf 'BENCH-RETENTION-FAIL leaves-format %s\n' "$_br_leaves_line" >&2; exit 1 ;;
+	esac
+	grep -Eq 'child=95 missing=0 extra=0.*pre_boundary=4.*library=30' <<EOF || { printf 'BENCH-RETENTION-FAIL leaves-format-regex\n' >&2; exit 1; }
+$_br_leaves_line
+EOF
+	printf '%s\n' "$_br_leaves_line"
 	printf 'BENCH-RETENTION-CURRENT-PASS inherited_shell=%s inherited_host=%s child=%s retired_acquisition=%s missing=%s extra=%s\n' \
 		"$_br_reached" "$((_br_host - _br_retired_n))" "$_br_child" "$_br_retired_ok" "$_br_missing_cur" "$_br_extra_cur"
+	if [ "$_ls_ok" = 1 ]; then
+		printf 'LIBRARY-STAGE-HOST-PASS bc_lr=%s documented_unreachable=3\n' "${_br_lr:-0}"
+		printf 'LIBRARY-RETENTION-PASS bc_lr=%s\n' "${_br_lr:-0}"
+	fi
 	printf 'BENCH-RETENTION-PASS producer-faults=%s shell=%s\n' "$_br_reached" "$_br_reached"
 	exit 0
 }

@@ -63,26 +63,11 @@ func TestMovieProofControl(t *testing.T) {
 	}
 }
 
-// ControlFrame is the test-only mirror of the fixed control vocabulary
-// (readiness/checkpoint-ack/payload-receipt/final-ack). Production control
-// transport lives with the MP-RUN supervisor, root-gated after this wave.
-type ControlFrame struct {
-	Challenge string
-	Seq       int64
-	Kind      string
-}
+// ControlFrame/ControlAckKind are owned solely by internal/movieproof;
+// these aliases keep the proof-package tests reading naturally.
+type ControlFrame = movieproof.ControlFrame
 
-func (f ControlFrame) Validate(challenge string, lastSeq int64) error {
-	if f.Challenge != challenge || f.Seq <= lastSeq {
-		return movieproof.ErrInvalid
-	}
-	switch f.Kind {
-	case "readiness", "checkpoint-ack", "payload-receipt", "final-ack":
-		return nil
-	default:
-		return movieproof.ErrInvalid
-	}
-}
+var ControlAckKind = movieproof.ControlAckKind
 
 // TestLoop produces the actual-shaped loop receipts through the sole codec:
 // every required receipt present, bridge-inclusive import timing, distinct

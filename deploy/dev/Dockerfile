@@ -357,3 +357,18 @@ RUN set -eu; \
     cp /tmp/boxset /tmp/out/boxset
 FROM scratch AS binary
 COPY --from=binary-build /tmp/out/boxset /boxset
+
+# proof-build / proof-export (wave-2a): the integration test binary for
+# internal/proof, exported through the same local-export pattern as
+# host-redact. The host supervisor (scripts/movie-proof.sh run) mounts this
+# one binary read-only into the disposable scratch runner; it is never a
+# product binary and carries the control-only fixture child.
+FROM work AS proof-build
+WORKDIR /src
+RUN set -eu; \
+    export GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/var/cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=off GOENV=off; \
+    CGO_ENABLED=0 go test -tags=integration -c -o /movie-proof.test ./internal/proof; \
+    mkdir -p /tmp/inbox; touch /tmp/inbox/.keep
+FROM scratch AS proof-export
+COPY --from=proof-build /movie-proof.test /movie-proof.test
+COPY --from=proof-build /tmp/inbox/ /tmp/inbox/

@@ -1,9 +1,14 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -802,5 +807,722 @@ func TestProbeCheckWholeImportSymlink(t *testing.T) {
 	code, out, errOut := runProbe(t, "testdata/import/valid.mp4")
 	if code != movieExitProbe || !strings.Contains(errOut, "probe_path_rejected") || strings.Contains(out, "probe ok") {
 		t.Fatalf("whole-import escape code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+// --- Wave-2a supervisor vs fake docker seam -----------------------------------
+
+type fakeSession struct {
+	docker *fakeDocker
+	acks   []supFrame
+	head   int
+}
+
+func (s *fakeSession) Send(f supFrame) error {
+	s.docker.events = append(s.docker.events, "send:"+f.Kind+":"+fmt.Sprint(f.Seq))
+	ack := supFrame{Challenge: f.Challenge, Seq: f.Seq, Kind: supAckKind(f.Kind)}
+	if f.Kind == "payload" {
+		ack.Name, ack.SHA256, ack.Size = f.Name, f.SHA256, f.Size
+	}
+	if s.docker.ackMutate != nil {
+		s.docker.ackMutate(f, &ack)
+	}
+	s.acks = append(s.acks, ack)
+	return nil
+}
+
+func (s *fakeSession) Recv() (supFrame, error) {
+	if s.head >= len(s.acks) {
+		return supFrame{}, errors.New("no ack")
+	}
+	a := s.acks[s.head]
+	s.head++
+	return a, nil
+}
+
+func (s *fakeSession) Close() error { return nil }
+func (s *fakeSession) Wait() error  { return nil }
+
+type fakeDocker struct {
+	seq           int
+	specs         map[string]runSpec
+	states        map[string]string
+	removed       map[string]bool
+	events        []string
+	inspectMutate func(info *containerInfo, spec runSpec)
+	ackMutate     func(sent supFrame, ack *supFrame)
+	forcePresent  map[string]bool
+}
+
+func newFakeDocker() *fakeDocker {
+	return &fakeDocker{
+		specs: map[string]runSpec{}, states: map[string]string{},
+		removed: map[string]bool{}, forcePresent: map[string]bool{},
+	}
+}
+
+func (f *fakeDocker) nextID() string {
+	f.seq++
+	return fmt.Sprintf("%064x", f.seq)
+}
+
+func (f *fakeDocker) roleID(role string) string {
+	for id, sp := range f.specs {
+		if sp.Labels["boxset.movieproof.role"] == role {
+			return id
+		}
+	}
+	return ""
+}
+
+func (f *fakeDocker) Run(_ context.Context, spec runSpec) (string, error) {
+	id := f.nextID()
+	f.specs[id] = spec
+	f.states[id] = "running"
+	f.events = append(f.events, "run:"+spec.Name+":"+id)
+	return id, nil
+}
+
+func (f *fakeDocker) Create(_ context.Context, spec runSpec) (string, error) {
+	id := f.nextID()
+	f.specs[id] = spec
+	f.states[id] = "created"
+	f.events = append(f.events, "create:"+spec.Name+":"+id)
+	return id, nil
+}
+
+func parseBindMount(s string) mountInfo {
+	m := mountInfo{Type: "bind", RW: true}
+	for _, kv := range strings.Split(s, ",")[1:] {
+		if kv == "readonly" {
+			m.RW = false
+			continue
+		}
+		k, v, _ := strings.Cut(kv, "=")
+		if k == "src" {
+			m.Source = v
+		}
+		if k == "dst" {
+			m.Destination = v
+		}
+	}
+	return m
+}
+
+func (f *fakeDocker) Inspect(_ context.Context, id string) (containerInfo, error) {
+	spec, ok := f.specs[id]
+	if !ok {
+		return containerInfo{}, errNotFound
+	}
+	role := spec.Labels["boxset.movieproof.role"]
+	if f.removed[id] && !f.forcePresent[role] {
+		return containerInfo{}, errNotFound
+	}
+	labels := make(map[string]string, len(spec.Labels))
+	for k, v := range spec.Labels {
+		labels[k] = v
+	}
+	env := make(map[string]string, len(spec.Env))
+	for k, v := range spec.Env {
+		env[k] = v
+	}
+	img := spec.Image
+	if di := strings.LastIndex(spec.Image, "@sha256:"); di >= 0 {
+		img = "sha256:" + spec.Image[di+8:]
+	}
+	info := containerInfo{
+		ID: id, Name: "/" + spec.Name, Image: img, User: spec.User,
+		NetworkMode: spec.Network, Labels: labels, Env: env,
+		CapDrop: []string{"ALL"}, NoNewPrivileges: true, LogType: "none",
+		Restart: "no", State: f.states[id],
+		Cmdline: strings.TrimSpace(spec.Entrypoint + " " + strings.Join(spec.Cmd, " ")),
+	}
+	if f.removed[id] && f.forcePresent[role] {
+		info.State = "running"
+	}
+	for _, t := range spec.Tmpfs {
+		info.Mounts = append(info.Mounts, mountInfo{Type: "tmpfs", Destination: t})
+	}
+	for _, m := range spec.Mounts {
+		info.Mounts = append(info.Mounts, parseBindMount(m))
+	}
+	if f.inspectMutate != nil {
+		f.inspectMutate(&info, spec)
+	}
+	return info, nil
+}
+
+func (f *fakeDocker) Start(_ context.Context, id string) error {
+	f.states[id] = "running"
+	f.events = append(f.events, "start:"+id)
+	return nil
+}
+
+func (f *fakeDocker) Cp(_ context.Context, id, _, dst string) error {
+	f.events = append(f.events, "cp:"+id+":"+dst)
+	return nil
+}
+
+func (f *fakeDocker) Exec(_ context.Context, id string, _ []byte, args ...string) (string, int, error) {
+	joined := strings.Join(args, " ")
+	f.events = append(f.events, "exec:"+joined)
+	switch {
+	case strings.Contains(joined, "shutdown"):
+		f.states[id] = "exited"
+		return "200", 0, nil
+	case strings.Contains(joined, "auth/login"):
+		return "204", 0, nil
+	}
+	return "", 1, errors.New("unexpected exec")
+}
+
+func (f *fakeDocker) ExecSession(_ context.Context, id string, _ map[string]string, _ ...string) (childSession, error) {
+	f.events = append(f.events, "session:"+id)
+	return &fakeSession{docker: f}, nil
+}
+
+func (f *fakeDocker) Stop(_ context.Context, id string, _ int) error {
+	f.states[id] = "exited"
+	f.events = append(f.events, "stop:"+id)
+	return nil
+}
+
+func (f *fakeDocker) Kill(_ context.Context, id string) error {
+	f.states[id] = "exited"
+	f.events = append(f.events, "kill:"+id)
+	return nil
+}
+
+func (f *fakeDocker) Rm(_ context.Context, id string) error {
+	f.removed[id] = true
+	f.events = append(f.events, "rm:"+id)
+	return nil
+}
+
+func supTestCfg(t *testing.T, root string, d dockerSeam) supConfig {
+	t.Helper()
+	bin := filepath.Join(root, "movie-proof.test")
+	if err := os.WriteFile(bin, []byte("fake proof binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return supConfig{
+		root: root, binaryPath: bin, imageRef: movieproof.FixtureOrigin().ImageRef,
+		helperSHA: movieproof.Digest([]byte("test-helper")),
+		sourceSHA: movieproof.Digest([]byte("test-source")),
+		docker:    d,
+	}
+}
+
+func supRun(t *testing.T, cfg supConfig) (int, string, string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code := movieSupervise(cfg, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func supEvidence(t *testing.T, root, out string) (string, movieproof.Terminal, []movieproof.JournalRecord) {
+	t.Helper()
+	i := strings.Index(out, "run_id=")
+	if i < 0 {
+		t.Fatalf("no run_id in %q", out)
+	}
+	id := strings.TrimSpace(out[i+len("run_id="):])
+	dir := filepath.Join(root, "docs", "spikes", "movie-proof", id)
+	termRaw := mustRead(t, filepath.Join(dir, "terminal.json"))
+	term, err := movieproof.DecodeTerminal(termRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs, err := movieproof.DecodeJournal(mustRead(t, filepath.Join(dir, "oneshot.jsonl")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir, term, recs
+}
+
+func supRunEvidenceID(t *testing.T, root string) string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(root, "docs", "spikes", "movie-proof"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if movieproof.ValidRunID(e.Name()) {
+			return e.Name()
+		}
+	}
+	t.Fatal("no evidence run dir")
+	return ""
+}
+
+func eventIndex(events []string, sub string) int {
+	for i, e := range events {
+		if strings.Contains(e, sub) {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestMovieSupervisorFakeLifecycle(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	code, out, errOut := supRun(t, supTestCfg(t, root, fd))
+	if code != movieExitOK || !strings.Contains(out, "supervisor_ok origin=fixture") ||
+		strings.Contains(out, "GATE") || strings.Contains(errOut, "GATE") {
+		t.Fatalf("code=%d out=%q err=%q events=%v", code, out, errOut, fd.events)
+	}
+	dir, term, recs := supEvidence(t, root, out)
+	if term.State != "completed" || term.CleanupStatus != "ok" || term.Mode != movieproof.ModeFixture {
+		t.Fatalf("terminal=%+v", term)
+	}
+	for _, r := range recs {
+		if r.PrimarySeq != 1 {
+			t.Fatalf("reader invariant: record %+v PrimarySeq != 1", r)
+		}
+	}
+	journey, err := movieproof.DecodeJourney(mustRead(t, filepath.Join(dir, "journey.log")))
+	if err != nil {
+		t.Fatalf("published journey invalid: %v", err)
+	}
+	if err := movieproof.Acceptance(journey); err != nil {
+		t.Fatalf("published journey not acceptable: %v", err)
+	}
+	if eventIndex(fd.events, "shutdown") > eventIndex(fd.events, "send:final") || eventIndex(fd.events, "shutdown") < 0 {
+		t.Fatalf("shutdown not before final: %v", fd.events)
+	}
+	if fd.roleID("companion") == "" || !fd.removed[fd.roleID("companion")] || !fd.removed[fd.roleID("runner")] {
+		t.Fatalf("containers not removed: %v", fd.events)
+	}
+	i := strings.Index(out, "run_id=")
+	id := strings.TrimSpace(out[i+len("run_id="):])
+	for _, mode := range []string{"check-journey", "check-loop"} {
+		c, o, e := runCheck(t, mode, root, id)
+		if c != movieExitFixture || !strings.Contains(e, "fixture_origin") || strings.Contains(o, "GATE") {
+			t.Fatalf("%s code=%d out=%q err=%q, want fixture_origin refusal", mode, c, o, e)
+		}
+	}
+}
+
+func TestMovieSupervisorBindingMismatch(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	fd.inspectMutate = func(info *containerInfo, spec runSpec) {
+		if spec.Labels["boxset.movieproof.role"] == "runner" {
+			info.Labels["boxset.movieproof.role"] = "bogus"
+		}
+	}
+	code, out, errOut := supRun(t, supTestCfg(t, root, fd))
+	if code == 0 || !strings.Contains(errOut, "movie.runner.identity.label") || strings.Contains(out, "GATE") {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+	}
+	if eventIndex(fd.events, "create:") >= 0 {
+		t.Fatalf("companion created after binding mismatch: %v", fd.events)
+	}
+	// Verify-before-op: a binding-mismatched runner is never mutated; it
+	// is retained as a bound residual (cleanup unknown), not removed.
+	rid := fd.roleID("runner")
+	if rid == "" || fd.removed[rid] {
+		t.Fatalf("mismatched runner must be retained, not removed: %v", fd.events)
+	}
+	_, term, _ := supEvidence(t, root, "run_id="+supRunEvidenceID(t, root))
+	if term.CleanupStatus != "unknown" {
+		t.Fatalf("terminal cleanup=%q, want unknown (retained residual)", term.CleanupStatus)
+	}
+}
+
+func TestMovieSupervisorCompanionPolicyMismatch(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	fd.inspectMutate = func(info *containerInfo, spec runSpec) {
+		if spec.Labels["boxset.movieproof.role"] == "companion" {
+			info.Mounts = append(info.Mounts, mountInfo{Type: "bind", Source: "/host", Destination: "/host", RW: true})
+		}
+	}
+	code, _, errOut := supRun(t, supTestCfg(t, root, fd))
+	if code == 0 || !strings.Contains(errOut, "movie.client.policy.mounts") {
+		t.Fatalf("code=%d err=%q events=%v", code, errOut, fd.events)
+	}
+	cid := fd.roleID("companion")
+	if cid == "" || eventIndex(fd.events, "start:"+cid) >= 0 {
+		t.Fatalf("companion started despite policy mismatch: %v", fd.events)
+	}
+	// Verify-before-op: mismatched companion is retained, never started
+	// or removed; the verified runner is still cleaned up.
+	if fd.removed[cid] {
+		t.Fatalf("mismatched companion must be retained, not removed: %v", fd.events)
+	}
+	if !fd.removed[fd.roleID("runner")] {
+		t.Fatalf("verified runner not removed: %v", fd.events)
+	}
+}
+
+func TestMovieSupervisorFrameReplay(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	fd.ackMutate = func(sent supFrame, ack *supFrame) {
+		if sent.Kind == "payload" {
+			ack.Seq = sent.Seq - 1
+		}
+	}
+	code, _, errOut := supRun(t, supTestCfg(t, root, fd))
+	if code == 0 || !strings.Contains(errOut, "movie.child.protocol.sequence") {
+		t.Fatalf("code=%d err=%q", code, errOut)
+	}
+	_, _, recs := supEvidence(t, root, "run_id="+supRunEvidenceID(t, root))
+	var failSeq int64
+	for _, r := range recs {
+		if r.BoundaryID == "movie.child.protocol.sequence" {
+			failSeq = r.Seq
+		}
+	}
+	if failSeq == 0 {
+		t.Fatalf("no sequence failure record in %v", recs)
+	}
+	found := false
+	for _, r := range recs {
+		if r.CleanupOf == failSeq && strings.HasPrefix(r.BoundaryID, "movie.client.") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("cleanup does not reference primary failure seq %d: %v", failSeq, recs)
+	}
+}
+
+func TestMovieSupervisorCleanupUnknownPreservesPrimary(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	fd.ackMutate = func(sent supFrame, ack *supFrame) {
+		if sent.Kind == "payload" {
+			ack.Seq = sent.Seq - 1
+		}
+	}
+	fd.forcePresent["companion"] = true
+	code, _, errOut := supRun(t, supTestCfg(t, root, fd))
+	if code == 0 || !strings.Contains(errOut, "movie.child.protocol.sequence") {
+		t.Fatalf("code=%d err=%q", code, errOut)
+	}
+	_, term, recs := supEvidence(t, root, "run_id="+supRunEvidenceID(t, root))
+	if term.State != "failed" || term.CleanupStatus != "unknown" || term.PrimarySeq != 1 {
+		t.Fatalf("terminal=%+v", term)
+	}
+	var failSeq int64
+	for _, r := range recs {
+		if r.BoundaryID == "movie.child.protocol.sequence" {
+			failSeq = r.Seq
+		}
+		if r.PrimarySeq != 1 {
+			t.Fatalf("primary overwritten by cleanup: %+v", r)
+		}
+	}
+	if failSeq == 0 {
+		t.Fatalf("primary failure record lost: %v", recs)
+	}
+	foundAbsent := false
+	for _, r := range recs {
+		if r.BoundaryID == "movie.client.absent.present" && r.CleanupOf == failSeq {
+			foundAbsent = true
+		}
+	}
+	if !foundAbsent {
+		t.Fatalf("unknown cleanup not bound to primary: %v", recs)
+	}
+}
+
+func TestMovieSupervisorEvidenceSyncRefusal(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	cfg := supTestCfg(t, root, fd)
+	cfg.syncFile = func(*os.File) error { return errors.New("sync refused") }
+	code, _, errOut := supRun(t, cfg)
+	if code == 0 || !strings.Contains(errOut, "evidence") {
+		t.Fatalf("code=%d err=%q", code, errOut)
+	}
+	if len(fd.events) != 0 {
+		t.Fatalf("docker effects after sync refusal: %v", fd.events)
+	}
+}
+
+func TestMovieSupervisorPayloadArchiveStrict(t *testing.T) {
+	payload := supPayload()
+	valid, err := canonicalArchive(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	if _, err := strictSingleMember(valid, movieproof.PayloadName, digest, int64(len(payload))); err != nil {
+		t.Fatalf("canonical archive refused: %v", err)
+	}
+	makeTar := func(hdr *tar.Header, data []byte) []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if len(data) > 0 {
+			if _, err := tw.Write(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	base := func() *tar.Header {
+		return &tar.Header{
+			Name: movieproof.PayloadName, Mode: 0o600, Uid: 1000, Gid: 1000,
+			Size: int64(len(payload)), Typeflag: tar.TypeReg, Format: tar.FormatUSTAR,
+			ModTime: time.Unix(0, 0).UTC(),
+		}
+	}
+	if _, err := strictSingleMember(append(append([]byte(nil), valid...), []byte("garbage")...), movieproof.PayloadName, digest, int64(len(payload))); err == nil {
+		t.Fatal("trailing garbage accepted")
+	}
+	if _, err := strictSingleMember(valid, movieproof.PayloadName, strings.Repeat("00", 32), int64(len(payload))); err == nil {
+		t.Fatal("wrong digest accepted")
+	}
+	h := base()
+	h.Typeflag = tar.TypeSymlink
+	h.Linkname = "/etc/passwd"
+	h.Size = 0
+	if _, err := strictSingleMember(makeTar(h, nil), movieproof.PayloadName, digest, int64(len(payload))); err == nil {
+		t.Fatal("symlink member accepted")
+	}
+	h = base()
+	h.Name = "../movie.mp4"
+	if _, err := strictSingleMember(makeTar(h, payload), movieproof.PayloadName, digest, int64(len(payload))); err == nil {
+		t.Fatal("traversal name accepted")
+	}
+	h = base()
+	h.Uid = 0
+	if _, err := strictSingleMember(makeTar(h, payload), movieproof.PayloadName, digest, int64(len(payload))); err == nil {
+		t.Fatal("wrong uid accepted")
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for i := 0; i < 2; i++ {
+		hh := base()
+		if i == 1 {
+			hh.Name = "extra.txt"
+		}
+		if err := tw.WriteHeader(hh); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := strictSingleMember(buf.Bytes(), movieproof.PayloadName, digest, int64(len(payload))); err == nil {
+		t.Fatal("extra member accepted")
+	}
+	_ = io.Discard
+}
+
+// --- Repair-wave mutants -------------------------------------------------------
+
+func validRunnerInfo() containerInfo {
+	return containerInfo{
+		ID: strings.Repeat("a1", 32), Name: "/boxset-mp-runner",
+		Labels:          map[string]string{"boxset.movieproof.run": "runid", "boxset.movieproof.role": "runner"},
+		Image:           supRunnerImage,
+		Cmdline:         supRunnerCmdline,
+		Env:             map[string]string{"BOXSET_PROOF_CHALLENGE": "chal"},
+		User:            "1000:1000",
+		NetworkMode:     "none",
+		CapDrop:         []string{"ALL"},
+		NoNewPrivileges: true,
+		LogType:         "none",
+		Restart:         "no",
+	}
+}
+
+func TestVerifyRunnerBranches(t *testing.T) {
+	id := strings.Repeat("a1", 32)
+	if leaf := verifyRunner(validRunnerInfo(), id, "boxset-mp-runner", "runid", "chal", supRunnerImage); leaf != "" {
+		t.Fatalf("valid runner refused: %s", leaf)
+	}
+	cases := map[string]struct {
+		mutate func(*containerInfo)
+		want   string
+	}{
+		"full_id":    {func(i *containerInfo) { i.ID = strings.Repeat("b2", 32) }, "movie.runner.identity.full_id"},
+		"name":       {func(i *containerInfo) { i.Name = "/other" }, "movie.runner.identity.name"},
+		"label":      {func(i *containerInfo) { i.Labels["boxset.movieproof.role"] = "bogus" }, "movie.runner.identity.label"},
+		"image":      {func(i *containerInfo) { i.Image = supRunnerImage + ":other" }, "movie.runner.identity.image"},
+		"command":    {func(i *containerInfo) { i.Cmdline += " --extra" }, "movie.runner.identity.command"},
+		"challenge":  {func(i *containerInfo) { i.Env["BOXSET_PROOF_CHALLENGE"] = "wrong" }, "movie.runner.identity.challenge"},
+		"policy":     {func(i *containerInfo) { i.User = "0:0" }, "movie.runner.identity.policy"},
+		"mounts":     {func(i *containerInfo) { i.Mounts = []mountInfo{{Type: "tmpfs", Destination: "/tmp/inbox"}} }, "movie.runner.identity.policy"},
+		"ports":      {func(i *containerInfo) { i.Ports = 1 }, "movie.runner.identity.policy"},
+		"privileged": {func(i *containerInfo) { i.Privileged = true }, "movie.runner.identity.policy"},
+	}
+	for name, tc := range cases {
+		info := validRunnerInfo()
+		tc.mutate(&info)
+		if leaf := verifyRunner(info, id, "boxset-mp-runner", "runid", "chal", supRunnerImage); leaf != tc.want {
+			t.Fatalf("%s leaf=%q, want %q", name, leaf, tc.want)
+		}
+	}
+	// Pinned image ID: tag alone must not pass when an ID is expected.
+	pinned := "sha256:" + strings.Repeat("c3", 32)
+	if leaf := verifyRunner(validRunnerInfo(), id, "boxset-mp-runner", "runid", "chal", pinned); leaf != "movie.runner.identity.image" {
+		t.Fatalf("pinned-id bypass leaf=%q", leaf)
+	}
+	info := validRunnerInfo()
+	info.Image = pinned
+	if leaf := verifyRunner(info, id, "boxset-mp-runner", "runid", "chal", pinned); leaf != "" {
+		t.Fatalf("pinned-id valid refused: %s", leaf)
+	}
+}
+
+func TestVerifyCompanionBranches(t *testing.T) {
+	id := strings.Repeat("d4", 32)
+	runner := strings.Repeat("e5", 32)
+	img := movieproof.FixtureOrigin().ImageRef
+	base := func() containerInfo {
+		return containerInfo{
+			ID: id, Name: "/boxset-mp-companion",
+			Labels:          map[string]string{"boxset.movieproof.run": "runid", "boxset.movieproof.role": "companion"},
+			Image:           "sha256:" + img[strings.LastIndex(img, "@sha256:")+8:],
+			Cmdline:         "sh -c " + companionScript,
+			User:            "1000:1000",
+			NetworkMode:     "container:" + runner,
+			CapDrop:         []string{"ALL"},
+			NoNewPrivileges: true,
+			LogType:         "none",
+			Restart:         "no",
+			Mounts:          []mountInfo{{Type: "tmpfs", Destination: "/tmp"}},
+		}
+	}
+	if leaf := verifyCompanion(base(), id, "boxset-mp-companion", "runid", runner, img); leaf != "" {
+		t.Fatalf("valid companion refused: %s", leaf)
+	}
+	cases := map[string]struct {
+		mutate func(*containerInfo)
+		want   string
+	}{
+		"namespace": {func(i *containerInfo) { i.NetworkMode = "none" }, "movie.client.policy.namespace"},
+		"mounts": {func(i *containerInfo) {
+			i.Mounts = append(i.Mounts, mountInfo{Type: "bind", Source: "/h", Destination: "/h"})
+		}, "movie.client.policy.mounts"},
+		"command": {func(i *containerInfo) { i.Cmdline = "qbittorrent-nox" }, "movie.client.identity.command"},
+		"image":   {func(i *containerInfo) { i.Image = "other:latest" }, "movie.client.identity.image"},
+		"label":   {func(i *containerInfo) { i.Labels["boxset.movieproof.role"] = "bogus" }, "movie.client.identity.label"},
+		"user":    {func(i *containerInfo) { i.User = "0:0" }, "movie.client.policy.user"},
+		"caps":    {func(i *containerInfo) { i.CapDrop = nil }, "movie.client.policy.caps"},
+		"logging": {func(i *containerInfo) { i.LogType = "json-file" }, "movie.client.policy.logging"},
+	}
+	for name, tc := range cases {
+		info := base()
+		tc.mutate(&info)
+		if leaf := verifyCompanion(info, id, "boxset-mp-companion", "runid", runner, img); leaf != tc.want {
+			t.Fatalf("%s leaf=%q, want %q", name, leaf, tc.want)
+		}
+	}
+}
+
+func TestMovieSupervisorAckMutants(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(sent supFrame, ack *supFrame)
+		want   string
+	}{
+		"challenge": {func(_ supFrame, ack *supFrame) { ack.Challenge = strings.Repeat("ee", 32) }, "movie.child.protocol.decode"},
+		"kind":      {func(sent supFrame, ack *supFrame) { ack.Kind = "checkpoint-ack"; _ = sent }, "movie.child.protocol.ack"},
+		"receipt": {func(sent supFrame, ack *supFrame) {
+			if sent.Kind == "payload" {
+				ack.SHA256 = strings.Repeat("00", 32)
+			}
+		}, "movie.payload.import.receipt"},
+	}
+	for name, tc := range cases {
+		root := t.TempDir()
+		fd := newFakeDocker()
+		fd.ackMutate = tc.mutate
+		code, out, errOut := supRun(t, supTestCfg(t, root, fd))
+		if code == 0 || !strings.Contains(errOut, tc.want) || strings.Contains(out, "supervisor_ok") {
+			t.Fatalf("%s code=%d out=%q err=%q, want %s", name, code, out, errOut, tc.want)
+		}
+	}
+}
+
+func TestMovieSupervisorFrameWireCrossing(t *testing.T) {
+	// Supervisor supFrame JSON must decode as the child-side
+	// movieproof.ControlFrame strict shape and validate consecutively.
+	chal := strings.Repeat("ab", 32)
+	req := supFrame{Challenge: chal, Seq: 3, Kind: "payload", Name: movieproof.PayloadName, SHA256: strings.Repeat("cd", 32), Size: 42}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded movieproof.ControlFrame
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&decoded); err != nil {
+		t.Fatalf("child decode of supervisor frame: %v", err)
+	}
+	if decoded != req {
+		t.Fatalf("wire mismatch: %+v != %+v", decoded, req)
+	}
+	if err := decoded.Validate(chal, 2); err != nil {
+		t.Fatalf("consecutive validate: %v", err)
+	}
+	if err := decoded.Validate(chal, 1); err == nil {
+		t.Fatal("sequence gap accepted by child validate")
+	}
+	if got := movieproof.ControlAckKind(decoded.Kind); got != "payload-receipt" {
+		t.Fatalf("ack kind=%q", got)
+	}
+	ack := supFrame{Challenge: chal, Seq: 3, Kind: supAckKind("payload"), Name: req.Name, SHA256: req.SHA256, Size: req.Size}
+	raw, _ = json.Marshal(ack)
+	var ackDecoded movieproof.ControlFrame
+	if err := json.Unmarshal(raw, &ackDecoded); err != nil {
+		t.Fatal(err)
+	}
+	if ackDecoded.Kind != "payload-receipt" {
+		t.Fatalf("ack wire kind=%q", ackDecoded.Kind)
+	}
+}
+
+func TestMovieSupervisorTerminalPublishFailure(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	cfg := supTestCfg(t, root, fd)
+	cfg.publishHook = func(name string) bool { return name == "terminal.json" }
+	code, out, errOut := supRun(t, cfg)
+	if code == 0 || strings.Contains(out, "supervisor_ok") || !strings.Contains(errOut, "movie.evidence.terminal.publish") {
+		t.Fatalf("code=%d out=%q err=%q, want terminal publish refusal, never supervisor_ok", code, out, errOut)
+	}
+}
+
+func TestMovieSupervisorEvidenceBadStillCleansUp(t *testing.T) {
+	root := t.TempDir()
+	fd := newFakeDocker()
+	cfg := supTestCfg(t, root, fd)
+	journalSyncs := 0
+	cfg.syncFile = func(f *os.File) error {
+		if filepath.Base(f.Name()) == "oneshot.jsonl" {
+			journalSyncs++
+			if journalSyncs > 2 {
+				return errors.New("journal sync refused")
+			}
+		}
+		return defaultSync(f)
+	}
+	code, _, errOut := supRun(t, cfg)
+	if code == 0 || !strings.Contains(errOut, "evidence.journal.sync") {
+		t.Fatalf("code=%d err=%q, want journal sync failure", code, errOut)
+	}
+	rid := fd.roleID("runner")
+	if rid == "" || !fd.removed[rid] {
+		t.Fatalf("runner cleanup skipped under evidenceBad: %v", fd.events)
+	}
+	if eventIndex(fd.events, "stop:"+rid) < 0 {
+		t.Fatalf("runner stop not attempted under evidenceBad: %v", fd.events)
 	}
 }

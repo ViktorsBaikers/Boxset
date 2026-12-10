@@ -3,12 +3,15 @@
 #   sh scripts/movie-proof.sh bootstrap
 #   sh scripts/movie-proof.sh check-journey <32lowerhex-run-id>
 #   sh scripts/movie-proof.sh check-loop    <32lowerhex-run-id>
-#   sh scripts/movie-proof.sh run            (separately authorized MP-RUN only)
+#   sh scripts/movie-proof.sh run            (wave-2a fixture supervisor)
 # bootstrap reuses the containerized host-redact build/export pattern (never
 # host Go/Bun) and exports the codec-built entry fixture. Reads never build,
-# bootstrap or touch Docker. "run" refuses here: MP-RUN is root-gated after
-# MP-HOST/MP-ENTRY/MP-CHILD/P010/P-WIRE and fresh resource/legal/image
-# admission; fixture success is mechanics only, never runtime authority.
+# bootstrap or touch Docker. "run" performs wave-1 admission (pinned qBit
+# image + K02 probe), then builds the internal/proof integration binary
+# through the proof-export stage and invokes the helper's fixture-origin
+# supervisor lifecycle. Fixture origin only: successful publication prints
+# supervisor_ok and readers still refuse GATE. Actual-origin MP-RUN remains
+# root-gated wave-2b work.
 set -u
 set -f
 LC_ALL=C
@@ -128,6 +131,40 @@ run)
 	*) admission_refused probe_failed ;;
 	esac
 	printf 'movie-proof: admission_ok\n'
-	exec timeout 30 "$HELPER" movie run
+	# Build the proof integration binary via the containerized proof-export
+	# stage (host Go is never used). Input inventory guard first: a partial
+	# checkout refuses before any Docker build.
+	[ -f "$ROOT/internal/proof/run_test.go" ] && [ -f "$ROOT/internal/proof/loop_test.go" ] && [ -f "$ROOT/internal/proof/journey_test.go" ] || {
+		printf 'movie-proof: supervisor_failed binary_inputs_missing\n' >&2; exit 1; }
+	PB_TMP=$(mktemp -d) || { printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
+	trap 'rm -rf "$PB_TMP"' EXIT HUP INT TERM
+	timeout 1200 docker build --file deploy/dev/Dockerfile --target proof-export \
+		--output "type=local,dest=$PB_TMP" . >/dev/null 2>&1 || {
+		printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
+	[ -f "$PB_TMP/movie-proof.test" ] || { printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
+	BP_TMP=$(mktemp "$HOSTDIR/.proof.tmp.XXXXXX") || exit 1
+	cp "$PB_TMP/movie-proof.test" "$BP_TMP" || exit 1
+	chmod 0755 "$BP_TMP" || exit 1
+	mv "$BP_TMP" "$HOSTDIR/movie-proof.test" || exit 1
+	timeout 600 docker build --file deploy/dev/Dockerfile --target proof-export \
+		-t boxset-movie-proof-runner:local . >/dev/null 2>&1 || {
+		printf 'movie-proof: supervisor_failed runner_image_build\n' >&2; exit 1; }
+	BOXSET_MOVIEPROOF_RUNNER_IMAGE_ID=$(docker image inspect --format '{{.Id}}' boxset-movie-proof-runner:local 2>/dev/null) || {
+		printf 'movie-proof: supervisor_failed runner_image_build\n' >&2; exit 1; }
+	case "$BOXSET_MOVIEPROOF_RUNNER_IMAGE_ID" in
+	sha256:????????????????????????????????????????????????????????????????) ;;
+	*) printf 'movie-proof: supervisor_failed runner_image_build\n' >&2; exit 1 ;;
+	esac
+	export BOXSET_MOVIEPROOF_RUNNER_IMAGE_ID
+	rm -rf "$PB_TMP"
+	trap - EXIT HUP INT TERM
+	BOXSET_MOVIEPROOF_ADMITTED=1
+	export BOXSET_MOVIEPROOF_ADMITTED
+	sup_out=$(timeout 1200 "$HELPER" movie run "$ROOT" 2>&1); sup_st=$?
+	[ -n "$sup_out" ] && printf '%s\n' "$sup_out"
+	if [ "$sup_st" = 0 ]; then
+		printf 'movie-proof: supervisor_ok origin=fixture\n'
+	fi
+	exit "$sup_st"
 	;;
 esac

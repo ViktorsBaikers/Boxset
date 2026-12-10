@@ -16,22 +16,24 @@ import (
 )
 
 const (
-	Schema        = "boxset.movieproof.v1"
-	MaxIdentity   = 8 << 10
-	MaxTerminal   = 8 << 10
-	MaxJourney    = 16 << 10
-	MaxJournalRec = 128
-	MaxJournal    = 128 << 10
-	MaxAggregate  = 192 << 10
-	MaxTotalNS    = int64(3900) * int64(1e9)
-	MaxBridgeNS   = int64(5) * int64(1e9)
-	HostDomain    = "host_supervisor"
-	ProofDomain   = "proof_child"
-	ActiveSetup   = "active_setup"
-	ImportPhase   = "import"
-	OutcomeDone   = "completed"
-	FixtureRunID  = "aaaaaaaa" + "aaaaaaaa" + "aaaaaaaa" + "aaaaaaaa"
-	FixtureChal   = "bbbbbbbbbbbbbbbb" + "bbbbbbbbbbbbbbbb" + "bbbbbbbbbbbbbbbb" + "bbbbbbbbbbbbbbbb"
+	Schema          = "boxset.movieproof.v1"
+	MaxIdentity     = 8 << 10
+	MaxTerminal     = 8 << 10
+	MaxJourney      = 16 << 10
+	MaxJournalRec   = 128
+	MaxJournal      = 128 << 10
+	MaxAggregate    = 192 << 10
+	MaxTotalNS      = int64(3900) * int64(1e9)
+	MaxBridgeNS     = int64(5) * int64(1e9)
+	HostDomain      = "host_supervisor"
+	ProofDomain     = "proof_child"
+	ActiveSetup     = "active_setup"
+	ImportPhase     = "import"
+	OutcomeDone     = "completed"
+	FixtureRunID    = "aaaaaaaa" + "aaaaaaaa" + "aaaaaaaa" + "aaaaaaaa"
+	FixtureChal     = "bbbbbbbbbbbbbbbb" + "bbbbbbbbbbbbbbbb" + "bbbbbbbbbbbbbbbb" + "bbbbbbbbbbbbbbbb"
+	PayloadName     = "movie.mp4"
+	MaxPayloadBytes = int64(1 << 20)
 )
 
 type Mode string
@@ -764,3 +766,50 @@ func FixtureSet() (identity, journal, journey, terminal []byte, err error) {
 
 // MapDigest binds the finite emit map bytes.
 func MapDigest() string { return Digest([]byte(emitTSV)) }
+
+// --- Control frames (sole owner) ------------------------------------------------
+// Newline-JSON control vocabulary shared by the supervisor
+// (deploy/dev/redact, alias supFrame) and the fixture child
+// (internal/proof, alias ControlFrame). Request kinds:
+// readiness/checkpoint/payload/final. Ack kinds:
+// readiness-ack/checkpoint-ack/payload-receipt/final-ack. Payload frames
+// carry the receipt triple (name/sha256/size). Sequence must be exactly
+// consecutive (seq == lastSeq+1): a gap is as fatal as a replay.
+type ControlFrame struct {
+	Challenge string `json:"challenge"`
+	Seq       int64  `json:"seq"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+}
+
+// ControlAckKind maps a request kind to its ack kind, "" if not a request.
+func ControlAckKind(kind string) string {
+	switch kind {
+	case "readiness":
+		return "readiness-ack"
+	case "checkpoint":
+		return "checkpoint-ack"
+	case "payload":
+		return "payload-receipt"
+	case "final":
+		return "final-ack"
+	}
+	return ""
+}
+
+// Validate checks challenge, strictly consecutive sequence, and kind
+// vocabulary (request or ack kinds pass; the ack mapping is separate).
+func (f ControlFrame) Validate(challenge string, lastSeq int64) error {
+	if f.Challenge != challenge || f.Seq != lastSeq+1 {
+		return ErrInvalid
+	}
+	switch f.Kind {
+	case "readiness", "checkpoint", "payload", "final",
+		"readiness-ack", "checkpoint-ack", "payload-receipt", "final-ack":
+		return nil
+	default:
+		return ErrInvalid
+	}
+}
