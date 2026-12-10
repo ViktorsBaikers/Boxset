@@ -730,10 +730,13 @@ func rssHandler(source func() *indexer.Source, db *store.DB, engine *decision.En
 				}
 				var result indexer.RSSResult
 				var err error
-				if configured.Kind == "btn" || configured.Kind == "filelist" {
-					if configured.Kind == "btn" {
+				if configured.Kind == "btn" || configured.Kind == "filelist" || configured.Kind == "hdbit" {
+					switch configured.Kind {
+					case "btn":
 						result, err = owner.BTNRSS(ctx, configured.ID, settings.Minutes, park)
-					} else {
+					case "hdbit":
+						result, err = owner.HDBitsRSS(ctx, configured.ID, settings.Minutes, park)
+					default:
 						result, err = owner.FileListRSS(ctx, configured.ID, settings.Minutes, park)
 					}
 					if err != nil && len(result.Releases) > 0 {
@@ -817,6 +820,28 @@ func (s *Server) TestFileListIndexer(ctx context.Context, id int64) (api.Indexer
 	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
 }
 
+// TestHDBitsIndexer is the HDBits arm of TestIndexer: an hdbit source
+// runs its Basic-auth JSON exchange, every other kind keeps the caps Test
+// beside it.
+func (s *Server) TestHDBitsIndexer(ctx context.Context, id int64) (api.IndexerCapability, api.IndexerStatus, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, api.NewProblem(503, "recovering")
+	}
+	configured, err := b.Indexer.Get(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	if configured.Kind != "hdbit" {
+		return s.TestIndexer(ctx, id)
+	}
+	caps, status, err := b.Indexer.HDBitsTest(ctx, indexer.SourceID(id))
+	if err != nil {
+		return api.IndexerCapability{}, api.IndexerStatus{}, err
+	}
+	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
+}
+
 // indexerSearch is the queue machine's re-search arm: a btn source is
 // queried over its JSON-RPC arm, every other kind over the feed Search. A
 // failed configuration read refuses instead of falling through to either.
@@ -832,6 +857,10 @@ func indexerSearch(source *indexer.Source) func(ctx context.Context, sourceID in
 		}
 		if configured.Kind == "filelist" {
 			_, err := source.FileListQuery(ctx, indexer.SourceID(sourceID), indexer.FileListFilter{Text: query})
+			return err
+		}
+		if configured.Kind == "hdbit" {
+			_, err := source.HDBitsQuery(ctx, indexer.SourceID(sourceID), indexer.HDBitsFilter{Text: query})
 			return err
 		}
 		_, err = source.Search(ctx, indexer.SourceID(sourceID), query)

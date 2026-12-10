@@ -425,7 +425,7 @@ func TestM06IndexerSettingsHTTP(t *testing.T) {
 	if names["apiKey"].Kind != "secret" || names["baseUrl"].Kind != "text" || names["apiLimit"].Kind != "number" {
 		t.Fatalf("field inventory = %+v", settings.Fields)
 	}
-	if len(names["kind"].Options) != 4 || names["kind"].Options[0] != "newznab" || names["kind"].Options[1] != "torznab" || names["kind"].Options[2] != "btn" || names["kind"].Options[3] != "filelist" {
+	if len(names["kind"].Options) != 5 || names["kind"].Options[0] != "newznab" || names["kind"].Options[1] != "torznab" || names["kind"].Options[2] != "btn" || names["kind"].Options[3] != "filelist" || names["kind"].Options[4] != "hdbit" {
 		t.Fatalf("kind options = %+v", names["kind"].Options)
 	}
 	if names["username"].Kind != "secret" || names["passkey"].Kind != "secret" {

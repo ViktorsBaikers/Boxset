@@ -69,7 +69,28 @@ func (f *indexerFake) SearchIndexer(context.Context, int64, string) (indexer.RSS
 	return f.search, f.searchErr
 }
 
+// hdbitIndexerFake is the hdbit arm of the route harness: it proves the
+// test route dispatches to TestHDBitsIndexer, not the feed Test.
+type hdbitIndexerFake struct {
+	*indexerFake
+	err   error
+	calls int
+}
+
+func (f *hdbitIndexerFake) TestHDBitsIndexer(context.Context, int64) (IndexerCapability, IndexerStatus, error) {
+	f.calls++
+	if f.err != nil {
+		return IndexerCapability{}, IndexerStatus{State: "failed"}, f.err
+	}
+	return IndexerCapability{Protocol: "torrent", Representation: "hdbit"}, IndexerStatus{State: "ok"}, nil
+}
+
 func indexerServer(t *testing.T, svc *indexerFake, rights ...string) *httptest.Server {
+	t.Helper()
+	return indexerServerWith(t, svc, rights...)
+}
+
+func indexerServerWith(t *testing.T, svc Service, rights ...string) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	New(mux, svc)
@@ -376,7 +397,7 @@ func TestBTNFieldSchemaAndProblems(t *testing.T) {
 			apiKeyKind = field.Kind
 		}
 	}
-	if len(kindOptions) != 4 || kindOptions[2] != "btn" || kindOptions[3] != "filelist" {
+	if len(kindOptions) != 5 || kindOptions[2] != "btn" || kindOptions[3] != "filelist" || kindOptions[4] != "hdbit" {
 		t.Fatalf("kind options = %v", kindOptions)
 	}
 	if apiKeyKind != "secret" {
@@ -418,6 +439,62 @@ func TestFileListFieldSchemaAndProblems(t *testing.T) {
 		problem, ok := indexerProblem(err).(*Problem)
 		if !ok || problem.Status != want.status || problem.Code != want.code {
 			t.Fatalf("problem for %v = %+v, want %d %s", err, indexerProblem(err), want.status, want.code)
+		}
+	}
+}
+
+// TestHDBitsFieldSchemaAndProblems proves the schema-driven form offers
+// the hdbit kind with write-only username and passkey fields, and the
+// HDBits refusals map to their typed HTTP problems.
+func TestHDBitsFieldSchemaAndProblems(t *testing.T) {
+	kinds := map[string]string{}
+	var kindOptions []string
+	for _, field := range IndexerFieldSchema() {
+		kinds[field.Name] = field.Kind
+		if field.Name == "kind" {
+			kindOptions = field.Options
+		}
+	}
+	if len(kindOptions) != 5 || kindOptions[4] != "hdbit" {
+		t.Fatalf("kind options = %v, want hdbit offered", kindOptions)
+	}
+	if kinds["username"] != "secret" || kinds["passkey"] != "secret" {
+		t.Fatalf("hdbit credential fields = username %q passkey %q, want both secret", kinds["username"], kinds["passkey"])
+	}
+	for err, want := range map[error]struct {
+		status int
+		code   string
+	}{
+		indexer.ErrHDBitsQuota: {http.StatusTooManyRequests, "provider_quota_exceeded"},
+		indexer.ErrHDBitsAuth:  {http.StatusUnprocessableEntity, "provider_auth_failed"},
+	} {
+		problem, ok := indexerProblem(err).(*Problem)
+		if !ok || problem.Status != want.status || problem.Code != want.code {
+			t.Fatalf("problem for %v = %+v, want %d %s", err, indexerProblem(err), want.status, want.code)
+		}
+	}
+}
+
+// TestHDBitsTestRoute proves the live test route dispatches to the hdbit
+// arm and maps its refusals to their typed problems.
+func TestHDBitsTestRoute(t *testing.T) {
+	fake := &hdbitIndexerFake{indexerFake: &indexerFake{}}
+	ts := indexerServerWith(t, fake, auth.RightProvidersManage)
+	var test IndexerTest
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &test); code != 200 || test.Capabilities.Representation != "hdbit" || fake.calls != 1 {
+		t.Fatalf("hdbit test = %d %+v calls %d, want 200 hdbit via the hdbit arm", code, test, fake.calls)
+	}
+	for err, want := range map[error]struct {
+		status int
+		code   string
+	}{
+		indexer.ErrHDBitsAuth:  {http.StatusUnprocessableEntity, "provider_auth_failed"},
+		indexer.ErrHDBitsQuota: {http.StatusTooManyRequests, "provider_quota_exceeded"},
+	} {
+		fake.err = err
+		var problem Problem
+		if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/1/test", nil, &problem); code != want.status || problem.Code != want.code {
+			t.Fatalf("refused hdbit test = %d %+v, want %d %s", code, problem, want.status, want.code)
 		}
 	}
 }

@@ -124,6 +124,7 @@
 	"settings_indexers_torznab_note": "Torznab results carry torrent seeders, peers, infohash and seed goals only when the provider reports them. A missing value stays unknown, and this form sets no seed policy.",
 	"settings_indexers_btn_note": "BroadcasTheNet is a TV torrent source. Its API key travels in the request body only and is never shown again.",
 	"settings_indexers_filelist_note": "FileList is a torrent source reached by its JSON API. The username and passkey travel only as a credential to the configured origin and are never shown again.",
+	"settings_indexers_hdbit_note": "HDBits is a torrent source reached by its JSON API. The username and passkey travel only as a credential to the configured origin and are never shown again. Anime episode and special searches are not served and refuse instead of returning an empty result.",
 	"settings_indexers_base_url": "Base URL",
 	"settings_indexers_api_path": "API path",
 	"settings_indexers_api_key": "API key",

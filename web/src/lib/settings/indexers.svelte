@@ -48,6 +48,7 @@
 	const editName = $derived(items.find((item) => item.id === editing)?.name ?? '');
 	const btnKind = $derived(String(form.kind ?? '') === 'btn');
 	const filelistKind = $derived(String(form.kind ?? '') === 'filelist');
+	const hdbitKind = $derived(String(form.kind ?? '') === 'hdbit');
 	const torrentKind = $derived(String(form.kind ?? '') === 'torznab');
 	const kindOf = (value: string): IndexerInput['kind'] =>
 		value === 'torznab'
@@ -56,7 +57,9 @@
 				? 'btn'
 				: value === 'filelist'
 					? 'filelist'
-					: 'newznab';
+					: value === 'hdbit'
+						? 'hdbit'
+						: 'newznab';
 
 	// Every blank form starts from the same provider default, so the kind select
 	// always holds a valid value after add, save, cancel or a reload.
@@ -828,6 +831,9 @@
 				{/if}
 				{#if filelistKind}
 					<p class="text-data text-ink-muted">{m.settings_indexers_filelist_note()}</p>
+				{/if}
+				{#if hdbitKind}
+					<p class="text-data text-ink-muted">{m.settings_indexers_hdbit_note()}</p>
 				{/if}
 				<div class="flex flex-wrap gap-3">
 					<Button type="submit" variant="primary" disabled={saving}>

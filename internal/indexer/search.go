@@ -91,6 +91,9 @@ func (s *Source) Test(ctx context.Context, id SourceID) (Capabilities, Status, e
 	if row.Kind == filelistKind {
 		return s.FileListTest(ctx, id)
 	}
+	if row.Kind == hdbitKind {
+		return s.HDBitsTest(ctx, id)
+	}
 	caps, err := s.test(ctx, row)
 	if err != nil {
 		status, _ := s.recordTest(ctx, row, nil, err)
@@ -231,6 +234,9 @@ func (s *Source) RSS(ctx context.Context, id SourceID, storedMinutes int, park f
 	if row.Kind == filelistKind {
 		return s.FileListRSS(ctx, id, storedMinutes, park)
 	}
+	if row.Kind == hdbitKind {
+		return s.HDBitsRSS(ctx, id, storedMinutes, park)
+	}
 	if row.Enabled == 0 {
 		return RSSResult{}, ErrSourceDisabled
 	}
@@ -369,7 +375,7 @@ func (s *Source) acceptSearch(ctx context.Context, tx *sql.Tx, plan searchPlan) 
 	if err != nil {
 		return 0, ErrSourceNotFound
 	}
-	if row.Kind == btnKind || row.Kind == filelistKind {
+	if row.Kind == btnKind || row.Kind == filelistKind || row.Kind == hdbitKind {
 		return 0, ErrCapabilityUnsupported
 	}
 	status, err := q.GetIndexerStatus(ctx, row.ID)
@@ -511,7 +517,7 @@ func (s *Source) RunFollow(ctx context.Context, workID int64, guard func(context
 		if err := tx.QueryRowContext(ctx, `SELECT kind FROM indexer_config WHERE id = ?`, search.SourceID).Scan(&kind); err != nil {
 			return fmt.Errorf("%w: follow source", ErrRevisionConflict)
 		}
-		if kind == btnKind || kind == filelistKind {
+		if kind == btnKind || kind == filelistKind || kind == hdbitKind {
 			return ErrCapabilityUnsupported
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT id, query FROM indexer_query WHERE search_id = ? ORDER BY id LIMIT 1`, searchID).
@@ -573,7 +579,7 @@ func (s *Source) RunFollow(ctx context.Context, workID int64, guard func(context
 		}
 		return RSSResult{}, err
 	}
-	if row.Kind == btnKind || row.Kind == filelistKind {
+	if row.Kind == btnKind || row.Kind == filelistKind || row.Kind == hdbitKind {
 		return RSSResult{SearchID: SearchID(searchID), State: "unavailable"}, ErrCapabilityUnsupported
 	}
 	var status storedb.IndexerStatus
@@ -1263,6 +1269,9 @@ func (s *Source) Search(ctx context.Context, id SourceID, text string) (RSSResul
 	if row.Kind == filelistKind {
 		return s.FileListQuery(ctx, id, FileListFilter{Text: text})
 	}
+	if row.Kind == hdbitKind {
+		return s.HDBitsQuery(ctx, id, HDBitsFilter{Text: text})
+	}
 	if row.Enabled == 0 {
 		return RSSResult{}, ErrSourceDisabled
 	}
@@ -1655,6 +1664,9 @@ func (s *Source) FetchArtifact(ctx context.Context, id ReleaseID, revision int64
 	// so the sealed pair never travels as a generic query credential.
 	if row.Kind == filelistKind {
 		return ArtifactFetch{}, fmt.Errorf("%w: filelist download auth unverified", ErrCapabilityUnsupported)
+	}
+	if row.Kind == hdbitKind {
+		return ArtifactFetch{}, fmt.Errorf("%w: hdbit download auth unverified", ErrCapabilityUnsupported)
 	}
 	locator := strings.TrimSpace(artifact.Locator)
 	if artifact.Kind == "magnet" || strings.HasPrefix(strings.ToLower(locator), "magnet:") {

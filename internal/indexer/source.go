@@ -320,7 +320,7 @@ func (s *Source) saveTx(ctx context.Context, tx *sql.Tx, in SaveInput) (Indexer,
 		now := s.now().Unix()
 		if in.ID == 0 {
 			plain := in.APIKey
-			if in.Kind == filelistKind {
+			if in.Kind == filelistKind || in.Kind == hdbitKind {
 				if in.Username == "" || in.Passkey == "" {
 					return fmt.Errorf("%w: a username and passkey are required", ErrInvalidInput)
 				}
@@ -386,14 +386,14 @@ func (s *Source) saveTx(ctx context.Context, tx *sql.Tx, in SaveInput) (Indexer,
 		if row.ConfigRevision != in.ExpectedRevision {
 			return fmt.Errorf("%w: config_revision %d, want %d", ErrRevisionConflict, row.ConfigRevision, in.ExpectedRevision)
 		}
-		if row.Kind == filelistKind && in.Kind != filelistKind && in.APIKey == "" {
-			return fmt.Errorf("%w: kind change away from filelist needs a fresh api key", ErrInvalidInput)
+		if pairKind(row.Kind) && !pairKind(in.Kind) && in.APIKey == "" {
+			return fmt.Errorf("%w: kind change away from a credential-pair kind needs a fresh api key", ErrInvalidInput)
 		}
-		if row.Kind != filelistKind && in.Kind == filelistKind && (in.Username == "" || in.Passkey == "") {
-			return fmt.Errorf("%w: kind change to filelist needs a fresh username and passkey", ErrInvalidInput)
+		if pairKind(in.Kind) && row.Kind != in.Kind && (in.Username == "" || in.Passkey == "") {
+			return fmt.Errorf("%w: kind change to a credential-pair kind needs a fresh username and passkey", ErrInvalidInput)
 		}
 		secretID := row.SecretID
-		if in.Kind == filelistKind {
+		if in.Kind == filelistKind || in.Kind == hdbitKind {
 			if in.Username != "" {
 				secretID, err = s.sealKey(ctx, tx, row.Key, in.Username+":"+in.Passkey)
 				if err != nil {
@@ -659,16 +659,16 @@ func validateSave(in SaveInput) error {
 		return errors.New("indexer: invalid key")
 	case strings.TrimSpace(in.Name) == "" || len(in.Name) > 256:
 		return errors.New("indexer: invalid name")
-	case in.Kind != "newznab" && in.Kind != "torznab" && in.Kind != btnKind && in.Kind != filelistKind:
+	case in.Kind != "newznab" && in.Kind != "torznab" && in.Kind != btnKind && !pairKind(in.Kind):
 		return errors.New("indexer: invalid kind")
 	case len(in.Username) > 512 || len(in.Passkey) > 512 ||
 		strings.ContainsAny(in.Username, ":\r\n\x00") || strings.ContainsAny(in.Passkey, "\r\n\x00"):
 		return errors.New("indexer: invalid credential")
-	case in.Kind == filelistKind && in.APIKey != "":
+	case pairKind(in.Kind) && in.APIKey != "":
 		return errors.New("indexer: invalid api key")
-	case in.Kind != filelistKind && (in.Username != "" || in.Passkey != ""):
+	case !pairKind(in.Kind) && (in.Username != "" || in.Passkey != ""):
 		return errors.New("indexer: invalid credential")
-	case in.Kind == filelistKind && (in.Username == "") != (in.Passkey == ""):
+	case pairKind(in.Kind) && (in.Username == "") != (in.Passkey == ""):
 		return errors.New("indexer: username and passkey are required together")
 	case in.BaseURL == "" || len(in.BaseURL) > 2048:
 		return errors.New("indexer: invalid base url")
@@ -688,6 +688,12 @@ func validateSave(in SaveInput) error {
 		return errors.New("indexer: base url must not carry userinfo or a query")
 	}
 	return nil
+}
+
+// pairKind reports whether a kind seals a username:passkey pair as one
+// credential instead of an api key.
+func pairKind(kind string) bool {
+	return kind == filelistKind || kind == hdbitKind
 }
 
 func normalizePath(path string) string {

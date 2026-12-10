@@ -4720,3 +4720,100 @@ func TestFileListConsumerDispatch(t *testing.T) {
 		t.Fatalf("refused filelist search sent: %d->%d", before, sends)
 	}
 }
+
+// TestHDBitsConsumerDispatch proves one HDBits source reaches every
+// consumer arm (SearchIndexer, the queue machine re-search closure,
+// TestHDBitsIndexer and the RSS pass) over Basic-auth JSON POSTs only,
+// and that a stale-capability source refuses typed without a send.
+func TestHDBitsConsumerDispatch(t *testing.T) {
+	ctx := t.Context()
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("hdbit-user:secret-pass"))
+	var sends int
+	var lastMethod, lastPath string
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sends++
+		lastMethod, lastPath = r.Method, r.URL.Path
+		if r.Header.Get("Authorization") != wantAuth || strings.Contains(r.URL.RawQuery, "secret-pass") || strings.Contains(r.URL.RawQuery, "apikey") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":0,"data":[{"id":7,"name":"Neutral.Show.S01E01.1080p","size":1000,"seeders":7,"leechers":3,"imdb":100,"tvdb":"700100","uploaded":"2024-01-02 03:04:05","freeleech":"yes"}]}`)
+	}))
+	defer stub.Close()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := indexer.New(db, outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	}), secret.New(db, dir), indexer.Config{})
+	server, err := newServer(fakeDist(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Attach(Backend{DB: db, Indexer: source})
+	saved, err := source.Save(ctx, indexer.SaveInput{
+		Key: "hdbit", Name: "HDBits Tracker", Kind: "hdbit", BaseURL: stub.URL, APIPath: "/api",
+		Username: "hdbit-user", Passkey: "secret-pass", APILimit: 100, APIWindowSeconds: 3600, GrabLimit: 10, GrabWindowSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.Test(ctx, saved.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := source.Get(ctx, saved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled, err := source.Save(ctx, indexer.SaveInput{
+		ID: got.ID, Key: got.Key, Name: got.Name, Kind: got.Kind, BaseURL: got.BaseURL,
+		APIPath: got.APIPath, Enabled: true,
+		APILimit: got.APILimit, APIWindowSeconds: got.APIWindowSeconds,
+		GrabLimit: got.GrabLimit, GrabWindowSeconds: got.GrabWindowSeconds,
+		ExpectedRevision: got.ConfigRevision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := server.SearchIndexer(ctx, int64(enabled.ID), "neutral")
+	if err != nil || len(result.Releases) != 1 {
+		t.Fatalf("SearchIndexer = %+v err %v, want one HDBits release", result, err)
+	}
+	if err := indexerSearch(source)(ctx, int64(enabled.ID), "neutral"); err != nil {
+		t.Fatalf("machine re-search err = %v", err)
+	}
+	caps, _, err := server.TestHDBitsIndexer(ctx, int64(enabled.ID))
+	if err != nil || caps.Representation != "hdbit" {
+		t.Fatalf("TestHDBitsIndexer caps = %+v err %v, want hdbit", caps, err)
+	}
+	parser, err := parse.NewParser(parse.Options{Now: func() time.Time { return time.Unix(1705028645, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := decision.NewEngine(parser, func() time.Time { return time.Unix(1705028645, 0) })
+	outcome := rssHandler(func() *indexer.Source { return source }, db, engine, parser).Run(ctx, nil)
+	if outcome.Result != jobs.Succeeded {
+		t.Fatalf("rss outcome = %+v, want succeeded", outcome)
+	}
+	if lastMethod != "POST" || lastPath != "/api/torrents" {
+		t.Fatalf("rss wire = %s %s, want POST /api/torrents", lastMethod, lastPath)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE indexer_status SET config_revision = config_revision + 1 WHERE source_id = ?`, int64(enabled.ID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := sends
+	if _, err := server.SearchIndexer(ctx, int64(enabled.ID), "neutral"); !errors.Is(err, indexer.ErrSourceDisabled) {
+		t.Fatalf("stale-capability hdbit search err = %v, want ErrSourceDisabled", err)
+	}
+	if sends != before {
+		t.Fatalf("refused hdbit search sent: %d->%d", before, sends)
+	}
+}

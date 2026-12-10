@@ -67,6 +67,26 @@ size is skipped rather than read as a zero-size release, and a missing
 seeder or leecher count stays unknown; peers are reported only when both
 counts came back. Zero matches is a completed empty result.
 
+## HDBits
+
+A HDBits source is a torrent tracker reached by its JSON API. The username
+and passkey travel only as a Basic credential to the configured origin —
+never in a URL, a log or a saved row — and the form never shows them again.
+Search sends free text on the production path; the admitted criteria
+(series and movie identifiers, categories, codecs and mediums) are bounded
+and validated, and their exact wire keys are unverified pending owner
+capture. An unknown category refuses instead of widening the search.
+Anime season searches are served; an anime episode or a special search
+refuses instead of returning an empty result.
+
+A successful HTTP answer whose body reports a failure is still a refusal:
+a refused credential stops the query typed with no retry after it, and any
+other failed body status is refused the same way. One response is the
+whole search: there is no paging to follow. A result row without a size
+is skipped rather than read as a zero-size release, and a missing seeder
+or peer count stays unknown. Zero matches in a successful body is a
+completed empty result.
+
 ## Pull from Prowlarr
 
 A Prowlarr pull is a preview, not a write. Boxset reads the manager's configured

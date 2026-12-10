@@ -267,4 +267,54 @@ func TestM06ProviderSchema(t *testing.T) {
 			t.Fatal("untested filelist search was sent")
 		}
 	})
+
+	t.Run("hdbit representation dispatch and stored capability", func(t *testing.T) {
+		captured := &hdbitCaptured{}
+		srv := hdbitServer(t, captured, func(body string) (int, string) { return 0, hdbitEnvelope() })
+		defer srv.Close()
+		source, db := hdbitTestSource(t)
+		saved := saveHDBits(t, source, srv.URL)
+		caps, _, err := source.Test(t.Context(), saved.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enabled := enableHDBits(t, source, saved)
+		result, err := source.Search(t.Context(), enabled.ID, "neutral")
+		if err != nil || result.State != "complete" {
+			t.Fatalf("dispatched hdbit search = %+v err %v, want a complete HDBits answer", result, err)
+		}
+		if captured.method != "POST" || captured.path != "/api/torrents" {
+			t.Fatalf("hdbit search reached the feed path: %s %s", captured.method, captured.path)
+		}
+		if captured.auth != hdbitWantAuth || strings.Contains(captured.raw, "apikey") || strings.Contains(captured.body, hdbitPass) {
+			t.Fatalf("hdbit search credential placement wrong: auth %q query %q body %q", captured.auth, captured.raw, captured.body)
+		}
+		var capability storedb.IndexerCapability
+		if err := db.Read(t.Context(), func(tx *sql.Tx) error {
+			row, err := storedb.New(tx).GetIndexerCapability(t.Context(), int64(saved.ID))
+			capability = row
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var storedCaps Capabilities
+		if err := json.Unmarshal([]byte(capability.Payload), &storedCaps); err != nil {
+			t.Fatal(err)
+		}
+		if storedCaps.Representation != "hdbit" || caps.Representation != "hdbit" || capability.Representation != "hdbit" {
+			t.Fatalf("representation = %q %q", storedCaps.Representation, capability.Representation)
+		}
+		if storedCaps.Protocol != "torrent" {
+			t.Fatalf("stored caps = %+v", storedCaps)
+		}
+		rawSource, _ := hdbitTestSource(t)
+		raw := saveHDBits(t, rawSource, srv.URL)
+		before := captured.count
+		if _, err := rawSource.Search(t.Context(), raw.ID, "neutral"); !errors.Is(err, ErrSourceDisabled) {
+			t.Fatalf("untested hdbit search err = %v, want ErrSourceDisabled", err)
+		}
+		if captured.count != before {
+			t.Fatal("untested hdbit search was sent")
+		}
+	})
 }
