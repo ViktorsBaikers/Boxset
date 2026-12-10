@@ -54,3 +54,52 @@ complete 26-leaf emitter map. Neither selector is implemented here, and this is
 the recorded scope change: they remain named obligations of their owning later
 slices, not empty pass placeholders. The page-bound proofs cover boundaries and
 continuation only, not a numeric latency PASS.
+
+## SLICE-004: incremental batch consistency
+
+Owner: `internal/library/batch_test.go`, `internal/library/oracle_test.go`
+(search oracle), `internal/library/crash_test.go` (batch scenario) and
+`internal/server/library_projection_test.go` (HTTP reader). The rollup
+oracle recomputes from `slot`/`title`/`slot_episode` with its own Go; the
+search oracle recomputes from `title`/`title_alias` (manual set plus the
+active generation) and never reads the term index.
+
+Commands (worktree, `CGO_ENABLED=0`):
+
+```sh
+go test -count=1 -timeout 300s -v ./internal/library -run 'TestBatch|TestSearchOracleMatchesAfterBatchWrites|TestKilledBatchWriterLeavesNoPartialRows'
+go test -count=1 -timeout 300s ./internal/server -run 'TestLibraryProjection'
+BOXSET_ORACLE_SEED=42 go test -count=1 -timeout 300s ./internal/library -run 'TestRandomizedMutationsMatchOracle'
+```
+
+Measured in the captured run recorded here (deterministic seeds, S2 and
+scope fixtures; frame counts are that run's snapshot, not budget claims):
+
+- AddEpisodes batch of 120 episodes into the two slots of one series:
+  37 WAL frames, each slot's rollup revision moved exactly 1, episodes and
+  missing each +120 per slot; replaying the identical batch wrote 0 frames
+  and moved no revision. Post-batch digests are logged by the test
+  (`slot 6 … Episodes:125 … Revision:3`, `slot 7 … Episodes:125 …
+  Revision:2`).
+- SetEpisodeAir fan-out to two slots: 10 WAL frames, revision +1 per slot;
+  replaying the same air wrote 0 frames.
+- One Write closure changing two series slots and a movie slot: oracle
+  equal inside the open transaction and after commit, exact per-slot
+  counts and one revision move each; every other title's rollup
+  byte-identical. Killing that writer mid-transaction leaves base rows and
+  rollups unchanged and oracle-equal after reopen; replay lands all three
+  writes, each with its exact expected revision delta and counts.
+- Membership batch (series scope): applying a preset that monitors three
+  episodes of one slot in one transaction writes the rows together and
+  moves that slot's rollup revision exactly once (12 WAL frames in the
+  captured run); the sibling slot is untouched, and replaying the same
+  changes through the batch writer writes 0 frames.
+- Search oracle agrees with `Search` after enroll, rename, alias-set,
+  staging, generation activation and delete steps, checked after every
+  step; staging aliases stay invisible until activation.
+- HTTP reader (`GET /api/v1/library/titles`) and `Rollups` agree on spine,
+  counts and size after each real write and after a no-op replay.
+
+The zero-churn probes are sensitive because each is paired with a real
+change in the same test that must write frames and move revisions; a blind
+probe fails those positive controls.
