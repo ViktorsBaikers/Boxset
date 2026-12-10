@@ -105,6 +105,29 @@ check-journey | check-loop)
 run)
 	[ $# = 1 ] || exit 2
 	verify_export
+	admission_refused() {
+		printf 'movie-proof: admission_refused %s\n' "$1" >&2
+		exec timeout 30 "$HELPER" movie run
+	}
+	image_ref=$(cat "$ROOT/internal/proof/qbit.image" 2>/dev/null) || admission_refused image_missing
+	want_digest=${image_ref##*@sha256:}
+	[ "$want_digest" != "$image_ref" ] && [ -n "$want_digest" ] || admission_refused image_missing
+	command -v docker >/dev/null 2>&1 || admission_refused image_missing
+	image_id=$(docker image inspect --format '{{.Id}}' "$image_ref" 2>/dev/null) || admission_refused image_missing
+	[ "$image_id" = "sha256:$want_digest" ] || admission_refused image_missing
+	probe_out=$(timeout 30 "$HELPER" probe-check "$ROOT/testdata/import/movie.mp4" 2>&1)
+	case "$probe_out" in
+	*"probe ok format="*) ;;
+	*invalid_media*) ;;
+	*playlist_rejected*) admission_refused playlist_rejected ;;
+	*ffprobe_pin_missing*) admission_refused ffprobe_pin_missing ;;
+	*ffprobe_pin_malformed*) admission_refused ffprobe_pin_malformed ;;
+	*ffprobe_asset_missing*) admission_refused ffprobe_asset_missing ;;
+	*ffprobe_asset_mismatch*) admission_refused ffprobe_asset_mismatch ;;
+	*probe_path_rejected*) admission_refused probe_path_rejected ;;
+	*) admission_refused probe_failed ;;
+	esac
+	printf 'movie-proof: admission_ok\n'
 	exec timeout 30 "$HELPER" movie run
 	;;
 esac

@@ -91,10 +91,13 @@ if [ "$MOVIE_CHECK" = 1 ]; then
 	cp -R "$MP_HOST/entry-fixture/$MP_ID" "$MP_ISO/docs/spikes/movie-proof/$MP_ID" || exit 1
 	chmod 0700 "$MP_ISO/docs/spikes/movie-proof/$MP_ID" || exit 1
 	find "$MP_ISO/docs/spikes/movie-proof/$MP_ID" -type f -exec chmod 0600 {} + || exit 1
-	mkdir -p "$MP_ISO/deploy/dev" "$MP_ISO/internal/movieproof" || exit 1
+	mkdir -p "$MP_ISO/deploy/dev" "$MP_ISO/internal/movieproof" "$MP_ISO/internal/proof" "$MP_ISO/testdata/import" || exit 1
 	cp "$MP_ROOT/go.mod" "$MP_ISO/go.mod" || exit 1
 	cp "$MP_ROOT/deploy/dev/Dockerfile" "$MP_ISO/deploy/dev/Dockerfile" || exit 1
 	cp "$MP_ROOT/internal/movieproof/contract.go" "$MP_ISO/internal/movieproof/contract.go" || exit 1
+	cp "$MP_ROOT/internal/proof/qbit.image" "$MP_ISO/internal/proof/qbit.image" || exit 1
+	cp "$MP_ROOT/internal/proof/ffprobe.pin" "$MP_ISO/internal/proof/ffprobe.pin" || exit 1
+	cp "$MP_ROOT/testdata/import/movie.mp4" "$MP_ISO/testdata/import/movie.mp4" || exit 1
 	[ "$(sha256sum "$MP_ISO/scripts/movie-proof.sh" | cut -d' ' -f1)" = "$(sha256sum "$MP_ROOT/scripts/movie-proof.sh" | cut -d' ' -f1)" ] || exit 1
 	MP_CASES=0
 	MP_FAIL=0
@@ -147,6 +150,48 @@ if [ "$MOVIE_CHECK" = 1 ]; then
 	case "$MP_OUT" in *GATE*) MP_FAIL=1 ;; esac
 	[ "$MP_ST" = 2 ] || MP_FAIL=1
 	cp "$MP_ROOT/internal/movieproof/contract.go" "$MP_ISO/internal/movieproof/contract.go" || exit 1
+	# probe-check arms (K02): playlist sniff before exec, stub invalid_media
+	# after asset verification, tampered pin refused, run admission.
+	MP_HELPER=$MP_ISO/docs/spikes/movie-proof/.host/redact
+	MP_CASES=$((MP_CASES + 1))
+	printf '#EXTM3U\n#EXTINF:0,\n/etc/passwd\n' >"$MP_ISO/testdata/import/evil.m3u8" || exit 1
+	MP_OUT=$(cd "$MP_ISO" && timeout 30 "$MP_HELPER" probe-check "$MP_ISO/testdata/import/evil.m3u8" 2>&1); MP_ST=$?
+	case "$MP_OUT" in *playlist_rejected*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: playlist out=%s\n' "$MP_OUT" >&2 ;; esac
+	case "$MP_OUT" in *"root:"*) MP_FAIL=1 ;; esac
+	[ "$MP_ST" = 5 ] || MP_FAIL=1
+	MP_CASES=$((MP_CASES + 1))
+	MP_OUT=$(cd "$MP_ISO" && timeout 30 "$MP_HELPER" probe-check "$MP_ISO/testdata/import/movie.mp4" 2>&1); MP_ST=$?
+	case "$MP_OUT" in *invalid_media*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: stub out=%s\n' "$MP_OUT" >&2 ;; esac
+	case "$MP_OUT" in *"probe ok"*) MP_FAIL=1 ;; esac
+	[ "$MP_ST" = 5 ] || MP_FAIL=1
+	MP_CASES=$((MP_CASES + 1))
+	cp "$MP_ISO/internal/proof/ffprobe.pin" "$MP_TMP/ffprobe.pin.bak" || exit 1
+	sed 's/^sha256=.*/sha256=0000000000000000000000000000000000000000000000000000000000000000/' "$MP_TMP/ffprobe.pin.bak" >"$MP_ISO/internal/proof/ffprobe.pin" || exit 1
+	MP_OUT=$(cd "$MP_ISO" && timeout 30 "$MP_HELPER" probe-check "$MP_ISO/testdata/import/movie.mp4" 2>&1); MP_ST=$?
+	case "$MP_OUT" in *ffprobe_asset_mismatch*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: pin-tamper out=%s\n' "$MP_OUT" >&2 ;; esac
+	[ "$MP_ST" = 5 ] || MP_FAIL=1
+	MP_CASES=$((MP_CASES + 1))
+	printf 'path=/usr/bin/ffprobe\n' >>"$MP_ISO/internal/proof/ffprobe.pin" || exit 1
+	MP_OUT=$(cd "$MP_ISO" && timeout 30 "$MP_HELPER" probe-check "$MP_ISO/testdata/import/movie.mp4" 2>&1); MP_ST=$?
+	case "$MP_OUT" in *ffprobe_pin_malformed*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: pin-dup out=%s\n' "$MP_OUT" >&2 ;; esac
+	[ "$MP_ST" = 5 ] || MP_FAIL=1
+	cp "$MP_TMP/ffprobe.pin.bak" "$MP_ISO/internal/proof/ffprobe.pin" || exit 1
+	MP_CASES=$((MP_CASES + 1))
+	mp_run run
+	case "$MP_OUT" in *admission_required*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: run-admission out=%s\n' "$MP_OUT" >&2 ;; esac
+	case "$MP_OUT" in *GATE*) MP_FAIL=1 ;; esac
+	MP_REF=$(cat "$MP_ISO/internal/proof/qbit.image" 2>/dev/null)
+	MP_WANT=${MP_REF##*@sha256:}
+	MP_IMAGE_OK=0
+	if command -v docker >/dev/null 2>&1 && [ -n "$MP_WANT" ] && [ "$MP_WANT" != "$MP_REF" ]; then
+		MP_ID=$(docker image inspect --format '{{.Id}}' "$MP_REF" 2>/dev/null) && [ "$MP_ID" = "sha256:$MP_WANT" ] && MP_IMAGE_OK=1
+	fi
+	if [ "$MP_IMAGE_OK" = 1 ]; then
+		case "$MP_OUT" in *admission_ok*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: run-ok out=%s\n' "$MP_OUT" >&2 ;; esac
+	else
+		case "$MP_OUT" in *"admission_refused image_missing"*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: run-refused out=%s\n' "$MP_OUT" >&2 ;; esac
+	fi
+	[ "$MP_ST" = 9 ] || MP_FAIL=1
 	trap - EXIT HUP INT TERM
 	rm -rf "$MP_TMP" || exit 1
 	[ "$MP_FAIL" = 0 ] || exit 1

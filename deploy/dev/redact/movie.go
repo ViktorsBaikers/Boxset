@@ -6,12 +6,18 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/movieproof"
 )
@@ -245,4 +251,284 @@ func movieCheck(mode, root, id string, stdout, stderr io.Writer) int {
 	}
 	_, _ = fmt.Fprintf(stdout, "movieproof actual %s %s GATE\n", id, gate) // the exit status is the report
 	return movieExitOK
+}
+
+// probe-check (K02/H09): symlink-resolved testdata/import input, whole-input
+// playlist sniff before exec, pinned asset hashed and exec'd via its one
+// open fd (/dev/fd/3), input probed over inherited fd (/dev/fd/4).
+const (
+	probeMaxInput  = 1 << 20
+	probeMaxAsset  = 512 << 20
+	probeOutCap    = 64 << 10
+	probePinPath   = "internal/proof/ffprobe.pin"
+	probeTimeout   = 30 * time.Second
+	movieExitProbe = 5
+)
+
+type ffprobePin struct{ path, version, sha256 string }
+
+func runProbeCheck(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 {
+		_, _ = fmt.Fprintln(stderr, "movieproof: usage")
+		return movieExitUsage
+	}
+	return probeCheck(probePinPath, args[0], stdout, stderr)
+}
+
+func probeRefuse(stderr io.Writer, token string) int {
+	_, _ = fmt.Fprintf(stderr, "movieproof: %s\n", token)
+	return movieExitProbe
+}
+
+func parseFFprobePin(data []byte) (ffprobePin, bool) {
+	var p ffprobePin
+	s := strings.TrimSuffix(string(data), "\n")
+	if s == "" || strings.ContainsRune(s, '\r') {
+		return p, false
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) != 3 {
+		return p, false
+	}
+	seen := map[string]bool{}
+	for _, ln := range lines {
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok || v == "" || strings.ContainsAny(v, " \t=") || seen[k] {
+			return p, false
+		}
+		seen[k] = true
+		switch k {
+		case "path":
+			if !filepath.IsAbs(v) {
+				return p, false
+			}
+			p.path = v
+		case "version":
+			p.version = v
+		case "sha256":
+			if len(v) != 64 {
+				return p, false
+			}
+			for _, c := range v {
+				if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+					return p, false
+				}
+			}
+			p.sha256 = v
+		default:
+			return p, false
+		}
+	}
+	return p, p.path != "" && p.version != "" && p.sha256 != ""
+}
+
+// sniffPlaylist scans the whole input (already capped at probeMaxInput):
+// case-insensitive <mpd or #EXTM3U anywhere, or an ffconcat document.
+func sniffPlaylist(full []byte) bool {
+	lower := bytes.ToLower(full)
+	if bytes.Contains(lower, []byte("<mpd")) || bytes.Contains(lower, []byte("#extm3u")) {
+		return true
+	}
+	b := bytes.TrimPrefix(full, []byte{0xef, 0xbb, 0xbf})
+	b = bytes.TrimLeft(b, " \t\r\n")
+	return bytes.HasPrefix(b, []byte("ffconcat"))
+}
+
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.buf.Len() >= probeOutCap {
+		c.overflow = true
+		return len(p), nil
+	}
+	if len(p) > probeOutCap-c.buf.Len() {
+		c.buf.Write(p[:probeOutCap-c.buf.Len()])
+		c.overflow = true
+		return len(p), nil
+	}
+	return c.buf.Write(p)
+}
+
+// probeExecFD execs the already-open asset fd as /dev/fd/3 (no pathname
+// re-exec); extra files follow as fd 4,5,… Seek both to 0 beforehand.
+func probeExecFD(asset *os.File, args []string, extras []*os.File) ([]byte, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/dev/fd/3", args...)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "TZ=UTC", "LANG=C"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+	var out cappedBuffer
+	cmd.Stdout = &out
+	cmd.Stderr = &cappedBuffer{}
+	cmd.ExtraFiles = append([]*os.File{asset}, extras...)
+	if err := cmd.Run(); err != nil || out.overflow {
+		return nil, false
+	}
+	return out.buf.Bytes(), true
+}
+
+func insideDir(dir, p string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func probeCheck(pinPath, arg string, stdout, stderr io.Writer) int {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	root, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	dir := filepath.Join(root, "testdata", "import")
+	resDir, err := filepath.EvalSymlinks(dir)
+	if err != nil || resDir != dir {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	p := arg
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	p = filepath.Clean(p)
+	if !insideDir(dir, p) {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	if lst, lerr := os.Lstat(p); lerr != nil || lst.Mode()&os.ModeSymlink != 0 {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	resP, err := filepath.EvalSymlinks(p)
+	if err != nil || !insideDir(resDir, resP) {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	// Open the resolved path (no swap-symlink TOCTOU); O_NONBLOCK first so
+	// a FIFO cannot hang the open; regular check next.
+	f, err := os.OpenFile(resP, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > probeMaxInput {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	if err := syscall.SetNonblock(int(f.Fd()), false); err != nil {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	full, err := io.ReadAll(io.LimitReader(f, probeMaxInput+1))
+	if err != nil || len(full) > probeMaxInput {
+		return probeRefuse(stderr, "probe_path_rejected")
+	}
+	if sniffPlaylist(full) {
+		return probeRefuse(stderr, "playlist_rejected")
+	}
+	// Pin verified (capped read) before any asset exec.
+	pf, err := os.Open(pinPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return probeRefuse(stderr, "ffprobe_pin_missing")
+		}
+		return probeRefuse(stderr, "ffprobe_pin_malformed")
+	}
+	pinData, rerr := io.ReadAll(io.LimitReader(pf, 4097))
+	_ = pf.Close()
+	if rerr != nil || len(pinData) > 4096 {
+		return probeRefuse(stderr, "ffprobe_pin_malformed")
+	}
+	pin, ok := parseFFprobePin(pinData)
+	if !ok {
+		return probeRefuse(stderr, "ffprobe_pin_malformed")
+	}
+	// Asset opened once; hashed, versioned and probed via the same fd.
+	af, err := os.Open(pin.path)
+	if err != nil {
+		return probeRefuse(stderr, "ffprobe_asset_missing")
+	}
+	defer func() { _ = af.Close() }()
+	ast, err := af.Stat()
+	if err != nil || !ast.Mode().IsRegular() {
+		return probeRefuse(stderr, "ffprobe_asset_missing")
+	}
+	if ast.Size() > probeMaxAsset || ast.Mode().Perm()&0o111 == 0 {
+		return probeRefuse(stderr, "ffprobe_asset_mismatch")
+	}
+	h := sha256.New()
+	nHash, herr := io.Copy(h, io.LimitReader(af, probeMaxAsset+1))
+	if herr != nil || nHash > probeMaxAsset || hex.EncodeToString(h.Sum(nil)) != pin.sha256 {
+		return probeRefuse(stderr, "ffprobe_asset_mismatch")
+	}
+	if _, err := af.Seek(0, io.SeekStart); err != nil {
+		return probeRefuse(stderr, "ffprobe_asset_mismatch")
+	}
+	vout, vok := probeExecFD(af, []string{"-version"}, nil)
+	ver := ""
+	if vok {
+		if fields := strings.Fields(string(vout)); len(fields) >= 3 && fields[0] == "ffprobe" && fields[1] == "version" {
+			ver = fields[2]
+		}
+	}
+	if ver != pin.version {
+		return probeRefuse(stderr, "ffprobe_asset_mismatch")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return probeRefuse(stderr, "invalid_media")
+	}
+	if _, err := af.Seek(0, io.SeekStart); err != nil {
+		return probeRefuse(stderr, "invalid_media")
+	}
+	out, pok := probeExecFD(af, []string{
+		"-v", "error", "-protocol_whitelist", "file",
+		"-show_entries", "format=format_name", "-of", "default=noprint_wrappers=1",
+		"/dev/fd/4",
+	}, []*os.File{f})
+	if !pok {
+		return probeRefuse(stderr, "invalid_media")
+	}
+	format := ""
+	for _, ln := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(ln, "format_name=") {
+			if format != "" {
+				return probeRefuse(stderr, "invalid_media")
+			}
+			format = strings.TrimPrefix(ln, "format_name=")
+		}
+	}
+	if format == "" {
+		return probeRefuse(stderr, "invalid_media")
+	}
+	for _, c := range format {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != ',' && c != '/' && c != '-' {
+			return probeRefuse(stderr, "invalid_media")
+		}
+	}
+	if probeFormatDenied(format) {
+		return probeRefuse(stderr, "playlist_rejected")
+	}
+	_, _ = fmt.Fprintf(stdout, "movieproof probe ok format=%s\n", format)
+	return movieExitOK
+}
+
+// probeFormatDenied is the post-exec defense-in-depth denylist: a probed
+// playlist-family format is never probe-ok even if sniffing missed it.
+func probeFormatDenied(format string) bool {
+	for _, tok := range strings.Split(format, ",") {
+		switch tok {
+		case "dash", "hls", "concat", "sdp":
+			return true
+		}
+	}
+	return false
 }

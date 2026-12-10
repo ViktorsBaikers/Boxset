@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/movieproof"
 	"syscall"
@@ -551,4 +555,252 @@ func TestMovieProofActualContainmentMutants(t *testing.T) {
 	}
 	expectRefuse(t, "check-journey", root6, actualRunID, movieExitInvalid)
 	expectRefuse(t, "check-loop", root6, actualRunID, movieExitInvalid)
+}
+
+func probeRoot(t *testing.T, files map[string][]byte, pin string) string {
+	t.Helper()
+	root := t.TempDir()
+	dir := filepath.Join(root, "testdata", "import")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pin != "" {
+		pd := filepath.Join(root, "internal", "proof")
+		if err := os.MkdirAll(pd, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pd, "ffprobe.pin"), []byte(pin), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(root)
+	return root
+}
+
+func runProbe(t *testing.T, arg string) (int, string, string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code := runProbeCheck([]string{arg}, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func TestProbeCheckPlaylistAndPin(t *testing.T) {
+	padded := append([]byte("<?xml version=\"1.0\"?><!--"), bytes.Repeat([]byte("x"), 70<<10)...)
+	padded = append(padded, []byte("--><MPD></MPD>")...)
+	probeRoot(t, map[string][]byte{
+		"evil.m3u8":    []byte("#EXTM3U\n#EXTINF:0,\n/etc/passwd\n"),
+		"evil.mpd":     []byte(`<?xml version="1.0"?><MPD></MPD>`),
+		"lower.mpd":    []byte(`<mpd><period/></mpd>`),
+		"padded.mpd":   padded,
+		"concat.txt":   []byte("ffconcat version 1.0\nfile '/etc/passwd'\n"),
+		"late.m3u8":    append(bytes.Repeat([]byte(" "), 70<<10), []byte("#EXTM3U\n")...),
+		"movie.mp4":    []byte("not media"),
+		"oversize.bin": bytes.Repeat([]byte("x"), (1<<20)+1),
+	}, "")
+	for _, name := range []string{"evil.m3u8", "evil.mpd", "lower.mpd", "padded.mpd", "concat.txt", "late.m3u8"} {
+		code, out, errOut := runProbe(t, "testdata/import/"+name)
+		if code == 0 || !strings.Contains(errOut, "playlist_rejected") || strings.Contains(out, "probe ok") {
+			t.Fatalf("%s code=%d out=%q err=%q", name, code, out, errOut)
+		}
+	}
+	code, _, errOut := runProbe(t, "testdata/import/movie.mp4")
+	if code == 0 || !strings.Contains(errOut, "ffprobe_pin_missing") {
+		t.Fatalf("pin missing code=%d err=%q", code, errOut)
+	}
+	code, _, errOut = runProbe(t, "../escape.mp4")
+	if code == 0 || !strings.Contains(errOut, "probe_path_rejected") {
+		t.Fatalf("outside code=%d err=%q", code, errOut)
+	}
+	code, _, errOut = runProbe(t, "testdata/import/oversize.bin")
+	if code != movieExitProbe || !strings.Contains(errOut, "probe_path_rejected") {
+		t.Fatalf("oversize code=%d err=%q", code, errOut)
+	}
+}
+
+func TestParseFFprobePinStrict(t *testing.T) {
+	good := "path=/usr/bin/ffprobe\nversion=7.1.5-0+deb13u1\nsha256=" + strings.Repeat("a", 64) + "\n"
+	if _, ok := parseFFprobePin([]byte(good)); !ok {
+		t.Fatal("good pin rejected")
+	}
+	for name, bad := range map[string]string{
+		"dup":       good + "path=/usr/bin/ffprobe\n",
+		"unknown":   strings.Replace(good, "version=", "bogus=", 1),
+		"trailing":  good + "\n",
+		"short sha": strings.Replace(good, strings.Repeat("a", 64), "aa", 1),
+		"relative":  strings.Replace(good, "/usr/bin/ffprobe", "ffprobe", 1),
+	} {
+		if _, ok := parseFFprobePin([]byte(bad)); ok {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+}
+
+func realPinForAsset(t *testing.T) string {
+	t.Helper()
+	asset := "/usr/bin/ffprobe"
+	f, err := os.Open(asset)
+	if err != nil {
+		t.Skip("pinned asset absent")
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	out, ok := probeExecFD(f, []string{"-version"}, nil)
+	if !ok {
+		t.Skip("asset -version unavailable")
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) < 3 || fields[1] != "version" {
+		t.Skip("asset version unparseable")
+	}
+	return "path=" + asset + "\nversion=" + fields[2] + "\nsha256=" + hex.EncodeToString(h.Sum(nil)) + "\n"
+}
+
+func TestProbeCheckAssetPaths(t *testing.T) {
+	pin := realPinForAsset(t)
+	probeRoot(t, map[string][]byte{
+		"movie.mp4": []byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'},
+	}, pin)
+	code, out, errOut := runProbe(t, "testdata/import/movie.mp4")
+	if code == 0 || !strings.Contains(errOut, "invalid_media") || strings.Contains(out, "probe ok") {
+		t.Fatalf("stub code=%d out=%q err=%q", code, out, errOut)
+	}
+	// Tampered declared sha must mismatch before probe exec.
+	lines := strings.Split(strings.TrimSuffix(pin, "\n"), "\n")
+	lines[2] = "sha256=" + strings.Repeat("0", 64)
+	if err := os.WriteFile("internal/proof/ffprobe.pin", []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runProbe(t, "testdata/import/movie.mp4")
+	if code == 0 || !strings.Contains(errOut, "ffprobe_asset_mismatch") {
+		t.Fatalf("tamper code=%d err=%q", code, errOut)
+	}
+	// Restore pin; valid-media probe_ok when ffmpeg can mint a tiny mp4.
+	if err := os.WriteFile("internal/proof/ffprobe.pin", []byte(pin), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ff, err := os.Stat("/usr/bin/ffmpeg")
+	if err != nil || ff.IsDir() {
+		t.Skip("ffmpeg absent for valid-media fixture")
+	}
+	fff, err := os.Open("/usr/bin/ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg absent for valid-media fixture")
+	}
+	defer func() { _ = fff.Close() }()
+	vout, vok := probeExecFD(fff, []string{"-y", "-f", "lavfi", "-i", "color=c=black:s=16x16:d=0.1", "-frames:v", "1", "-c:v", "libx264", "testdata/import/valid.mp4"}, nil)
+	_ = vout
+	if !vok {
+		t.Skip("ffmpeg could not mint valid media")
+	}
+	code, out, errOut = runProbe(t, "testdata/import/valid.mp4")
+	if code != 0 || !strings.Contains(out, "movieproof probe ok format=") {
+		t.Fatalf("valid code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+func TestProbeCheckConfinementAndFIFO(t *testing.T) {
+	root := probeRoot(t, map[string][]byte{"movie.mp4": []byte("not media")}, "")
+	outside := filepath.Join(root, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "valid.mp4"), []byte("outside-media"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imp := filepath.Join(root, "testdata", "import")
+	if err := os.Symlink(outside, filepath.Join(imp, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "valid.mp4"), filepath.Join(imp, "esc.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("movie.mp4", filepath.Join(imp, "inlink.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range []string{
+		"testdata/import/linkdir/valid.mp4",
+		"testdata/import/esc.mp4",
+		"testdata/import/inlink.mp4",
+		filepath.Join(outside, "valid.mp4"),
+	} {
+		code, out, errOut := runProbe(t, arg)
+		if code != movieExitProbe || !strings.Contains(errOut, "probe_path_rejected") || strings.Contains(out, "probe ok") {
+			t.Fatalf("%s code=%d out=%q err=%q", arg, code, out, errOut)
+		}
+	}
+	// FIFO must refuse promptly (O_NONBLOCK open), never hang.
+	if err := syscall.Mkfifo(filepath.Join(imp, "fifo.mp4"), 0o644); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	done := make(chan string, 1)
+	go func() {
+		_, _, e := runProbe(t, "testdata/import/fifo.mp4")
+		done <- e
+	}()
+	select {
+	case e := <-done:
+		if !strings.Contains(e, "probe_path_rejected") {
+			t.Fatalf("fifo err=%q", e)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("fifo probe hung")
+	}
+	for _, f := range []string{"dash", "hls", "concat", "sdp", "mov,mp4", "mp3"} {
+		denied := probeFormatDenied(f)
+		want := f == "dash" || f == "hls" || f == "concat" || f == "sdp"
+		if denied != want {
+			t.Fatalf("format %q denied=%v want %v", f, denied, want)
+		}
+	}
+	if !probeFormatDenied("mov,dash") {
+		t.Fatal("mixed dash not denied")
+	}
+}
+
+// Whole-import-dir symlink escape: testdata/import itself links outside,
+// holding a valid mp4 that would probe-ok without the resDir anchor.
+func TestProbeCheckWholeImportSymlink(t *testing.T) {
+	pin := realPinForAsset(t)
+	root := t.TempDir()
+	outside := filepath.Join(root, "outside-import")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "testdata"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "testdata", "import")); err != nil {
+		t.Fatal(err)
+	}
+	pd := filepath.Join(root, "internal", "proof")
+	if err := os.MkdirAll(pd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pd, "ffprobe.pin"), []byte(pin), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	fff, err := os.Open("/usr/bin/ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg absent for valid-media fixture")
+	}
+	defer func() { _ = fff.Close() }()
+	if _, vok := probeExecFD(fff, []string{"-y", "-f", "lavfi", "-i", "color=c=black:s=16x16:d=0.1", "-frames:v", "1", "-c:v", "libx264", filepath.Join(outside, "valid.mp4")}, nil); !vok {
+		t.Skip("ffmpeg could not mint valid media")
+	}
+	code, out, errOut := runProbe(t, "testdata/import/valid.mp4")
+	if code != movieExitProbe || !strings.Contains(errOut, "probe_path_rejected") || strings.Contains(out, "probe ok") {
+		t.Fatalf("whole-import escape code=%d out=%q err=%q", code, out, errOut)
+	}
 }
