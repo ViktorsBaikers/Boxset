@@ -561,9 +561,38 @@ func (d *realDocker) Cp(ctx context.Context, id, hostSrc, dst string) error {
 	return err
 }
 
+// CpOut streams one container file to the host via docker exec cat: docker cp
+// cannot see files under tmpfs mounts (the companion's /tmp), while exec
+// runs inside the mount namespace. Output is bounded to the payload cap+1
+// so an oversize file fails the caller's shape check, not the host disk.
 func (d *realDocker) CpOut(ctx context.Context, id, containerPath, hostDst string) error {
-	_, err := d.out(ctx, "cp", id+":"+containerPath, hostDst)
-	return err
+	f, err := os.OpenFile(hostDst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, d.bin, "exec", id, "cat", containerPath)
+	cmd.Env = d.env()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	_, copyErr := io.Copy(f, io.LimitReader(stdout, movieproof.MaxPayloadBytes+1))
+	closeErr := f.Close()
+	if copyErr == nil {
+		copyErr = cmd.Wait()
+	} else {
+		_ = cmd.Wait()
+	}
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 func (d *realDocker) Exec(ctx context.Context, id string, stdin []byte, args ...string) (string, int, error) {
@@ -756,6 +785,8 @@ func qbitConfig(user, pass string, randSrc io.Reader) ([]byte, error) {
 	}
 	stored := "@ByteArray(" + base64.StdEncoding.EncodeToString(salt) + ":" +
 		base64.StdEncoding.EncodeToString(key) + ")"
+	// The payload export reads this path back with docker exec cat: docker cp
+	// cannot see files under the companion's /tmp tmpfs mount.
 	conf := "[BitTorrent]\n" +
 		"Session\\DefaultSavePath=/tmp/qb/downloads/\n" +
 		"[Preferences]\n" +
