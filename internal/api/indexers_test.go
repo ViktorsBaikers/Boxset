@@ -24,8 +24,10 @@ type indexerFake struct {
 	testCaps   IndexerCapability
 	testStatus IndexerStatus
 	testErr    error
-	pull       IndexerPullResult
-	pullErr    error
+	preview    IndexerPullPreview
+	previewErr error
+	applied    IndexerPullApplyResult
+	applyErr   error
 	search     indexer.RSSResult
 	searchErr  error
 	settings   IndexerSettings
@@ -51,8 +53,11 @@ func (f *indexerFake) TestIndexer(context.Context, int64) (IndexerCapability, In
 	}
 	return f.testCaps, status, f.testErr
 }
-func (f *indexerFake) PullIndexers(context.Context, IndexerPull) (IndexerPullResult, error) {
-	return f.pull, f.pullErr
+func (f *indexerFake) PreviewIndexerPull(context.Context, IndexerPull) (IndexerPullPreview, error) {
+	return f.preview, f.previewErr
+}
+func (f *indexerFake) ApplyIndexerPull(context.Context, IndexerPullApply) (IndexerPullApplyResult, error) {
+	return f.applied, f.applyErr
 }
 func (f *indexerFake) IndexerSettings(context.Context) (IndexerSettings, error) {
 	return f.settings, nil
@@ -163,9 +168,18 @@ func TestIndexerAPI(t *testing.T) {
 		}
 	}
 
-	fake.pullErr = indexer.ErrPullFailed
+	fake.previewErr = indexer.ErrPullFailed
 	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull", IndexerPull{BaseURL: "http://prowlarr.test", APIKey: "k"}, &problem); code != 502 || problem.Code != "indexer_pull_failed" {
-		t.Fatalf("pull = %d %+v", code, problem)
+		t.Fatalf("pull preview = %d %+v", code, problem)
+	}
+	fake.applyErr = indexer.ErrPullConflict
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull/apply", IndexerPullApply{
+		BaseURL: "http://prowlarr.test", APIKey: "k", PreviewID: strings.Repeat("a", 64),
+		Digest: strings.Repeat("a", 64), ManagerRevision: strings.Repeat("b", 64),
+		LocalRevision: strings.Repeat("c", 64), SchemaRevision: 1,
+		TargetCount: 1, TargetRevision: strings.Repeat("d", 64),
+	}, &problem); code != 409 || problem.Code != "pull_conflict" {
+		t.Fatalf("pull apply = %d %+v", code, problem)
 	}
 
 	fake.saveErr = indexer.ErrInvalidInput

@@ -1,7 +1,7 @@
 package indexer
 
-// The configured source's network surface: Test/caps, a one-shot Prowlarr pull,
-// a bounded RSS pass and a finite search. Every exchange goes through the shared
+// The configured source's network surface: Test/caps, a bounded Prowlarr pull
+// preview/apply, a bounded RSS pass and a finite search. Every exchange goes through the shared
 // outbound client under the source's stored api policy; the server, not this
 // owner, invokes the decision engine on the retained releases.
 
@@ -39,9 +39,6 @@ const (
 	rssFeedPage = 100
 	// maxPhysicalPerQuery is the recorded per-query attempt ceiling.
 	maxPhysicalPerQuery = 3
-	// pullPage is one Prowlarr answer's document cap, already inside the outbound
-	// body cap; the extra check keeps a hostile answer from reaching the decoder.
-	pullPage = 4 << 20
 	// grabSelectionTTLSeconds bounds how long a completed interactive search's
 	// releases stay selectable. A grab after it is release_expired, so the user
 	// runs a targeted re-search instead of grabbing stale data.
@@ -68,19 +65,6 @@ type RSSResult struct {
 	SearchID SearchID  `json:"searchId"`
 	Releases []Release `json:"releases"`
 	State    string    `json:"state"`
-}
-
-// PullRequest is one one-shot Prowlarr pull.
-type PullRequest struct {
-	BaseURL string
-	APIKey  string
-}
-
-// PullResult names what one pull added and what it already knew.
-type PullResult struct {
-	Added   int       `json:"added"`
-	Skipped int       `json:"skipped"`
-	Sources []Indexer `json:"sources"`
 }
 
 // Test performs one caps exchange and records exactly what the source answered.
@@ -1003,71 +987,6 @@ func (s *Source) storedModeState(ctx context.Context, row storedb.IndexerConfig,
 	return "", nil
 }
 
-// Pull imports indexer definitions from one Prowlarr instance. It is one-shot:
-// a replayed pull skips every source it already holds and adds no duplicate.
-func (s *Source) Pull(ctx context.Context, in PullRequest) (PullResult, error) {
-	if in.BaseURL == "" || in.APIKey == "" {
-		return PullResult{}, ErrPullFailed
-	}
-	parsed, err := url.Parse(strings.TrimRight(in.BaseURL, "/"))
-	if err != nil || parsed.Host == "" {
-		return PullResult{}, ErrPullFailed
-	}
-	origin, _, _, err := originOf(storedb.IndexerConfig{BaseUrl: in.BaseURL})
-	if err != nil {
-		return PullResult{}, ErrPullFailed
-	}
-	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/api/v1/indexer"
-	apiKey := []byte(in.APIKey)
-	op := outbound.Op{
-		Name: "indexer.pull", Target: &outbound.Target{ID: "prowlarr", Origin: origin, Private: privateHost(origin.Host), Credential: &outbound.Credential{
-			Header: "X-Api-Key", Value: func(context.Context) ([]byte, error) { return apiKey, nil },
-		}},
-		Method: "GET", URL: parsed, Safe: true,
-	}
-	response, err := s.client.Do(ctx, op, nil)
-	if err != nil {
-		return PullResult{}, fmt.Errorf("%w: %v", ErrPullFailed, err)
-	}
-	if len(response.Body) > pullPage {
-		return PullResult{}, ErrPullFailed
-	}
-	var rows []prowlarrIndexer
-	if err := json.Unmarshal([]byte(response.Body), &rows); err != nil {
-		return PullResult{}, fmt.Errorf("%w: indexers malformed", ErrPullFailed)
-	}
-	result := PullResult{}
-	for _, row := range rows {
-		kind := strings.ToLower(row.Implementation)
-		if kind != "newznab" && kind != "torznab" {
-			continue
-		}
-		baseURL := row.field("baseUrl")
-		apiPath := row.field("apiPath")
-		apiKey := row.field("apiKey")
-		if baseURL == "" || apiKey == "" {
-			continue
-		}
-		key := pullKey(row.Name, baseURL)
-		if _, err := s.GetByKey(ctx, key); err == nil {
-			result.Skipped++
-			continue
-		} else if !errors.Is(err, ErrSourceNotFound) {
-			return result, err
-		}
-		saved, err := s.Save(ctx, SaveInput{
-			Key: key, Name: row.Name, Kind: kind, BaseURL: baseURL, APIPath: apiPath, APIKey: apiKey,
-			Enabled: false, APILimit: 1, APIWindowSeconds: 60, GrabLimit: 1, GrabWindowSeconds: 60,
-		})
-		if err != nil {
-			return result, err
-		}
-		result.Added++
-		result.Sources = append(result.Sources, saved)
-	}
-	return result, nil
-}
-
 // GetByKey returns one source by its stable key.
 func (s *Source) GetByKey(ctx context.Context, key string) (Indexer, error) {
 	var out Indexer
@@ -1083,30 +1002,6 @@ func (s *Source) GetByKey(ctx context.Context, key string) (Indexer, error) {
 		return err
 	})
 	return out, err
-}
-
-// prowlarrIndexer is the admitted subset of one Prowlarr indexer row.
-type prowlarrIndexer struct {
-	Name           string `json:"name"`
-	Implementation string `json:"implementation"`
-	Fields         []struct {
-		Name  string `json:"name"`
-		Value any    `json:"value"`
-	} `json:"fields"`
-}
-
-func (p prowlarrIndexer) field(name string) string {
-	for _, field := range p.Fields {
-		if strings.EqualFold(field.Name, name) {
-			switch value := field.Value.(type) {
-			case string:
-				return value
-			case float64:
-				return strconv.FormatInt(int64(value), 10)
-			}
-		}
-	}
-	return ""
 }
 
 // pullKey is one imported source's stable key, independent of a later rename.

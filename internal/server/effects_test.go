@@ -933,10 +933,31 @@ func TestRSSScheduleSeedsOnCreateAfterComposition(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	if _, err := setup.Arm(ctx, "effects-save-setup"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setup.Create(ctx, auth.Verifier("effects-save-setup"), "owner", "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		return storedb.New(tx).InsertCurrentAuthConfiguration(ctx, storedb.InsertCurrentAuthConfigurationParams{
+			ValidatedConfigDigest:  strings.Repeat("0", 64),
+			PermissionConfigDigest: strings.Repeat("0", 64),
+			IdentityConfigDigest:   strings.Repeat("0", 64),
+			BypassConfigDigest:     strings.Repeat("0", 64),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	effects, err := NewEffects(db, setup, ServeConfig{DataDir: dir, Version: "test", Now: func() time.Time { return time.Unix(1234, 0) }}, slog.New(slog.DiscardHandler), testCurrent{})
 	if err != nil {
 		t.Fatalf("composition: %v", err)
 	}
+	session, _, _, err := setup.Sessions().Login(ctx, "owner", "correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = auth.WithActor(ctx, auth.ActorOf(session))
 	if _, err := effects.Indexer.Save(ctx, indexer.SaveInput{
 		Key: "news", Name: "News", Kind: "newznab", BaseURL: "http://indexer.test", APIPath: "/api",
 		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,

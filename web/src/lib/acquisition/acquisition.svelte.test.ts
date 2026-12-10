@@ -15,7 +15,8 @@ const api = vi.hoisted(() => ({
 	updateIndexer: vi.fn(),
 	deleteIndexer: vi.fn(),
 	testIndexer: vi.fn(),
-	pullIndexers: vi.fn(),
+	previewIndexerPull: vi.fn(),
+	applyIndexerPull: vi.fn(),
 	saveIndexerSettings: vi.fn()
 }));
 
@@ -30,7 +31,8 @@ vi.mock('../api', async (importOriginal) => {
 		updateIndexer: api.updateIndexer,
 		deleteIndexer: api.deleteIndexer,
 		testIndexer: api.testIndexer,
-		pullIndexers: api.pullIndexers,
+		previewIndexerPull: api.previewIndexerPull,
+		applyIndexerPull: api.applyIndexerPull,
 		saveIndexerSettings: api.saveIndexerSettings
 	};
 });
@@ -264,4 +266,130 @@ test('removing a row focuses the next row remove action', async () => {
 			page.getByRole('button', { name: 'Remove Other' }).element()
 		);
 	});
+});
+
+test('the mounted acquisition surface previews a real pull and applies only the reviewed plan', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue(structuredClone(settings));
+	const preview = {
+		id: 'a'.repeat(64),
+		digest: 'a'.repeat(64),
+		managerRevision: 'b'.repeat(64),
+		localRevision: 'c'.repeat(64),
+		schemaRevision: 1,
+		targetCount: 2,
+		targetRevision: 'e'.repeat(64),
+		total: 2,
+		actionable: 2,
+		changes: [
+			{
+				sourceKey: 'neutral-a',
+				sourceName: 'Neutral A',
+				field: 'apiPath',
+				action: 'set' as const,
+				current: '/api',
+				next: '/api/v2'
+			},
+			{
+				sourceKey: 'neutral-new',
+				sourceName: 'Neutral New',
+				field: 'apiKey',
+				action: 'add' as const,
+				current: '',
+				next: '••••'
+			}
+		],
+		skipped: [{ name: 'Masked', reason: 'secret_masked' }]
+	};
+	api.previewIndexerPull.mockResolvedValue(preview);
+	api.applyIndexerPull.mockResolvedValue({
+		applied: 2,
+		unchanged: 0,
+		stopped: 1,
+		sources: [structuredClone(configured)]
+	});
+	await render(Settings, { props: { editable: true } });
+	await userEvent.fill(
+		page.getByRole('textbox', { name: 'Prowlarr base URL' }),
+		'http://prowlarr.test'
+	);
+	await userEvent.fill(page.getByLabelText('Prowlarr API key'), 'pull-key');
+	await userEvent.click(page.getByRole('button', { name: 'Preview changes' }));
+	await expect.element(page.getByText('Showing 2 of 2 reviewed field changes.')).toBeVisible();
+	await expect.element(page.getByText('Neutral New')).toBeVisible();
+	expect(document.body.textContent).not.toContain('pull-key');
+	await userEvent.click(page.getByRole('button', { name: 'Apply reviewed changes' }));
+	await expect
+		.element(page.getByText('Applied 2 sources, 0 unchanged, 1 stopped until a new Test.'))
+		.toBeVisible();
+	expect(api.applyIndexerPull).toHaveBeenCalledWith(
+		expect.objectContaining({ previewId: preview.id, digest: preview.digest, schemaRevision: 1 })
+	);
+});
+
+test('the mounted acquisition preview keeps apply disabled until the next page is reviewed', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue(structuredClone(settings));
+	const digest = 'a'.repeat(64);
+	api.previewIndexerPull
+		.mockResolvedValueOnce({
+			id: digest,
+			digest,
+			managerRevision: 'b'.repeat(64),
+			localRevision: 'c'.repeat(64),
+			schemaRevision: 1,
+			targetCount: 2,
+			targetRevision: 'e'.repeat(64),
+			cursor: 'next-page',
+			total: 2,
+			actionable: 2,
+			changes: [
+				{
+					sourceKey: 'neutral-a',
+					sourceName: 'Neutral A',
+					field: 'apiPath',
+					action: 'set' as const,
+					current: '/api',
+					next: '/api/v2'
+				}
+			]
+		})
+		.mockResolvedValueOnce({
+			id: digest,
+			digest,
+			managerRevision: 'b'.repeat(64),
+			localRevision: 'c'.repeat(64),
+			schemaRevision: 1,
+			targetCount: 2,
+			targetRevision: 'e'.repeat(64),
+			total: 2,
+			actionable: 2,
+			changes: [
+				{
+					sourceKey: 'neutral-new',
+					sourceName: 'Neutral New',
+					field: 'name',
+					action: 'add' as const,
+					current: '',
+					next: 'Neutral New'
+				}
+			]
+		});
+	api.applyIndexerPull.mockResolvedValue({ applied: 2, unchanged: 0, stopped: 0, sources: [] });
+	await render(Settings, { props: { editable: true } });
+	await userEvent.fill(
+		page.getByRole('textbox', { name: 'Prowlarr base URL' }),
+		'http://prowlarr.test'
+	);
+	await userEvent.fill(page.getByLabelText('Prowlarr API key'), 'pull-key');
+	await userEvent.click(page.getByRole('button', { name: 'Preview changes' }));
+	const apply = page.getByRole('button', { name: 'Apply reviewed changes' });
+	await expect.element(apply).toBeDisabled();
+	await userEvent.click(page.getByRole('button', { name: 'Load more changes' }));
+	await expect.element(page.getByText('Neutral New')).toBeVisible();
+	await expect.element(apply).toBeEnabled();
+	await userEvent.click(apply);
+	expect(api.applyIndexerPull).toHaveBeenCalledWith(
+		expect.objectContaining({ previewId: digest, digest })
+	);
 });

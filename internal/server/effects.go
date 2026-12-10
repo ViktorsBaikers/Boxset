@@ -166,7 +166,9 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		return nil, err
 	}
 	secrets := secret.New(db, cfg.DataDir)
-	source = indexer.New(db, httpClient, secrets, indexer.Config{Now: cfg.Now, Log: log})
+	source = indexer.New(db, httpClient, secrets, indexer.Config{
+		Now: cfg.Now, Log: log, Authorize: recheck(auth.RightProvidersManage),
+	})
 	machine.Search = func(ctx context.Context, sourceID int64, query string) error {
 		_, err := source.Search(ctx, indexer.SourceID(sourceID), query)
 		return err

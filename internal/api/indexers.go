@@ -90,17 +90,68 @@ type IndexerTest struct {
 	Status       IndexerStatus     `json:"status"`
 }
 
-// IndexerPull is one one-shot Prowlarr pull.
+// IndexerPull is one bounded Prowlarr inventory read at a digest-bound cursor.
 type IndexerPull struct {
 	BaseURL string `json:"baseUrl" minLength:"1" maxLength:"2048"`
 	APIKey  string `json:"apiKey,omitempty" maxLength:"512"`
+	Cursor  string `json:"cursor,omitempty" maxLength:"64"`
 }
 
-// IndexerPullResult is what one pull added.
-type IndexerPullResult struct {
-	Added   int       `json:"added" minimum:"0"`
-	Skipped int       `json:"skipped" minimum:"0"`
-	Sources []Indexer `json:"sources"`
+// IndexerPullChange is one reviewed field of one source. A secret value is
+// never carried: the current and next text are masks only.
+type IndexerPullChange struct {
+	SourceKey  string `json:"sourceKey" maxLength:"128"`
+	SourceID   int64  `json:"sourceId,omitempty" minimum:"0"`
+	SourceName string `json:"sourceName" maxLength:"256"`
+	Field      string `json:"field" maxLength:"32"`
+	Action     string `json:"action" enum:"add,set,retain,stop"`
+	Current    string `json:"current,omitempty" maxLength:"2048"`
+	Next       string `json:"next,omitempty" maxLength:"2048"`
+}
+
+// IndexerPullSkip is one manager row the reviewed contract cannot apply, with
+// its explicit reason.
+type IndexerPullSkip struct {
+	Name   string `json:"name" maxLength:"256"`
+	Reason string `json:"reason" maxLength:"64"`
+}
+
+// IndexerPullPreview is the reviewed plan at one cursor.
+type IndexerPullPreview struct {
+	ID              string              `json:"id" pattern:"^[0-9a-f]{64}$"`
+	Digest          string              `json:"digest" pattern:"^[0-9a-f]{64}$"`
+	ManagerRevision string              `json:"managerRevision" pattern:"^[0-9a-f]{64}$"`
+	LocalRevision   string              `json:"localRevision" pattern:"^[0-9a-f]{64}$"`
+	SchemaRevision  int64               `json:"schemaRevision" minimum:"1"`
+	TargetCount     int                 `json:"targetCount" minimum:"0"`
+	TargetRevision  string              `json:"targetRevision" pattern:"^[0-9a-f]{64}$"`
+	Cursor          string              `json:"cursor,omitempty" maxLength:"64"`
+	Total           int                 `json:"total" minimum:"0"`
+	Actionable      int                 `json:"actionable" minimum:"0"`
+	Changes         []IndexerPullChange `json:"changes" nullable:"false"`
+	Skipped         []IndexerPullSkip   `json:"skipped,omitempty"`
+}
+
+// IndexerPullApply is the exact reviewed request. It carries no field values or
+// secret; the manager is read again and the reviewed plan is rebuilt.
+type IndexerPullApply struct {
+	BaseURL         string `json:"baseUrl" minLength:"1" maxLength:"2048"`
+	APIKey          string `json:"apiKey,omitempty" maxLength:"512"`
+	PreviewID       string `json:"previewId" pattern:"^[0-9a-f]{64}$"`
+	Digest          string `json:"digest" pattern:"^[0-9a-f]{64}$"`
+	ManagerRevision string `json:"managerRevision" pattern:"^[0-9a-f]{64}$"`
+	LocalRevision   string `json:"localRevision" pattern:"^[0-9a-f]{64}$"`
+	SchemaRevision  int64  `json:"schemaRevision" minimum:"1"`
+	TargetCount     int    `json:"targetCount" minimum:"0"`
+	TargetRevision  string `json:"targetRevision" pattern:"^[0-9a-f]{64}$"`
+}
+
+// IndexerPullApplyResult is what the reviewed request committed.
+type IndexerPullApplyResult struct {
+	Applied   int       `json:"applied" minimum:"0"`
+	Unchanged int       `json:"unchanged" minimum:"0"`
+	Stopped   int       `json:"stopped" minimum:"0"`
+	Sources   []Indexer `json:"sources" nullable:"false"`
 }
 
 // IndexerField is one generated form field the settings surface renders.
@@ -145,7 +196,11 @@ type IndexerTestOutput struct {
 }
 
 type IndexerPullOutput struct {
-	Body IndexerPullResult
+	Body IndexerPullPreview
+}
+
+type IndexerPullApplyOutput struct {
+	Body IndexerPullApplyResult
 }
 
 type IndexerSettingsOutput struct {
@@ -158,7 +213,8 @@ type IndexerService interface {
 	SaveIndexer(context.Context, IndexerInput, int64) (Indexer, error)
 	DeleteIndexer(context.Context, int64) error
 	TestIndexer(context.Context, int64) (IndexerCapability, IndexerStatus, error)
-	PullIndexers(context.Context, IndexerPull) (IndexerPullResult, error)
+	PreviewIndexerPull(context.Context, IndexerPull) (IndexerPullPreview, error)
+	ApplyIndexerPull(context.Context, IndexerPullApply) (IndexerPullApplyResult, error)
 	IndexerSettings(context.Context) (IndexerSettings, error)
 	SaveIndexerSettings(context.Context, int64, int64) (IndexerSettings, error)
 }
@@ -240,7 +296,7 @@ func (h *handlers) testIndexer(ctx context.Context, in *IndexerID) (*IndexerTest
 	return &IndexerTestOutput{Body: IndexerTest{Capabilities: caps, Status: status}}, nil
 }
 
-func (h *handlers) pullIndexers(ctx context.Context, in *struct{ Body IndexerPull }) (*IndexerPullOutput, error) {
+func (h *handlers) previewIndexerPull(ctx context.Context, in *struct{ Body IndexerPull }) (*IndexerPullOutput, error) {
 	if _, err := indexerCaller(ctx); err != nil {
 		return nil, err
 	}
@@ -248,11 +304,26 @@ func (h *handlers) pullIndexers(ctx context.Context, in *struct{ Body IndexerPul
 	if !ok {
 		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
 	}
-	result, err := svc.PullIndexers(ctx, in.Body)
+	preview, err := svc.PreviewIndexerPull(ctx, in.Body)
 	if err != nil {
 		return nil, indexerProblem(err)
 	}
-	return &IndexerPullOutput{Body: result}, nil
+	return &IndexerPullOutput{Body: preview}, nil
+}
+
+func (h *handlers) applyIndexerPull(ctx context.Context, in *struct{ Body IndexerPullApply }) (*IndexerPullApplyOutput, error) {
+	if _, err := indexerCaller(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(IndexerService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	result, err := svc.ApplyIndexerPull(ctx, in.Body)
+	if err != nil {
+		return nil, indexerProblem(err)
+	}
+	return &IndexerPullApplyOutput{Body: result}, nil
 }
 
 func (h *handlers) getIndexerSettings(ctx context.Context, _ *struct{}) (*IndexerSettingsOutput, error) {
@@ -324,6 +395,8 @@ func indexerProblem(err error) error {
 		return NewProblem(http.StatusUnprocessableEntity, "provider_caps_incomplete")
 	case errors.Is(err, indexer.ErrTestFailed):
 		return NewProblem(http.StatusUnprocessableEntity, "indexer_test_failed")
+	case errors.Is(err, indexer.ErrPullConflict):
+		return NewProblem(http.StatusConflict, "pull_conflict")
 	case errors.Is(err, indexer.ErrPullFailed):
 		return NewProblem(http.StatusBadGateway, "indexer_pull_failed")
 	case errors.Is(err, indexer.ErrSourceDisabled):
@@ -361,9 +434,14 @@ func indexerOperations(h *handlers) []operation {
 			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"indexer_not_found"}, 422: {"indexer_test_failed", "provider_auth_failed", "provider_body_rejected", "provider_caps_incomplete"}, 503: {"draining", "recovering"}},
 		},
 		{
-			op:       huma.Operation{OperationID: "pullIndexers", Method: http.MethodPost, Path: Prefix + "/indexers/pull", Summary: "Pull indexers from Prowlarr", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
-			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.pullIndexers) }, class: ClassPrincipal, right: auth.RightProvidersManage,
-			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 413: {"body_too_large"}, 422: {"validation_failed"}, 502: {"indexer_pull_failed"}, 503: {"draining", "recovering"}},
+			op:       huma.Operation{OperationID: "previewIndexerPull", Method: http.MethodPost, Path: Prefix + "/indexers/pull", Summary: "Preview indexers from Prowlarr", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.previewIndexerPull) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"pull_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed"}, 502: {"indexer_pull_failed"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "applyIndexerPull", Method: http.MethodPost, Path: Prefix + "/indexers/pull/apply", Summary: "Apply a reviewed Prowlarr pull", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.applyIndexerPull) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 409: {"pull_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed"}, 502: {"indexer_pull_failed"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "getIndexerSettings", Method: http.MethodGet, Path: Prefix + "/settings/indexers", Summary: "Read indexer settings", Tags: []string{"settings"}},
@@ -425,6 +503,40 @@ func IndexerStatusView(status indexer.Status) IndexerStatus {
 		State: status.State, Reason: status.Reason, ConfigRevision: status.ConfigRevision,
 		CapabilityRevision: status.CapabilityRevision, LastTestAt: status.LastTestAt, Revision: status.Revision,
 	}
+}
+
+// IndexerPullPreviewView maps the reviewed plan to the public preview.
+func IndexerPullPreviewView(preview indexer.PullPreview) IndexerPullPreview {
+	out := IndexerPullPreview{
+		ID: preview.ID, Digest: preview.Digest, ManagerRevision: preview.ManagerRevision,
+		LocalRevision: preview.LocalRevision, SchemaRevision: preview.SchemaRevision,
+		TargetCount: preview.TargetCount, TargetRevision: preview.TargetRevision,
+		Cursor: preview.Cursor, Total: preview.Total, Actionable: preview.Actionable,
+		Changes: make([]IndexerPullChange, 0, len(preview.Changes)),
+	}
+	for _, change := range preview.Changes {
+		out.Changes = append(out.Changes, IndexerPullChange{
+			SourceKey: change.SourceKey, SourceID: int64(change.SourceID),
+			SourceName: change.SourceName, Field: change.Field, Action: change.Action,
+			Current: change.Current, Next: change.Next,
+		})
+	}
+	for _, skip := range preview.Skipped {
+		out.Skipped = append(out.Skipped, IndexerPullSkip{Name: skip.Name, Reason: skip.Reason})
+	}
+	return out
+}
+
+// IndexerPullApplyView maps the committed apply result to the public view.
+func IndexerPullApplyView(result indexer.PullApplyResult) IndexerPullApplyResult {
+	out := IndexerPullApplyResult{
+		Applied: result.Applied, Unchanged: result.Unchanged, Stopped: result.Stopped,
+		Sources: make([]Indexer, 0, len(result.Sources)),
+	}
+	for _, item := range result.Sources {
+		out.Sources = append(out.Sources, IndexerView(item))
+	}
+	return out
 }
 
 // IndexerCapabilityView maps the admitted knowledge to the public view. Only a

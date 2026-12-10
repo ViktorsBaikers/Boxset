@@ -7,14 +7,16 @@
 		updateIndexer,
 		deleteIndexer,
 		testIndexer,
-		pullIndexers,
+		previewIndexerPull,
+		applyIndexerPull,
 		indexerSettings,
 		saveIndexerSettings,
 		ApiError,
 		type Indexer,
 		type IndexerField,
 		type IndexerInput,
-		type IndexerSettings
+		type IndexerSettings,
+		type IndexerPullPreview
 	} from '../api';
 	import Button from '../ui/Button.svelte';
 
@@ -31,9 +33,11 @@
 	let editRevision = $state(0);
 	let confirming = $state(0);
 	let removing = $state(0);
-	let pulling = $state(false);
+	let previewing = $state(false);
+	let applying = $state(false);
 	let pullUrl = $state('');
 	let pullKey = $state('');
+	let preview = $state<IndexerPullPreview | null>(null);
 	let rssDraft = $state(30);
 	let form = $state<Record<string, string | number | boolean>>({});
 	let editEnabled = $state(false);
@@ -62,8 +66,8 @@
 		};
 	}
 
-	function label(field: IndexerField): string {
-		switch (field.name) {
+	function fieldName(name: string, fallback: string): string {
+		switch (name) {
 			case 'key':
 				return m.settings_indexers_key();
 			case 'name':
@@ -89,8 +93,12 @@
 			case 'grabWindowSeconds':
 				return m.settings_indexers_grab_window();
 			default:
-				return field.label;
+				return fallback;
 		}
+	}
+
+	function label(field: IndexerField): string {
+		return fieldName(field.name, field.label);
 	}
 
 	$effect(() => {
@@ -405,26 +413,103 @@
 		}
 	}
 
-	async function pull() {
-		pulling = true;
-		status = m.settings_indexers_pulling();
+	function actionLabel(action: string): string {
+		switch (action) {
+			case 'add':
+				return m.settings_indexers_pull_action_add();
+			case 'set':
+				return m.settings_indexers_pull_action_set();
+			case 'stop':
+				return m.settings_indexers_pull_action_stop();
+			default:
+				return m.settings_indexers_pull_action_retain();
+		}
+	}
+
+	function skipReason(reason: string): string {
+		switch (reason) {
+			case 'kind_unsupported':
+				return m.settings_indexers_pull_skip_kind();
+			case 'secret_masked':
+				return m.settings_indexers_pull_skip_secret_masked();
+			case 'secret_missing':
+				return m.settings_indexers_pull_skip_secret_missing();
+			case 'field_unsupported':
+				return m.settings_indexers_pull_skip_field();
+			case 'base_url_missing':
+				return m.settings_indexers_pull_skip_base_url();
+			case 'key_conflict':
+				return m.settings_indexers_pull_skip_key();
+			case 'duplicate_name':
+				return m.settings_indexers_pull_skip_duplicate();
+			default:
+				return m.settings_indexers_pull_skip_invalid();
+		}
+	}
+
+	async function loadPreview(cursor = '') {
+		previewing = true;
+		status = m.settings_indexers_pull_previewing();
 		try {
-			const result = await pullIndexers({ baseUrl: pullUrl, apiKey: pullKey });
+			const next = await previewIndexerPull({ baseUrl: pullUrl, apiKey: pullKey, cursor });
+			preview =
+				cursor && preview && preview.digest === next.digest
+					? { ...next, changes: [...preview.changes, ...next.changes] }
+					: next;
+			status =
+				next.actionable === 0
+					? m.settings_indexers_pull_empty()
+					: m.settings_indexers_pull_ready({ changes: String(next.actionable) });
+		} catch (error) {
+			preview = null;
+			status = denied(error)
+				? m.settings_indexers_denied()
+				: error instanceof ApiError && error.code === 'pull_conflict'
+					? m.settings_indexers_pull_conflict()
+					: error instanceof ApiError && error.code === 'indexer_pull_failed'
+						? m.settings_indexers_pull_failed()
+						: m.settings_indexers_error();
+		} finally {
+			previewing = false;
+		}
+	}
+
+	async function applyPreview() {
+		if (!preview || preview.cursor) return;
+		applying = true;
+		status = m.settings_indexers_pull_applying();
+		try {
+			const result = await applyIndexerPull({
+				baseUrl: pullUrl,
+				apiKey: pullKey,
+				previewId: preview.id,
+				digest: preview.digest,
+				managerRevision: preview.managerRevision,
+				localRevision: preview.localRevision,
+				schemaRevision: preview.schemaRevision,
+				targetCount: preview.targetCount,
+				targetRevision: preview.targetRevision
+			});
 			items = await indexers();
 			phase = items.length === 0 ? 'empty' : 'ready';
 			pullKey = '';
-			status = m.settings_indexers_pulled({
-				added: String(result.added),
-				skipped: String(result.skipped)
+			preview = null;
+			status = m.settings_indexers_pull_applied({
+				applied: String(result.applied),
+				unchanged: String(result.unchanged),
+				stopped: String(result.stopped)
 			});
 		} catch (error) {
+			preview = null;
 			status = denied(error)
 				? m.settings_indexers_denied()
-				: error instanceof ApiError && error.code === 'indexer_pull_failed'
-					? m.settings_indexers_pull_failed()
-					: m.settings_indexers_error();
+				: error instanceof ApiError && error.code === 'pull_conflict'
+					? m.settings_indexers_pull_conflict()
+					: error instanceof ApiError && error.code === 'indexer_pull_failed'
+						? m.settings_indexers_pull_failed()
+						: m.settings_indexers_error();
 		} finally {
-			pulling = false;
+			applying = false;
 		}
 	}
 </script>
@@ -559,7 +644,7 @@
 							type="url"
 							class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
 							bind:value={pullUrl}
-							disabled={!editable || pulling}
+							disabled={!editable || previewing || applying}
 						/>
 					</label>
 					<label class="flex flex-col gap-1 text-label text-ink-muted">
@@ -568,13 +653,90 @@
 							type="password"
 							class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
 							bind:value={pullKey}
-							disabled={!editable || pulling}
+							disabled={!editable || previewing || applying}
 						/>
 					</label>
-					<Button variant="ghost" disabled={!editable || pulling} onclick={pull}>
-						{m.settings_indexers_pull()}
+					<Button
+						variant="ghost"
+						disabled={!editable || previewing || applying}
+						onclick={() => loadPreview()}
+					>
+						{m.settings_indexers_pull_preview()}
 					</Button>
 				</div>
+				{#if preview}
+					<div class="flex flex-col gap-3 border-t border-rule pt-3">
+						<p class="text-body text-ink-muted">
+							{preview.actionable === 0
+								? m.settings_indexers_pull_empty()
+								: m.settings_indexers_pull_page({
+										shown: String(preview.changes.length),
+										total: String(preview.total)
+									})}
+						</p>
+						{#if preview.changes.length > 0}
+							<ul class="flex flex-col gap-2">
+								{#each preview.changes as change (`${change.sourceKey}:${change.field}`)}
+									<li class="flex flex-wrap items-baseline gap-2 text-data">
+										<span class="text-ink">{change.sourceName}</span>
+										<span class="text-ink-muted">
+											{fieldName(change.field, change.field)}
+										</span>
+										<span class="text-ink-muted">{actionLabel(change.action)}</span>
+										{#if change.action === 'set' || change.action === 'add' || change.action === 'stop'}
+											<span class="text-ink">{change.current} → {change.next}</span>
+										{:else}
+											<span class="text-ink">{change.current}</span>
+										{/if}
+									</li>
+								{/each}
+							</ul>
+						{/if}
+						{#if preview.skipped?.length}
+							<ul class="flex flex-col gap-1 text-data text-ink-muted">
+								{#each preview.skipped as skip (`${skip.name}:${skip.reason}`)}
+									<li>
+										{m.settings_indexers_pull_skipped({
+											name: skip.name,
+											reason: skipReason(skip.reason)
+										})}
+									</li>
+								{/each}
+							</ul>
+						{/if}
+						<div class="flex flex-wrap gap-3">
+							{#if preview.cursor}
+								<Button
+									variant="ghost"
+									disabled={previewing || applying}
+									onclick={() => loadPreview(preview?.cursor ?? '')}
+								>
+									{m.settings_indexers_pull_more()}
+								</Button>
+							{/if}
+							<Button
+								variant="primary"
+								disabled={Boolean(preview.cursor) ||
+									preview.actionable === 0 ||
+									previewing ||
+									applying}
+								onclick={applyPreview}
+							>
+								{m.settings_indexers_pull_apply()}
+							</Button>
+							<Button
+								variant="ghost"
+								disabled={previewing || applying}
+								onclick={() => {
+									preview = null;
+									status = '';
+								}}
+							>
+								{m.settings_indexers_pull_cancel()}
+							</Button>
+						</div>
+					</div>
+				{/if}
 			</div>
 
 			<form

@@ -185,8 +185,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Pull indexers from Prowlarr */
-        post: operations["pullIndexers"];
+        /** Preview indexers from Prowlarr */
+        post: operations["previewIndexerPull"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexers/pull/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Apply a reviewed Prowlarr pull */
+        post: operations["applyIndexerPull"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1282,13 +1299,62 @@ export interface components {
         IndexerPull: {
             apiKey?: string;
             baseUrl: string;
+            cursor?: string;
         };
-        IndexerPullResult: {
+        IndexerPullApply: {
+            apiKey?: string;
+            baseUrl: string;
+            digest: string;
+            localRevision: string;
+            managerRevision: string;
+            previewId: string;
             /** Format: int64 */
-            added: number;
+            schemaRevision: number;
             /** Format: int64 */
-            skipped: number;
-            sources: components["schemas"]["Indexer"][] | null;
+            targetCount: number;
+            targetRevision: string;
+        };
+        IndexerPullApplyResult: {
+            /** Format: int64 */
+            applied: number;
+            sources: components["schemas"]["Indexer"][];
+            /** Format: int64 */
+            stopped: number;
+            /** Format: int64 */
+            unchanged: number;
+        };
+        IndexerPullChange: {
+            /** @enum {string} */
+            action: "add" | "set" | "retain" | "stop";
+            current?: string;
+            field: string;
+            next?: string;
+            /** Format: int64 */
+            sourceId?: number;
+            sourceKey: string;
+            sourceName: string;
+        };
+        IndexerPullPreview: {
+            /** Format: int64 */
+            actionable: number;
+            changes: components["schemas"]["IndexerPullChange"][];
+            cursor?: string;
+            digest: string;
+            id: string;
+            localRevision: string;
+            managerRevision: string;
+            /** Format: int64 */
+            schemaRevision: number;
+            skipped?: components["schemas"]["IndexerPullSkip"][] | null;
+            /** Format: int64 */
+            targetCount: number;
+            targetRevision: string;
+            /** Format: int64 */
+            total: number;
+        };
+        IndexerPullSkip: {
+            name: string;
+            reason: string;
         };
         IndexerRSS: {
             /** Format: int64 */
@@ -3115,7 +3181,7 @@ export interface operations {
             };
         };
     };
-    pullIndexers: {
+    previewIndexerPull: {
         parameters: {
             query?: never;
             header?: never;
@@ -3134,7 +3200,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["IndexerPullResult"];
+                    "application/json": components["schemas"]["IndexerPullPreview"];
                 };
             };
             /** @description Bad Request */
@@ -3157,6 +3223,120 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    applyIndexerPull: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerPullApply"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerPullApplyResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

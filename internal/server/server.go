@@ -1216,22 +1216,49 @@ func (s *Server) TestIndexer(ctx context.Context, id int64) (api.IndexerCapabili
 	return api.IndexerCapabilityView(caps), apiIndexerStatus(status), nil
 }
 
-// PullIndexers imports one Prowlarr answer.
-func (s *Server) PullIndexers(ctx context.Context, in api.IndexerPull) (api.IndexerPullResult, error) {
+// PreviewIndexerPull returns the reviewed plan for one bounded Prowlarr read.
+func (s *Server) PreviewIndexerPull(ctx context.Context, in api.IndexerPull) (api.IndexerPullPreview, error) {
 	b := s.backend.Load()
 	if b == nil || b.Indexer == nil {
-		return api.IndexerPullResult{}, api.NewProblem(503, "recovering")
+		return api.IndexerPullPreview{}, api.NewProblem(503, "recovering")
 	}
-	pulled, err := b.Indexer.Pull(ctx, indexer.PullRequest{BaseURL: in.BaseURL, APIKey: in.APIKey})
+	preview, err := b.Indexer.PullPreview(ctx, indexer.PullPreviewInput{
+		BaseURL: in.BaseURL, APIKey: in.APIKey, Cursor: in.Cursor,
+	})
 	if err != nil {
-		return api.IndexerPullResult{}, err
+		return api.IndexerPullPreview{}, err
 	}
-	out := api.IndexerPullResult{Added: pulled.Added, Skipped: pulled.Skipped}
-	for _, item := range pulled.Sources {
-		out.Sources = append(out.Sources, apiIndexer(item))
-		b.publishIndexers(int64(item.ID), "created")
+	return api.IndexerPullPreviewView(preview), nil
+}
+
+// ApplyIndexerPull commits the exact reviewed plan through the configured-source
+// writer and publishes every source it created or changed.
+func (s *Server) ApplyIndexerPull(ctx context.Context, in api.IndexerPullApply) (api.IndexerPullApplyResult, error) {
+	b := s.backend.Load()
+	if b == nil || b.Indexer == nil {
+		return api.IndexerPullApplyResult{}, api.NewProblem(503, "recovering")
 	}
-	return out, nil
+	applied, err := b.Indexer.PullApply(ctx, indexer.PullApplyInput{
+		BaseURL: in.BaseURL, APIKey: in.APIKey, PreviewID: in.PreviewID,
+		Digest: in.Digest, ManagerRevision: in.ManagerRevision,
+		LocalRevision: in.LocalRevision, SchemaRevision: in.SchemaRevision,
+		TargetCount: in.TargetCount, TargetRevision: in.TargetRevision,
+	})
+	if err != nil {
+		return api.IndexerPullApplyResult{}, err
+	}
+	created := make(map[indexer.SourceID]bool, len(applied.Created))
+	for _, id := range applied.Created {
+		created[id] = true
+	}
+	for _, id := range applied.Written {
+		change := "updated"
+		if created[id] {
+			change = "created"
+		}
+		b.publishIndexers(int64(id), change)
+	}
+	return api.IndexerPullApplyView(applied), nil
 }
 
 // IndexerSettings returns the generated fields and the clamped RSS value.

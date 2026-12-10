@@ -174,16 +174,20 @@ type Mode struct {
 type Config struct {
 	Now func() time.Time
 	Log *slog.Logger
+	// Authorize rechecks the current request right inside a write transaction.
+	// Nil keeps an embedded owner that has no request context.
+	Authorize func(context.Context, *sql.Tx) error
 }
 
 // Source is the configured indexer owner. The outbound client is the only
 // transport; this owner never builds an HTTP client of its own.
 type Source struct {
-	db      *store.DB
-	client  *outbound.Client
-	secrets *secret.Store
-	now     func() time.Time
-	log     *slog.Logger
+	db        *store.DB
+	client    *outbound.Client
+	secrets   *secret.Store
+	now       func() time.Time
+	log       *slog.Logger
+	authorize func(context.Context, *sql.Tx) error
 }
 
 // New builds the configured source owner.
@@ -192,7 +196,7 @@ func New(db *store.DB, client *outbound.Client, secrets *secret.Store, cfg Confi
 	if now == nil {
 		now = time.Now
 	}
-	return &Source{db: db, client: client, secrets: secrets, now: now, log: cfg.Log}
+	return &Source{db: db, client: client, secrets: secrets, now: now, log: cfg.Log, authorize: cfg.Authorize}
 }
 
 // List returns every configured source in id order.
@@ -288,11 +292,25 @@ func usable(row storedb.IndexerConfig, status storedb.IndexerStatus) bool {
 // Test never enables. The API key is sealed in the same transaction as the
 // configuration row.
 func (s *Source) Save(ctx context.Context, in SaveInput) (Indexer, error) {
+	var out Indexer
+	err := s.db.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = s.saveTx(ctx, tx, in)
+		return err
+	})
+	return out, err
+}
+
+// saveTx is the one writer both a direct save and a reviewed pull apply use.
+func (s *Source) saveTx(ctx context.Context, tx *sql.Tx, in SaveInput) (Indexer, error) {
+	if err := s.checkAuthorize(ctx, tx); err != nil {
+		return Indexer{}, err
+	}
 	if err := validateSave(in); err != nil {
 		return Indexer{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	var out Indexer
-	err := s.db.Write(ctx, func(tx *sql.Tx) error {
+	err := func() error {
 		q := storedb.New(tx)
 		now := s.now().Unix()
 		if in.ID == 0 {
@@ -412,7 +430,7 @@ func (s *Source) Save(ctx context.Context, in SaveInput) (Indexer, error) {
 		}
 		out, err = s.view(ctx, tx, updated)
 		return err
-	})
+	}()
 	return out, err
 }
 
@@ -598,6 +616,15 @@ func apiURL(base *url.URL, apiPath string) *url.URL {
 	return &out
 }
 
+// checkAuthorize runs the current request recheck inside the caller's write
+// transaction. An embedded source without a request context passes through.
+func (s *Source) checkAuthorize(ctx context.Context, tx *sql.Tx) error {
+	if s.authorize == nil {
+		return nil
+	}
+	return s.authorize(ctx, tx)
+}
+
 func validateSave(in SaveInput) error {
 	switch {
 	// The key is a create-time identity. An edit addresses the stored row and may
@@ -612,6 +639,10 @@ func validateSave(in SaveInput) error {
 		return errors.New("indexer: invalid kind")
 	case in.BaseURL == "" || len(in.BaseURL) > 2048:
 		return errors.New("indexer: invalid base url")
+	case len(normalizePath(in.APIPath)) > 512:
+		return errors.New("indexer: invalid api path")
+	case len(in.APIKey) > 512:
+		return errors.New("indexer: invalid api key")
 	case in.APILimit < 1 || in.APILimit > 1_000_000 || in.APIWindowSeconds < 1 || in.APIWindowSeconds > 604800:
 		return errors.New("indexer: invalid api policy")
 	case in.GrabLimit < 1 || in.GrabLimit > 1_000_000 || in.GrabWindowSeconds < 1 || in.GrabWindowSeconds > 604800:

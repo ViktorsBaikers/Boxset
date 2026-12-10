@@ -296,36 +296,6 @@ func TestRSS(t *testing.T) {
 	}
 }
 
-// TestProwlarrPull proves a pull creates sources and a replay adds none.
-func TestProwlarrPull(t *testing.T) {
-	source, _ := testSource(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Api-Key") != "prowlarr-key" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		_, _ = fmt.Fprint(w, `[{"name":"Imported","implementation":"Newznab","fields":[
-			{"name":"baseUrl","value":"http://indexer.test"},
-			{"name":"apiPath","value":"/api"},
-			{"name":"apiKey","value":"imported-key"}]}]`)
-	}))
-	defer srv.Close()
-	pulled, err := source.Pull(t.Context(), PullRequest{BaseURL: srv.URL, APIKey: "prowlarr-key"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pulled.Added != 1 || len(pulled.Sources) != 1 || pulled.Sources[0].Name != "Imported" {
-		t.Fatalf("pull = %+v", pulled)
-	}
-	again, err := source.Pull(t.Context(), PullRequest{BaseURL: srv.URL, APIKey: "prowlarr-key"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again.Added != 0 || again.Skipped != 1 {
-		t.Fatalf("replayed pull = %+v, want no duplicate", again)
-	}
-}
-
 // TestSkippedItemKeepsReason proves one oversized item neither fails the batch nor
 // disappears without a structured reason.
 func TestSkippedItemKeepsReason(t *testing.T) {

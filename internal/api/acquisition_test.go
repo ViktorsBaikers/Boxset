@@ -138,8 +138,24 @@ func (c composedIndexers) SearchIndexer(ctx context.Context, id int64, query str
 	return c.source.Search(ctx, indexer.SourceID(id), query)
 }
 
-func (c composedIndexers) PullIndexers(context.Context, IndexerPull) (IndexerPullResult, error) {
-	return IndexerPullResult{}, indexer.ErrPullFailed
+func (c composedIndexers) PreviewIndexerPull(ctx context.Context, in IndexerPull) (IndexerPullPreview, error) {
+	preview, err := c.source.PullPreview(ctx, indexer.PullPreviewInput{BaseURL: in.BaseURL, APIKey: in.APIKey, Cursor: in.Cursor})
+	if err != nil {
+		return IndexerPullPreview{}, err
+	}
+	return IndexerPullPreviewView(preview), nil
+}
+
+func (c composedIndexers) ApplyIndexerPull(ctx context.Context, in IndexerPullApply) (IndexerPullApplyResult, error) {
+	applied, err := c.source.PullApply(ctx, indexer.PullApplyInput{
+		BaseURL: in.BaseURL, APIKey: in.APIKey, PreviewID: in.PreviewID, Digest: in.Digest,
+		ManagerRevision: in.ManagerRevision, LocalRevision: in.LocalRevision, SchemaRevision: in.SchemaRevision,
+		TargetCount: in.TargetCount, TargetRevision: in.TargetRevision,
+	})
+	if err != nil {
+		return IndexerPullApplyResult{}, err
+	}
+	return IndexerPullApplyView(applied), nil
 }
 
 func (c composedIndexers) IndexerSettings(ctx context.Context) (IndexerSettings, error) {
@@ -587,5 +603,196 @@ func TestM06TorznabHTTP(t *testing.T) {
 	}
 	if got := queries.last()["t"]; len(got) == 0 || got[0] != "search" {
 		t.Fatalf("provider query = %v, want t=search", queries.last())
+	}
+}
+
+// m06PullManager is a neutral recorded manager answer the test may mutate
+// between a reviewed preview and its apply.
+type m06PullManager struct {
+	mu    sync.Mutex
+	rows  []map[string]any
+	calls atomic.Int64
+}
+
+func (m *m06PullManager) set(rows []map[string]any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rows = rows
+}
+
+func (m *m06PullManager) serve(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/indexer" || r.Header.Get("X-Api-Key") != "manager-key" {
+			http.Error(w, "refused", http.StatusUnauthorized)
+			return
+		}
+		m.calls.Add(1)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(m.rows)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func m06PullRow(name, implementation, baseURL, apiPath, apiKey string) map[string]any {
+	return map[string]any{
+		"name": name, "implementation": implementation,
+		"fields": []map[string]any{
+			{"name": "baseUrl", "value": baseURL},
+			{"name": "apiPath", "value": apiPath},
+			{"name": "apiKey", "value": apiKey},
+		},
+	}
+}
+
+// TestM06PullHTTP proves the authorized HTTP surface previews a real manager
+// answer, applies that same reviewed request through the configured writer,
+// converges a replay, and reports a changed manager answer as a conflict.
+func TestM06PullHTTP(t *testing.T) {
+	manager := &m06PullManager{}
+	manager.set([]map[string]any{
+		m06PullRow("Neutral A", "Newznab", "http://a.test", "/api/v2", "manager-key-2"),
+		m06PullRow("Neutral New", "Torznab", "http://new.test", "/api", "new-secret-9"),
+	})
+	srv := manager.serve(t)
+	ts, _ := m06HTTPServer(t, auth.RightProvidersManage)
+
+	create := IndexerInput{
+		Key: "neutral-a", Name: "Neutral A", Kind: "newznab", BaseURL: "http://a.test",
+		APIPath: "/api", APIKey: "original-key", APILimit: 10, APIWindowSeconds: 60,
+		GrabLimit: 7, GrabWindowSeconds: 120,
+	}
+	var existing Indexer
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers", create, &existing); code != http.StatusCreated || existing.ID == 0 {
+		t.Fatalf("create = %d %+v", code, existing)
+	}
+
+	var preview IndexerPullPreview
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull", IndexerPull{
+		BaseURL: srv.URL, APIKey: "manager-key",
+	}, &preview); code != http.StatusOK {
+		t.Fatalf("preview = %d %+v", code, preview)
+	}
+	if calls := manager.calls.Load(); calls != 1 {
+		t.Fatalf("preview manager GETs = %d, want 1", calls)
+	}
+	if preview.ID == "" || preview.ID != preview.Digest || preview.Total != len(preview.Changes) || preview.Total == 0 || preview.Actionable == 0 {
+		t.Fatalf("preview = %+v", preview)
+	}
+	body := fmt.Sprintf("%+v", preview)
+	for _, secret := range []string{"original-key", "manager-key", "manager-key-2", "new-secret-9"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("preview leaked %q: %s", secret, body)
+		}
+	}
+	var sawPath, sawNew bool
+	for _, change := range preview.Changes {
+		switch {
+		case change.SourceName == "Neutral A" && change.Field == "apiPath" && change.Action == "set":
+			sawPath = true
+		case change.SourceName == "Neutral New" && change.Field == "apiKey" && change.Action == "add":
+			sawNew = true
+		}
+	}
+	if !sawPath || !sawNew {
+		t.Fatalf("preview changes = %+v", preview.Changes)
+	}
+
+	apply := IndexerPullApply{
+		BaseURL: srv.URL, APIKey: "manager-key", PreviewID: preview.ID, Digest: preview.Digest,
+		ManagerRevision: preview.ManagerRevision, LocalRevision: preview.LocalRevision,
+		SchemaRevision: preview.SchemaRevision, TargetCount: preview.TargetCount,
+		TargetRevision: preview.TargetRevision,
+	}
+	var applied IndexerPullApplyResult
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull/apply", apply, &applied); code != http.StatusOK {
+		t.Fatalf("apply = %d %+v", code, applied)
+	}
+	if applied.Applied != 2 || applied.Unchanged != 0 || len(applied.Sources) != 2 {
+		t.Fatalf("apply = %+v", applied)
+	}
+	if calls := manager.calls.Load(); calls != 2 {
+		t.Fatalf("apply manager GETs = %d, want exactly one more", calls)
+	}
+	var list []Indexer
+	if code := doJSON(t, http.MethodGet, ts.URL+"/api/v1/indexers", nil, &list); code != http.StatusOK || len(list) != 2 {
+		t.Fatalf("list = %d %+v", code, list)
+	}
+	for _, item := range list {
+		switch item.Name {
+		case "Neutral A":
+			if item.APIPath != "/api/v2" || item.APILimit != 10 || item.GrabWindowSeconds != 120 {
+				t.Fatalf("updated A = %+v", item)
+			}
+		case "Neutral New":
+			if item.Kind != "torznab" || item.Enabled {
+				t.Fatalf("created New = %+v", item)
+			}
+		}
+	}
+	if body := fmt.Sprintf("%+v", list); strings.Contains(body, "manager-key") || strings.Contains(body, "new-secret-9") {
+		t.Fatalf("list leaked a secret: %s", body)
+	}
+
+	// The exact reviewed request after a lost response converges without a write.
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull/apply", apply, &applied); code != http.StatusOK {
+		t.Fatalf("converged apply = %d %+v", code, applied)
+	}
+	if applied.Applied != 0 || applied.Unchanged != 2 {
+		t.Fatalf("converged apply = %+v", applied)
+	}
+	if calls := manager.calls.Load(); calls != 3 {
+		t.Fatalf("converged apply manager GETs = %d, want exactly one more", calls)
+	}
+	var settled IndexerPullPreview
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull", IndexerPull{
+		BaseURL: srv.URL, APIKey: "manager-key",
+	}, &settled); code != http.StatusOK {
+		t.Fatalf("settled preview = %d %+v", code, settled)
+	}
+	if settled.Total == 0 || settled.Actionable != 0 {
+		t.Fatalf("settled preview = total %d actionable %d, want retained rows and nothing to apply", settled.Total, settled.Actionable)
+	}
+
+	// A manager answer that changed after review is a visible conflict; the
+	// caller previews again instead of a corrective push.
+	manager.set([]map[string]any{
+		m06PullRow("Neutral A", "Newznab", "http://a.test", "/api/v3", "manager-key-2"),
+		m06PullRow("Neutral New", "Torznab", "http://new.test", "/api", "new-secret-9"),
+	})
+	var conflict Problem
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull/apply", apply, &conflict); code != http.StatusConflict || conflict.Code != "pull_conflict" {
+		t.Fatalf("changed manager apply = %d %+v", code, conflict)
+	}
+	if calls := manager.calls.Load(); calls != 5 {
+		t.Fatalf("conflict apply manager GETs = %d, want exactly one more", calls)
+	}
+
+	// A malformed reviewed identity is refused before any manager read.
+	mismatch := apply
+	mismatch.PreviewID = strings.Repeat("d", 64)
+	var invalid Problem
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/indexers/pull/apply", mismatch, &invalid); code != http.StatusBadRequest || invalid.Code != "body_invalid" {
+		t.Fatalf("mismatched preview identity = %d %+v", code, invalid)
+	}
+	if calls := manager.calls.Load(); calls != 5 {
+		t.Fatalf("mismatched identity manager GETs = %d, want no read", calls)
+	}
+
+	// A distinct actor without providers:manage reads no manager surface.
+	denied, _ := m06HTTPServer(t, auth.RightLibraryRead)
+	var deniedProblem Problem
+	if code := doJSON(t, http.MethodPost, denied.URL+"/api/v1/indexers/pull", IndexerPull{
+		BaseURL: srv.URL, APIKey: "manager-key",
+	}, &deniedProblem); code != http.StatusForbidden {
+		t.Fatalf("denied preview = %d %+v", code, deniedProblem)
+	}
+	if code := doJSON(t, http.MethodPost, denied.URL+"/api/v1/indexers/pull/apply", apply, &deniedProblem); code != http.StatusForbidden {
+		t.Fatalf("denied apply = %d %+v", code, deniedProblem)
+	}
+	if calls := manager.calls.Load(); calls != 5 {
+		t.Fatalf("denied requests reached the manager: %d GETs", calls)
 	}
 }

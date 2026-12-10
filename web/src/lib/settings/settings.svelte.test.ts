@@ -41,7 +41,8 @@ const api = vi.hoisted(() => ({
 	createIndexer: vi.fn(),
 	updateIndexer: vi.fn(),
 	testIndexer: vi.fn(),
-	pullIndexers: vi.fn(),
+	previewIndexerPull: vi.fn(),
+	applyIndexerPull: vi.fn(),
 	indexerSettings: vi.fn(),
 	saveIndexerSettings: vi.fn(),
 	clientSchema: vi.fn(),
@@ -61,7 +62,8 @@ vi.mock('../api', async (importOriginal) => {
 		createIndexer: api.createIndexer,
 		updateIndexer: api.updateIndexer,
 		testIndexer: api.testIndexer,
-		pullIndexers: api.pullIndexers,
+		previewIndexerPull: api.previewIndexerPull,
+		applyIndexerPull: api.applyIndexerPull,
 		indexerSettings: api.indexerSettings,
 		saveIndexerSettings: api.saveIndexerSettings,
 		clientSchema: api.clientSchema,
@@ -79,7 +81,8 @@ afterEach(async () => {
 	api.createIndexer.mockReset();
 	api.updateIndexer.mockReset();
 	api.testIndexer.mockReset();
-	api.pullIndexers.mockReset();
+	api.previewIndexerPull.mockReset();
+	api.applyIndexerPull.mockReset();
 	api.indexerSettings.mockReset();
 	api.saveIndexerSettings.mockReset();
 	api.clientSchema.mockReset();
@@ -389,12 +392,45 @@ test('a duplicate create names the existing key, not a revision conflict', async
 	await expect.element(page.getByText('Check the indexer fields and try again.')).toBeVisible();
 });
 
-test('a Prowlarr pull submits the credential and reloads the sources', async () => {
+test('a Prowlarr pull previews the manager and applies the same reviewed request', async () => {
 	api.indexers.mockResolvedValue([]);
 	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
-	api.pullIndexers.mockResolvedValue({
-		added: 2,
-		skipped: 1,
+	const preview = {
+		id: 'a'.repeat(64),
+		digest: 'a'.repeat(64),
+		managerRevision: 'b'.repeat(64),
+		localRevision: 'c'.repeat(64),
+		schemaRevision: 1,
+		targetCount: 2,
+		targetRevision: 'e'.repeat(64),
+		total: 2,
+		actionable: 2,
+		changes: [
+			{
+				sourceKey: 'neutral-a',
+				sourceId: 3,
+				sourceName: 'Neutral A',
+				field: 'apiPath',
+				action: 'set' as const,
+				current: '/api',
+				next: '/api/v2'
+			},
+			{
+				sourceKey: 'neutral-new',
+				sourceName: 'Neutral New',
+				field: 'apiKey',
+				action: 'add' as const,
+				current: '',
+				next: '••••'
+			}
+		],
+		skipped: [{ name: 'Masked', reason: 'secret_masked' }]
+	};
+	api.previewIndexerPull.mockResolvedValue(preview);
+	api.applyIndexerPull.mockResolvedValue({
+		applied: 2,
+		unchanged: 0,
+		stopped: 1,
 		sources: [structuredClone(configuredIndexer)]
 	});
 	await render(Indexers, { props: { editable: true } });
@@ -403,13 +439,193 @@ test('a Prowlarr pull submits the credential and reloads the sources', async () 
 		'http://prowlarr.test'
 	);
 	await userEvent.fill(page.getByLabelText('Prowlarr API key'), 'pull-key');
-	await userEvent.click(page.getByRole('button', { name: 'Pull indexers' }));
-	await expect.element(page.getByText('Pulled 2 indexers, skipped 1.')).toBeVisible();
-	expect(api.pullIndexers).toHaveBeenCalledWith({
+	await userEvent.click(page.getByRole('button', { name: 'Preview changes' }));
+	await expect.element(page.getByText('Showing 2 of 2 reviewed field changes.')).toBeVisible();
+	await expect.element(page.getByText('Neutral A')).toBeVisible();
+	await expect
+		.element(
+			page.getByText(
+				'Skipped Masked: the manager masked its key, so no replacement can be imported.'
+			)
+		)
+		.toBeVisible();
+	expect(document.body.textContent).not.toContain('pull-key');
+	expect(api.previewIndexerPull).toHaveBeenCalledWith({
 		baseUrl: 'http://prowlarr.test',
-		apiKey: 'pull-key'
+		apiKey: 'pull-key',
+		cursor: ''
 	});
+	await userEvent.click(page.getByRole('button', { name: 'Apply reviewed changes' }));
+	await expect
+		.element(page.getByText('Applied 2 sources, 0 unchanged, 1 stopped until a new Test.'))
+		.toBeVisible();
+	expect(api.applyIndexerPull).toHaveBeenCalledWith(
+		expect.objectContaining({
+			baseUrl: 'http://prowlarr.test',
+			apiKey: 'pull-key',
+			previewId: preview.id,
+			digest: preview.digest,
+			managerRevision: preview.managerRevision,
+			localRevision: preview.localRevision,
+			schemaRevision: 1,
+			targetCount: 2
+		})
+	);
 	expect(api.indexers).toHaveBeenCalledTimes(2);
+});
+
+test('a paged preview blocks apply until every page is reviewed', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	const digest = 'a'.repeat(64);
+	api.previewIndexerPull
+		.mockResolvedValueOnce({
+			id: digest,
+			digest,
+			managerRevision: 'b'.repeat(64),
+			localRevision: 'c'.repeat(64),
+			schemaRevision: 1,
+			targetCount: 2,
+			targetRevision: 'e'.repeat(64),
+			cursor: 'next-page',
+			total: 2,
+			actionable: 2,
+			changes: [
+				{
+					sourceKey: 'neutral-a',
+					sourceName: 'Neutral A',
+					field: 'apiPath',
+					action: 'set' as const,
+					current: '/api',
+					next: '/api/v2'
+				}
+			]
+		})
+		.mockResolvedValueOnce({
+			id: digest,
+			digest,
+			managerRevision: 'b'.repeat(64),
+			localRevision: 'c'.repeat(64),
+			schemaRevision: 1,
+			targetCount: 2,
+			targetRevision: 'e'.repeat(64),
+			total: 2,
+			actionable: 2,
+			changes: [
+				{
+					sourceKey: 'neutral-new',
+					sourceName: 'Neutral New',
+					field: 'name',
+					action: 'add' as const,
+					current: '',
+					next: 'Neutral New'
+				}
+			]
+		});
+	api.applyIndexerPull.mockResolvedValue({ applied: 2, unchanged: 0, stopped: 0, sources: [] });
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.fill(
+		page.getByRole('textbox', { name: 'Prowlarr base URL' }),
+		'http://prowlarr.test'
+	);
+	await userEvent.fill(page.getByLabelText('Prowlarr API key'), 'pull-key');
+	await userEvent.click(page.getByRole('button', { name: 'Preview changes' }));
+	const apply = page.getByRole('button', { name: 'Apply reviewed changes' });
+	await expect.element(apply).toBeDisabled();
+	await expect.element(page.getByText('Neutral A')).toBeVisible();
+	await userEvent.click(page.getByRole('button', { name: 'Load more changes' }));
+	await expect.element(page.getByText('Neutral New')).toBeVisible();
+	await expect.element(page.getByText('Showing 2 of 2 reviewed field changes.')).toBeVisible();
+	await expect.element(apply).toBeEnabled();
+	expect(api.previewIndexerPull).toHaveBeenLastCalledWith({
+		baseUrl: 'http://prowlarr.test',
+		apiKey: 'pull-key',
+		cursor: 'next-page'
+	});
+	await userEvent.click(apply);
+	expect(api.applyIndexerPull).toHaveBeenCalledWith(
+		expect.objectContaining({ previewId: digest, digest })
+	);
+});
+
+test('a retained-only preview says nothing will apply and disables apply', async () => {
+	api.indexers.mockResolvedValue([structuredClone(configuredIndexer)]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.previewIndexerPull.mockResolvedValue({
+		id: 'a'.repeat(64),
+		digest: 'a'.repeat(64),
+		managerRevision: 'b'.repeat(64),
+		localRevision: 'c'.repeat(64),
+		schemaRevision: 1,
+		targetCount: 1,
+		targetRevision: 'e'.repeat(64),
+		total: 1,
+		actionable: 0,
+		changes: [
+			{
+				sourceKey: 'news',
+				sourceId: 1,
+				sourceName: 'News',
+				field: 'priority',
+				action: 'retain' as const,
+				current: '5',
+				next: '5'
+			}
+		]
+	});
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.fill(
+		page.getByRole('textbox', { name: 'Prowlarr base URL' }),
+		'http://prowlarr.test'
+	);
+	await userEvent.fill(page.getByLabelText('Prowlarr API key'), 'pull-key');
+	await userEvent.click(page.getByRole('button', { name: 'Preview changes' }));
+	await expect
+		.element(page.getByText('The manager matches this configuration. Nothing to apply.'))
+		.toBeVisible();
+	await expect.element(page.getByRole('button', { name: 'Apply reviewed changes' })).toBeDisabled();
+});
+
+test('a changed manager answer is a visible conflict that needs a new preview', async () => {
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.previewIndexerPull.mockResolvedValue({
+		id: 'a'.repeat(64),
+		digest: 'a'.repeat(64),
+		managerRevision: 'b'.repeat(64),
+		localRevision: 'c'.repeat(64),
+		schemaRevision: 1,
+		targetCount: 1,
+		targetRevision: 'e'.repeat(64),
+		total: 1,
+		actionable: 1,
+		changes: [
+			{
+				sourceKey: 'neutral-a',
+				sourceName: 'Neutral A',
+				field: 'apiPath',
+				action: 'set' as const,
+				current: '/api',
+				next: '/api/v2'
+			}
+		]
+	});
+	api.applyIndexerPull.mockRejectedValue(new ApiError(409, 'pull_conflict'));
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.fill(
+		page.getByRole('textbox', { name: 'Prowlarr base URL' }),
+		'http://prowlarr.test'
+	);
+	await userEvent.fill(page.getByLabelText('Prowlarr API key'), 'pull-key');
+	await userEvent.click(page.getByRole('button', { name: 'Preview changes' }));
+	await userEvent.click(page.getByRole('button', { name: 'Apply reviewed changes' }));
+	await expect
+		.element(
+			page.getByText('The manager or a local source changed after this preview. Preview again.')
+		)
+		.toBeVisible();
+	expect(api.applyIndexerPull).toHaveBeenCalledTimes(1);
+	expect(page.getByRole('button', { name: 'Apply reviewed changes' }).query()).toBeNull();
 });
 
 test('a denied indexer load names the permission and hides edit controls', async () => {

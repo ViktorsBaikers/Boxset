@@ -32,3 +32,22 @@ time into configured minutes.
 Search support follows the provider's own caps answer. A Torznab text query is
 refused when the provider marked its text search unavailable; it does not
 inherit Usenet search modes or answer with an empty success.
+
+## Pull from Prowlarr
+
+A Prowlarr pull is a preview, not a write. Boxset reads the manager's configured
+indexers once and shows the reviewed changes: the source name, kind, base URL,
+API path and a masked key replacement. Local fields the manager does not own —
+enabled state, priority and the API/grab allowances — stay as the stored values.
+A configuration change stops an enabled source until a new Test passes.
+
+Apply commits only that reviewed plan through the same configured-source writer.
+The manager is read again; if its answer, a local source or the schema changed
+after the preview, apply returns a conflict and writes nothing. Preview again
+before applying. Repeating an apply whose values already landed reports the
+sources as unchanged instead of writing again.
+
+A masked manager key cannot become a local secret. A new source without a usable
+key, a non-scalar managed field or an indexer kind this build does not support is
+listed as a skip with its reason, never silently dropped or corrected. Boxset
+does not discover indexers from Prowlarr and never pushes local changes back.

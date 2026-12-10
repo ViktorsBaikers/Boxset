@@ -27,7 +27,11 @@ export type IndexerCapability = components['schemas']['IndexerCapability'];
 export type IndexerStatus = components['schemas']['IndexerStatus'];
 export type IndexerTest = components['schemas']['IndexerTest'];
 export type IndexerPull = components['schemas']['IndexerPull'];
-export type IndexerPullResult = components['schemas']['IndexerPullResult'];
+export type IndexerPullChange = components['schemas']['IndexerPullChange'];
+export type IndexerPullSkip = components['schemas']['IndexerPullSkip'];
+export type IndexerPullPreview = components['schemas']['IndexerPullPreview'];
+export type IndexerPullApply = components['schemas']['IndexerPullApply'];
+export type IndexerPullApplyResult = components['schemas']['IndexerPullApplyResult'];
 export type SearchResult = components['schemas']['SearchResult'];
 export type ClientSchema = components['schemas']['ClientSchema'];
 export type ClientField = components['schemas']['ClientField'];
@@ -744,10 +748,21 @@ export async function testIndexer(id: number): Promise<IndexerTest> {
 	throw failure(result.response, result.error);
 }
 
-export async function pullIndexers(input: IndexerPull): Promise<IndexerPullResult> {
+export async function previewIndexerPull(input: IndexerPull): Promise<IndexerPullPreview> {
 	let result;
 	try {
 		result = await client.POST('/api/v1/indexers/pull', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function applyIndexerPull(input: IndexerPullApply): Promise<IndexerPullApplyResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/indexers/pull/apply', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
