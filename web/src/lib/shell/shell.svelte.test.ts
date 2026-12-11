@@ -649,12 +649,20 @@ test('the ready session confirms one shared stream that shell navigation never r
 test('signing out removes the chrome and stops the shared stream', async () => {
 	readyHTTP();
 	const ready = http.fixture.handle!;
+	let signedOut = false;
 	http.fixture.handle = async (input) => {
 		const request = input instanceof Request ? input : new Request(input);
 		const path = new URL(request.url, location.href).pathname;
 		if (request.method === 'DELETE' && path === '/api/v1/session') {
+			signedOut = true;
 			calls.push(path);
 			return new Response(null, { status: 204 });
+		}
+		// The real server refuses the session after logout, so a reader still
+		// mounted in the layout settles refused instead of re-confirming.
+		if (signedOut && path === '/api/v1/session') {
+			calls.push(path);
+			return Response.json({ status: 401, code: 'unauthenticated' }, { status: 401 });
 		}
 		return ready(input);
 	};
@@ -663,6 +671,8 @@ test('signing out removes the chrome and stops the shared stream', async () => {
 	const workers = stream.state.workers;
 	const sent = stream.state.messages.length;
 	await userEvent.click(page.getByRole('button', { name: 'Sign out' }));
+	// The layout reader re-checks on resume; the ended session now answers refused.
+	document.dispatchEvent(new Event('visibilitychange'));
 	await expect.poll(() => page.getByRole('complementary').elements()).toHaveLength(0);
 	expect(page.getByRole('button', { name: 'Open search' }).elements()).toHaveLength(0);
 	expect(stream.state.workers).toBe(workers);
