@@ -39,6 +39,28 @@
 		staleRetries = next;
 	}
 
+	function refreshFailure(error: unknown): { message: string; staleRetry: boolean } {
+		const status = error instanceof ApiError ? error.status : 0;
+		const code = error instanceof ApiError ? error.code : '';
+		if (status === 401) return { message: m.session_required(), staleRetry: false };
+		if (status === 403) return { message: m.library_refresh_denied(), staleRetry: false };
+		if (status === 503) return { message: m.session_recovering(), staleRetry: false };
+		if (code === 'rights_unavailable')
+			return { message: m.library_refresh_rights(), staleRetry: false };
+		if (code === 'refresh_stale') return { message: m.library_refresh_stale(), staleRetry: true };
+		if (code === 'metadata_key_missing')
+			return { message: m.library_refresh_key_missing(), staleRetry: false };
+		if (code === 'metadata_key_invalid')
+			return { message: m.library_refresh_invalid_key(), staleRetry: false };
+		if (code === 'metadata_key_unreadable')
+			return { message: m.metadata_unreadable(), staleRetry: false };
+		if (code === 'movie_not_found')
+			return { message: m.library_refresh_not_found(), staleRetry: false };
+		if (code === 'upstream_unavailable' || status === 502)
+			return { message: m.library_refresh_outage(), staleRetry: false };
+		return { message: m.library_refresh_failed(), staleRetry: false };
+	}
+
 	async function refresh(movie: Movie, retry = false) {
 		if (refreshing[movie.id]) return;
 		refreshing = { ...refreshing, [movie.id]: true };
@@ -48,27 +70,9 @@
 			await refreshMovie(movie.id, retry ? undefined : movie.revision);
 			await client.invalidateQueries({ queryKey: ['artwork', movie.id] });
 		} catch (error) {
-			const status = error instanceof ApiError ? error.status : 0;
-			const code = error instanceof ApiError ? error.code : '';
-			if (status === 401) setRefreshStatus(movie.id, m.session_required());
-			else if (status === 403) setRefreshStatus(movie.id, m.library_refresh_denied());
-			else if (status === 503) setRefreshStatus(movie.id, m.session_recovering());
-			else if (code === 'rights_unavailable')
-				setRefreshStatus(movie.id, m.library_refresh_rights());
-			else if (code === 'refresh_stale') {
-				setRefreshStatus(movie.id, m.library_refresh_stale());
-				setStaleRetry(movie.id, true);
-			} else if (code === 'metadata_key_missing')
-				setRefreshStatus(movie.id, m.library_refresh_key_missing());
-			else if (code === 'metadata_key_invalid')
-				setRefreshStatus(movie.id, m.library_refresh_invalid_key());
-			else if (code === 'metadata_key_unreadable')
-				setRefreshStatus(movie.id, m.metadata_unreadable());
-			else if (code === 'movie_not_found')
-				setRefreshStatus(movie.id, m.library_refresh_not_found());
-			else if (code === 'upstream_unavailable' || status === 502)
-				setRefreshStatus(movie.id, m.library_refresh_outage());
-			else setRefreshStatus(movie.id, m.library_refresh_failed());
+			const f = refreshFailure(error);
+			setRefreshStatus(movie.id, f.message);
+			if (f.staleRetry) setStaleRetry(movie.id, true);
 		} finally {
 			const next = { ...refreshing };
 			delete next[movie.id];

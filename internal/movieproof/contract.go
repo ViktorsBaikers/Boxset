@@ -215,6 +215,13 @@ func checkedSub(end, start int64) (int64, error) {
 	return d, nil
 }
 
+// spanOK reports whether [start,end] is a valid checkedSub interval whose
+// length equals elapsed.
+func spanOK(start, end, elapsed int64) bool {
+	d, err := checkedSub(end, start)
+	return err == nil && d == elapsed
+}
+
 // ValidateJourney checks closed-9 host timing arithmetic, child stages and
 // bridge. Acceptance additionally requires every outcome completed (below).
 func ValidateJourney(j Journey) error {
@@ -232,8 +239,7 @@ func ValidateJourney(j Journey) error {
 		if p.Phase != HostPhases[i] {
 			return invalid("phase order %d", i)
 		}
-		d, err := checkedSub(p.EndNS, p.StartNS)
-		if err != nil || d != p.ElapsedNS || p.EndNS > MaxTotalNS {
+		if !spanOK(p.StartNS, p.EndNS, p.ElapsedNS) || p.EndNS > MaxTotalNS {
 			return invalid("phase arithmetic %s", p.Phase)
 		}
 		if prevEnd >= 0 && p.StartNS != prevEnd {
@@ -252,8 +258,7 @@ func ValidateJourney(j Journey) error {
 		if g.GAPID != fmt.Sprintf("gap_%d", i) || g.StartNS != cursor {
 			return invalid("gap %d boundary", i)
 		}
-		d, err := checkedSub(g.EndNS, g.StartNS)
-		if err != nil || d != g.ElapsedNS {
+		if !spanOK(g.StartNS, g.EndNS, g.ElapsedNS) {
 			return invalid("gap %d arithmetic", i)
 		}
 		gapSum += g.ElapsedNS
@@ -272,8 +277,7 @@ func ValidateJourney(j Journey) error {
 	if g.GAPID != "gap_8" || g.StartNS != cursor || g.EndNS != active.EndNS {
 		return invalid("gap_8 boundary")
 	}
-	d8, err := checkedSub(g.EndNS, g.StartNS)
-	if err != nil || d8 != g.ElapsedNS {
+	if !spanOK(g.StartNS, g.EndNS, g.ElapsedNS) {
 		return invalid("gap_8 arithmetic")
 	}
 	gapSum += g.ElapsedNS
@@ -299,8 +303,7 @@ func ValidateJourney(j Journey) error {
 		if s.Stage != ChildStages[i] || s.ClockDomain != ProofDomain || !assistanceOK(s.Assistance) || !outcomeOK(s.Outcome) {
 			return invalid("child stage %d", i)
 		}
-		d, err := checkedSub(s.EndNS, s.StartNS)
-		if err != nil || d != s.ElapsedNS || (prev >= 0 && s.StartNS < prev) {
+		if !spanOK(s.StartNS, s.EndNS, s.ElapsedNS) || (prev >= 0 && s.StartNS < prev) {
 			return invalid("child stage arithmetic %s", s.Stage)
 		}
 		prev = s.EndNS
@@ -309,8 +312,7 @@ func ValidateJourney(j Journey) error {
 	if b.ClockDomain != ProofDomain || !ValidDigest(b.PayloadSHA256) || b.PayloadSize <= 0 || b.PayloadSize > 1<<20 || b.SampleCount != 1 {
 		return invalid("bridge shape")
 	}
-	bd, err := checkedSub(b.TImportingNS, b.TCompleteNS)
-	if err != nil || bd != b.BridgeNS {
+	if !spanOK(b.TCompleteNS, b.TImportingNS, b.BridgeNS) {
 		return invalid("bridge arithmetic")
 	}
 	if len(j.LoopReceipts) != len(RequiredLoopReceipts) {
@@ -329,8 +331,7 @@ func validateComponent(c ComponentTiming, i int, phase string) error {
 		!assistanceOK(c.Assistance) || !outcomeOK(c.Outcome) || c.ReceiptID != RequiredReceiptByComponent[c.ComponentID] {
 		return invalid("component %d shape", i)
 	}
-	d, err := checkedSub(c.EndNS, c.StartNS)
-	if err != nil || d != c.ElapsedNS {
+	if !spanOK(c.StartNS, c.EndNS, c.ElapsedNS) {
 		return invalid("component %s arithmetic", c.ComponentID)
 	}
 	return nil

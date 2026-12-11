@@ -200,37 +200,32 @@ func runChildJourney(rd io.Reader, wr io.Writer, challenge string, world journey
 		fmt.Fprintf(os.Stderr, "proof journey step %s: %v\n", name, err)
 		return errJourneyFrame
 	}
-	if err := world.Admin(ctx); err != nil {
-		return stepFail("admin", err)
+	// step runs one component step: fn's error goes through stepFail, each
+	// component send maps to errJourneyFrame, matching the inline pairs.
+	step := func(name string, fn func() error, components ...string) error {
+		if err := fn(); err != nil {
+			return stepFail(name, err)
+		}
+		for _, c := range components {
+			if err := component(c); err != nil {
+				return errJourneyFrame
+			}
+		}
+		return nil
 	}
-	if err := component("admin"); err != nil {
+	if err := step("admin", func() error { return world.Admin(ctx) }, "admin"); err != nil {
 		return errJourneyFrame
 	}
-	if err := world.Root(ctx); err != nil {
-		return stepFail("root", err)
-	}
-	if err := component("root"); err != nil {
+	if err := step("root", func() error { return world.Root(ctx) }, "root"); err != nil {
 		return errJourneyFrame
 	}
-	if err := world.Client(ctx); err != nil {
-		return stepFail("client", err)
-	}
-	if err := component("client"); err != nil {
+	if err := step("client", func() error { return world.Client(ctx) }, "client"); err != nil {
 		return errJourneyFrame
 	}
-	if err := world.Indexer(ctx); err != nil {
-		return stepFail("indexer", err)
-	}
-	if err := component("indexer"); err != nil {
+	if err := step("indexer", func() error { return world.Indexer(ctx) }, "indexer"); err != nil {
 		return errJourneyFrame
 	}
-	if err := world.KeyProfile(ctx); err != nil {
-		return stepFail("keyprofile", err)
-	}
-	if err := component("key"); err != nil {
-		return errJourneyFrame
-	}
-	if err := component("profile"); err != nil {
+	if err := step("keyprofile", func() error { return world.KeyProfile(ctx) }, "key", "profile"); err != nil {
 		return errJourneyFrame
 	}
 	if err := stage("add", func() error { return world.Add(ctx) }); err != nil {
@@ -242,10 +237,7 @@ func runChildJourney(rd io.Reader, wr io.Writer, challenge string, world journey
 	if err := component("add"); err != nil {
 		return errJourneyFrame
 	}
-	if err := world.Explain(ctx); err != nil {
-		return stepFail("explain", err)
-	}
-	if err := component("explain"); err != nil {
+	if err := step("explain", func() error { return world.Explain(ctx) }, "explain"); err != nil {
 		return errJourneyFrame
 	}
 	var obsName string

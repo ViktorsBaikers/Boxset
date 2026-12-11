@@ -4004,7 +4004,8 @@ func TestTerminatedProviderFieldsAreWithheld(t *testing.T) {
 		return request(in.h, "GET", "/img/"+strconv.FormatInt(id, 10)+"?size=342", "", append([]string{"Cookie", cookieHeader}, extra...)...)
 	}
 
-	eligible, reason, err := client.PosterEligible(ctx, id)
+	observation, err := client.ObserveMovie(ctx, id)
+	eligible, reason := observation.Eligible, observation.Reason
 	if err != nil || eligible || reason != "rights_unavailable" {
 		t.Fatalf("terminated eligibility = %v %q %v", eligible, reason, err)
 	}
@@ -4040,8 +4041,8 @@ func TestTerminatedProviderFieldsAreWithheld(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = restarted.Close() })
 	reopened := metadata.NewClient(restarted, httpClient, secret.New(restarted, filepath.Dir(in.path)), metadata.Config{EnvKey: "0123456789abcdef0123456789abcdef"})
-	if eligible, reason, err := reopened.PosterEligible(ctx, id); err != nil || eligible || reason != "rights_unavailable" {
-		t.Fatalf("reopened terminated eligibility = %v %q %v", eligible, reason, err)
+	if obs, err := reopened.ObserveMovie(ctx, id); err != nil || obs.Eligible || obs.Reason != "rights_unavailable" {
+		t.Fatalf("reopened terminated eligibility = %v %q %v", obs.Eligible, obs.Reason, err)
 	}
 	if err := restarted.Read(ctx, func(tx *sql.Tx) error {
 		return tx.QueryRowContext(ctx, `SELECT eligibility FROM metadata_title_observation WHERE title_id = ?`, id).Scan(&eligibility)

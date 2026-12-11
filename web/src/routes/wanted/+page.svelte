@@ -358,12 +358,13 @@
 				<Status>{m.wanted_auto_searching_for({ title: autoTitle })}</Status>
 			{/if}
 			{#if autoCheckpoint}
+				{@const head = autoHeadline(autoCheckpoint)}
 				<section
 					class="flex flex-col gap-2"
 					aria-label={m.wanted_auto_results({ title: autoTitle })}
 				>
-					<Status tone={autoHeadline(autoCheckpoint).tone}>
-						{autoHeadline(autoCheckpoint).text}
+					<Status tone={head.tone}>
+						{head.text}
 					</Status>
 					<ul class="flex flex-col gap-1">
 						{#each autoCheckpoint.queries as query (query.queryId)}

@@ -137,8 +137,8 @@ func TestRefresh(t *testing.T) {
 		if state != "stale" || name != "The Matrix" || poster != "/p.jpg" {
 			t.Fatalf("after outage state=%q name=%q poster=%q", state, name, poster)
 		}
-		if eligible, reason, err := client.PosterEligible(t.Context(), id); err != nil || !eligible || reason != "" {
-			t.Fatalf("stale in-window content eligible=%v reason=%q err=%v", eligible, reason, err)
+		if obs, err := client.ObserveMovie(t.Context(), id); err != nil || !obs.Eligible || obs.Reason != "" {
+			t.Fatalf("stale in-window content eligible=%v reason=%q err=%v", obs.Eligible, obs.Reason, err)
 		}
 		t.Logf("REFRESH-PASS stale preserved name=%q poster=%q window=%ds", name, poster, result.ExpiresAt-result.RefreshedAt)
 	})
@@ -182,8 +182,8 @@ func TestRefresh(t *testing.T) {
 		if state != "stale" {
 			t.Fatalf("restart state = %q, want stale", state)
 		}
-		if eligible, _, err := reader.PosterEligible(t.Context(), id); err != nil || !eligible {
-			t.Fatalf("in-window restart eligible=%v err=%v", eligible, err)
+		if obs, err := reader.ObserveMovie(t.Context(), id); err != nil || !obs.Eligible {
+			t.Fatalf("in-window restart eligible=%v err=%v", obs.Eligible, err)
 		}
 	})
 
@@ -196,12 +196,12 @@ func TestRefresh(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.clock.at = time.Unix(result.ExpiresAt-1, 0)
-		if eligible, _, err := client.PosterEligible(t.Context(), id); err != nil || !eligible {
-			t.Fatalf("one tick before expiry eligible=%v err=%v", eligible, err)
+		if obs, err := client.ObserveMovie(t.Context(), id); err != nil || !obs.Eligible {
+			t.Fatalf("one tick before expiry eligible=%v err=%v", obs.Eligible, err)
 		}
 		f.clock.at = time.Unix(result.ExpiresAt, 0)
-		if eligible, reason, err := client.PosterEligible(t.Context(), id); err != nil || eligible || reason != "rights_unavailable" {
-			t.Fatalf("at expiry eligible=%v reason=%q err=%v", eligible, reason, err)
+		if obs, err := client.ObserveMovie(t.Context(), id); err != nil || obs.Eligible || obs.Reason != "rights_unavailable" {
+			t.Fatalf("at expiry eligible=%v reason=%q err=%v", obs.Eligible, obs.Reason, err)
 		}
 		before := f.calls.Load()
 		if _, err := client.RefreshMovie(t.Context(), MovieRefreshRequest{TitleID: id}); !errors.Is(err, ErrRightsUnavailable) {
@@ -222,8 +222,8 @@ func TestRefresh(t *testing.T) {
 			t.Fatalf("expired projection state=%q poster=%q overview=%q year=%v", state, poster, overview, year)
 		}
 		restarted := NewClient(f.db, nil, secret.New(f.db, filepath.Dir(f.path)), Config{EnvKey: testKey, Now: f.clock.Now})
-		if eligible, _, err := restarted.PosterEligible(t.Context(), id); err != nil || eligible {
-			t.Fatalf("restart revived expired rights: eligible=%v err=%v", eligible, err)
+		if obs, err := restarted.ObserveMovie(t.Context(), id); err != nil || obs.Eligible {
+			t.Fatalf("restart revived expired rights: eligible=%v err=%v", obs.Eligible, err)
 		}
 	})
 
@@ -391,8 +391,8 @@ func TestRefresh(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if eligible, reason, err := client.PosterEligible(t.Context(), id); err != nil || eligible || reason != "rights_unavailable" {
-			t.Fatalf("clock behind floor eligible=%v reason=%q err=%v", eligible, reason, err)
+		if obs, err := client.ObserveMovie(t.Context(), id); err != nil || obs.Eligible || obs.Reason != "rights_unavailable" {
+			t.Fatalf("clock behind floor eligible=%v reason=%q err=%v", obs.Eligible, obs.Reason, err)
 		}
 		if err := f.db.Write(t.Context(), func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(t.Context(), `UPDATE metadata_source_clock SET high_water_utc = 0 WHERE id = 1`)
@@ -404,8 +404,8 @@ func TestRefresh(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if eligible, reason, err := client.PosterEligible(t.Context(), id); err != nil || eligible || reason != "rights_unavailable" {
-			t.Fatalf("windowless observation eligible=%v reason=%q err=%v", eligible, reason, err)
+		if obs, err := client.ObserveMovie(t.Context(), id); err != nil || obs.Eligible || obs.Reason != "rights_unavailable" {
+			t.Fatalf("windowless observation eligible=%v reason=%q err=%v", obs.Eligible, obs.Reason, err)
 		}
 	})
 

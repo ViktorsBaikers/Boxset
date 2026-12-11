@@ -172,6 +172,11 @@ func ReadWantedMovieStates(ctx context.Context, tx *sql.Tx, q MovieWantedQuery) 
 		page.CollectionRevision = 1
 	}
 	for _, row := range rows {
+		if len(page.Items) == int(q.Limit) {
+			last := page.Items[len(page.Items)-1]
+			page.Next = &MovieWantedTarget{TitleID: last.TitleID, SlotID: last.SlotID}
+			break
+		}
 		state := MovieState{
 			TitleID: row.TitleID, SlotID: row.SlotID, Name: row.Name.String,
 			NameUnavailableReason: row.NameUnavailableReason, MetadataState: row.MetadataState,
@@ -182,11 +187,6 @@ func ReadWantedMovieStates(ctx context.Context, tx *sql.Tx, q MovieWantedQuery) 
 		if row.Year.Valid {
 			year := int(row.Year.Int64)
 			state.Year = &year
-		}
-		if len(page.Items) == int(q.Limit) {
-			last := page.Items[len(page.Items)-1]
-			page.Next = &MovieWantedTarget{TitleID: last.TitleID, SlotID: last.SlotID}
-			break
 		}
 		page.Items = append(page.Items, state)
 	}

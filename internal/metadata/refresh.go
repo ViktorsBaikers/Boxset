@@ -129,14 +129,6 @@ type TitleObservation struct {
 	PosterPath string
 }
 
-// PosterEligible reports whether this title's selected provider identity may
-// still be represented. A title without a selected observation keeps the
-// historical accepted projection only while it is not marked unavailable.
-func (c *Client) PosterEligible(ctx context.Context, titleID int64) (bool, string, error) {
-	observation, err := c.ObserveMovie(ctx, titleID)
-	return observation.Eligible, observation.Reason, err
-}
-
 // ObserveMovie returns eligibility with the stored poster representation of the
 // same read. Poster bytes are cached by that representation, not by the title
 // revision, so a stale marking that leaves the representation alone cannot
@@ -203,10 +195,7 @@ func (c *Client) MovieEligibility(ctx context.Context, titleIDs []int64) (map[in
 					header.tmdbID = id
 				}
 			}
-			servable, reason := header.servable(now)
-			if servable {
-				reason = ""
-			}
+			_, reason := header.servable(now)
 			eligible[header.titleID] = reason
 		}
 		return rows.Err()
