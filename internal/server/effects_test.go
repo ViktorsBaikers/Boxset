@@ -2080,7 +2080,7 @@ func (h *heapSampler) Read(p []byte) (int, error) {
 }
 
 func TestGrabStreamComposition(t *testing.T) {
-	const size = 200 << 20
+	const size = grabStreamTestSize
 	const tail = `</segments></file></nzb>`
 	const prefix = `<?xml version="1.0" encoding="UTF-8"?><nzb><file subject="x" poster="y" date="1"><segments>`
 	unit := []byte("<segment bytes=\"1\" number=\"1\">" + strings.Repeat("a", 60<<10) + "</segment>")
@@ -2163,7 +2163,7 @@ func TestGrabStreamComposition(t *testing.T) {
 		ID: indexer.ReleaseID(releaseID), Revision: 1,
 	}, sink)
 	if err != nil {
-		t.Fatalf("200 MiB fetch: %v", err)
+		t.Fatalf("%d MiB fetch: %v", size>>20, err)
 	}
 	if fetched.Magnet != "" {
 		t.Fatalf("fetch = %+v, want the streamed artifact", fetched)
