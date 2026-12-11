@@ -94,7 +94,11 @@
 				<Status>{m.search_sources_loading()}</Status>
 			{:else if sources.isError}
 				<Status tone="fault">{m.search_sources_error()}</Status>
-				<Button variant="ghost" onclick={() => void sources.refetch()}>{m.search_retry()}</Button>
+				<Button
+					variant="ghost"
+					aria-label={m.search_sources_retry_list()}
+					onclick={() => void sources.refetch()}>{m.search_retry()}</Button
+				>
 			{:else if sourceList.length === 0}
 				<Status>{m.search_sources_empty()}</Status>
 			{/if}

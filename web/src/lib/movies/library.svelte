@@ -243,7 +243,11 @@
 		<div class="flex flex-wrap items-center gap-2">
 			<Status tone="fault">{failure(list.error)}</Status>
 			{#if !listDenied}
-				<Button variant="ghost" onclick={() => void list.refetch()}>{m.search_retry()}</Button>
+				<Button
+					variant="ghost"
+					aria-label={m.library_retry_list()}
+					onclick={() => void list.refetch()}>{m.search_retry()}</Button
+				>
 			{/if}
 		</div>
 	{:else if items.length === 0}

@@ -91,7 +91,11 @@
 				{denied ? m.library_posters_denied() : m.library_posters_error()}
 			</Status>
 			{#if !denied}
-				<Button variant="ghost" onclick={() => void list.refetch()}>{m.search_retry()}</Button>
+				<Button
+					variant="ghost"
+					aria-label={m.library_posters_retry_list()}
+					onclick={() => void list.refetch()}>{m.search_retry()}</Button
+				>
 			{/if}
 		</div>
 	{:else if items.length === 0}

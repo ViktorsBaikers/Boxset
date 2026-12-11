@@ -413,7 +413,7 @@ test('the release search waits for its sources and names empty and failed loads'
 	});
 	await renderPage();
 	await expect.element(page.getByText('The search sources could not be loaded.')).toBeVisible();
-	await page.getByRole('button', { name: 'Retry' }).click();
+	await page.getByRole('button', { name: 'Retry loading search sources' }).click();
 	await expect.poll(() => attempts).toBe(2);
 	expect(page.getByText('The search sources could not be loaded.').query()).toBeNull();
 });
@@ -879,14 +879,14 @@ test('a failed list keeps a retry action except for a denied session', async () 
 	});
 	await renderPage();
 	await expect.element(page.getByText('The library could not be loaded.')).toBeVisible();
-	await page.getByRole('button', { name: 'Retry' }).click();
+	await page.getByRole('button', { name: 'Retry loading movies' }).click();
 	await expect.element(page.getByRole('link', { name: 'The Matrix' })).toBeVisible();
 
 	await cleanup();
 	fixture({ session: session(['status:read']) });
 	await renderPage();
 	await expect.element(page.getByText('This account cannot read the library.')).toBeVisible();
-	expect(page.getByRole('button', { name: 'Retry' }).query()).toBeNull();
+	expect(page.getByRole('button', { name: 'Retry loading movies' }).query()).toBeNull();
 });
 
 test('a stale provider state keeps the independent on-disk media state', async () => {
