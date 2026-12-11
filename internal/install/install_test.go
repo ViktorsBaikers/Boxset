@@ -1075,7 +1075,7 @@ func TestSnapshotProcessInterruption(t *testing.T) {
 			before := seedBackups(t, l, earlier...)
 			if stage == "copy" {
 				// Enough data that the copy outgrows the pager cache and reaches disk before it ends.
-				rawExec(t, l.DB(), "UPDATE title SET name = 'Synthetic Movie' || hex(zeroblob(25165824))")
+				rawExec(t, l.DB(), fmt.Sprintf("UPDATE title SET name = 'Synthetic Movie' || hex(zeroblob(%d))", snapInterpCopyBlobSize))
 			}
 			killInSnapshot(t, l, stage)
 
