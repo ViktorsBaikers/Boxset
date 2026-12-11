@@ -6,11 +6,27 @@ import Layout from './+layout.svelte';
 import Page from './+page.svelte';
 import { goto } from '$app/navigation';
 import { status } from '../lib/api';
-import { onlineManager } from '@tanstack/svelte-query';
+import { onlineManager, QueryClient } from '@tanstack/svelte-query';
+import type * as TanStack from '@tanstack/svelte-query';
 import { access } from '../lib/session';
 import type { Session } from '../lib/api';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
+
+// The layout builds its own QueryClient. Capture that exact instance so a
+// test can seed the shared access cache without reaching into the component.
+const sharedClient = vi.hoisted(() => ({ client: undefined as unknown }));
+
+vi.mock('@tanstack/svelte-query', async (importOriginal) => {
+	const actual = await importOriginal<typeof TanStack>();
+	class CapturedQueryClient extends actual.QueryClient {
+		constructor(config?: ConstructorParameters<typeof actual.QueryClient>[0]) {
+			super(config);
+			sharedClient.client = this;
+		}
+	}
+	return { ...actual, QueryClient: CapturedQueryClient };
+});
 
 const http = vi.hoisted(() => {
 	const original = globalThis.fetch.bind(globalThis);
@@ -390,6 +406,78 @@ test('a direct load on a route without its own access reader still confirms the 
 	const child = createRawSnippet(() => ({ render: () => '<p>elsewhere</p>' }));
 	await render(Layout, { props: { children: child } });
 	await expect.element(page.getByRole('complementary', { name: 'Main navigation' })).toBeVisible();
+});
+
+test('a fetching access+2 seed is adopted while a settled 901 seed is not', async () => {
+	let statusRequests = 0;
+	const first = Promise.withResolvers<void>();
+	pending.push(first.resolve);
+	const seededSession: Session = {
+		user: {
+			id: 1,
+			username: 'private-owner',
+			role: 'admin',
+			revision: 1,
+			disabled: false,
+			createdAt: '2026-10-24T00:00:00Z'
+		},
+		rights: ['status:read'],
+		credential: 'cookie',
+		installId: 'aaaaaaaaaaaa',
+		restoreEpoch: 1,
+		expiresAt: '2099-01-01T00:00:00Z',
+		localBypassEnabled: false,
+		canLogout: true
+	};
+	const snapshot = {
+		state: 'ready',
+		version: 'test',
+		schemaVersion: 4,
+		restoreEpoch: 1,
+		startedAt: '2026-10-24T00:00:00Z',
+		timings: { migrationMs: 0, recoveryMs: 0 },
+		goMemLimitBytes: 1048576
+	};
+	http.fixture.handle = async (input) => {
+		const path = new URL(input instanceof Request ? input.url : String(input), location.href)
+			.pathname;
+		calls.push(path);
+		if (path === '/ping')
+			return new Response('ok', {
+				headers: { 'X-Boxset-State': 'ready', 'Cache-Control': 'no-store' }
+			});
+		if (path === '/api/v1/session') return Response.json(seededSession);
+		if (path === '/api/v1/system/status') {
+			statusRequests++;
+			if (statusRequests === 1) await first.promise;
+			return Response.json(snapshot);
+		}
+		throw new Error(`unexpected request: ${path}`);
+	};
+	setOnLine(true);
+	setVisible(true);
+	const child = createRawSnippet(() => ({ render: () => '<p>elsewhere</p>' }));
+	await render(Layout, { props: { children: child } });
+	await expect.poll(() => statusRequests).toBe(1);
+	const client = sharedClient.client as QueryClient;
+	expect(client).toBeInstanceOf(QueryClient);
+	const readyAccess = { state: 'ready', session: seededSession, status: snapshot };
+	client.setQueryData(['access', 901], readyAccess);
+	// setQueryData notifies cache subscribers synchronously, so the layout
+	// projection has already ruled on the settled 901 seed by this line.
+	expect(page.getByRole('complementary').elements()).toHaveLength(0);
+	expect(statusRequests).toBe(1);
+	const seed = Promise.withResolvers<void>();
+	pending.push(seed.resolve);
+	void client.fetchQuery({
+		queryKey: ['access', 2],
+		queryFn: async () => {
+			await seed.promise;
+			return readyAccess;
+		}
+	});
+	await expect.element(page.getByRole('complementary', { name: 'Main navigation' })).toBeVisible();
+	seed.resolve();
 });
 
 test('hiding an initial held confirmation cancels it and resume cannot publish its old authority', async () => {

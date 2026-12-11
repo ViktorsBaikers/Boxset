@@ -932,9 +932,10 @@ func (s *Server) ListWantedMovies(ctx context.Context, _ auth.Actor, q api.Movie
 	if err != nil {
 		return api.MoviePage{}, err
 	}
+	changed := q.After != nil && q.AfterRevision > 0 && q.AfterRevision != page.CollectionRevision
 	out := api.MoviePage{
 		Items: make([]api.Movie, 0, len(page.Items)), Total: page.Total,
-		CollectionRevision: page.CollectionRevision, Changed: true,
+		CollectionRevision: page.CollectionRevision, Changed: changed,
 	}
 	for _, state := range page.Items {
 		out.Items = append(out.Items, api.Movie{
@@ -945,7 +946,7 @@ func (s *Server) ListWantedMovies(ctx context.Context, _ auth.Actor, q api.Movie
 		})
 	}
 	if page.Next != nil {
-		cursor := api.EncodeWantedCursor(q.LibraryID, q.Kind, q.Limit, *page.Next)
+		cursor := api.EncodeWantedCursorRevision(q.LibraryID, q.Kind, q.Limit, *page.Next, page.CollectionRevision)
 		out.NextCursor = &cursor
 	}
 	return out, nil

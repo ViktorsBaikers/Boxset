@@ -18,6 +18,17 @@ import type * as Messages from '../../../.svelte-kit/paraglide/messages.js';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 
+const route = vi.hoisted(() => ({ url: new URL('http://localhost/') }));
+
+vi.mock('$app/state', () => ({
+	page: {
+		params: {},
+		get url() {
+			return route.url;
+		}
+	}
+}));
+
 const catalogueOverrides = vi.hoisted(() => ({}) as Record<string, string>);
 
 // Pass-through to the real catalogue; the perturbation case overrides one key and a
@@ -107,6 +118,7 @@ afterEach(async ({ task }) => {
 	stream.restore();
 	http.fixture.handle = undefined;
 	calls.length = 0;
+	route.url = new URL('http://localhost/');
 	Reflect.deleteProperty(navigator, 'onLine');
 	Reflect.deleteProperty(document, 'visibilityState');
 	await page.viewport(1280, 720);
@@ -684,4 +696,27 @@ test('an identity loss from the stream removes the chrome until a fresh authorit
 	await expect.element(page.getByRole('status')).toHaveTextContent('Sign in to check this Boxset.');
 	expect(stream.state.workers).toBe(workers);
 	expect(stream.state.messages.slice(sent).some(isConfirm)).toBe(false);
+});
+
+test('the current destination follows the pathname, and no destination is current off-list', async () => {
+	readyHTTP();
+	await renderShell();
+	const nav = page.getByRole('navigation', { name: 'Primary' });
+	const home = nav.getByRole('button', { name: 'Home', exact: true }).element();
+	expect(home.getAttribute('aria-current')).toBe('page');
+	for (const name of ['Library', 'Search', 'Activity', 'More']) {
+		expect(
+			nav.getByRole('button', { name, exact: true }).element().getAttribute('aria-current')
+		).toBeNull();
+	}
+	await cleanup();
+	route.url = new URL('http://localhost/wanted');
+	readyHTTP();
+	await renderShell();
+	const nav2 = page.getByRole('navigation', { name: 'Primary' });
+	for (const name of ['Home', 'Library', 'Search', 'Activity', 'More']) {
+		expect(
+			nav2.getByRole('button', { name, exact: true }).element().getAttribute('aria-current')
+		).toBeNull();
+	}
 });

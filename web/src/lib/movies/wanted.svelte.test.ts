@@ -79,6 +79,7 @@ function wanted(items: Movie[], nextCursor?: string) {
 
 function fixture(options: {
 	rights?: string[];
+	libraries?: () => Response;
 	pages?: (url: URL) => Response;
 	indexers?: () => Response;
 	search?: (body: { indexerId: number; query: string }) => Response;
@@ -98,7 +99,8 @@ function fixture(options: {
 			return Response.json(
 				session(options.rights ?? ['library:read', 'library:manage', 'providers:manage'])
 			);
-		if (path === '/api/v1/libraries') return Response.json([{ id: 1, name: 'Movies' }]);
+		if (path === '/api/v1/libraries')
+			return options.libraries ? options.libraries() : Response.json([{ id: 1, name: 'Movies' }]);
 		if (path === '/api/v1/movies/wanted')
 			return options.pages ? options.pages(url) : wanted([movie(1, 'The Matrix')]);
 		if (path === '/api/v1/indexers')
@@ -730,5 +732,42 @@ test('load-more failure keeps loaded results and retry loads the next page', asy
 	);
 	await expect.element(page.getByText('Second.Movie.2024.1080p.WEB-DL')).toBeVisible();
 	await expect.element(page.getByText(/2 of 2 releases/)).toBeVisible();
+	await cleanup();
+});
+
+test('with no libraries the kind toggle is disabled until a library exists', async () => {
+	fixture({ libraries: () => Response.json([]) });
+	await render(Layout, { props: { children: Page as unknown as Snippet } });
+	await expect.element(page.getByRole('heading', { name: 'Wanted' })).toBeVisible();
+	for (const name of ['Missing', 'Upgrades available']) {
+		const toggle = page.getByRole('button', { name }).element() as HTMLButtonElement;
+		expect(toggle.disabled).toBe(true);
+	}
+	await cleanup();
+});
+
+test('a movie whose name is unavailable disables manual search and names the reason', async () => {
+	const unnamed = { ...movie(1, ''), nameUnavailableReason: 'rights_unavailable' as const };
+	fixture({ pages: () => wanted([unnamed]) });
+	await render(Layout, { props: { children: Page as unknown as Snippet } });
+	await expect.element(page.getByText('Unavailable')).toBeVisible();
+	const search = page
+		.getByRole('button', { name: 'The source cannot show this name here.' })
+		.element() as HTMLButtonElement;
+	expect(search.disabled).toBe(true);
+	expect(http.fixture.searches).toEqual([]);
+	await cleanup();
+});
+
+test('with no enabled sources the manual search is described by the unavailable note', async () => {
+	fixture({ indexers: () => Response.json([]) });
+	await render(Layout, { props: { children: Page as unknown as Snippet } });
+	await expect.element(page.getByText('The Matrix')).toBeVisible();
+	const search = page
+		.getByRole('button', { name: 'Search releases for The Matrix' })
+		.element() as HTMLButtonElement;
+	expect(search.disabled).toBe(true);
+	expect(search.getAttribute('aria-describedby')).toBe('wanted-search-unavailable');
+	await expect.element(page.getByText(/no indexer|unavailable/i)).toBeVisible();
 	await cleanup();
 });

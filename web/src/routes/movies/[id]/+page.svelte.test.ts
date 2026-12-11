@@ -59,6 +59,7 @@ function session(rights: string[]): Session {
 
 type Routes = {
 	sessionStatus?: number;
+	sessionFails?: () => boolean;
 	rights?: string[];
 	detail?: () => Response;
 	management?: () => Response;
@@ -66,6 +67,7 @@ type Routes = {
 	importReview?: () => Response;
 	importCorrection?: () => Response;
 	mediaState?: string;
+	sizeBytes?: number;
 	poster?: (url: URL) => Response;
 };
 
@@ -100,7 +102,7 @@ function fixture(routes: Routes) {
 			input instanceof Request ? input : new Request(new URL(String(input), location.href), init);
 		const path = new URL(request.url).pathname;
 		if (path === '/api/v1/session') {
-			const status = routes.sessionStatus ?? 200;
+			const status = routes.sessionFails?.() ? 500 : (routes.sessionStatus ?? 200);
 			return status === 200
 				? Response.json(session(routes.rights ?? ['status:read', 'library:read']))
 				: Response.json({ status, code: 'forbidden' }, { status });
@@ -175,7 +177,7 @@ function fixture(routes: Routes) {
 						profile: 'HD-1080p',
 						monitored: true,
 						mediaState: routes.mediaState ?? 'on_disk',
-						sizeBytes: 1000,
+						sizeBytes: routes.sizeBytes ?? 1000,
 						onDisk: 1,
 						missing: 0,
 						posterPath: '/poster-7.jpg',
@@ -379,3 +381,85 @@ test('the detail reserves the cover box before the poster resolves', async () =>
 	held.resolve(pixel());
 	await expect.poll(() => box?.querySelector('img')).not.toBeNull();
 });
+
+test('retrying a failed detail read refetches and shows the movie', async () => {
+	let attempts = 0;
+	fixture({
+		detail: () => {
+			attempts++;
+			if (attempts === 1) return Response.json({ status: 500, code: 'internal' }, { status: 500 });
+			return Response.json({
+				id: 7,
+				name: 'Retry Movie',
+				metadataState: 'known',
+				revision: 1,
+				slotId: 9,
+				profile: 'HD-1080p',
+				monitored: true,
+				mediaState: 'on_disk',
+				sizeBytes: 1000,
+				onDisk: 1,
+				missing: 0,
+				posterPath: '',
+				overview: '',
+				files: [],
+				history: [],
+				tags: [],
+				reasons: []
+			});
+		}
+	});
+	await renderPage();
+	await expect.element(page.getByText('The movie could not be loaded.')).toBeVisible();
+	await userEvent.click(page.getByRole('button', { name: 'Retry' }));
+	await expect.element(page.getByRole('heading', { level: 1, name: /Retry Movie/ })).toBeVisible();
+	expect(attempts).toBe(2);
+});
+
+test('a forbidden detail read hides retry and titles the denial', async () => {
+	fixture({
+		detail: () => Response.json({ status: 403, code: 'forbidden' }, { status: 403 })
+	});
+	await renderPage();
+	await expect.element(page.getByText('This account cannot read the library.')).toBeVisible();
+	expect(page.getByRole('button', { name: 'Retry' }).elements()).toHaveLength(0);
+	expect(document.title).toBe('This movie cannot be shown with this account. · Boxset');
+});
+
+test('a missing detail titles the not-found state, never the library', async () => {
+	fixture({
+		detail: () => Response.json({ status: 404, code: 'movie_not_found' }, { status: 404 })
+	});
+	await renderPage();
+	await expect.element(page.getByText('This movie is not in the library.')).toBeVisible();
+	expect(document.title).toBe('This movie is not in the library. · Boxset');
+});
+
+test('a reader without the library right titles the denial', async () => {
+	fixture({ rights: ['status:read'] });
+	await renderPage();
+	await expect.element(page.getByText('This account cannot read the library.')).toBeVisible();
+	expect(document.title).toBe('This movie cannot be shown with this account. · Boxset');
+});
+
+test('retrying a failed session read refetches and shows the movie', async () => {
+	let fail = true;
+	fixture({ sessionFails: () => fail });
+	await renderPage();
+	await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
+	fail = false;
+	await userEvent.click(page.getByRole('button', { name: 'Retry' }));
+	await expect.element(page.getByRole('heading', { level: 1, name: /The Matrix/ })).toBeVisible();
+});
+
+for (const [sizeBytes, label] of [
+	[0, 'Unavailable'],
+	[1000, '1000 B'],
+	[1048576, '1.0 MiB']
+] as const) {
+	test(`the detail size for ${sizeBytes} bytes reads ${label}`, async () => {
+		fixture({ sizeBytes });
+		await renderPage();
+		await expect.element(page.getByText(label, { exact: true })).toBeVisible();
+	});
+}

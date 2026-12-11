@@ -11,8 +11,18 @@
 
 	const destinations = ['home', 'library', 'search', 'activity', 'more'] as const;
 	const seriesHref = resolve('/series');
-	const seriesActive = $derived(page.url.pathname === seriesHref);
 	type Destination = (typeof destinations)[number];
+	const seriesActive = $derived(page.url.pathname === seriesHref);
+	const destinationHrefs: Record<Destination, string> = {
+		home: resolve('/'),
+		library: resolve('/library'),
+		search: '/search',
+		activity: resolve('/activity'),
+		more: '/more'
+	};
+	const currentDestination = $derived(
+		destinations.find((value) => page.url.pathname === destinationHrefs[value])
+	);
 	const labels: Record<Destination, string> = {
 		home: m.shell_tab_home(),
 		library: m.shell_tab_library(),
@@ -134,7 +144,7 @@
 				{#each destinations as value (value)}
 					<button
 						type="button"
-						aria-current={destination === value ? 'page' : undefined}
+						aria-current={currentDestination === value ? 'page' : undefined}
 						title={compact ? labels[value] : undefined}
 						onclick={() => (destination = value)}
 						class={[
@@ -222,7 +232,7 @@
 				{#each destinations as value (value)}
 					<button
 						type="button"
-						aria-current={destination === value ? 'page' : undefined}
+						aria-current={currentDestination === value ? 'page' : undefined}
 						onclick={() => (destination = value)}
 						class="flex flex-col items-center gap-1 px-1 py-1.5 text-label-tag font-semibold text-rail-muted transition-colors motion-reduce:transition-none hover:text-rail-ink focus-visible:[outline-color:var(--color-focus-on-rail)] aria-[current=page]:text-rail-ink"
 					>

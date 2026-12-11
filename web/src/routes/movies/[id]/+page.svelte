@@ -143,6 +143,7 @@
 	const pageTitle = $derived.by(() => {
 		if (detail.data?.name) return detail.data.name;
 		if (sessionDenied || detailDenied) return m.movie_detail_denied();
+		if (!current.isPending && current.isSuccess && !canRead) return m.movie_detail_denied();
 		const status = detail.error instanceof ApiError ? detail.error.status : 0;
 		if (!validId || status === 404) return m.movie_detail_not_found();
 		return m.movie_detail_title();

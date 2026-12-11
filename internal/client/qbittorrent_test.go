@@ -427,10 +427,12 @@ func TestQBittorrentAddContentType(t *testing.T) {
 func TestQBittorrentIssuedCookieName(t *testing.T) {
 	var mu sync.Mutex
 	var versionCookie string
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var server *httptest.Server
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2/auth/login":
-			http.SetCookie(w, &http.Cookie{Name: "QBT_SID_18080", Value: "abc123"})
+			port := server.Listener.Addr().(*net.TCPAddr).Port
+			http.SetCookie(w, &http.Cookie{Name: fmt.Sprintf("QBT_SID_%d", port), Value: "abc123"})
 			_, _ = io.WriteString(w, "Ok.")
 		case "/api/v2/app/version":
 			mu.Lock()
@@ -448,7 +450,28 @@ func TestQBittorrentIssuedCookieName(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if versionCookie != "QBT_SID_18080=abc123" {
-		t.Fatalf("version Cookie = %q, want the issued pair verbatim", versionCookie)
+	want := fmt.Sprintf("QBT_SID_%d=abc123", server.Listener.Addr().(*net.TCPAddr).Port)
+	if versionCookie != want {
+		t.Fatalf("version Cookie = %q, want the issued pair verbatim %q", versionCookie, want)
+	}
+}
+
+func TestQBittorrentForeignCookieNameRefused(t *testing.T) {
+	for _, name := range []string{"Evil", "QBT_SID_9999", "SID2"} {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/auth/login":
+				http.SetCookie(w, &http.Cookie{Name: name, Value: "abc123"})
+				_, _ = io.WriteString(w, "Ok.")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		driver := newQbitDriver(t, server, map[string][]byte{"username": []byte("admin"), "password": []byte("s3cret")})
+		err := driver.Test(t.Context())
+		server.Close()
+		if err == nil || !strings.Contains(err.Error(), "no session") {
+			t.Fatalf("cookie %q: err = %v, want the no-session refusal", name, err)
+		}
 	}
 }

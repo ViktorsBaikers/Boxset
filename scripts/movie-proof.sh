@@ -21,6 +21,7 @@ mode=${1:-}
 case "$mode" in
 bootstrap | check-journey | check-loop | run) ;;
 *)
+	printf 'movie-proof: usage\n' >&2
 	printf 'usage: scripts/movie-proof.sh bootstrap|check-journey ID|check-loop ID|run\n' >&2
 	exit 2
 	;;
@@ -73,29 +74,29 @@ verify_export() {
 
 case "$mode" in
 bootstrap)
-	[ $# = 1 ] || exit 2
+	[ $# = 1 ] || { printf 'movie-proof: usage\n' >&2; exit 2; }
 	command -v docker >/dev/null 2>&1 || { printf 'movie-proof: docker_missing\n' >&2; exit 2; }
-	TMPD=$(mktemp -d) || exit 2
+	TMPD=$(mktemp -d) || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
 	trap 'rm -rf "$TMPD"' EXIT HUP INT TERM
-	mkdir -m 0700 "$TMPD/bin" || exit 2
+	mkdir -m 0700 "$TMPD/bin" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
 	timeout 600 docker build --file deploy/dev/Dockerfile --target host-redact \
-		--output "type=local,dest=$TMPD/bin" . >/dev/null 2>&1 || {
-		printf 'movie-proof: bootstrap_failed\n' >&2; exit 2; }
+		--output "type=local,dest=$TMPD/bin" . >"$TMPD/build.log" 2>&1 || {
+		tail -n 40 "$TMPD/build.log" >&2; printf 'movie-proof: bootstrap_failed\n' >&2; exit 2; }
 	[ -f "$TMPD/bin/redact" ] || { printf 'movie-proof: bootstrap_failed\n' >&2; exit 2; }
-	mkdir -m 0700 -p "$HOSTDIR" || exit 2
-	chmod 0700 "$HOSTDIR" || exit 2
-	HTMP=$(mktemp "$HOSTDIR/.helper.tmp.XXXXXX") || exit 2
-	cp "$TMPD/bin/redact" "$HTMP" || exit 2
-	chmod 0700 "$HTMP" || exit 2
-	mv "$HTMP" "$HELPER" || exit 2
+	mkdir -m 0700 -p "$HOSTDIR" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
+	chmod 0700 "$HOSTDIR" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
+	HTMP=$(mktemp "$HOSTDIR/.helper.tmp.XXXXXX") || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
+	cp "$TMPD/bin/redact" "$HTMP" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
+	chmod 0700 "$HTMP" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
+	mv "$HTMP" "$HELPER" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
 	h=$(sha256sum "$HELPER" | cut -d' ' -f1)
 	s=$(sha256sum "$ROOT/scripts/movie-proof.sh" | cut -d' ' -f1)
 	c=$(sha256sum "$ROOT/internal/movieproof/contract.go" | cut -d' ' -f1)
-	MTMP=$(mktemp "$HOSTDIR/.manifest.tmp.XXXXXX") || exit 2
-	printf '{"helper_sha256":"%s","shell_sha256":"%s","codec_sha256":"%s","dispatch":"movieproof.v1"}\n' "$h" "$s" "$c" >"$MTMP" || exit 2
-	chmod 0600 "$MTMP" || exit 2
-	mv "$MTMP" "$MANIFEST" || exit 2
-	mkdir -m 0700 -p "$HOSTDIR/entry-fixture" || exit 2
+	MTMP=$(mktemp "$HOSTDIR/.manifest.tmp.XXXXXX") || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
+	printf '{"helper_sha256":"%s","shell_sha256":"%s","codec_sha256":"%s","dispatch":"movieproof.v1"}\n' "$h" "$s" "$c" >"$MTMP" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
+	chmod 0600 "$MTMP" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
+	mv "$MTMP" "$MANIFEST" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
+	mkdir -m 0700 -p "$HOSTDIR/entry-fixture" || { printf 'movie-proof: filesystem\n' >&2; exit 2; }
 	timeout 30 "$HELPER" movie export-fixture "$HOSTDIR/entry-fixture" >/dev/null || {
 		printf 'movie-proof: bootstrap_failed\n' >&2; exit 2; }
 	printf 'movie-proof: bootstrap_ok\n'
@@ -106,7 +107,7 @@ check-journey | check-loop)
 	exec timeout 30 "$HELPER" movie "$mode" "$ROOT" "$2"
 	;;
 run)
-	[ $# = 1 ] || exit 2
+	[ $# = 1 ] || { printf 'movie-proof: usage\n' >&2; exit 2; }
 	verify_export
 	admission_refused() {
 		printf 'movie-proof: admission_refused %s\n' "$1" >&2
@@ -139,16 +140,16 @@ run)
 	PB_TMP=$(mktemp -d) || { printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
 	trap 'rm -rf "$PB_TMP"' EXIT HUP INT TERM
 	timeout 1200 docker build --file deploy/dev/Dockerfile --target proof-export \
-		--output "type=local,dest=$PB_TMP" . >/dev/null 2>&1 || {
-		printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
+		--output "type=local,dest=$PB_TMP" . >"$PB_TMP/build.log" 2>&1 || {
+		tail -n 40 "$PB_TMP/build.log" >&2; printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
 	[ -f "$PB_TMP/movie-proof.test" ] || { printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
-	BP_TMP=$(mktemp "$HOSTDIR/.proof.tmp.XXXXXX") || exit 1
-	cp "$PB_TMP/movie-proof.test" "$BP_TMP" || exit 1
-	chmod 0755 "$BP_TMP" || exit 1
-	mv "$BP_TMP" "$HOSTDIR/movie-proof.test" || exit 1
+	BP_TMP=$(mktemp "$HOSTDIR/.proof.tmp.XXXXXX") || { printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
+	cp "$PB_TMP/movie-proof.test" "$BP_TMP" || { printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
+	chmod 0755 "$BP_TMP" || { printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
+	mv "$BP_TMP" "$HOSTDIR/movie-proof.test" || { printf 'movie-proof: supervisor_failed binary_build\n' >&2; exit 1; }
 	timeout 600 docker build --file deploy/dev/Dockerfile --target proof-export \
-		-t boxset-movie-proof-runner:local . >/dev/null 2>&1 || {
-		printf 'movie-proof: supervisor_failed runner_image_build\n' >&2; exit 1; }
+		-t boxset-movie-proof-runner:local . >"$PB_TMP/build2.log" 2>&1 || {
+		tail -n 40 "$PB_TMP/build2.log" >&2; printf 'movie-proof: supervisor_failed runner_image_build\n' >&2; exit 1; }
 	BOXSET_MOVIEPROOF_RUNNER_IMAGE_ID=$(docker image inspect --format '{{.Id}}' boxset-movie-proof-runner:local 2>/dev/null) || {
 		printf 'movie-proof: supervisor_failed runner_image_build\n' >&2; exit 1; }
 	case "$BOXSET_MOVIEPROOF_RUNNER_IMAGE_ID" in

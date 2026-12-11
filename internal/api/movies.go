@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -64,12 +65,14 @@ const (
 )
 
 // MovieWantedQuery is one requested Wanted page. After binds the last emitted
-// tuple of the previous page; nil starts at the first row.
+// tuple of the previous page; nil starts at the first page. AfterRevision is
+// the collection revision that page carried (0 when the cursor predates it).
 type MovieWantedQuery struct {
-	LibraryID int64
-	Kind      MovieWantedKind
-	Limit     int
-	After     *decision.MovieWantedTarget
+	LibraryID     int64
+	Kind          MovieWantedKind
+	Limit         int
+	After         *decision.MovieWantedTarget
+	AfterRevision int64
 }
 
 // Movie is one Library row.
@@ -334,43 +337,55 @@ type wantedCursor struct {
 	Limit     int    `json:"n"`
 	TitleID   int64  `json:"t"`
 	SlotID    int64  `json:"s"`
+	Revision  int64  `json:"r,omitempty"`
 }
 
 // EncodeWantedCursor is the opaque continuation of one Wanted page.
 func EncodeWantedCursor(libraryID int64, kind MovieWantedKind, limit int, target decision.MovieWantedTarget) string {
+	return EncodeWantedCursorRevision(libraryID, kind, limit, target, 0)
+}
+
+// EncodeWantedCursorRevision binds the page's collection revision so the
+// next page can report whether the collection changed across the crossing.
+func EncodeWantedCursorRevision(libraryID int64, kind MovieWantedKind, limit int, target decision.MovieWantedTarget, revision int64) string {
 	raw, _ := json.Marshal(wantedCursor{
 		V: 1, LibraryID: libraryID, Kind: string(kind), Limit: limit,
-		TitleID: target.TitleID, SlotID: target.SlotID,
+		TitleID: target.TitleID, SlotID: target.SlotID, Revision: revision,
 	})
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
 // decodeWantedCursor parses a continuation and refuses a cursor that belongs to
 // another query. Malformed and mismatched cursors stay distinguishable.
-func decodeWantedCursor(raw string, q MovieWantedQuery) (*decision.MovieWantedTarget, error) {
+func decodeWantedCursor(raw string, q MovieWantedQuery) (*decision.MovieWantedTarget, int64, error) {
 	if raw == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if len(raw) > 8192 {
-		return nil, errors.New("cursor_invalid")
+		return nil, 0, errors.New("cursor_invalid")
 	}
 	data, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
-		return nil, errors.New("cursor_invalid")
+		return nil, 0, errors.New("cursor_invalid")
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(data)))
 	decoder.DisallowUnknownFields()
 	var cursor wantedCursor
 	if err := decoder.Decode(&cursor); err != nil {
-		return nil, errors.New("cursor_invalid")
+		return nil, 0, errors.New("cursor_invalid")
 	}
-	if cursor.V != 1 || cursor.TitleID <= 0 || cursor.SlotID <= 0 {
-		return nil, errors.New("cursor_invalid")
+	// Strict framing: trailing bytes after the one object are invalid.
+	var extra struct{}
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, 0, errors.New("cursor_invalid")
+	}
+	if cursor.V != 1 || cursor.TitleID <= 0 || cursor.SlotID <= 0 || cursor.Revision < 0 {
+		return nil, 0, errors.New("cursor_invalid")
 	}
 	if cursor.LibraryID != q.LibraryID || cursor.Kind != string(q.Kind) || cursor.Limit != q.Limit {
-		return nil, errors.New("cursor_stale")
+		return nil, 0, errors.New("cursor_stale")
 	}
-	return &decision.MovieWantedTarget{TitleID: cursor.TitleID, SlotID: cursor.SlotID}, nil
+	return &decision.MovieWantedTarget{TitleID: cursor.TitleID, SlotID: cursor.SlotID}, cursor.Revision, nil
 }
 
 type MovieOutput struct {
@@ -511,7 +526,7 @@ func (h *handlers) getWantedMovies(ctx context.Context, in *WantedMoviesInput) (
 		return nil, NewProblem(http.StatusUnprocessableEntity, "validation_failed")
 	}
 	query := MovieWantedQuery{LibraryID: in.LibraryID, Kind: kind, Limit: in.Limit}
-	after, err := decodeWantedCursor(in.Cursor, query)
+	after, afterRevision, err := decodeWantedCursor(in.Cursor, query)
 	if err != nil {
 		if err.Error() == "cursor_stale" {
 			return nil, NewProblem(http.StatusConflict, "cursor_stale")
@@ -519,6 +534,7 @@ func (h *handlers) getWantedMovies(ctx context.Context, in *WantedMoviesInput) (
 		return nil, NewProblem(http.StatusBadRequest, "cursor_invalid")
 	}
 	query.After = after
+	query.AfterRevision = afterRevision
 	page, err := svc.ListWantedMovies(ctx, auth.Actor{}, query)
 	if err != nil {
 		return nil, movieProblem(err)

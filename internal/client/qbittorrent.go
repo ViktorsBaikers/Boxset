@@ -81,9 +81,10 @@ func (q *QBittorrent) login(ctx context.Context) error {
 	if strings.TrimSpace(response.Body) == "Fails." {
 		return fmt.Errorf("%w: qbittorrent login refused", ErrClientRejected)
 	}
+	accepted := "QBT_SID_" + strconv.Itoa(q.cfg.OriginPort)
 	for _, header := range response.Header.Values("Set-Cookie") {
 		pair := strings.TrimSpace(strings.SplitN(header, ";", 2)[0])
-		if name, value, ok := strings.Cut(pair, "="); ok && name != "" && value != "" {
+		if name, value, ok := strings.Cut(pair, "="); ok && value != "" && (name == "SID" || name == accepted) {
 			q.mu.Lock()
 			q.cookie = pair
 			q.mu.Unlock()

@@ -105,8 +105,21 @@
 		cursorStack = cursorStack.slice(0, -1);
 	}
 
+	function nameUnavailableLabel(movie: Movie): string {
+		switch (movie.nameUnavailableReason) {
+			case 'rights_unavailable':
+				return m.movie_reason_rights_unavailable();
+			case 'identity_conflict':
+				return m.movie_reason_identity_conflict();
+			case 'source_unavailable':
+				return m.movie_reason_source_unavailable();
+			default:
+				return m.wanted_search_for({ title: movie.name });
+		}
+	}
+
 	async function search(movie: Movie) {
-		if (searching !== null || sourceList.length === 0) return;
+		if (searching !== null || sourceList.length === 0 || !movie.name) return;
 		searching = movie.id;
 		searchTitle = movie.name;
 		searchState = 'idle';
@@ -272,11 +285,13 @@
 					<Button
 						variant={kind === 'missing' ? 'primary' : 'default'}
 						aria-pressed={kind === 'missing'}
+						disabled={activeLibrary === undefined}
 						onclick={() => selectKind('missing')}>{m.wanted_kind_missing()}</Button
 					>
 					<Button
 						variant={kind === 'cutoff_unmet' ? 'primary' : 'default'}
 						aria-pressed={kind === 'cutoff_unmet'}
+						disabled={activeLibrary === undefined}
 						onclick={() => selectKind('cutoff_unmet')}>{m.wanted_kind_cutoff()}</Button
 					>
 				</div>
@@ -348,8 +363,13 @@
 							{#if canSearch}
 								<Button
 									variant="default"
-									aria-label={m.wanted_search_for({ title: movie.name })}
-									disabled={searching !== null || sourceList.length === 0}
+									aria-label={!movie.name
+										? nameUnavailableLabel(movie)
+										: m.wanted_search_for({ title: movie.name })}
+									aria-describedby={sourceList.length === 0
+										? 'wanted-search-unavailable'
+										: undefined}
+									disabled={searching !== null || sourceList.length === 0 || !movie.name}
 									onclick={() => void search(movie)}
 								>
 									{searching === movie.id ? m.wanted_searching() : m.wanted_search()}
@@ -372,7 +392,9 @@
 				{/each}
 			</ul>
 			{#if canSearch && sourceList.length === 0}
-				<p class="text-label text-ink-muted">{m.wanted_search_unavailable()}</p>
+				<p id="wanted-search-unavailable" class="text-label text-ink-muted">
+					{m.wanted_search_unavailable()}
+				</p>
 			{/if}
 			{#if searchState !== 'idle'}
 				<Status tone={searchState === 'error' || searchState === 'partial' ? 'fault' : 'done'}>

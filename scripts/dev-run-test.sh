@@ -47,7 +47,7 @@ case "${1:-}" in
 	;;
 --classifier-self-check)
 	if [ $# != 1 ]; then
-		printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check|--library-stage-self-check]\n' >&2
+		printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check|--library-stage-self-check|--movie-proof-entry-self-check]\n' >&2
 		exit 2
 	fi
 	SELFCHECK_ONLY=1
@@ -70,7 +70,7 @@ case "${1:-}" in
 	;;
 '') ;;
 *)
-	printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check|--library-stage-self-check]\n' >&2
+	printf 'usage: scripts/dev-run-test.sh [--classifier-self-check|--bench-wire-self-check|--bench-retention-self-check|--library-stage-self-check|--movie-proof-entry-self-check]\n' >&2
 	exit 2
 	;;
 esac

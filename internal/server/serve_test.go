@@ -35,6 +35,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -1756,5 +1757,81 @@ func TestRestoreReconcileRefusalBeforeAutomation(t *testing.T) {
 	}
 	if row.State != store.JobQueued || row.Attempts != 0 {
 		t.Fatalf("automation started before restore reconcile: %+v", row)
+	}
+}
+
+// TestWantedChangedCrossing: the first Wanted page never claims a change;
+// a cursor crossing after the collection revision moved reports Changed,
+// and an unmoved crossing does not.
+func TestWantedChangedCrossing(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	const libraryID int64 = 1
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO library (id, name, default_monitored, default_naming_language, default_search_language, default_profile)
+			VALUES (?, 'Movies', 1, 'en', 'en', 'HD-1080p')`, libraryID); err != nil {
+			return err
+		}
+		for _, id := range []int64{1, 2} {
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO title (id, metadata_id, kind, name) VALUES (?, ?, 'movie', ?)`, id, fmt.Sprintf("tmdb:%d", 600+id), fmt.Sprintf("Movie %d", id)); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+				VALUES (?, ?, 'movie', 'movie', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', 0)`, 8+id, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO library_title (library_id, title_id) VALUES (?, ?)`, libraryID, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO movie_membership (library_id, title_id, added_at) VALUES (?, ?, 0)`, libraryID, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO movie_policy (title_id, profile, monitored, minimum_availability, revision, created_at)
+				VALUES (?, 'HD-1080p', 1, 'released', 1, 0)`, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	backend := *in.s.backend.Load()
+	backend.Metadata = metadata.NewClient(in.db, nil, secret.New(in.db, t.TempDir()), metadata.Config{})
+	in.s.Attach(backend)
+	get := func(cursor string) (changed bool, next string) {
+		path := "/api/v1/movies/wanted?libraryId=1&kind=missing&limit=1"
+		if cursor != "" {
+			path += "&cursor=" + cursor
+		}
+		resp := request(in.h, "GET", path, "", "Cookie", cookie.Name+"="+cookie.Value)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("wanted page = %d %s", resp.Code, resp.Body.String())
+		}
+		var page struct {
+			Changed    bool   `json:"changed"`
+			NextCursor string `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		return page.Changed, page.NextCursor
+	}
+	changed, next := get("")
+	if changed {
+		t.Fatal("first wanted page reported Changed=true, want false")
+	}
+	if next == "" {
+		t.Fatal("first wanted page carried no next cursor")
+	}
+	if changed, _ := get(next); changed {
+		t.Fatal("unmoved wanted crossing reported Changed=true, want false")
+	}
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE movie_policy SET revision = revision + 10 WHERE title_id = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, _ := get(next); !changed {
+		t.Fatal("crossing after a collection revision move reported Changed=false, want true")
 	}
 }

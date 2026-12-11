@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/movieproof"
+	"github.com/ViktorsBaikers/Boxset/internal/parse"
 	"github.com/ViktorsBaikers/Boxset/internal/profile"
 	"github.com/ViktorsBaikers/Boxset/internal/server"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
@@ -191,6 +193,74 @@ func TestMovieProfileScheduleIntegration(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// AC-028 profile leg: the same release is decided under the updated
+	// profile (600MiB floor) and the seeded profile (500MiB floor); the
+	// size trace must differ. A 550MiB release sits between the floors.
+	// Poll coalescing is not exercised here: this harness has no RSS poll
+	// driver, so only the profile boundary is asserted.
+	{
+		parser, err := parse.NewParser(parse.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := decision.NewEngine(parser, nil)
+		release := decision.Release{
+			Ref: "ac028-leg", Title: "Good.Movie.2024.1080p", Protocol: "usenet",
+			SizeBytes: 550 * 1024 * 1024,
+		}
+		sizeOutcome := func(result decision.Result) decision.Outcome {
+			for _, trace := range result.Traces {
+				if trace.SpecType == decision.SpecSize {
+					return trace.Outcome
+				}
+			}
+			return ""
+		}
+		var updatedOutcome, seededOutcome decision.Outcome
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			result, err := engine.Decide(ctx, tx, decision.DecideRequest{TitleID: titleID, Releases: []decision.Release{release}})
+			if err != nil {
+				return err
+			}
+			updatedOutcome = sizeOutcome(result)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var seeded profile.Profile
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			var err error
+			seeded, err = profile.Update(ctx, tx, "HD-1080p", profile.Patch{
+				ExpectedRevision: updated.Revision, Cutoff: prof.Cutoff,
+				SizeMinMiB: prof.SizeMinMiB, SizeMaxMiB: prof.SizeMaxMiB, Items: prof.Items,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			result, err := engine.Decide(ctx, tx, decision.DecideRequest{TitleID: titleID, Releases: []decision.Release{release}})
+			if err != nil {
+				return err
+			}
+			seededOutcome = sizeOutcome(result)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := profile.Update(ctx, tx, "HD-1080p", profile.Patch{
+				ExpectedRevision: seeded.Revision, Cutoff: updated.Cutoff,
+				SizeMinMiB: updated.SizeMinMiB, SizeMaxMiB: updated.SizeMaxMiB, Items: updated.Items,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if updatedOutcome != decision.TraceReject || seededOutcome != decision.TraceAccept {
+			t.Fatalf("AC-028 size trace updated=%q seeded=%q, want reject/accept", updatedOutcome, seededOutcome)
+		}
+	}
 	// The due sweep fires this schedule row; SeedRSSSchedule only runs at
 	// composition for pre-existing sources, so the row is written here.
 	if err := db.Write(ctx, func(tx *sql.Tx) error {
@@ -212,6 +282,14 @@ func TestMovieProfileScheduleIntegration(t *testing.T) {
 	}()
 	effects.Jobs.Wake()
 	deadline := time.Now().Add(30 * time.Second)
+	// The AC-028 leg already committed decision passes for this title;
+	// the sweep must add one more.
+	var baseline int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM decision_pass WHERE title_id = ?`, titleID).Scan(&baseline)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var passes int
 	for {
 		if err := db.Read(ctx, func(tx *sql.Tx) error {
@@ -219,7 +297,7 @@ func TestMovieProfileScheduleIntegration(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if passes >= 1 {
+		if passes > baseline {
 			break
 		}
 		if time.Now().After(deadline) {
