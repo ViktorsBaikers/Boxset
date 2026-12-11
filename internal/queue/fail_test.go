@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -288,12 +289,20 @@ func TestBlocklistReSearchIntentResumesAtStart(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	restarted := NewMachine(db)
 	restarted.Now = func() time.Time { return time.Unix(5001, 0) }
+	var mu sync.Mutex
 	var searched []string
+	searchCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(searched)
+	}
 	restarted.Search = func(_ context.Context, sourceID int64, query string) error {
 		if sourceID != 1 || query != "Dune" {
 			return ErrFailureInvalid
 		}
+		mu.Lock()
 		searched = append(searched, query)
+		mu.Unlock()
 		return nil
 	}
 	runtime, err := jobs.New(db, jobs.Config{
@@ -308,24 +317,35 @@ func TestBlocklistReSearchIntentResumesAtStart(t *testing.T) {
 	}
 	defer func() { _ = runtime.Stop(ctx) }()
 	deadline := time.Now().Add(10 * time.Second)
-	for len(searched) == 0 && time.Now().Before(deadline) {
+	for searchCount() == 0 && time.Now().Before(deadline) {
 		runtime.Wake()
 		time.Sleep(5 * time.Millisecond)
 	}
-	if len(searched) != 1 {
-		t.Fatalf("start reconciler searches = %d", len(searched))
+	if searchCount() != 1 {
+		t.Fatalf("start reconciler searches = %d", searchCount())
 	}
-	if err := db.Read(ctx, func(tx *sql.Tx) error {
-		var state, reason string
-		if err := tx.QueryRowContext(ctx, `SELECT state, coalesce(reason_code, '') FROM job WHERE id = ?`, jobID).Scan(&state, &reason); err != nil {
-			return err
+	// The search returns before the runtime writes the succeeded state, so
+	// poll the durable row instead of reading it once.
+	var state, reason string
+	for {
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT state, coalesce(reason_code, '') FROM job WHERE id = ?`, jobID).Scan(&state, &reason)
+		}); err != nil {
+			t.Fatal(err)
 		}
-		if state != store.JobSucceeded || reason != "research_complete" {
-			t.Fatalf("completed intent = %s/%s", state, reason)
+		if state == store.JobSucceeded && reason == "research_complete" {
+			break
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if state != store.JobSucceeded || reason != "research_complete" {
+		t.Fatalf("completed intent = %s/%s", state, reason)
+	}
+	if searchCount() != 1 {
+		t.Fatalf("start reconciler searches = %d", searchCount())
 	}
 }
 
