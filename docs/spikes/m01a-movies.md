@@ -67,8 +67,12 @@ wave-1/wave-2a admission (below), then the wave-2a fixture supervisor
 lifecycle: disposable scratch runner + CONTROL-ONLY child
 (`internal/proof` `TestMovieProofChildControl`, challenge/sequence
 frames) + qBit companion in the runner namespace, fixture-origin
-publication only (`supervisor_ok origin=fixture`, readers still refuse
-GATE). The actual-origin loop (real child journey vs live server+qBit)
+publication (`supervisor_ok origin=fixture`, readers still refuse
+GATE). `BOXSET_MOVIEPROOF_ACTUAL=1` (exact value only, inside the same
+separate MP-RUN authorization) instead selects actual-origin publication
+(`supervisor_ok origin=actual`); every other value leaves fixture origin,
+and setting it never substitutes for that authorization. The actual-origin
+loop (real child journey vs live server+qBit)
 is wave-2b under separate MP-RUN authorization; no child Docker socket,
 public port or host mount is introduced (the proof binary is baked into
 the scratch-derived runner image).

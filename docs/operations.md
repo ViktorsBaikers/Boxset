@@ -364,6 +364,16 @@ failed retained terminal. Readers keep refusing GATE on fixture origin
 only, never MP-RUN. The real child journey against a live server
 (metadata/add/search/grab/import receipts) and any actual-origin
 publication remain wave-2b, requiring fresh MP-RUN authorization.
+Actual-origin mode is selected only by the exact environment value
+`BOXSET_MOVIEPROOF_ACTUAL=1` on `sh scripts/movie-proof.sh run`, and only
+within the same separately admitted MP-RUN authorization that admits the
+run at all: any other value (including unset) is unset before the helper
+is invoked, so fixture origin stays the default. Under `=1` a successful
+supervisor prints `movie-proof: supervisor_ok origin=actual` instead of
+`origin=fixture`; readers still refuse anything but a complete actual
+original in form. Setting the variable never substitutes for MP-RUN
+authorization, never widens the wave-1 admission checks above, and must
+not be exported into any other command or shell profile.
 The runner image is pinned by ID: the shell captures
 `docker image inspect {{.Id}}` after building
 `boxset-movie-proof-runner:local` and passes it as
