@@ -1,7 +1,7 @@
 import { afterAll, afterEach, expect, test, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { cleanup, render } from 'vitest-browser-svelte';
-import type { Snippet } from 'svelte';
+import { createRawSnippet, type Snippet } from 'svelte';
 import Layout from './+layout.svelte';
 import Page from './+page.svelte';
 import { goto } from '$app/navigation';
@@ -344,6 +344,53 @@ function sessionHTTP() {
 		deletes: () => deleted
 	};
 }
+
+test('a direct load on a route without its own access reader still confirms the shell', async () => {
+	await page.viewport(1280, 720);
+	http.fixture.handle = async (input) => {
+		const path = new URL(input instanceof Request ? input.url : String(input), location.href)
+			.pathname;
+		calls.push(path);
+		if (path === '/ping')
+			return new Response('ok', {
+				headers: { 'X-Boxset-State': 'ready', 'Cache-Control': 'no-store' }
+			});
+		if (path === '/api/v1/session')
+			return Response.json({
+				user: {
+					id: 1,
+					username: 'private-owner',
+					role: 'admin',
+					revision: 1,
+					disabled: false,
+					createdAt: '2026-10-24T00:00:00Z'
+				},
+				rights: ['status:read'],
+				credential: 'cookie',
+				installId: 'aaaaaaaaaaaa',
+				restoreEpoch: 1,
+				expiresAt: '2099-01-01T00:00:00Z',
+				localBypassEnabled: false,
+				canLogout: true
+			});
+		if (path === '/api/v1/system/status')
+			return Response.json({
+				state: 'ready',
+				version: 'test',
+				schemaVersion: 4,
+				restoreEpoch: 1,
+				startedAt: '2026-10-24T00:00:00Z',
+				timings: { migrationMs: 0, recoveryMs: 0 },
+				goMemLimitBytes: 1048576
+			});
+		throw new Error(`unexpected request: ${path}`);
+	};
+	setOnLine(true);
+	setVisible(true);
+	const child = createRawSnippet(() => ({ render: () => '<p>elsewhere</p>' }));
+	await render(Layout, { props: { children: child } });
+	await expect.element(page.getByRole('complementary', { name: 'Main navigation' })).toBeVisible();
+});
 
 test('hiding an initial held confirmation cancels it and resume cannot publish its old authority', async () => {
 	const fixture = sessionHTTP();
