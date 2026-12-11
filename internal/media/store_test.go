@@ -141,8 +141,22 @@ func TestArtworkBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if pending.From != 19 || pending.To != 20 {
-		t.Fatalf("pending migration = %d->%d, want 19->20", pending.From, pending.To)
+	// The pending range ends at the newest embedded migration, the same
+	// directory loadMigrations reads in production; derive it so new
+	// migrations do not stale this expectation.
+	entries, err := os.ReadDir(filepath.Join("..", "store", "migrations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var latest int64
+	for _, entry := range entries {
+		var version int64
+		if _, err := fmt.Sscanf(entry.Name(), "%05d_", &version); err == nil && version > latest {
+			latest = version
+		}
+	}
+	if pending.From != 19 || pending.To != latest || latest <= pending.From {
+		t.Fatalf("pending migration = %d->%d, want 19->%d", pending.From, pending.To, latest)
 	}
 	var tables []string
 	snap, err := sql.Open("sqlite", snapshot)
