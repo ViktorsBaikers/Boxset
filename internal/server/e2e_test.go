@@ -38,6 +38,9 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/install"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/metadata"
+	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/redact"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
@@ -2836,4 +2839,303 @@ func TestBrowserEvents(t *testing.T) {
 
 	browserCaptureMatrix(t, root.loopback, media.loopback)
 	t.Log(fmt.Sprintf("BROWSER-EVENTS-PASS bases=/,/media rows=%d capture=4,4 csp=%d axe=%d scans=%d cells=%d states=sign-in,ready", rows, csp, axe, scans, len(cells)))
+}
+
+// TestSeriesBrowser drives the served production handler over real HTTP: the
+// /series shell answers anonymously, the authority and Wanted representations
+// carry their source/admission revisions and earliest expiry, and once the
+// episode headers deny the air facet the denied rows withhold every air and
+// payload byte -- including on a conditional request.
+func TestSeriesBrowser(t *testing.T) {
+	ctx := t.Context()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tv/101/season/1" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", "rev-7")
+			_, _ = w.Write([]byte(seriesSeasonBody))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(provider.Close)
+
+	in := newInstallation(t, "", "")
+	transport := outbound.New(outbound.Config{
+		Slot: func(context.Context) (func(), error) { return func() {}, nil },
+		Now:  time.Now,
+		After: func(d time.Duration) <-chan time.Time {
+			ch := make(chan time.Time, 1)
+			ch <- time.Now().Add(d)
+			return ch
+		},
+		Version: "test",
+	})
+	t.Cleanup(func() { _ = transport.Close(context.Background()) })
+	client := metadata.NewClient(in.db, transport, secret.New(in.db, filepath.Dir(in.path)), metadata.Config{
+		EnvKey: "testkey123", BaseURL: provider.URL,
+		Now: time.Now,
+	})
+	lib := library.New(in.db)
+	libID, err := lib.AddLibrary(ctx, library.LibrarySpec{
+		Name: "Series", Defaults: library.LibraryDefaults{
+			Monitored: true, NamingLanguage: "en", SearchLanguage: "en", Profile: "1080p",
+		},
+		Template: []library.TemplateSlot{{Key: "1080p", Primary: true}},
+	})
+	if err != nil {
+		t.Fatalf("add library: %v", err)
+	}
+	b := *in.s.backend.Load()
+	b.Library = lib
+	b.Metadata = client
+	b.DB = in.db
+	in.s.Attach(b)
+
+	op, err := in.s.AddSeries(ctx, api.AddSeriesRequest{
+		LibraryID: int64(libID), Title: "Night Court",
+		Candidate: api.ProviderRef{Provider: "tmdb", ID: "101"},
+		RequestID: "0123456789abcdef0123456789abcdef",
+	})
+	if err != nil {
+		t.Fatalf("AddSeries: %v", err)
+	}
+	titleID := op.TitleID
+	slots, err := lib.TitleSlots(ctx, library.TitleID(titleID))
+	if err != nil || len(slots) != 1 {
+		t.Fatalf("slots = %+v, err %v", slots, err)
+	}
+	slotID := int64(slots[0].ID)
+	preview, err := in.s.PreviewSeriesScope(ctx, titleID, library.ScopeChange{
+		SlotID: slotID,
+		Target: library.TargetScope{Kind: library.TargetSeries},
+		Preset: library.PresetAll, FutureRule: library.FutureRule{Kind: library.FutureNone},
+		EvaluationZone: "UTC", RequestID: "browser-preview-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.s.ApplySeriesScope(ctx, titleID, int64(preview.ID), preview.Revision, "browser-apply-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// One known header expiry, so the earliest-expiry wire field is applicable.
+	earliest := time.Now().Unix() + 3600
+	if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE episode_metadata_observation
+			SET eligibility='current', expires_at=? WHERE title_id=?`, earliest, titleID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE series_provider_link
+			SET eligibility='current', expires_at=? WHERE title_id=?`, earliest+3600, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admit the fetched series observation as the active payload, the state a
+	// completed refresh leaves behind, so the authority health projection has
+	// a source revision and expiry to carry.
+	obs, err := fetchSeriesObservation(ctx, client, "tmdb", "101", "tmdb_default")
+	if err != nil {
+		t.Fatalf("fetch observation: %v", err)
+	}
+	payload, err := json.Marshal(obs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+		var admissionRef sql.NullString
+		var revision int64
+		if err := tx.QueryRowContext(ctx, `SELECT admission_ref FROM series_provider_link
+			WHERE title_id = ? AND provider = 'tmdb' ORDER BY id LIMIT 1`, titleID).Scan(&admissionRef); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT revision FROM series_authority WHERE title_id = ?`, titleID).Scan(&revision); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO series_metadata_observation
+				(revision, title_id, payload, origin, admission_ref, admission_revision,
+				 configuration_revision, eligibility, eligibility_revision, acquired_at, expires_at)
+			VALUES (1, ?, ?, 'source', ?, 1, ?, 'current', 1, ?, ?)`,
+			titleID, string(payload), admissionRef.String, obs.Evidence.ConfigurationRevision,
+			obs.Evidence.FetchedAt, earliest+3600)
+		if err != nil {
+			return err
+		}
+		obsID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO series_metadata_active
+			(title_id, observation_id, observation_revision) VALUES (?, ?, 1)
+			ON CONFLICT (title_id) DO UPDATE SET observation_id = excluded.observation_id,
+				observation_revision = excluded.observation_revision`, titleID, obsID); err != nil {
+			return err
+		}
+		health := fmt.Sprintf(`{"state":"current","authorityRevision":%d,"expiresAt":%d,"tier":"continuing"}`, revision, earliest+3600)
+		_, err = tx.ExecContext(ctx, `UPDATE series_authority SET source_health = ? WHERE title_id = ?`, health, titleID)
+		return err
+	}); err != nil {
+		t.Fatalf("admit series observation: %v", err)
+	}
+
+	if _, err := auth.CreateUser(ctx, in.db, auth.NewHasher(), "series-browser", password, auth.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(in.h)
+	t.Cleanup(ts.Close)
+	httpClient := &http.Client{Timeout: 30 * time.Second}
+	get := func(path string, cookie string, header ...string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: cookieName(cookie), Value: cookieValue(cookie)})
+		}
+		for i := 0; i+1 < len(header); i += 2 {
+			req.Header.Set(header[i], header[i+1])
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, body
+	}
+	loginReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/session", strings.NewReader(credentials("series-browser")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginResp, err := httpClient.Do(loginReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginBody, _ := io.ReadAll(loginResp.Body)
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusCreated || len(loginResp.Cookies()) != 1 {
+		t.Fatalf("sign-in = %d %s", loginResp.StatusCode, loginBody)
+	}
+	cookie := loginResp.Cookies()[0].Name + "=" + loginResp.Cookies()[0].Value
+
+	// The SPA shell route is public and answers 200 with the shell document.
+	shellResp, shellBody := get("/series", "")
+	if shellResp.StatusCode != http.StatusOK || !strings.HasPrefix(shellResp.Header.Get("Content-Type"), "text/html") ||
+		!strings.Contains(strings.ToLower(string(shellBody)), "<!doctype html>") {
+		t.Fatalf("GET /series = %d type %q body %.80q", shellResp.StatusCode, shellResp.Header.Get("Content-Type"), shellBody)
+	}
+
+	authorityPath := fmt.Sprintf("/api/v1/series/%d/authority", titleID)
+	authResp, authBody := get(authorityPath, cookie)
+	if authResp.StatusCode != http.StatusOK {
+		t.Fatalf("authority = %d %s", authResp.StatusCode, authBody)
+	}
+	var authority api.SeriesAuthority
+	if err := json.Unmarshal(authBody, &authority); err != nil {
+		t.Fatal(err)
+	}
+	if authority.Health.AuthorityRevision <= 0 || authority.Health.ExpiresAt != earliest+3600 {
+		t.Fatalf("authority health = %+v, want source revision and expiry", authority.Health)
+	}
+	if len(authority.Slots) != 1 || authority.Slots[0].SlotID != slotID || authority.Slots[0].Scope == nil ||
+		authority.Slots[0].Scope.Revision <= 0 {
+		t.Fatalf("authority slots = %+v, want the applied scope at slot %d", authority.Slots, slotID)
+	}
+
+	wantedPath := fmt.Sprintf("/api/v1/series/%d/wanted?slotId=%d&limit=50", titleID, slotID)
+	wantedResp, wantedBody := get(wantedPath, cookie)
+	if wantedResp.StatusCode != http.StatusOK {
+		t.Fatalf("wanted = %d %s", wantedResp.StatusCode, wantedBody)
+	}
+	var page api.SeriesWantedPage
+	if err := json.Unmarshal(wantedBody, &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 2 || len(page.Items) != 2 || page.AuthorityRevision != authority.Health.AuthorityRevision ||
+		page.CollectionRevision <= 0 || page.ScopeRevision <= 0 {
+		t.Fatalf("wanted page = %+v, want 2 rows at the authority revision", page)
+	}
+	if page.EarliestDeadline == nil || *page.EarliestDeadline != earliest {
+		t.Fatalf("earliestDeadline = %v, want %d", page.EarliestDeadline, earliest)
+	}
+
+	// Deny the headers and plant a payload sentinel: neither the denied
+	// Wanted nor authority representation may carry air or payload bytes.
+	const sentinel = "SERIES-BROWSER-SENTINEL"
+	if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE episode_metadata_observation
+			SET eligibility='expired', payload=? WHERE title_id=?`,
+			`{"sentinel":"`+sentinel+`"}`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deniedResp, deniedBody := get(wantedPath, cookie)
+	if deniedResp.StatusCode != http.StatusOK {
+		t.Fatalf("denied wanted = %d %s", deniedResp.StatusCode, deniedBody)
+	}
+	var denied api.SeriesWantedPage
+	if err := json.Unmarshal(deniedBody, &denied); err != nil {
+		t.Fatal(err)
+	}
+	if len(denied.Items) != 2 {
+		t.Fatalf("denied items = %+v", denied.Items)
+	}
+	for _, row := range denied.Items {
+		if !row.HeaderDenied || row.Reason != "header_denied" || row.Air.Precision != "unknown" ||
+			row.Air.SourceDate != "" || row.Air.SourceUTC != 0 || row.Released.Known || row.CutoffMet.Known {
+			t.Fatalf("denied row = %+v, want air and facts withheld", row)
+		}
+	}
+	deniedAuthResp, deniedAuthBody := get(authorityPath, cookie)
+	if deniedAuthResp.StatusCode != http.StatusOK {
+		t.Fatalf("denied authority = %d %s", deniedAuthResp.StatusCode, deniedAuthBody)
+	}
+	for name, body := range map[string][]byte{"wanted": deniedBody, "authority": deniedAuthBody} {
+		if strings.Contains(string(body), sentinel) || strings.Contains(string(body), "2026-11-07") || strings.Contains(string(body), "2026-11-14") {
+			t.Fatalf("denied %s leaked withheld bytes: %s", name, body)
+		}
+	}
+
+	// A matching conditional request must not resurrect withheld fields: a
+	// 304 carries no body, and a 200 re-serves the same denied representation.
+	etag := deniedResp.Header.Get("ETag")
+	if etag == "" {
+		etag = `"series-browser-denied"`
+	}
+	condResp, condBody := get(wantedPath, cookie, "If-None-Match", etag)
+	if condResp.StatusCode != http.StatusOK && condResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional denied wanted = %d %s", condResp.StatusCode, condBody)
+	}
+	if strings.Contains(string(condBody), sentinel) || strings.Contains(string(condBody), "2026-11-07") || strings.Contains(string(condBody), "2026-11-14") {
+		t.Fatalf("conditional denied wanted leaked withheld bytes: %s", condBody)
+	}
+	if condResp.StatusCode == http.StatusOK {
+		var again api.SeriesWantedPage
+		if err := json.Unmarshal(condBody, &again); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range again.Items {
+			if !row.HeaderDenied || row.Air.Precision != "unknown" {
+				t.Fatalf("conditional row resurrects air = %+v", row)
+			}
+		}
+	}
+}
+
+func cookieName(cookie string) string {
+	name, _, _ := strings.Cut(cookie, "=")
+	return name
+}
+
+func cookieValue(cookie string) string {
+	_, value, _ := strings.Cut(cookie, "=")
+	return value
 }

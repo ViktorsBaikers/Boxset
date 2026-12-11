@@ -337,7 +337,9 @@ func TestHistoryOutcome(t *testing.T) {
 	if err := ValidateHistory(HistoryEntry{Kind: HistoryImportedSource, TitleID: titleID, EventTime: 1, Outcome: HistoryImported}); !errors.Is(err, ErrHistoryInvalid) {
 		t.Fatalf("imported without identity = %v", err)
 	}
-	seriesPluralHistory(t, db)
+	t.Run("SeriesPluralMapping", func(t *testing.T) {
+		seriesPluralHistory(t, db)
+	})
 }
 
 // TestHistoryProfileNormalization proves the retained profile and indexer are

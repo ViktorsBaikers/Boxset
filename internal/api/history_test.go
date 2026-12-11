@@ -219,6 +219,107 @@ func TestHistoryComposition(t *testing.T) {
 	})
 }
 
+// TestHistoryOutcome proves the registered history route's wire projection of
+// a series-plural outcome: both episode associations, their required parts,
+// and the row's own fields survive serialization untouched.
+func TestHistoryOutcome(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var seriesTitle, episodeA, episodeB, partA, partB int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `INSERT INTO title (metadata_id, kind, name)
+			VALUES ('tvdb:9501','series','Plural Wire Show') RETURNING id`).Scan(&seriesTitle); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO episode (title_id, ord, season, number, air_precision)
+			VALUES (?, 1, 1, 1, 'unknown') RETURNING id`, seriesTitle).Scan(&episodeA); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO episode (title_id, ord, season, number, air_precision)
+			VALUES (?, 2, 1, 2, 'unknown') RETURNING id`, seriesTitle).Scan(&episodeB); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO episode_required_part
+			(id, title_id, episode_id, revision, label, evidence) VALUES (1, ?, ?, 1, 'main', '{}') RETURNING id`,
+			seriesTitle, episodeA).Scan(&partA); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO episode_required_part
+			(id, title_id, episode_id, revision, label, evidence) VALUES (2, ?, ?, 1, 'main', '{}') RETURNING id`,
+			seriesTitle, episodeB).Scan(&partB); err != nil {
+			return err
+		}
+		_, err := queue.ImportHistory(ctx, tx, queue.HistoryEntry{
+			Kind: queue.HistoryImportedSource, TitleID: seriesTitle,
+			ImportedIdentity: "wire-plural", ImportedMaterial: "wire-material",
+			EventTime: 700, ObservedAt: 701, Outcome: queue.HistoryImported,
+			Detail: queue.ImportedDetail{
+				Origin:   queue.ImportedOrigin{Source: "manual", SourceID: "wire-plural", SourceRevision: "3"},
+				Release:  queue.ImportedReleaseFacts{Title: "Plural Wire Show"},
+				Download: queue.ImportedDownloadFacts{Client: "cinema"},
+				Mappings: []queue.ImportedMapping{
+					{EpisodeID: &episodeA, RequiredPartID: &partA, FilePath: "wire.mkv", Evidence: "source"},
+					{EpisodeID: &episodeB, RequiredPartID: &partB, FilePath: "wire.mkv", Evidence: "source"},
+				},
+			},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	New(mux, &historyService{machine: queue.NewMachine(db)})
+	t.Run("SeriesPluralWire", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, Prefix+"/activity/history?titleId="+strconv.FormatInt(seriesTitle, 10), nil)
+		r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: []string{auth.RightLibraryManage}}))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("history = %d %s", w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", got)
+		}
+		raw := w.Body.String()
+		for _, want := range []string{
+			`"episodeId":` + strconv.FormatInt(episodeA, 10),
+			`"episodeId":` + strconv.FormatInt(episodeB, 10),
+			`"requiredPartId":` + strconv.FormatInt(partA, 10),
+			`"requiredPartId":` + strconv.FormatInt(partB, 10),
+			`"importedMaterial":"wire-material"`,
+			`"outcome":"imported"`,
+			`"filePath":"wire.mkv"`,
+		} {
+			if !strings.Contains(raw, want) {
+				t.Fatalf("wire body missing %s: %s", want, raw)
+			}
+		}
+		var page queue.HistoryPage
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != 1 || len(page.Items) != 1 {
+			t.Fatalf("page = %+v, want the one series row", page)
+		}
+		row := page.Items[0]
+		if row.TitleID != seriesTitle || row.EventTime != 700 || row.ObservedAt != 701 ||
+			row.Outcome != queue.HistoryImported || row.Detail.Origin.SourceRevision != "3" {
+			t.Fatalf("row = %+v origin %+v", row, row.Detail.Origin)
+		}
+		m := row.Detail.Mappings
+		if len(m) != 2 || *m[0].EpisodeID != episodeA || *m[1].EpisodeID != episodeB ||
+			*m[0].RequiredPartID != partA || *m[1].RequiredPartID != partB ||
+			m[0].FilePath != "wire.mkv" || m[1].FilePath != "wire.mkv" {
+			t.Fatalf("mappings = %+v", m)
+		}
+	})
+}
+
 type activityFake struct {
 	fakeService
 	err error
