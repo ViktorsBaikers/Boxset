@@ -130,10 +130,11 @@ type MovieWantedPage struct {
 	Next               *MovieWantedTarget
 }
 
-// ReadWantedMovieStates reads one keyset page of movies whose selected primary
-// slot is monitored and whose stored media state is exactly the requested
-// known fact. Unknown states, unmonitored rows and other libraries never become
-// wanted rows; the count and the page share one predicate in the query source.
+// ReadWantedMovieStates reads one keyset page of movies with any monitored
+// slot of the addressed membership whose stored media state is exactly the
+// requested known fact. Unknown states, unmonitored rows and other libraries
+// never become wanted rows; the count and the page share one predicate in the
+// query source.
 func ReadWantedMovieStates(ctx context.Context, tx *sql.Tx, q MovieWantedQuery) (MovieWantedPage, error) {
 	if q.LibraryID <= 0 {
 		return MovieWantedPage{}, errors.New("decision: positive library id")

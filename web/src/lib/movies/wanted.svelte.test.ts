@@ -250,10 +250,36 @@ test('next page sends the opaque cursor', async () => {
 	await cleanup();
 });
 
+test('previous from page three returns to page two', async () => {
+	fixture({
+		pages: (url) => {
+			const cursor = url.searchParams.get('cursor');
+			if (cursor === 'next-2') return wanted([movie(3, 'Third')]);
+			if (cursor === 'next-1') return wanted([movie(2, 'Second')], 'next-2');
+			return wanted([movie(1, 'The Matrix')], 'next-1');
+		}
+	});
+	await render(Layout, { props: { children: Page as unknown as Snippet } });
+	await expect.element(page.getByText('The Matrix')).toBeVisible();
+	await userEvent.click(await page.getByRole('button', { name: 'Next page' }).element());
+	await expect.element(page.getByText('Second')).toBeVisible();
+	await userEvent.click(await page.getByRole('button', { name: 'Next page' }).element());
+	await expect.element(page.getByText('Third')).toBeVisible();
+	await userEvent.click(await page.getByRole('button', { name: 'Previous page' }).element());
+	await expect.element(page.getByText('Second')).toBeVisible();
+	const cursors = http.fixture.requests
+		.filter((url) => url.pathname === '/api/v1/movies/wanted')
+		.map((url) => url.searchParams.get('cursor'));
+	expect(cursors).toEqual([null, 'next-1', 'next-2', 'next-1']);
+	await cleanup();
+});
+
 test('row search triggers each configured indexer through the served search', async () => {
 	fixture({});
 	await mount();
-	await userEvent.click(await page.getByRole('button', { name: 'Search releases' }).element());
+	await userEvent.click(
+		await page.getByRole('button', { name: 'Search releases for The Matrix' }).element()
+	);
 	await expect.element(page.getByText('Search finished for The Matrix.')).toBeVisible();
 	expect(http.fixture.searches).toEqual(['4:The Matrix']);
 	await cleanup();

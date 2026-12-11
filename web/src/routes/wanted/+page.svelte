@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import { createQuery } from '@tanstack/svelte-query';
 	import {
 		ApiError,
@@ -48,6 +49,7 @@
 
 	let kind = $state<MovieWantedKind>('missing');
 	let cursor = $state('');
+	let cursorStack = $state<string[]>([]);
 	const page = createQuery(() => ({
 		queryKey: ['wanted', activeLibrary, kind, cursor],
 		queryFn: ({ signal }) =>
@@ -82,10 +84,25 @@
 		if (status === 403) return m.wanted_denied();
 		return m.wanted_error();
 	});
+	const sessionDenied = $derived.by(() => {
+		const status = current.error instanceof ApiError ? current.error.status : 0;
+		return status === 401 || status === 403;
+	});
 
 	function selectKind(nextKind: MovieWantedKind) {
 		kind = nextKind;
 		cursor = '';
+		cursorStack = [];
+	}
+
+	function nextPage() {
+		cursorStack = [...cursorStack, cursor];
+		cursor = next;
+	}
+
+	function previousPage() {
+		cursor = cursorStack[cursorStack.length - 1] ?? '';
+		cursorStack = cursorStack.slice(0, -1);
 	}
 
 	async function search(movie: Movie) {
@@ -240,6 +257,7 @@
 					onchange={(event) => {
 						libraryId = Number(event.currentTarget.value);
 						cursor = '';
+						cursorStack = [];
 					}}
 					disabled={libraryList.length < 2}
 				>
@@ -270,6 +288,9 @@
 		<Status>{m.wanted_loading()}</Status>
 	{:else if current.isError}
 		<Status tone="fault">{failure}</Status>
+		{#if !sessionDenied}
+			<Button variant="ghost" onclick={() => void current.refetch()}>{m.wanted_retry()}</Button>
+		{/if}
 	{:else if !canRead}
 		<Status tone="fault">{m.wanted_denied()}</Status>
 	{:else if libraries.isPending}
@@ -278,7 +299,10 @@
 		<Status tone="fault">{m.wanted_error()}</Status>
 		<Button variant="ghost" onclick={() => void libraries.refetch()}>{m.wanted_retry()}</Button>
 	{:else if activeLibrary === undefined}
-		<Status>{m.wanted_empty()}</Status>
+		<Status>{m.wanted_no_libraries()}</Status>
+		<a class="text-control text-ink underline decoration-rule" href={resolve('/library')}
+			>{m.wanted_no_libraries_action()}</a
+		>
 	{:else if page.isPending}
 		<Status>{m.wanted_loading()}</Status>
 	{:else if page.isError}
@@ -302,7 +326,10 @@
 				{#each items as movie (movie.slotId)}
 					<li class="flex min-w-0 flex-wrap items-center justify-between gap-3 py-3">
 						<div class="flex min-w-0 flex-col">
-							<a class="truncate text-body text-ink hover:underline" href="/movies/{movie.id}">
+							<a
+								class="truncate text-body text-ink hover:underline"
+								href={resolve('/movies/[id]', { id: String(movie.id) })}
+							>
 								{movie.name || m.library_unavailable()}
 							</a>
 							<p class="text-label text-ink-muted">
@@ -315,11 +342,13 @@
 						<div class="flex flex-wrap items-center gap-2">
 							<a
 								class="rounded-control border border-rule px-3 py-2 text-control text-ink hover:border-rule-strong"
-								href="/movies/{movie.id}">{m.wanted_open()}</a
+								href={resolve('/movies/[id]', { id: String(movie.id) })}
+								aria-label={m.wanted_open_for({ title: movie.name })}>{m.wanted_open()}</a
 							>
 							{#if canSearch}
 								<Button
 									variant="default"
+									aria-label={m.wanted_search_for({ title: movie.name })}
 									disabled={searching !== null || sourceList.length === 0}
 									onclick={() => void search(movie)}
 								>
@@ -434,12 +463,12 @@
 					>
 				{/if}
 			{/if}
-			<nav class="flex justify-between gap-3" aria-label={m.wanted_kind_label()}>
+			<nav class="flex justify-between gap-3" aria-label={m.wanted_pagination_label()}>
 				{#if cursor}
-					<Button variant="ghost" onclick={() => (cursor = '')}>{m.wanted_previous()}</Button>
+					<Button variant="ghost" onclick={previousPage}>{m.wanted_previous()}</Button>
 				{/if}
 				{#if next}
-					<Button variant="default" onclick={() => (cursor = next)}>{m.wanted_next()}</Button>
+					<Button variant="default" onclick={nextPage}>{m.wanted_next()}</Button>
 				{/if}
 			</nav>
 		{/if}

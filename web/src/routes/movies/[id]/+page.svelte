@@ -13,6 +13,7 @@
 		session
 	} from '../../../lib/api';
 	import Review from '../../../lib/movies/review.svelte';
+	import Button from '../../../lib/ui/Button.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -131,6 +132,31 @@
 		if (status === 403) return m.library_denied();
 		return m.movie_detail_error();
 	});
+	const sessionDenied = $derived.by(() => {
+		const status = current.error instanceof ApiError ? current.error.status : 0;
+		return status === 401 || status === 403;
+	});
+	const detailDenied = $derived.by(() => {
+		const status = detail.error instanceof ApiError ? detail.error.status : 0;
+		return status === 401 || status === 403;
+	});
+	const pageTitle = $derived.by(() => {
+		if (detail.data?.name) return detail.data.name;
+		if (sessionDenied || detailDenied) return m.movie_detail_denied();
+		const status = detail.error instanceof ApiError ? detail.error.status : 0;
+		if (!validId || status === 404) return m.movie_detail_not_found();
+		return m.movie_detail_title();
+	});
+	function formatSize(bytes: number): string {
+		const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+		let value = bytes;
+		let unit = 0;
+		while (value >= 1024 && unit < units.length - 1) {
+			value /= 1024;
+			unit++;
+		}
+		return unit === 0 ? `${value} ${units[unit]}` : `${value.toFixed(1)} ${units[unit]}`;
+	}
 
 	let detailPosterFailure = $state('');
 	let detailPosterURL = $state('');
@@ -207,7 +233,7 @@
 	}
 </script>
 
-<svelte:head><title>{detail.data?.name ?? m.library_title()} · {m.app_name()}</title></svelte:head>
+<svelte:head><title>{pageTitle} · {m.app_name()}</title></svelte:head>
 
 <main class="mx-auto flex w-full max-w-4xl flex-col gap-6 px-4 py-8">
 	<a class="text-control text-ink underline decoration-rule" href={resolve('/library')}
@@ -219,12 +245,18 @@
 		<Status>{m.movie_detail_loading()}</Status>
 	{:else if current.isError}
 		<Status tone="fault">{m.movie_detail_error()}</Status>
+		{#if !sessionDenied}
+			<Button variant="ghost" onclick={() => void current.refetch()}>{m.search_retry()}</Button>
+		{/if}
 	{:else if !canRead}
 		<Status tone="fault">{m.library_denied()}</Status>
 	{:else if detail.isPending}
 		<Status>{m.movie_detail_loading()}</Status>
 	{:else if detail.isError}
 		<Status tone="fault">{failure}</Status>
+		{#if !detailDenied}
+			<Button variant="ghost" onclick={() => void detail.refetch()}>{m.search_retry()}</Button>
+		{/if}
 	{:else if detail.data}
 		{@const movie = detail.data}
 		<header class="flex flex-col gap-4 sm:flex-row sm:items-start">
@@ -240,7 +272,7 @@
 					{movie.name || m.movie_name_unavailable()}{#if movie.year}
 						({movie.year}){/if}
 				</h1>
-				<p class="text-body text-ink-muted">{movie.overview}</p>
+				<p class="text-body text-ink-muted">{movie.overview || m.movie_overview_unavailable()}</p>
 				{#if detailPosterFailure}
 					<p role="status" class="text-data text-ink-muted">{detailPosterFailure}</p>
 				{/if}
@@ -260,11 +292,13 @@
 			</div>
 			<div>
 				<dt class="text-label text-ink-muted">{m.movie_detail_profile()}</dt>
-				<dd class="text-ink">{movie.profile}</dd>
+				<dd class="text-ink">{movie.profile || m.library_unavailable()}</dd>
 			</div>
 			<div>
 				<dt class="text-label text-ink-muted">{m.movie_detail_size()}</dt>
-				<dd class="text-ink">{movie.sizeBytes}</dd>
+				<dd class="text-ink">
+					{movie.sizeBytes > 0 ? formatSize(movie.sizeBytes) : m.library_unavailable()}
+				</dd>
 			</div>
 		</dl>
 		<Review

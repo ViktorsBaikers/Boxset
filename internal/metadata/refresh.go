@@ -102,10 +102,10 @@ func (c *Client) RefreshMovie(ctx context.Context, req MovieRefreshRequest) (Mov
 		if !current.eligible(now) && !current.reacquirable() {
 			return ErrRightsUnavailable
 		}
-		if current.configuration > 0 && binding.ConfigurationRevision != current.configuration {
+		if req.ExpectedConfiguration > 0 && current.configuration > 0 && binding.ConfigurationRevision != current.configuration {
 			return ErrStaleRefresh
 		}
-		if current.representation != "" && binding.Representation != current.representation {
+		if req.ExpectedRepresentation != "" && current.representation != "" && binding.Representation != current.representation {
 			return ErrStaleRefresh
 		}
 		if err := applyMovieFactsAt(ctx, tx, req.TitleID, facts, binding, now); err != nil {

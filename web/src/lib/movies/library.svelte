@@ -227,7 +227,7 @@
 				onclick={() => (view = view === 'table' ? 'grid' : 'table')}
 				aria-pressed={view === 'grid'}
 			>
-				{view === 'table' ? m.library_view_grid() : m.library_view_table()}
+				{m.library_view_grid()}
 			</Button>
 			{#if editable}
 				<Button variant="primary" onclick={() => (adding = !adding)}>{m.library_add()}</Button>

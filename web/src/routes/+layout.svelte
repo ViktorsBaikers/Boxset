@@ -50,14 +50,31 @@
 	// values its own session response carries, and the client invalidates through this
 	// one QueryClient, never a second instance.
 	onMount(() => {
+		const seenSuffixes: number[] = [confirmation];
 		const projection = () => {
 			const queries = queryClient.getQueryCache().findAll({ queryKey: ['access'] });
 			// The home reader can move the shared counter without a DOM event (its
-			// Retry button); adopt its next suffix so both readers stay on the one key.
-			for (const query of queries) {
-				const suffix = query.queryKey[1];
-				if (typeof suffix === 'number' && suffix === confirmation + 1) confirmation = suffix;
-			}
+			// Retry button). Adopt the largest suffix it is actively fetching, even
+			// after several bumps since our last pass; a settled suffix adopts only
+			// at exactly confirmation + 1, so far-future settled keys seeded in the
+			// shared cache (e.g. 901/902) never move this reader.
+			const suffixes = queries
+				.map((query) => query.queryKey[1])
+				.filter((suffix): suffix is number => typeof suffix === 'number');
+			const fetchingMax = Math.max(
+				confirmation,
+				...queries
+					.filter(
+						(query) =>
+							typeof query.queryKey[1] === 'number' &&
+							!seenSuffixes.includes(query.queryKey[1] as number) &&
+							query.state.fetchStatus === 'fetching'
+					)
+					.map((query) => query.queryKey[1] as number)
+			);
+			for (const suffix of suffixes) seenSuffixes.push(suffix);
+			if (fetchingMax > confirmation) confirmation = fetchingMax;
+			else if (suffixes.includes(confirmation + 1)) confirmation = confirmation + 1;
 			let confirmed: Session | undefined;
 			for (const query of queries) {
 				const data = query.state.data as Access | undefined;
@@ -72,22 +89,26 @@
 				startEvents(identity, queryClient);
 				break;
 			}
-			readySession = confirmed;
-			if (confirmed) return;
-			// A confirmation in flight is not a lost identity: the stream waits for the
-			// authoritative answer instead of being ended by every refetch it starts.
-			if (queries.some((query) => query.state.fetchStatus === 'fetching')) return;
-			// A settled authorization refusal is the only loss that ends the shared
-			// stream for every tab. No access query left means this tab only left its
-			// route, and a public lifecycle state or a network error is not a loss.
-			if (
-				queries.some((query) => {
-					const error = query.state.error;
-					return error instanceof ApiError && (error.status === 401 || error.status === 403);
-				})
-			)
+			if (confirmed) {
+				readySession = confirmed;
+				return;
+			}
+			// A confirmation in flight is not a lost identity: retain the last
+			// confirmed session so an in-flight bump never closes the Shell; the
+			// stream likewise waits for the authoritative answer.
+			const fetching = queries.some((query) => query.state.fetchStatus === 'fetching');
+			if (fetching) return;
+			// A settled authorization refusal is the only loss that clears the
+			// session and ends the shared stream for every tab. A public lifecycle
+			// state or a network error retains the last confirmed session.
+			const refused = queries.some((query) => {
+				const error = query.state.error;
+				return error instanceof ApiError && (error.status === 401 || error.status === 403);
+			});
+			if (refused) {
+				readySession = undefined;
 				stopEvents();
-			else leaveEvents();
+			} else leaveEvents();
 		};
 		const unsubscribe = queryClient.getQueryCache().subscribe(projection);
 		// A closing document is this tab leaving: without the signal its port would stay

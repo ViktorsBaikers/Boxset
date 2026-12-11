@@ -599,9 +599,17 @@ func (d *realDocker) Exec(ctx context.Context, id string, stdin []byte, args ...
 	cmd := exec.CommandContext(ctx, d.bin, append([]string{"exec", "-i", id}, args...)...)
 	cmd.Env = d.env()
 	cmd.Stdin = bytes.NewReader(stdin)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+	w := &capWriter{limit: dockerOutCap}
+	cmd.Stdout = w
+	cmd.Stderr = w
 	err := cmd.Run()
 	code := 0
 	if err != nil {
@@ -611,7 +619,7 @@ func (d *realDocker) Exec(ctx context.Context, id string, stdin []byte, args ...
 			return "", -1, err
 		}
 	}
-	out := buf.String()
+	out := w.buf.String()
 	if len(out) > 64<<10 {
 		out = out[:64<<10]
 	}
