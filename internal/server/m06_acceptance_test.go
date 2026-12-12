@@ -4,11 +4,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -245,6 +247,140 @@ func TestM06TorznabSourceReach(t *testing.T) {
 		reloaded.Seeders != first.Seeders || reloaded.Torrent.MinimumRatio != first.Torrent.MinimumRatio ||
 		reloaded.Torrent.MinimumSeedTime != first.Torrent.MinimumSeedTime {
 		t.Fatalf("reloaded torrent facts = %+v torrent=%+v seeders=%+v, want the SAME emitted evidence", reloaded, reloaded.Torrent, reloaded.Seeders)
+	}
+}
+
+// TestM06PullSourceReach drives the real manager pull through the actual
+// Server: reviewed preview, apply through the same configured writer,
+// unmanaged fields retained, exact replay converged, a changed manager
+// answer reported as a bounded conflict, and the applied state still held
+// after the installation is reopened. No manager secret is ever shown.
+func TestM06PullSourceReach(t *testing.T) {
+	var mu sync.Mutex
+	body := `[{"name":"Neutral A","implementation":"Newznab","fields":[{"name":"baseUrl","value":"http://a.test"},{"name":"apiPath","value":"/api/v2"},{"name":"apiKey","value":"manager-key-2"}]},{"name":"Neutral New","implementation":"Torznab","fields":[{"name":"baseUrl","value":"http://new.test"},{"name":"apiPath","value":"/api"},{"name":"apiKey","value":"new-secret-9"}]}]`
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/indexer" || r.Header.Get("X-Api-Key") != "manager-key" {
+			http.Error(w, "refused", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		_, _ = fmt.Fprint(w, body)
+	}))
+	defer manager.Close()
+
+	dir := t.TempDir()
+	db, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	srv.Attach(Backend{DB: db, Indexer: source, SchemaVersion: 4, Version: "test"})
+
+	existing, err := srv.SaveIndexer(t.Context(), api.IndexerInput{
+		Key: "neutral-a", Name: "Neutral A", Kind: "newznab", BaseURL: "http://a.test",
+		APIPath: "/api", APIKey: "original-key", APILimit: 10, APIWindowSeconds: 60,
+		GrabLimit: 7, GrabWindowSeconds: 120,
+	}, 0)
+	if err != nil {
+		t.Fatalf("save existing: %v", err)
+	}
+	if existing.Key != "neutral-a" || existing.APIPath != "/api" {
+		t.Fatalf("existing = %+v", existing)
+	}
+	preview, err := srv.PreviewIndexerPull(t.Context(), api.IndexerPull{BaseURL: manager.URL, APIKey: "manager-key"})
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	if preview.ID == "" || preview.ID != preview.Digest || preview.Total == 0 || preview.Actionable == 0 {
+		t.Fatalf("preview = %+v", preview)
+	}
+	if shown := fmt.Sprintf("%+v", preview); strings.Contains(shown, "original-key") || strings.Contains(shown, "manager-key") || strings.Contains(shown, "new-secret-9") {
+		t.Fatalf("preview leaked a secret: %s", shown)
+	}
+	apply := api.IndexerPullApply{
+		BaseURL: manager.URL, APIKey: "manager-key", PreviewID: preview.ID, Digest: preview.Digest,
+		ManagerRevision: preview.ManagerRevision, LocalRevision: preview.LocalRevision,
+		SchemaRevision: preview.SchemaRevision, TargetCount: preview.TargetCount,
+		TargetRevision: preview.TargetRevision,
+	}
+	applied, err := srv.ApplyIndexerPull(t.Context(), apply)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if applied.Applied != 2 || applied.Unchanged != 0 {
+		t.Fatalf("apply = %+v", applied)
+	}
+	list, err := srv.ListIndexers(t.Context())
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list = %+v %v", list, err)
+	}
+	for _, item := range list {
+		switch item.Name {
+		case "Neutral A":
+			if item.APIPath != "/api/v2" || item.APILimit != 10 || item.GrabWindowSeconds != 120 {
+				t.Fatalf("updated A lost its unmanaged fields: %+v", item)
+			}
+		case "Neutral New":
+			if item.Kind != "torznab" || item.Enabled {
+				t.Fatalf("created New = %+v", item)
+			}
+		default:
+			t.Fatalf("unexpected source %+v", item)
+		}
+	}
+	if shown := fmt.Sprintf("%+v", list); strings.Contains(shown, "original-key") || strings.Contains(shown, "manager-key-2") || strings.Contains(shown, "new-secret-9") {
+		t.Fatalf("list leaked a secret: %s", shown)
+	}
+
+	// The exact reviewed request after a lost response converges, no write.
+	replayed, err := srv.ApplyIndexerPull(t.Context(), apply)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if replayed.Applied != 0 || replayed.Unchanged != 2 {
+		t.Fatalf("replay = %+v", replayed)
+	}
+
+	// A manager answer that changed after review is one bounded conflict;
+	// the caller previews again instead of a corrective push loop.
+	mu.Lock()
+	body = strings.Replace(body, "/api/v2", "/api/v3", 1)
+	mu.Unlock()
+	if _, err := srv.ApplyIndexerPull(t.Context(), apply); !errors.Is(err, indexer.ErrPullConflict) {
+		t.Fatalf("changed manager apply err = %v, want pull conflict", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	restarted, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenedSource := indexer.New(reopened, client, secret.New(reopened, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	restarted.Attach(Backend{DB: reopened, Indexer: reopenedSource, SchemaVersion: 4, Version: "test"})
+	afterRestart, err := restarted.ListIndexers(t.Context())
+	if err != nil || len(afterRestart) != 2 {
+		t.Fatalf("reopened list = %+v %v", afterRestart, err)
+	}
+	for _, item := range afterRestart {
+		if item.Name == "Neutral A" && (item.APIPath != "/api/v2" || item.APILimit != 10 || item.GrabWindowSeconds != 120) {
+			t.Fatalf("reopened A = %+v", item)
+		}
 	}
 }
 
