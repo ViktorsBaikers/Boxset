@@ -358,6 +358,40 @@ func countRows(t *testing.T, db *store.DB, query string, args ...any) int {
 	return n
 }
 
+// otherGrabActor creates a second user, logs it in and returns its actor, so
+// a test can drive an operation as a principal other than the grab owner.
+func otherGrabActor(t *testing.T, fx *grabFixture) auth.Actor {
+	t.Helper()
+	if _, err := auth.CreateUser(t.Context(), fx.db, fx.hasher, "other", "correct horse battery", auth.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	other, _, _, err := auth.NewSetup(fx.db, fx.hasher, fx.dir).Sessions().Login(t.Context(), "other", "correct horse battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return auth.ActorOf(other)
+}
+
+// TestGrabReconcileRefusesOtherActor proves a grab submitted by another
+// principal creates no intent or submission and never reaches the client.
+func TestGrabReconcileRefusesOtherActor(t *testing.T) {
+	fx := newGrabFixture(t)
+	driver := &fakeDriver{}
+	svc := fx.service(t, &fakeFetcher{body: []byte(validNZB)}, driverOf(driver))
+	if _, err := svc.Grab(t.Context(), otherGrabActor(t, fx), fx.request()); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("other-actor grab = %v, want ErrInvalidRequest", err)
+	}
+	if driver.addCount() != 0 {
+		t.Fatalf("refused grab reached the client %d times", driver.addCount())
+	}
+	if n := countRows(t, fx.db, `SELECT count(*) FROM grab_intent`); n != 0 {
+		t.Fatalf("refused grab created %d intents, want 0", n)
+	}
+	if n := countRows(t, fx.db, `SELECT count(*) FROM grab_submission`); n != 0 {
+		t.Fatalf("refused grab created %d submissions, want 0", n)
+	}
+}
+
 // insertExecution records one durable execution binding for the exact operation
 // a request will name.
 func insertExecution(t *testing.T, db *store.DB, execution Execution, scope executionScope, operationID int64) {

@@ -105,3 +105,34 @@ func TestReconcileMissingItemStaysUnknown(t *testing.T) {
 		t.Fatalf("missing item reconcile = %+v adds=%d locates=%d", reconciled, driver.addCount(), driver.lookupCount())
 	}
 }
+
+// TestGrabReconcileActorRefused proves reconciliation of an unknown
+// submission by another principal is refused before the driver is touched,
+// and leaves the submission unknown.
+func TestGrabReconcileActorRefused(t *testing.T) {
+	fx := newGrabFixture(t)
+	driver := &fakeDriver{addErr: &outbound.Error{Reason: "mutation_timeout", Unknown: true}}
+	svc := fx.service(t, &fakeFetcher{body: []byte(validNZB)}, driverOf(driver))
+	receipt, err := svc.Grab(t.Context(), fx.actor, fx.request())
+	if !errors.Is(err, ErrUnknownOutcome) || receipt.State != "unknown" {
+		t.Fatalf("grab = %+v, %v", receipt, err)
+	}
+	if driver.addCount() != 1 || driver.lookupCount() != 0 {
+		t.Fatalf("unknown grab adds=%d locates=%d, want 1/0", driver.addCount(), driver.lookupCount())
+	}
+	if _, err := svc.Reconcile(t.Context(), otherGrabActor(t, fx), receipt.SelectedWorkID); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("other-actor reconcile = %v, want ErrInvalidRequest", err)
+	}
+	if driver.addCount() != 1 || driver.lookupCount() != 0 {
+		t.Fatalf("refused reconcile touched the driver adds=%d locates=%d, want 1/0", driver.addCount(), driver.lookupCount())
+	}
+	var state string
+	if err := fx.db.Read(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRowContext(t.Context(), `SELECT state FROM grab_submission`).Scan(&state)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state != "unknown" {
+		t.Fatalf("submission after refused reconcile = %q, want unknown", state)
+	}
+}
