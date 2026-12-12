@@ -123,6 +123,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/bin/scope": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve the actual bin scope for one root */
+        post: operations["resolveBinScope"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files/catalogue": {
         parameters: {
             query?: never;
@@ -1195,6 +1212,40 @@ export interface components {
             url: string;
             /** Format: int32 */
             width: number;
+        };
+        BinExclusion: {
+            candidate: string;
+            excluded: boolean;
+            known: boolean;
+        };
+        BinScope: {
+            /** Format: int64 */
+            binDevice?: number;
+            binExists: boolean;
+            binPath?: string;
+            binRelativePath?: string;
+            crossFilesystemWarning: boolean;
+            mode: string;
+            /** Format: int64 */
+            observedAt: number;
+            readers: components["schemas"]["ReaderWitness"][] | null;
+            reason?: string;
+            /** Format: int64 */
+            rootDevice?: number;
+            rootDigest?: string;
+            rootPath: string;
+            sameFilesystem: boolean;
+            state: string;
+        };
+        BinScopeInputBody: {
+            candidates?: string[] | null;
+            centralBinPath?: string;
+            nestedBinRel?: string;
+            rootPath: string;
+        };
+        BinScopeReport: {
+            exclusions: components["schemas"]["BinExclusion"][] | null;
+            scope: components["schemas"]["BinScope"];
         };
         BlocklistEntry: {
             /** Format: int64 */
@@ -2416,6 +2467,13 @@ export interface components {
             review: boolean;
             state: string;
         };
+        ReaderWitness: {
+            evidence: string;
+            mechanism: string;
+            reader: string;
+            runtimeProved: boolean;
+            version: string;
+        };
         Receipt: {
             clientId: string;
             /** Format: int64 */
@@ -3555,6 +3613,84 @@ export interface operations {
             };
             /** @description Too Many Requests */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    resolveBinScope: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BinScopeInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BinScopeReport"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -2,7 +2,7 @@
 // generated openapi-fetch client to the files routes. No second fetch
 // wrapper is allowed.
 import { afterEach, expect, test } from 'vitest';
-import { catalogue, diagnosePath, previewTransfer, scanCatalogue } from '../api';
+import { catalogue, diagnosePath, previewTransfer, resolveBinScope, scanCatalogue } from '../api';
 
 const original = globalThis.fetch;
 
@@ -59,5 +59,15 @@ test('transfer preview posts the admission request to the generated route', asyn
 		destinationPath: 'b.mkv',
 		sizeBytes: 1234,
 		mode: 'auto'
+	});
+});
+
+test('bin scope posts the configured route to the generated scope route', async () => {
+	const calls = record();
+	await resolveBinScope({ rootPath: '/media', candidates: ['.boxset-recycle/x.mkv'] });
+	expect(calls[0]).toMatchObject({ method: 'POST', path: '/api/v1/files/bin/scope' });
+	expect(JSON.parse(calls[0].body)).toEqual({
+		rootPath: '/media',
+		candidates: ['.boxset-recycle/x.mkv']
 	});
 });

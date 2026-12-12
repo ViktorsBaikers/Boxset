@@ -18,6 +18,8 @@ type FilesService interface {
 	ScanCatalogue(ctx context.Context, rootPath string) (files.Generation, error)
 	DiagnosePath(ctx context.Context, rootPath string) (files.PathReport, error)
 	PreviewTransfer(ctx context.Context, in files.AdmissionInput) (files.TransferPreview, error)
+	ResolveBinScope(ctx context.Context, in files.BinScopeInput) (files.BinScope, error)
+	Excludes(scope files.BinScope, candidate string) (bool, bool)
 }
 
 // CatalogueOutput is the active inventory view.
@@ -159,6 +161,64 @@ func filesProblem(err error) error {
 	return NewProblem(http.StatusInternalServerError, "internal_error")
 }
 
+// BinScopeInput resolves one actual bin scope, optionally judging
+// candidate paths against it.
+type BinScopeInput struct {
+	Body struct {
+		RootPath       string   `json:"rootPath" minLength:"1" maxLength:"2048"`
+		CentralBinPath string   `json:"centralBinPath,omitempty" maxLength:"2048"`
+		NestedBinRel   string   `json:"nestedBinRel,omitempty" maxLength:"1024"`
+		Candidates     []string `json:"candidates,omitempty" maxItems:"512"`
+	}
+}
+
+// BinExclusion is one candidate's exclusion verdict under a scope.
+type BinExclusion struct {
+	Candidate string `json:"candidate"`
+	Excluded  bool   `json:"excluded"`
+	Known     bool   `json:"known"`
+}
+
+// BinScopeReport is the resolved scope plus per-candidate verdicts.
+type BinScopeReport struct {
+	Scope      files.BinScope `json:"scope"`
+	Exclusions []BinExclusion `json:"exclusions"`
+}
+
+// BinScopeOutput wraps the report.
+type BinScopeOutput struct {
+	Body BinScopeReport
+}
+
+func (h *handlers) resolveBinScope(ctx context.Context, in *BinScopeInput) (*BinScopeOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, ok := h.svc.(FilesService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	scope, err := svc.ResolveBinScope(ctx, files.BinScopeInput{
+		RootPath: in.Body.RootPath, CentralBinPath: in.Body.CentralBinPath,
+		NestedBinRel: in.Body.NestedBinRel,
+	})
+	if err != nil {
+		return nil, filesProblem(err)
+	}
+	report := BinScopeReport{Scope: scope, Exclusions: []BinExclusion{}}
+	for _, candidate := range in.Body.Candidates {
+		excluded, known := svc.Excludes(scope, candidate)
+		report.Exclusions = append(report.Exclusions, BinExclusion{
+			Candidate: candidate, Excluded: excluded, Known: known,
+		})
+	}
+	return &BinScopeOutput{Body: report}, nil
+}
+
 // filesOperations registers the read-only catalogue surface: read the last
 // complete inventory, or run one bounded rooted scan that only activates
 // on a complete pass.
@@ -176,6 +236,17 @@ func filesOperations(h *handlers) []operation {
 		http.StatusServiceUnavailable:  {"draining", "recovering"},
 	}
 	return []operation{
+		{
+			op:       huma.Operation{OperationID: "resolveBinScope", Method: http.MethodPost, Path: Prefix + "/files/bin/scope", Summary: "Resolve the actual bin scope for one root", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.resolveBinScope) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: map[int][]string{
+				http.StatusBadRequest:          {"body_invalid", "secret_in_url"},
+				http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+				http.StatusForbidden:           {"forbidden"},
+				http.StatusUnprocessableEntity: {"validation_failed"},
+				http.StatusServiceUnavailable:  {"draining", "recovering"},
+			},
+		},
 		{
 			op:       huma.Operation{OperationID: "previewTransfer", Method: http.MethodPost, Path: Prefix + "/files/transfer/preview", Summary: "Preview one truthful transfer admission", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.previewTransfer) }, class: ClassPrincipal, right: auth.RightLibraryRead,

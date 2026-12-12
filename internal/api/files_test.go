@@ -37,6 +37,14 @@ func (c composedFiles) PreviewTransfer(ctx context.Context, in files.AdmissionIn
 	return c.svc.PreviewTransfer(ctx, in)
 }
 
+func (c composedFiles) ResolveBinScope(ctx context.Context, in files.BinScopeInput) (files.BinScope, error) {
+	return c.svc.ResolveBinScope(ctx, in)
+}
+
+func (c composedFiles) Excludes(scope files.BinScope, candidate string) (bool, bool) {
+	return c.svc.Excludes(scope, candidate)
+}
+
 func filesHTTPServer(t *testing.T, rights ...string) *httptest.Server {
 	t.Helper()
 	dir := t.TempDir()
@@ -142,6 +150,28 @@ func TestM07CatalogueHTTP(t *testing.T) {
 		"sizeBytes": 1, "mode": "copy", "expectedRootDigest": "stale",
 	}, &preview); code != http.StatusOK || preview.Mode != "none" || preview.Reason != "root_changed" {
 		t.Fatalf("stale preview = %d %+v, want root_changed refusal", code, preview)
+	}
+
+	var binReport BinScopeReport
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/files/bin/scope", map[string]any{
+		"rootPath":   root,
+		"candidates": []string{".boxset-recycle/movie-placeholder", "Movie.2024.mkv"},
+	}, &binReport); code != http.StatusOK {
+		t.Fatalf("bin scope = %d %+v", code, binReport)
+	}
+	if binReport.Scope.Mode != "default" || binReport.Scope.State != "resolved" || len(binReport.Exclusions) != 2 {
+		t.Fatalf("bin report = %+v", binReport)
+	}
+	if !binReport.Exclusions[0].Excluded || !binReport.Exclusions[0].Known {
+		t.Fatalf("bin member verdict = %+v, want excluded+known", binReport.Exclusions[0])
+	}
+	if binReport.Exclusions[1].Excluded {
+		t.Fatalf("library media verdict = %+v, want not excluded", binReport.Exclusions[1])
+	}
+	for _, w := range binReport.Scope.Readers {
+		if w.RuntimeProved {
+			t.Fatalf("reader witness %+v claims runtime proof", w)
+		}
 	}
 
 	// A principal without the manage right is refused before any scan.

@@ -91,6 +91,8 @@ export type CatalogueGeneration = components['schemas']['Generation'];
 export type CatalogueObservation = components['schemas']['Observation'];
 export type PathReport = components['schemas']['PathReport'];
 export type TransferPreview = components['schemas']['TransferPreview'];
+export type BinScope = components['schemas']['BinScope'];
+export type BinScopeReport = components['schemas']['BinScopeReport'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -254,6 +256,24 @@ export async function status(signal?: AbortSignal): Promise<Status> {
 	let result;
 	try {
 		result = await client.GET('/api/v1/system/status', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type BinScopeInput = {
+	rootPath: string;
+	centralBinPath?: string;
+	nestedBinRel?: string;
+	candidates?: string[];
+};
+
+export async function resolveBinScope(input: BinScopeInput): Promise<BinScopeReport> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/files/bin/scope', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

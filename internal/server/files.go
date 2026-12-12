@@ -36,6 +36,24 @@ func (s *Server) PreviewTransfer(ctx context.Context, in files.AdmissionInput) (
 	return b.Files.PreviewTransfer(ctx, in)
 }
 
+// ResolveBinScope is the FilesService bin-scope arm.
+func (s *Server) ResolveBinScope(ctx context.Context, in files.BinScopeInput) (files.BinScope, error) {
+	b := s.backend.Load()
+	if b == nil || b.Files == nil {
+		return files.BinScope{}, api.NewProblem(503, "recovering")
+	}
+	return b.Files.ResolveBinScope(ctx, in)
+}
+
+// Excludes is the FilesService exclusion arm over a resolved scope.
+func (s *Server) Excludes(scope files.BinScope, candidate string) (bool, bool) {
+	b := s.backend.Load()
+	if b == nil || b.Files == nil {
+		return false, false
+	}
+	return b.Files.Excludes(scope, candidate)
+}
+
 // ScanCatalogue is the FilesService scan arm: one bounded rooted inventory
 // that only activates on a complete pass.
 func (s *Server) ScanCatalogue(ctx context.Context, rootPath string) (files.Generation, error) {
