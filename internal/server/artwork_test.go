@@ -6,17 +6,24 @@ import (
 	"database/sql"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/child"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/media"
+	"github.com/ViktorsBaikers/Boxset/internal/metadata"
+	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -267,4 +274,135 @@ func TestArtworkImageCacheControlTemporary(t *testing.T) {
 	if len(image.Body.Bytes()) == 0 {
 		t.Fatal("temporary image has no bytes")
 	}
+}
+
+// jpegEncoderFake encodes one real JPEG variant so browser proof paints
+// decodable pixels (the shared fake's AVIF-prefix bytes are not images).
+type jpegEncoderFake struct{ data []byte }
+
+func (f jpegEncoderFake) Encode(_ context.Context, source io.Reader, kind media.Kind, attempt child.AttemptID) (media.Batch, error) {
+	data, err := io.ReadAll(source)
+	if err != nil {
+		return media.Batch{}, err
+	}
+	sum := sha256.Sum256(f.data)
+	return media.Batch{
+		AttemptID: attempt, Kind: kind, SourceSHA256: sha256.Sum256(data),
+		Variants: []media.Variant{
+			{Width: 200, Height: 200, Codec: media.CodecJPEG, Bytes: f.data, SHA256: sum},
+			{Width: 400, Height: 400, Codec: media.CodecJPEG, Bytes: f.data, SHA256: sum},
+		},
+	}, nil
+}
+
+// TestArtworkBrowser is the T10 selector for AC-003/AC-005/AC-006 browser
+// proof: the real production server and built SPA in Chromium. It runs
+// only under BOXSET_ARTWORK_BROWSER=1 (the dev-run browser environment),
+// so the ordinary suite stays hermetic; the inline Playwright script
+// needs no spec file. It proves a final poster paints with visible TMDB
+// attribution at fixed 2:3 geometry with no layout shift.
+func TestArtworkBrowser(t *testing.T) {
+	if os.Getenv("BOXSET_ARTWORK_BROWSER") != "1" {
+		t.Skip("set BOXSET_ARTWORK_BROWSER=1 in the browser-proof environment")
+	}
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	setup := auth.NewSetup(db, auth.NewHasher(), dir)
+	if _, err := setup.Arm(ctx, "synthetic-artwork-browser-token"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setup.Create(ctx, auth.Verifier("synthetic-artwork-browser-token"), "owner", "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	owner := library.New(db)
+	libraryID, err := owner.AddLibrary(ctx, library.LibrarySpec{
+		Name:     "Movies",
+		Defaults: library.LibraryDefaults{NamingLanguage: "en", SearchLanguage: "en", Profile: "HD-1080p"},
+		Template: []library.TemplateSlot{{Key: "movie", Primary: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.AddMembership(ctx, library.MembershipRequest{
+		LibraryID: libraryID, MetadataID: "tmdb:603", Kind: "movie", Name: "The Matrix",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE title SET poster_path = '/matrix.jpg' WHERE metadata_id = 'tmdb:603'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rights := &posterRightsFixture{}
+	rights.eligible.Store(true)
+	publisher, err := media.NewPublisher(db, filepath.Join(dir, "cache", "artwork"), "", rights, &artworkSourceFake{data: testServerJPEG(t)}, jpegEncoderFake{data: testServerJPEG(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = publisher.Close() })
+	s, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Attach(Backend{
+		Setup: setup, DB: db, Library: owner, Artwork: publisher,
+		Metadata:      metadata.NewClient(db, nil, secret.New(db, dir), metadata.Config{}),
+		SchemaVersion: store.SchemaVersion, RestoreEpoch: 1,
+		Version: "test", LocalBypass: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+	})
+	s.SetState(Ready)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = s.Serve(ln) }()
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.Shutdown(shutdownCtx)
+	})
+
+	runCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "bun", "-e", `
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+const browser = await chromium.launch({ headless: true });
+try {
+  const page = await browser.newPage();
+  await page.goto(process.env.S5_DEV_URL + 'library');
+  const img = page.locator('img[src*="/artwork/1/poster/"]').first();
+  await page.waitForFunction((sel) => { const el = document.querySelector(sel); return el && el.complete && el.naturalWidth > 0; }, 'img[src*="/artwork/1/poster/"]', { timeout: 30000 });
+  const natural = await img.evaluate((el) => el.naturalWidth);
+  assert.ok(natural > 0, 'final poster did not paint');
+  const box = await img.boundingBox();
+  assert.ok(box && box.width > 0, 'poster has no geometry');
+  const ratio = box.height / box.width;
+  assert.ok(ratio > 1.4 && ratio < 1.6, 'poster geometry shifted: ratio ' + ratio);
+  const caption = await page.locator('figcaption').first().innerText();
+  assert.ok(caption.includes('TMDB'), 'attribution missing: ' + caption);
+  console.log('ARTWORK-BROWSER-PASS natural=' + natural + ' ratio=' + ratio.toFixed(2));
+} finally {
+  await browser.close();
+}
+`)
+	cmd.Dir = filepath.Join("..", "..", "web")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Env = append(os.Environ(), "S5_DEV_URL=http://"+ln.Addr().String()+"/")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("artwork browser: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "ARTWORK-BROWSER-PASS") {
+		t.Fatalf("artwork browser output lacks pass marker:\n%s", output)
+	}
+	t.Logf("ARTWORK-BROWSER-PASS %s", strings.TrimSpace(strings.Split(string(output), "ARTWORK-BROWSER-PASS")[1]))
 }

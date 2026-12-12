@@ -56,3 +56,19 @@ test('malformed, truncated and oversize hashes are refused before decoding', () 
 	expect(decodeThumbHashBase64('A'.repeat(35))).toBeNull();
 	expect(decodeThumbHashBase64('A'.repeat(35) + '===')).toBeNull();
 });
+
+// The Go encoder's output for a synthetic red→blue gradient, decoded by
+// the shipped TS decoder: cross-implementation agreement, not a
+// self-round-trip.
+test('go-encoded gradient decodes red-left blue-right in the TS decoder', () => {
+	const image = decodeThumbHashBase64('FfYC9Kh4eWePh4h3iIiPiPiIeA==');
+	expect(image).not.toBeNull();
+	expect(image!.width).toBeGreaterThan(image!.height);
+	const row = Math.floor(image!.height / 2) * image!.width;
+	const left = row * 4;
+	const right = (row + image!.width - 1) * 4;
+	expect(image!.rgba[left]).toBeGreaterThan(180);
+	expect(image!.rgba[left + 2]).toBeLessThan(90);
+	expect(image!.rgba[right + 2]).toBeGreaterThan(180);
+	expect(image!.rgba[right]).toBeLessThan(90);
+});
