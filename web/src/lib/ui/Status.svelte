@@ -9,7 +9,7 @@
 <!-- A live region that carries its state in text and in a shape (a dashed ring for
      information, a triangle for a fault, a tick when done). -->
 <p
-	role="status"
+	role={tone === 'fault' ? 'alert' : 'status'}
 	class={[
 		'flex items-start gap-3',
 		tone === 'fault' ? 'text-fault' : tone === 'done' ? 'text-ink' : 'text-ink-muted'

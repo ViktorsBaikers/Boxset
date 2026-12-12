@@ -2905,7 +2905,10 @@ func TestSeriesBrowser(t *testing.T) {
 		t.Fatalf("slots = %+v, err %v", slots, err)
 	}
 	slotID := int64(slots[0].ID)
-	preview, err := in.s.PreviewSeriesScope(ctx, titleID, library.ScopeChange{
+	delegateCtx := auth.WithActor(
+		auth.WithPrincipal(ctx, auth.Principal{Rights: []string{auth.RightLibraryManage}}),
+		auth.ActorOf(auth.Session{User: auth.User{ID: 1}, Credential: "cookie"}))
+	preview, err := in.s.PreviewSeriesScope(delegateCtx, titleID, library.ScopeChange{
 		SlotID: slotID,
 		Target: library.TargetScope{Kind: library.TargetSeries},
 		Preset: library.PresetAll, FutureRule: library.FutureRule{Kind: library.FutureNone},
@@ -2914,7 +2917,7 @@ func TestSeriesBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := in.s.ApplySeriesScope(ctx, titleID, int64(preview.ID), preview.Revision, "browser-apply-1"); err != nil {
+	if _, err := in.s.ApplySeriesScope(delegateCtx, titleID, int64(preview.ID), preview.Revision, "browser-apply-1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3044,6 +3047,12 @@ func TestSeriesBrowser(t *testing.T) {
 	if authority.Health.AuthorityRevision <= 0 || authority.Health.ExpiresAt != earliest+3600 {
 		t.Fatalf("authority health = %+v, want source revision and expiry", authority.Health)
 	}
+	if authority.Provider != "tmdb" || authority.ProviderID != "101" {
+		t.Fatalf("authority provider = %q/%q, want tmdb/101 on the wire", authority.Provider, authority.ProviderID)
+	}
+	if !strings.Contains(string(authBody), `"provider":"tmdb"`) || !strings.Contains(string(authBody), `"providerId":"101"`) {
+		t.Fatalf("authority wire lacks provider fields: %s", authBody)
+	}
 	if len(authority.Slots) != 1 || authority.Slots[0].SlotID != slotID || authority.Slots[0].Scope == nil ||
 		authority.Slots[0].Scope.Revision <= 0 {
 		t.Fatalf("authority slots = %+v, want the applied scope at slot %d", authority.Slots, slotID)
@@ -3127,6 +3136,19 @@ func TestSeriesBrowser(t *testing.T) {
 				t.Fatalf("conditional row resurrects air = %+v", row)
 			}
 		}
+	}
+
+	// A metadata read failure other than absence must propagate, never
+	// masquerade as the unavailable health default.
+	if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE series_authority SET source_health = ? WHERE title_id = ?`, `{"state":123}`, titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	brokenResp, brokenBody := get(authorityPath, cookie)
+	if brokenResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("broken authority = %d %s, want propagated 500", brokenResp.StatusCode, brokenBody)
 	}
 }
 

@@ -91,6 +91,9 @@ func (l *Library) DispatchFollow(ctx context.Context, principal ScopePrincipal, 
 	}
 	var out FollowDispatch
 	err := l.db.Write(ctx, func(tx *sql.Tx) error {
+		if err := l.authorize(ctx, tx); err != nil {
+			return err
+		}
 		var titleID, slotID, revision, selectedCount int64
 		var payloadText, selectedDigest string
 		var sealed int64

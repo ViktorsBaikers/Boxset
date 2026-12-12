@@ -313,17 +313,14 @@ func headerDenied(eligibility, origin string, expires sql.NullInt64, evaluatedAt
 	return expires.Valid && evaluatedAt >= expires.Int64
 }
 
-// readHeaderGate reads the title header and the active episode observation
-// headers of this title inside the read snapshot. It reads header columns
-// only; no payload column of any observation is touched before admission.
-func readHeaderGate(ctx context.Context, tx *sql.Tx, titleID, evaluatedAt int64, episodeIDs []int64) (headerGate, error) {
-	gate := headerGate{denied: map[int64]bool{}}
-	// Title facet header: the selected provider link of this title.
+// readTitleHeaderGate folds the title facet header (the selected provider
+// links of this title) into gate and reports whether any link denies.
+func readTitleHeaderGate(ctx context.Context, tx *sql.Tx, titleID, evaluatedAt int64, gate *headerGate) (bool, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT eligibility, origin, expires_at FROM series_provider_link
 		WHERE title_id = ?`, titleID)
 	if err != nil {
-		return gate, err
+		return false, err
 	}
 	titleDenied := false
 	for rows.Next() {
@@ -331,7 +328,7 @@ func readHeaderGate(ctx context.Context, tx *sql.Tx, titleID, evaluatedAt int64,
 		var expires sql.NullInt64
 		if err := rows.Scan(&eligibility, &origin, &expires); err != nil {
 			_ = rows.Close()
-			return gate, err
+			return false, err
 		}
 		if headerDenied(eligibility, origin, expires, evaluatedAt) {
 			titleDenied = true
@@ -341,34 +338,83 @@ func readHeaderGate(ctx context.Context, tx *sql.Tx, titleID, evaluatedAt int64,
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return gate, err
+		return false, err
 	}
 	_ = rows.Close()
-	for _, id := range episodeIDs {
-		var eligibility, origin string
-		var expires sql.NullInt64
-		err := tx.QueryRowContext(ctx, `
-			SELECT o.eligibility, o.origin, o.expires_at
+	return titleDenied, nil
+}
+
+// readEpisodeHeaderGate folds the active observation headers of episodeIDs
+// into gate through batched IN queries instead of one query per episode.
+func readEpisodeHeaderGate(ctx context.Context, tx *sql.Tx, titleID, evaluatedAt int64, episodeIDs []int64, gate *headerGate, titleDenied bool) error {
+	type obsHeader struct {
+		eligibility, origin string
+		expires             sql.NullInt64
+	}
+	found := make(map[int64]obsHeader, len(episodeIDs))
+	for start := 0; start < len(episodeIDs); start += 900 {
+		end := min(start+900, len(episodeIDs))
+		chunk := episodeIDs[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, titleID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := tx.QueryContext(ctx, `
+			SELECT a.episode_id, o.eligibility, o.origin, o.expires_at
 			FROM episode_metadata_active a JOIN episode_metadata_observation o
 			  ON o.id = a.observation_id AND o.revision = a.observation_revision
-			WHERE a.episode_id = ? AND a.title_id = ?`, id, titleID).
-			Scan(&eligibility, &origin, &expires)
-		if errors.Is(err, sql.ErrNoRows) {
+			WHERE a.title_id = ? AND a.episode_id IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			var h obsHeader
+			if err := rows.Scan(&id, &h.eligibility, &h.origin, &h.expires); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			found[id] = h
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+	}
+	for _, id := range episodeIDs {
+		h, ok := found[id]
+		if !ok {
 			continue
 		}
-		if err != nil {
-			return gate, err
-		}
-		if titleDenied || headerDenied(eligibility, origin, expires, evaluatedAt) {
+		if titleDenied || headerDenied(h.eligibility, h.origin, h.expires, evaluatedAt) {
 			gate.denied[id] = true
 		} else {
-			gate.noteDeadline(expires)
+			gate.noteDeadline(h.expires)
 		}
 	}
 	if titleDenied {
 		for _, id := range episodeIDs {
 			gate.denied[id] = true
 		}
+	}
+	return nil
+}
+
+// readHeaderGate reads the title header and the active episode observation
+// headers of this title inside the read snapshot. It reads header columns
+// only; no payload column of any observation is touched before admission.
+func readHeaderGate(ctx context.Context, tx *sql.Tx, titleID, evaluatedAt int64, episodeIDs []int64) (headerGate, error) {
+	gate := headerGate{denied: map[int64]bool{}}
+	titleDenied, err := readTitleHeaderGate(ctx, tx, titleID, evaluatedAt, &gate)
+	if err != nil {
+		return gate, err
+	}
+	if err := readEpisodeHeaderGate(ctx, tx, titleID, evaluatedAt, episodeIDs, &gate, titleDenied); err != nil {
+		return gate, err
 	}
 	return gate, nil
 }
@@ -538,13 +584,17 @@ func (l *Library) Wanted(ctx context.Context, in WantedQuery) (WantedPage, error
 		}
 		defer func() { _ = rows.Close() }()
 		type rawRow struct {
-			row          WantedRow
-			slotState    string
-			storedState  string
-			storedReason sql.NullString
-			airValue     int64
-			obsPresent   bool
-			obsAir       Air
+			row            WantedRow
+			slotState      string
+			storedState    string
+			storedReason   sql.NullString
+			airValue       int64
+			obsPresent     bool
+			obsAir         Air
+			obsID          sql.NullInt64
+			obsEligibility sql.NullString
+			obsOrigin      sql.NullString
+			obsExpires     sql.NullInt64
 		}
 		var raw []rawRow
 		for rows.Next() {
@@ -554,7 +604,7 @@ func (l *Library) Wanted(ctx context.Context, in WantedQuery) (WantedPage, error
 			var desired, available, remaining int64
 			if err := rows.Scan(&r.row.EpisodeID, &r.row.RowRevision, &r.row.Season, &r.row.Number,
 				&r.row.Air.Precision, &date, &utc, &zone, &desired, &available, &remaining,
-				&r.slotState, &obsPrecision, &obsDate, &obsUTC, &obsZone, &r.storedState, &r.storedReason); err != nil {
+				&r.slotState, &obsPrecision, &obsDate, &obsUTC, &obsZone, &r.obsID, &r.obsEligibility, &r.obsOrigin, &r.obsExpires, &r.storedState, &r.storedReason); err != nil {
 				return err
 			}
 			r.row.TitleID = q.titleID
@@ -578,13 +628,25 @@ func (l *Library) Wanted(ctx context.Context, in WantedQuery) (WantedPage, error
 		// Air order was already gated in SQL (wantedDeniedSQL folds the
 		// same header denial into rank/value), so rows here only drop to
 		// the unavailable union when their facet is removed.
-		ids := make([]int64, len(raw))
-		for i, r := range raw {
-			ids[i] = r.row.EpisodeID
-		}
-		gate, err := readHeaderGate(ctx, tx, q.titleID, q.evaluatedAt, ids)
+		gate := headerGate{denied: map[int64]bool{}}
+		titleDenied, err := readTitleHeaderGate(ctx, tx, q.titleID, q.evaluatedAt, &gate)
 		if err != nil {
 			return err
+		}
+		for _, r := range raw {
+			if !r.obsID.Valid {
+				continue
+			}
+			if titleDenied || headerDenied(r.obsEligibility.String, r.obsOrigin.String, r.obsExpires, q.evaluatedAt) {
+				gate.denied[r.row.EpisodeID] = true
+			} else {
+				gate.noteDeadline(r.obsExpires)
+			}
+		}
+		if titleDenied {
+			for _, r := range raw {
+				gate.denied[r.row.EpisodeID] = true
+			}
 		}
 		limit := q.limit
 		hasMore := len(raw) > limit
@@ -751,7 +813,7 @@ func wantedAfter(where string, args []any, q wantedQueryNorm, after wantedCursor
 const wantedPageColumns = `w.episode_id, w.row_revision, e.season, e.number,
 	w.air_precision, w.air_source_date, w.air_utc_seconds, w.air_source_zone,
 	w.desired, w.available, w.remaining, COALESCE(se.state, '')
-	, o.air_precision, o.air_source_date, o.air_utc_seconds, o.air_source_zone, w.state, w.reason`
+	, o.air_precision, o.air_source_date, o.air_utc_seconds, o.air_source_zone, o.id, o.eligibility, o.origin, o.expires_at, w.state, w.reason`
 
 func wantedPageQuery(q wantedQueryNorm, after wantedCursorBody, hasAfter bool) (string, []any) {
 	// The caller binds title, slot, season first; the facet/cursor args from
@@ -806,10 +868,38 @@ func wantedStateForSync(desired, available, partial bool, released Fact[bool], s
 	return state, reason
 }
 
+// wantedSyncContext carries the title-level facts every row sync of one
+// title shares: the mapping revision and whether the title header denies.
+type wantedSyncContext struct {
+	mapping     int64
+	titleDenied bool
+}
+
+func readWantedSyncContext(ctx context.Context, tx *sql.Tx, titleID, evaluatedAt int64) (wantedSyncContext, error) {
+	mapping, err := scopeMappingRevision(ctx, tx, titleID)
+	if err != nil {
+		return wantedSyncContext{}, err
+	}
+	gate := headerGate{denied: map[int64]bool{}}
+	titleDenied, err := readTitleHeaderGate(ctx, tx, titleID, evaluatedAt, &gate)
+	if err != nil {
+		return wantedSyncContext{}, err
+	}
+	return wantedSyncContext{mapping: mapping, titleDenied: titleDenied}, nil
+}
+
 // syncSeriesWantedRow recomputes one projection row from base facts. It
 // writes only on a real change: an identical row keeps its revision and the
 // write is skipped, so a no-op sync churns nothing.
 func syncSeriesWantedRow(ctx context.Context, tx *sql.Tx, titleID, slotID, episodeID, evaluatedAt int64, zone string) (bool, error) {
+	sc, err := readWantedSyncContext(ctx, tx, titleID, evaluatedAt)
+	if err != nil {
+		return false, err
+	}
+	return syncSeriesWantedRowScoped(ctx, tx, titleID, slotID, episodeID, evaluatedAt, zone, sc)
+}
+
+func syncSeriesWantedRowScoped(ctx context.Context, tx *sql.Tx, titleID, slotID, episodeID, evaluatedAt int64, zone string, sc wantedSyncContext) (bool, error) {
 	var monitored int64
 	var slotState string
 	err := tx.QueryRowContext(ctx, `SELECT monitored, state FROM slot_episode WHERE slot_id = ? AND episode_id = ? AND title_id = ?`,
@@ -831,11 +921,7 @@ func syncSeriesWantedRow(ctx context.Context, tx *sql.Tx, titleID, slotID, episo
 		return false, err
 	}
 	setAirScalars(&ep.Air, utc, date, zoneCol)
-	mapping, err := scopeMappingRevision(ctx, tx, titleID)
-	if err != nil {
-		return false, err
-	}
-	covered, total, err := coverageParts(ctx, tx, titleID, slotID, episodeID, mapping)
+	covered, total, err := coverageParts(ctx, tx, titleID, slotID, episodeID, sc.mapping)
 	if err != nil {
 		return false, err
 	}
@@ -853,23 +939,22 @@ func syncSeriesWantedRow(ctx context.Context, tx *sql.Tx, titleID, slotID, episo
 	remaining := desired && !available
 	// Header gate at sync time decides the stored reason; the read gate
 	// re-derives the facet per snapshot regardless of this stored reason.
-	gate, err := readHeaderGate(ctx, tx, titleID, evaluatedAt, []int64{episodeID})
-	if err != nil {
-		return false, err
-	}
-	denied := gate.denied[episodeID]
+	denied := sc.titleDenied
 	var obsAir *Air
-	var oPrec, oDate, oZone sql.NullString
-	var oUTC sql.NullInt64
+	var oPrec, oDate, oZone, oEligibility, oOrigin sql.NullString
+	var oUTC, oExpires sql.NullInt64
 	err = tx.QueryRowContext(ctx, `
-		SELECT o.air_precision, o.air_source_date, o.air_utc_seconds, o.air_source_zone
+		SELECT o.air_precision, o.air_source_date, o.air_utc_seconds, o.air_source_zone, o.eligibility, o.origin, o.expires_at
 		FROM episode_metadata_active a JOIN episode_metadata_observation o
 		  ON o.id = a.observation_id AND o.revision = a.observation_revision
-		WHERE a.episode_id = ? AND a.title_id = ?`, episodeID, titleID).Scan(&oPrec, &oDate, &oUTC, &oZone)
+		WHERE a.episode_id = ? AND a.title_id = ?`, episodeID, titleID).Scan(&oPrec, &oDate, &oUTC, &oZone, &oEligibility, &oOrigin, &oExpires)
 	if err == nil {
 		oa := Air{Precision: oPrec.String}
 		setAirScalars(&oa, oUTC, oDate, oZone)
 		obsAir = &oa
+		if headerDenied(oEligibility.String, oOrigin.String, oExpires, evaluatedAt) {
+			denied = true
+		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
@@ -965,9 +1050,13 @@ func SyncSeriesWantedProjection(ctx context.Context, tx *sql.Tx, titleID, slotID
 		titleID, slotID, slotID, titleID); err != nil {
 		return err
 	}
+	sc, err := readWantedSyncContext(ctx, tx, titleID, evaluatedAt)
+	if err != nil {
+		return err
+	}
 	changed := false
 	for _, id := range ids {
-		c, err := syncSeriesWantedRow(ctx, tx, titleID, slotID, id, evaluatedAt, evaluationZone)
+		c, err := syncSeriesWantedRowScoped(ctx, tx, titleID, slotID, id, evaluatedAt, evaluationZone, sc)
 		if err != nil {
 			return err
 		}

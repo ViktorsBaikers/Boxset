@@ -18,7 +18,8 @@ import (
 // proven against the real Library in the server integration tests.
 type seriesFakeService struct {
 	fakeService
-	gotOperationID int64
+	gotOperationID     int64
+	gotRefreshRevision *int64
 }
 
 func (s *seriesFakeService) AddSeries(context.Context, AddSeriesRequest) (SeriesOperation, error) {
@@ -84,7 +85,8 @@ func (s *seriesFakeService) ApplySeriesMapping(context.Context, int64, int64, in
 	return library.MappingOperation{ID: 42, Action: "series_mapping.apply", State: "succeeded"}, nil
 }
 
-func (s *seriesFakeService) RefreshSeries(context.Context, int64) (SeriesRefreshResult, error) {
+func (s *seriesFakeService) RefreshSeries(_ context.Context, _ int64, expectedRevision *int64) (SeriesRefreshResult, error) {
+	s.gotRefreshRevision = expectedRevision
 	return SeriesRefreshResult{TitleID: 7, Health: SourceHealth{State: "current"}}, nil
 }
 
@@ -157,6 +159,36 @@ func TestSeriesNativeContract(t *testing.T) {
 		w := seriesRequest(t, svc, http.MethodGet, "/api/v1/series/7/wanted?slotId=10&cursor=abc", "", read)
 		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "cursor_invalid") {
 			t.Fatalf("status = %d; body %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("an overflowing wanted season is refused as validation_failed", func(t *testing.T) {
+		svc := &seriesFakeService{}
+		w := seriesRequest(t, svc, http.MethodGet, "/api/v1/series/7/wanted?slotId=10&season=99999999999999999999", "", read)
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "validation_failed") {
+			t.Fatalf("status = %d; body %s", w.Code, w.Body.String())
+		}
+		w = seriesRequest(t, svc, http.MethodGet, "/api/v1/series/7/wanted?slotId=10&season=1234567", "", read)
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "validation_failed") {
+			t.Fatalf("seven-digit season status = %d; body %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("refresh threads the client expected revision and absent stays nil", func(t *testing.T) {
+		svc := &seriesFakeService{}
+		w := seriesRequest(t, svc, http.MethodPost, "/api/v1/series/7/refresh", `{"expectedRevision":5}`, manage)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d; body %s", w.Code, w.Body.String())
+		}
+		if svc.gotRefreshRevision == nil || *svc.gotRefreshRevision != 5 {
+			t.Fatalf("delegate revision = %v, want 5", svc.gotRefreshRevision)
+		}
+		w = seriesRequest(t, svc, http.MethodPost, "/api/v1/series/7/refresh", `{}`, manage)
+		if w.Code != http.StatusOK {
+			t.Fatalf("absent revision status = %d; body %s", w.Code, w.Body.String())
+		}
+		if svc.gotRefreshRevision != nil {
+			t.Fatalf("delegate revision = %d, want nil for absent", *svc.gotRefreshRevision)
 		}
 	})
 

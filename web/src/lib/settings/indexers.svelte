@@ -713,14 +713,14 @@
 				</div>
 				{#if preview}
 					<div class="flex flex-col gap-3 border-t border-rule pt-3">
-						<p class="text-body text-ink-muted">
-							{preview.actionable === 0
-								? m.settings_indexers_pull_empty()
-								: m.settings_indexers_pull_page({
-										shown: String(preview.changes.length),
-										total: String(preview.total)
-									})}
-						</p>
+						{#if preview.actionable > 0}
+							<p class="text-body text-ink-muted">
+								{m.settings_indexers_pull_page({
+									shown: String(preview.changes.length),
+									total: String(preview.total)
+								})}
+							</p>
+						{/if}
 						{#if preview.changes.length > 0}
 							<ul class="flex flex-col gap-2">
 								{#each preview.changes as change (`${change.sourceKey}:${change.field}`)}

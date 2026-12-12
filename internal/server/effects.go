@@ -1233,11 +1233,19 @@ func (s *Server) seriesBackend() (*Backend, error) {
 	return b, nil
 }
 
-func seriesSubject(ctx context.Context) string {
-	if actor, ok := auth.ActorFrom(ctx); ok && actor.Credential() != "" {
-		return actor.Credential()
+// seriesPrincipal derives the domain principal from the request authority:
+// the subject is the actor credential kind, and Manage holds exactly when
+// the guard-attached principal carries library:manage. A request without
+// either never gains capability here; the Library recheck decides use-time.
+func seriesPrincipal(ctx context.Context) library.ScopePrincipal {
+	p := library.ScopePrincipal{Manage: false}
+	if actor, ok := auth.ActorFrom(ctx); ok {
+		p.Subject = actor.Credential()
 	}
-	return "library"
+	if principal, ok := auth.PrincipalFrom(ctx); ok {
+		p.Manage = principal.Has(auth.RightLibraryManage)
+	}
+	return p
 }
 
 func (s *Server) publishSeries(ctx context.Context, b *Backend, titleID int64) {
@@ -1428,10 +1436,16 @@ func (s *Server) SeriesAuthority(ctx context.Context, titleID int64) (api.Series
 	}
 	out := api.SeriesAuthority{TitleID: titleID, Slots: make([]api.SeriesSlot, 0, len(slots))}
 	out.Health = api.SourceHealth{State: library.SourceUnavailable}
-	if stored, err := b.Library.ReadSeriesMetadata(ctx, titleID, time.Now()); err == nil {
+	stored, merr := b.Library.ReadSeriesMetadata(ctx, titleID, time.Now())
+	switch {
+	case merr == nil:
 		out.Health = apiHealthView(stored.Health)
 		out.Provider = stored.Observation.Series.Provider
 		out.ProviderID = stored.Observation.Series.ID
+	case errors.Is(merr, sql.ErrNoRows), errors.Is(merr, library.ErrSeriesRefreshUnsupported):
+		// No established source yet: the unavailable health above stands.
+	default:
+		return api.SeriesAuthority{}, merr
 	}
 	for _, slot := range slots {
 		view := api.SeriesSlot{SlotID: int64(slot.ID), Label: slot.Label, Profile: slot.Profile, Primary: slot.Primary}
@@ -1482,16 +1496,15 @@ func syncSeriesWanted(ctx context.Context, b *Backend, titleID, slotID int64) er
 	return nil
 }
 
-// Manage is asserted here because the HTTP handler already required
-// library:manage for this route, and the Library rechecks the actor's right
-// inside its write transaction; the principal carries the actor credential as
-// subject so the domain's own admission stays the permission truth.
+// The principal is derived from the request authority (seriesPrincipal):
+// the Library rechecks the actor's right inside its write transaction, and
+// the domain's own admission stays the permission truth.
 func (s *Server) PreviewSeriesScope(ctx context.Context, titleID int64, change library.ScopeChange) (library.ScopePreview, error) {
 	b, err := s.seriesBackend()
 	if err != nil {
 		return library.ScopePreview{}, err
 	}
-	return b.Library.PreviewScope(ctx, library.ScopePrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, change)
+	return b.Library.PreviewScope(ctx, seriesPrincipal(ctx), titleID, change)
 }
 
 func (s *Server) ApplySeriesScope(ctx context.Context, titleID, previewID, expectedRevision int64, requestID string) (library.ScopeOperation, error) {
@@ -1499,7 +1512,7 @@ func (s *Server) ApplySeriesScope(ctx context.Context, titleID, previewID, expec
 	if err != nil {
 		return library.ScopeOperation{}, err
 	}
-	op, err := b.Library.ApplyScope(ctx, library.ScopePrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, previewID, expectedRevision, requestID)
+	op, err := b.Library.ApplyScope(ctx, seriesPrincipal(ctx), titleID, previewID, expectedRevision, requestID)
 	if err == nil {
 		var slotID int64
 		if b.DB != nil {
@@ -1542,7 +1555,7 @@ func (s *Server) FollowSeries(ctx context.Context, titleID, scopeID int64) (api.
 	if b.Indexer == nil {
 		return api.SeriesFollow{}, library.ErrFollowDependency
 	}
-	dispatch, err := b.Library.DispatchFollow(ctx, library.ScopePrincipal{Subject: seriesSubject(ctx), Manage: true}, b.Indexer, s, scopeID)
+	dispatch, err := b.Library.DispatchFollow(ctx, seriesPrincipal(ctx), b.Indexer, s, scopeID)
 	if err != nil {
 		return api.SeriesFollow{}, err
 	}
@@ -1612,7 +1625,7 @@ func (s *Server) SeriesMappingResult(ctx context.Context, titleID, operationID i
 	if err != nil {
 		return library.MappingPreview{}, err
 	}
-	return b.Library.ReadMappingResult(ctx, library.MappingPrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, operationID, page)
+	return b.Library.ReadMappingResult(ctx, seriesPrincipal(ctx), titleID, operationID, page)
 }
 
 func (s *Server) SeriesMapping(ctx context.Context, titleID, previewID int64, page library.MappingPage) (library.MappingPreview, error) {
@@ -1620,7 +1633,7 @@ func (s *Server) SeriesMapping(ctx context.Context, titleID, previewID int64, pa
 	if err != nil {
 		return library.MappingPreview{}, err
 	}
-	return b.Library.ReadMapping(ctx, library.MappingPrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, previewID, page)
+	return b.Library.ReadMapping(ctx, seriesPrincipal(ctx), titleID, previewID, page)
 }
 
 func (s *Server) ReviewSeriesMapping(ctx context.Context, titleID, previewID, expectedRevision int64, decisions []library.MappingDecisionInput) (library.MappingPreview, error) {
@@ -1628,7 +1641,7 @@ func (s *Server) ReviewSeriesMapping(ctx context.Context, titleID, previewID, ex
 	if err != nil {
 		return library.MappingPreview{}, err
 	}
-	return b.Library.ReviewMapping(ctx, library.MappingPrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, previewID, expectedRevision, decisions)
+	return b.Library.ReviewMapping(ctx, seriesPrincipal(ctx), titleID, previewID, expectedRevision, decisions)
 }
 
 func (s *Server) ApplySeriesMapping(ctx context.Context, titleID, previewID, expectedRevision int64, requestID string) (library.MappingOperation, error) {
@@ -1636,7 +1649,7 @@ func (s *Server) ApplySeriesMapping(ctx context.Context, titleID, previewID, exp
 	if err != nil {
 		return library.MappingOperation{}, err
 	}
-	op, err := b.Library.ApplyMapping(ctx, library.MappingPrincipal{Subject: seriesSubject(ctx), Manage: true}, titleID, previewID, expectedRevision, requestID)
+	op, err := b.Library.ApplyMapping(ctx, seriesPrincipal(ctx), titleID, previewID, expectedRevision, requestID)
 	if err == nil {
 		slots, serr := b.Library.TitleSlots(ctx, library.TitleID(titleID))
 		if serr != nil {
@@ -1664,7 +1677,7 @@ func (s *Server) ApplySeriesMapping(ctx context.Context, titleID, previewID, exp
 // header admission first, then the decoded catalogue, then the atomic apply.
 // A failed fetch records the retained health through the same owner and never
 // advances a success checkpoint.
-func (s *Server) RefreshSeries(ctx context.Context, titleID int64) (api.SeriesRefreshResult, error) {
+func (s *Server) RefreshSeries(ctx context.Context, titleID int64, expectedRevision *int64) (api.SeriesRefreshResult, error) {
 	b, err := s.seriesBackend()
 	if err != nil {
 		return api.SeriesRefreshResult{}, err
@@ -1675,6 +1688,9 @@ func (s *Server) RefreshSeries(ctx context.Context, titleID int64) (api.SeriesRe
 	stored, err := b.Library.ReadSeriesMetadata(ctx, titleID, time.Now())
 	if err != nil {
 		return api.SeriesRefreshResult{}, err
+	}
+	if expectedRevision != nil && *expectedRevision != stored.Health.AuthorityRevision {
+		return api.SeriesRefreshResult{}, library.ErrSeriesRefreshStale
 	}
 	now := time.Now().UTC()
 	admission, err := b.Library.AdmitSeriesRefresh(ctx, library.SeriesAdmissionRequest{

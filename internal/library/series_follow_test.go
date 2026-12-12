@@ -525,6 +525,15 @@ func TestSeriesFollowConsumerDenials(t *testing.T) {
 			t.Fatalf("%s DispatchFollow: %v", dim.name, err)
 		}
 		world.exec(t, dim.mutate, dim.args...)
+		if dim.name == "retirement" {
+			scope, serr := world.lib.ReadSeriesScope(ctx, 1, 10)
+			if serr != nil {
+				t.Fatalf("retirement ReadSeriesScope: %v", serr)
+			}
+			if scope.StopReason != "retired" || scope.Follow != "stopped" {
+				t.Fatalf("retirement scope = %+v, want stopped with reason retired", scope)
+			}
+		}
 		guard := func(ctx context.Context) error {
 			return world.lib.RecheckFollowStep(ctx, dispatch.Work.ID, time.Unix(1000, 0), authority)
 		}

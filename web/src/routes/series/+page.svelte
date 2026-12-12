@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
+	import { resolve } from '$app/paths';
 	import {
 		ApiError,
 		addSeries,
@@ -112,6 +113,7 @@
 	// { cursor }: last extra page's cursor; '' means exhausted, so the
 	// first-page cursor never resurrects into another Load more.
 	let extraState = $state<{ cursor: string } | null>(null);
+	let loadMoreBusy = $state(false);
 	const rows = $derived([...(wanted.data?.items ?? []), ...extraRows]);
 	const nextCursor = $derived(wantedNextCursor(wanted.data?.nextCursor, extraState));
 
@@ -249,7 +251,8 @@
 	}
 
 	async function loadMoreWanted() {
-		if (titleId === undefined || activeSlot === undefined || !nextCursor) return;
+		if (loadMoreBusy || titleId === undefined || activeSlot === undefined || !nextCursor) return;
+		loadMoreBusy = true;
 		try {
 			const page = await seriesWanted(titleId, {
 				slotId: activeSlot,
@@ -259,6 +262,8 @@
 			extraState = { cursor: page.nextCursor ?? '' };
 		} catch (error) {
 			scopeError = errorWord(error, m.series_error());
+		} finally {
+			loadMoreBusy = false;
 		}
 	}
 
@@ -496,8 +501,14 @@
 
 	{#if current.isPending}
 		<Status>{m.series_loading()}</Status>
-	{:else if current.isError || !canRead}
+	{:else if current.isError}
 		<Status tone="fault">{failure}</Status>
+		<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a>
+		<Button variant="ghost" onclick={() => void current.refetch()}>{m.series_retry()}</Button>
+	{:else if !canRead}
+		<Status tone="fault">{m.series_denied()}</Status>
+		<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a>
+		<Button variant="ghost" onclick={() => void current.refetch()}>{m.series_retry()}</Button>
 	{:else}
 		{#if canManage && libraries.isPending}
 			<Status>{m.series_loading()}</Status>
@@ -505,7 +516,9 @@
 			<Status tone="fault">{deniedWord(libraries.error)}</Status>
 			<Button variant="ghost" onclick={() => void libraries.refetch()}>{m.series_retry()}</Button>
 		{:else if canManage && libraryList.length === 0}
-			<Status>{m.series_libraries_empty()}</Status>
+			<a class="text-control text-ink underline" href={resolve('/settings')}
+				>{m.series_libraries_empty()}</a
+			>
 		{:else if canManage}
 			<form onsubmit={submitAdd} class="flex flex-wrap items-end gap-3">
 				<label class="flex flex-col gap-1 text-control text-ink">
@@ -674,7 +687,7 @@
 								{m.series_showing_count({ shown: rows.length, total: wanted.data.total })}
 							</p>
 							{#if nextCursor}
-								<Button disabled={scopeBusy} onclick={() => void loadMoreWanted()}>
+								<Button disabled={scopeBusy || loadMoreBusy} onclick={() => void loadMoreWanted()}>
 									{m.series_load_more()}
 								</Button>
 							{/if}

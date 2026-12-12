@@ -35,7 +35,7 @@ type SeriesService interface {
 	SeriesMapping(context.Context, int64, int64, library.MappingPage) (library.MappingPreview, error)
 	ReviewSeriesMapping(context.Context, int64, int64, int64, []library.MappingDecisionInput) (library.MappingPreview, error)
 	ApplySeriesMapping(context.Context, int64, int64, int64, string) (library.MappingOperation, error)
-	RefreshSeries(context.Context, int64) (SeriesRefreshResult, error)
+	RefreshSeries(context.Context, int64, *int64) (SeriesRefreshResult, error)
 	TVDBAccess(context.Context) (metadata.TVDBAccess, error)
 	SaveTVDBAccess(context.Context, TVDBAccessRequest) (metadata.TVDBAccess, error)
 }
@@ -349,15 +349,18 @@ func wantedBool(s string) *bool {
 	return &v
 }
 
-func wantedSeason(s string) *int {
+func wantedSeason(s string) (*int, error) {
 	if s == "" {
-		return nil
+		return nil, nil
+	}
+	if len(s) > 6 {
+		return nil, library.ErrInvalidInput
 	}
 	n := 0
 	for _, r := range s {
 		n = n*10 + int(r-'0')
 	}
-	return &n
+	return &n, nil
 }
 
 type seriesWantedOutput struct {
@@ -472,7 +475,7 @@ type mappingApplyOutput struct {
 type seriesRefreshInput struct {
 	ID   int64 `path:"id" minimum:"1"`
 	Body struct {
-		ExpectedRevision int64 `json:"expectedRevision,omitempty" minimum:"0"`
+		ExpectedRevision *int64 `json:"expectedRevision,omitempty" minimum:"0"`
 	}
 }
 
@@ -557,9 +560,13 @@ func (h *handlers) getSeriesWanted(ctx context.Context, in *seriesWantedInput) (
 		}
 		cursor = parsed
 	}
+	season, serr := wantedSeason(in.Season)
+	if serr != nil {
+		return nil, seriesProblem(serr)
+	}
 	page, err := svc.WantedSeries(ctx, library.WantedQuery{
 		Cursor:  cursor,
-		TitleID: in.ID, SlotID: in.SlotID, Season: wantedSeason(in.Season),
+		TitleID: in.ID, SlotID: in.SlotID, Season: season,
 		Desired: wantedBool(in.Desired), Available: wantedBool(in.Available), Remaining: wantedBool(in.Remaining),
 		Cutoff: in.Cutoff, Sort: in.Sort, Direction: in.Direction, Limit: in.Limit,
 		EvaluationZone: in.EvaluationZone,
@@ -714,7 +721,7 @@ func (h *handlers) refreshSeries(ctx context.Context, in *seriesRefreshInput) (*
 	if err != nil {
 		return nil, err
 	}
-	result, err := svc.RefreshSeries(ctx, in.ID)
+	result, err := svc.RefreshSeries(ctx, in.ID, in.Body.ExpectedRevision)
 	if err != nil {
 		return nil, seriesProblem(err)
 	}

@@ -164,7 +164,7 @@ test('a wrong or replayed token keeps the username, clears the password and says
 	await userEvent.click(page.getByRole('button', { name: 'Create admin' }));
 
 	await expect
-		.element(page.getByRole('status'))
+		.element(page.getByRole('alert'))
 		.toHaveTextContent(
 			'That setup token is not valid. Print it again with the command above and paste the whole token.'
 		);
@@ -268,7 +268,7 @@ test('each other failure has its own plain message', async () => {
 		const { unmount } = await render(Layout, { props: { children: Page as unknown as Snippet } });
 		await fill(TOKEN, 'owner', PASSWORD);
 		await userEvent.click(page.getByRole('button', { name: 'Create admin' }));
-		await expect.element(page.getByRole('status')).toHaveTextContent(message);
+		await expect.element(page.getByRole('alert')).toHaveTextContent(message);
 		unmount();
 	}
 });

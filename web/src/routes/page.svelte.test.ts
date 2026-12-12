@@ -212,7 +212,7 @@ async function publicPending() {
 }
 
 async function required() {
-	await expect.element(page.getByRole('status')).toHaveTextContent('Sign in to check this Boxset.');
+	await expect.element(page.getByRole('alert')).toHaveTextContent('Sign in to check this Boxset.');
 	await expect
 		.element(page.getByRole('link', { name: 'Sign in' }))
 		.toHaveAttribute('href', '/sign-in');
@@ -228,7 +228,7 @@ async function expectSignOutUnconfirmed() {
 	await expect
 		.element(
 			page
-				.getByRole('status')
+				.getByRole('alert')
 				.filter({ hasText: 'Sign-out could not be confirmed. Retry to end this session.' })
 		)
 		.toHaveTextContent('Sign-out could not be confirmed. Retry to end this session.');
@@ -495,7 +495,7 @@ test('hiding an initial held confirmation cancels it and resume cannot publish i
 	await expect.element(page.getByRole('status')).toHaveTextContent('Loading Boxset…');
 	await expect.element(page.getByText('private-owner', { exact: true })).not.toBeInTheDocument();
 	fixture.confirmations[0]();
-	await expect.element(page.getByRole('status')).toHaveTextContent('Sign in to check this Boxset.');
+	await expect.element(page.getByRole('alert')).toHaveTextContent('Sign in to check this Boxset.');
 	await expect.element(page.getByText('private-owner', { exact: true })).not.toBeInTheDocument();
 	expect(calls.filter((path) => path === '/api/v1/session')).toHaveLength(2);
 });
@@ -537,7 +537,7 @@ for (const transition of ['visibility', 'offline'] as const) {
 		await expect.element(page.getByText('private-owner', { exact: true })).not.toBeInTheDocument();
 		fixture.confirmations[0]();
 		await expect
-			.element(page.getByRole('status'))
+			.element(page.getByRole('alert'))
 			.toHaveTextContent('Sign in to check this Boxset.');
 		await expect.element(page.getByText('private-owner', { exact: true })).not.toBeInTheDocument();
 	});
@@ -570,7 +570,7 @@ for (const state of ['starting', 'recovering']) {
 		fixture.state(state);
 		await page.getByRole('button', { name: 'Sign out' }).click();
 		await expect
-			.element(page.getByRole('status'))
+			.element(page.getByRole('alert'))
 			.toHaveTextContent('Sign-out could not be confirmed. Retry to end this session.');
 		await expect.element(page.getByText('private-owner', { exact: true })).not.toBeInTheDocument();
 		expect(goto).not.toHaveBeenCalled();
@@ -605,7 +605,7 @@ for (const outcome of [
 		await page.getByRole('button', { name: 'Sign out' }).click();
 		if (outcome === 'absent') {
 			await expect
-				.element(page.getByRole('status'))
+				.element(page.getByRole('alert'))
 				.toHaveTextContent('Sign-out could not be confirmed. Retry to end this session.');
 			expect(goto).not.toHaveBeenCalled();
 			await expect
@@ -617,7 +617,7 @@ for (const outcome of [
 			await page.getByRole('button', { name: 'Sign out' }).click();
 			await expect.poll(() => fixture.deletes()).toBe(2);
 			await expect
-				.element(page.getByRole('status'))
+				.element(page.getByRole('alert'))
 				.toHaveTextContent('Sign-out could not be confirmed. Retry to end this session.');
 			expect(goto).not.toHaveBeenCalled();
 			await expect(status()).rejects.toMatchObject({ status: 401, code: 'unauthenticated' });
@@ -625,7 +625,7 @@ for (const outcome of [
 		}
 		if (outcome !== 'expired') {
 			await expect
-				.element(page.getByRole('status'))
+				.element(page.getByRole('alert'))
 				.toHaveTextContent('Sign-out could not be confirmed. Retry to end this session.');
 			await expect
 				.element(page.getByText('private-owner', { exact: true }))
@@ -694,7 +694,7 @@ for (const mode of ['invalid-cue', 'disposal-failure', 'no-body'] as const) {
 			expect(cancelled).toBe(0);
 		} else {
 			await expect
-				.element(page.getByRole('status'))
+				.element(page.getByRole('alert'))
 				.toHaveTextContent(
 					'Boxset cannot be reached from this device. Check the connection, then try again.'
 				);
@@ -714,7 +714,7 @@ test('offline shows the reconnect message and a keyboard-reachable Retry that re
 
 	await expect.element(page.getByRole('heading', { name: 'You are offline' })).toBeVisible();
 	await expect
-		.element(page.getByRole('status'))
+		.element(page.getByRole('alert'))
 		.toHaveTextContent(
 			'Boxset cannot be reached from this device. Check the connection, then try again.'
 		);
@@ -779,7 +779,7 @@ test('a connectivity change after first paint swaps the public state', async () 
 	await expect.element(page.getByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
 	await publicPending();
 	release();
-	await expect.element(page.getByRole('status')).toHaveTextContent('Sign in to check this Boxset.');
+	await expect.element(page.getByRole('alert')).toHaveTextContent('Sign in to check this Boxset.');
 	expect(calls).toEqual(['/ping', '/ping', '/api/v1/session']);
 });
 

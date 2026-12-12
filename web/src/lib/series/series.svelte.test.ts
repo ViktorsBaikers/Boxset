@@ -1,20 +1,50 @@
+import type { Snippet } from 'svelte';
 import axe from 'axe-core';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, expect, test, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { cleanup, render } from 'vitest-browser-svelte';
 import {
 	wantedNextCursor,
 	type MappingPreview,
 	type ScopePreview,
-	type SeriesAuthority
+	type SeriesAuthority,
+	type SeriesWantedRow
 } from '../api';
 import SeriesAuthorityView from './SeriesAuthority.svelte';
 import SeriesMapping from './SeriesMapping.svelte';
 import SeriesScope from './SeriesScope.svelte';
 import TvdbAccess from './TvdbAccess.svelte';
 
+import Layout from '../../routes/+layout.svelte';
+import SeriesPage from '../../routes/series/+page.svelte';
+const http = vi.hoisted(() => {
+	const original = globalThis.fetch.bind(globalThis);
+	const fixture: { handle?: typeof fetch } = {};
+	globalThis.fetch = (...args) => {
+		const input = args[0];
+		const path = new URL(input instanceof Request ? input.url : String(input), location.href)
+			.pathname;
+		if (
+			fixture.handle &&
+			(path.endsWith('/api/v1/session') ||
+				path.endsWith('/api/v1/libraries') ||
+				path.includes('/api/v1/series/'))
+		)
+			return fixture.handle(...args);
+		return original(...args);
+	};
+	return {
+		fixture,
+		restore: () => {
+			globalThis.fetch = original;
+		}
+	};
+});
+
+afterAll(() => http.restore());
 afterEach(async () => {
 	await cleanup();
+	http.fixture.handle = undefined;
 });
 
 const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
@@ -28,6 +58,8 @@ async function expectNoAxeViolation() {
 
 const authority: SeriesAuthority = {
 	titleId: 7,
+	provider: 'tmdb',
+	providerId: '101',
 	health: { state: 'current' },
 	slots: [
 		{
@@ -54,6 +86,8 @@ test('SeriesAuthority renders slots, scopes and source health, and passes axe', 
 	await render(SeriesAuthorityView, { props: { authority } });
 	await expect.element(page.getByText(/current/)).toBeInTheDocument();
 	await expect.element(page.getByText(/all/)).toBeInTheDocument();
+	await expect.element(page.getByText(/Series facts come from TMDB/)).toBeInTheDocument();
+	await expect.element(page.getByRole('link', { name: 'View on TMDB' })).toBeInTheDocument();
 	await expectNoAxeViolation();
 });
 
@@ -286,4 +320,69 @@ test('wantedNextCursor never resurrects the first-page cursor after exhaustion',
 	expect(wantedNextCursor('first-token', { cursor: '' })).toBeUndefined();
 	expect(wantedNextCursor(undefined, null)).toBeUndefined();
 	expect(wantedNextCursor(undefined, { cursor: '' })).toBeUndefined();
+});
+
+test('series page Load more fetches and appends once on a double click', async () => {
+	let cursorFetches = 0;
+	const gate = Promise.withResolvers<void>();
+	const row = (episodeId: number, number: number): SeriesWantedRow => ({
+		titleId: 7,
+		slotId: 10,
+		episodeId,
+		rowRevision: 1,
+		season: 1,
+		number,
+		air: { precision: 'unknown', evidencePresent: false },
+		desired: true,
+		available: false,
+		remaining: true,
+		cutoffMet: { known: false, value: false },
+		released: { known: false, value: false },
+		state: 'unknown_air',
+		headerDenied: false
+	});
+	const wantedPage = (items: SeriesWantedRow[], nextCursor?: string) => ({
+		items,
+		total: 2,
+		counts: { desired: 2, available: 0, remaining: 2 },
+		collectionRevision: 5,
+		scopeRevision: 1,
+		mappingRevision: 1,
+		coverageRevision: 1,
+		authorityRevision: 1,
+		projectionVersion: 1,
+		queryFingerprint: 'synthetic',
+		changed: false,
+		...(nextCursor ? { nextCursor } : {})
+	});
+	http.fixture.handle = async (input, init) => {
+		const request =
+			input instanceof Request ? input : new Request(new URL(String(input), location.href), init);
+		const url = new URL(request.url);
+		if (url.pathname.endsWith('/api/v1/session'))
+			return Response.json({ rights: ['library:read', 'library:manage'] });
+		if (url.pathname.endsWith('/api/v1/libraries'))
+			return Response.json([{ id: 1, name: 'Series' }]);
+		if (url.pathname.endsWith('/authority')) return Response.json(authority);
+		if (url.pathname.endsWith('/wanted')) {
+			if (url.searchParams.get('cursor')) {
+				cursorFetches++;
+				await gate.promise;
+				return Response.json(wantedPage([row(2, 2)]));
+			}
+			return Response.json(wantedPage([row(1, 1)], 'tok1'));
+		}
+		return Response.json({}, { status: 404 });
+	};
+	await render(Layout, { props: { children: SeriesPage as unknown as Snippet } });
+	await userEvent.fill(page.getByLabelText('Title ID'), '7');
+	await userEvent.click(page.getByRole('button', { name: 'Open' }));
+	const loadMore = page.getByRole('button', { name: 'Load more' });
+	await expect.element(loadMore).toBeInTheDocument();
+	const button = loadMore.element() as HTMLButtonElement;
+	button.click();
+	button.click();
+	gate.resolve();
+	await expect.element(page.getByText(/Showing 2 of 2/)).toBeInTheDocument();
+	expect(cursorFetches).toBe(1);
 });

@@ -106,8 +106,9 @@ func commitCoverageLinks(ctx context.Context, tx *sql.Tx, links []CoverageLink, 
 		seen[key] = link
 		unique = append(unique, link)
 	}
+	mappings := make(map[int64]int64)
 	for _, link := range unique {
-		if err := verifyCoverageLink(ctx, tx, link); err != nil {
+		if err := verifyCoverageLink(ctx, tx, link, mappings); err != nil {
 			return nil, err
 		}
 	}
@@ -148,7 +149,7 @@ func commitCoverageLinks(ctx context.Context, tx *sql.Tx, links []CoverageLink, 
 // its canonical decimal ID or by the evidence digest the committed linkage
 // retained; either form must resolve to a verified receipt whose committed
 // library linkage names this exact file.
-func verifyCoverageLink(ctx context.Context, tx *sql.Tx, link CoverageLink) error {
+func verifyCoverageLink(ctx context.Context, tx *sql.Tx, link CoverageLink, mappings map[int64]int64) error {
 	var episodeTitle int64
 	err := tx.QueryRowContext(ctx, `SELECT title_id FROM episode WHERE id = ?`, link.EpisodeID).Scan(&episodeTitle)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -182,9 +183,14 @@ func verifyCoverageLink(ctx context.Context, tx *sql.Tx, link CoverageLink) erro
 	if slotTitle != link.TitleID {
 		return fmt.Errorf("%w: slot %d belongs to title %d", ErrCoverageConflict, link.SlotID, slotTitle)
 	}
-	mapping, err := scopeMappingRevision(ctx, tx, link.TitleID)
-	if err != nil {
-		return err
+	mapping, ok := mappings[link.TitleID]
+	if !ok {
+		var err error
+		mapping, err = scopeMappingRevision(ctx, tx, link.TitleID)
+		if err != nil {
+			return err
+		}
+		mappings[link.TitleID] = mapping
 	}
 	if link.MappingRevision != mapping {
 		return fmt.Errorf("%w: mapping revision %d, want %d", ErrCoverageConflict, link.MappingRevision, mapping)

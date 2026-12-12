@@ -479,6 +479,9 @@ func (l *Library) RecordSeriesRefreshFailure(ctx context.Context, titleID, expec
 	}
 	var health SourceHealth
 	err := l.db.Write(ctx, func(tx *sql.Tx) error {
+		if err := l.authorize(ctx, tx); err != nil {
+			return err
+		}
 		var current sql.NullString
 		if err := tx.QueryRowContext(ctx, `SELECT source_health FROM series_authority WHERE title_id = ? AND revision = ?`,
 			titleID, expectedRevision).Scan(&current); err != nil {

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -89,6 +90,14 @@ func newSeriesWorld(t *testing.T) *seriesWorld {
 	return &seriesWorld{s: s, lib: lib, libID: int64(libID), dir: dir, transport: transport}
 }
 
+// seriesDelegateCtx attaches the guard-issued actor and principal the
+// series delegates derive their domain principal from.
+func seriesDelegateCtx(ctx context.Context) context.Context {
+	return auth.WithActor(
+		auth.WithPrincipal(ctx, auth.Principal{Rights: []string{auth.RightLibraryRead, auth.RightLibraryManage}}),
+		auth.ActorOf(auth.Session{User: auth.User{ID: 1}, Credential: "cookie"}))
+}
+
 func (w *seriesWorld) add(t *testing.T) api.SeriesOperation {
 	t.Helper()
 	op, err := w.s.AddSeries(t.Context(), api.AddSeriesRequest{
@@ -108,12 +117,58 @@ func (w *seriesWorld) add(t *testing.T) api.SeriesOperation {
 		t.Fatalf("slots = %+v, err %v", slots, err)
 	}
 	w.slotID = int64(slots[0].ID)
+	// A valid source rights window, so stored-metadata reads admit the payload.
+	if err := w.s.backend.Load().DB.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(t.Context(), `UPDATE series_provider_link SET eligibility = 'current', expires_at = 1893456000 WHERE title_id = ?`, w.titleID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `UPDATE series_metadata_observation SET eligibility = 'current', expires_at = 1893456000 WHERE title_id = ?`, w.titleID)
+		return err
+	}); err != nil {
+		t.Fatalf("rights window: %v", err)
+	}
+	// Admit the fetched series observation as active, the state a completed
+	// refresh leaves behind, so stored-metadata reads succeed.
+	obs, err := fetchSeriesObservation(t.Context(), w.s.backend.Load().Metadata, "tmdb", "101", "tmdb_default")
+	if err != nil {
+		t.Fatalf("fetch observation: %v", err)
+	}
+	payload, err := json.Marshal(obs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.s.backend.Load().DB.Write(t.Context(), func(tx *sql.Tx) error {
+		var admissionRef sql.NullString
+		if err := tx.QueryRowContext(t.Context(), `SELECT admission_ref FROM series_provider_link WHERE title_id = ? AND provider = 'tmdb' ORDER BY id LIMIT 1`, w.titleID).Scan(&admissionRef); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(t.Context(), `
+			INSERT INTO series_metadata_observation
+				(revision, title_id, payload, origin, admission_ref, admission_revision,
+				 configuration_revision, eligibility, eligibility_revision, acquired_at, expires_at)
+			VALUES (1, ?, ?, 'source', ?, 1, ?, 'current', 1, ?, 1893456000)`,
+			w.titleID, string(payload), admissionRef.String, obs.Evidence.ConfigurationRevision, obs.Evidence.FetchedAt)
+		if err != nil {
+			return err
+		}
+		obsID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(t.Context(), `INSERT INTO series_metadata_active
+			(title_id, observation_id, observation_revision) VALUES (?, ?, 1)
+			ON CONFLICT (title_id) DO UPDATE SET observation_id = excluded.observation_id,
+				observation_revision = excluded.observation_revision`, w.titleID, obsID)
+		return err
+	}); err != nil {
+		t.Fatalf("admit series observation: %v", err)
+	}
 	return op
 }
 
 func TestSeriesIntegrationAddWantedScope(t *testing.T) {
 	w := newSeriesWorld(t)
-	ctx := t.Context()
+	ctx := seriesDelegateCtx(t.Context())
 	op := w.add(t)
 
 	stored, err := w.s.SeriesOperationByID(ctx, w.titleID, op.ID)
@@ -206,7 +261,7 @@ func TestSeriesIntegrationAddWantedScope(t *testing.T) {
 
 func TestSeriesIntegrationMappingOperationFlow(t *testing.T) {
 	w := newSeriesWorld(t)
-	ctx := t.Context()
+	ctx := seriesDelegateCtx(t.Context())
 	w.add(t)
 
 	b := w.s.backend.Load()
@@ -265,7 +320,7 @@ func TestSeriesIntegrationFollowDependency(t *testing.T) {
 	w := newSeriesWorld(t)
 	w.add(t)
 	scopeID := w.applyAllScope(t)
-	if _, err := w.s.FollowSeries(t.Context(), w.titleID, scopeID); !errors.Is(err, library.ErrFollowDependency) {
+	if _, err := w.s.FollowSeries(seriesDelegateCtx(t.Context()), w.titleID, scopeID); !errors.Is(err, library.ErrFollowDependency) {
 		t.Fatalf("follow err = %v, want dependency unavailable", err)
 	}
 }
@@ -296,7 +351,7 @@ func (s stubFollowSearch) AcceptFollow(ctx context.Context, tx *sql.Tx, workID, 
 
 func (w *seriesWorld) applyAllScope(t *testing.T) int64 {
 	t.Helper()
-	ctx := t.Context()
+	ctx := seriesDelegateCtx(t.Context())
 	preview, err := w.s.PreviewSeriesScope(ctx, w.titleID, library.ScopeChange{
 		SlotID:         w.slotID,
 		Target:         library.TargetScope{Kind: library.TargetSeries},
@@ -316,7 +371,7 @@ func (w *seriesWorld) applyAllScope(t *testing.T) int64 {
 
 func TestSeriesIntegrationFollowDispatchUsesScopeOperationID(t *testing.T) {
 	w := newSeriesWorld(t)
-	ctx := t.Context()
+	ctx := seriesDelegateCtx(t.Context())
 	w.add(t)
 	scopeID := w.applyAllScope(t)
 
@@ -338,7 +393,7 @@ func TestSeriesIntegrationFollowDispatchUsesScopeOperationID(t *testing.T) {
 
 func TestSeriesIntegrationFailedAddWritesNothing(t *testing.T) {
 	w := newSeriesWorld(t)
-	ctx := t.Context()
+	ctx := seriesDelegateCtx(t.Context())
 	b := w.s.backend.Load()
 	countTitles := func() int64 {
 		var n int64
@@ -370,7 +425,7 @@ func TestSeriesIntegrationFailedAddWritesNothing(t *testing.T) {
 
 func TestSeriesIntegrationTVDBRevisionConflict(t *testing.T) {
 	w := newSeriesWorld(t)
-	ctx := t.Context()
+	ctx := seriesDelegateCtx(t.Context())
 	b := w.s.backend.Load()
 	dir := t.TempDir()
 	_ = dir
@@ -409,7 +464,7 @@ func TestSeriesIntegrationTVDBRevisionConflict(t *testing.T) {
 
 func TestSeriesIntegrationFollowThroughDelegate(t *testing.T) {
 	w := newSeriesWorld(t)
-	ctx := t.Context()
+	ctx := seriesDelegateCtx(t.Context())
 	w.add(t)
 	scopeID := w.applyAllScope(t)
 	b := w.s.backend.Load()

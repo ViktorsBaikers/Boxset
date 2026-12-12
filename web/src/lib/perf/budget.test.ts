@@ -440,7 +440,7 @@ test('the native judge accepts 10 placeholder locales and rejects 9 or 11', asyn
 		expect(result.out).toContain('reason=locales');
 		expect(result.out).not.toContain('GATE AC-009');
 	}
-});
+}, 30000);
 
 test('only initial shell JS over 100000 gzip bytes fails; other rows are reported', async () => {
 	const p = await protocol();

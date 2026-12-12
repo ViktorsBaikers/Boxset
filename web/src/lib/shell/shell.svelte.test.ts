@@ -249,7 +249,7 @@ test('a refused session keeps the sign-in outcome outside the shell', async () =
 		throw new Error(`unexpected request: ${path}`);
 	};
 	await render(Layout, { props: { children: Page as unknown as Snippet } });
-	await expect.element(page.getByRole('status')).toHaveTextContent('Sign in to check this Boxset.');
+	await expect.element(page.getByRole('alert')).toHaveTextContent('Sign in to check this Boxset.');
 	await expect
 		.element(page.getByRole('link', { name: 'Sign in' }))
 		.toHaveAttribute('href', '/sign-in');
@@ -703,7 +703,7 @@ test('an identity loss from the stream removes the chrome until a fresh authorit
 	workerPort.postMessage({ type: 'identity-lost' });
 	await expect.poll(() => page.getByRole('complementary').elements()).toHaveLength(0);
 	expect(page.getByRole('button', { name: 'Open search' }).elements()).toHaveLength(0);
-	await expect.element(page.getByRole('status')).toHaveTextContent('Sign in to check this Boxset.');
+	await expect.element(page.getByRole('alert')).toHaveTextContent('Sign in to check this Boxset.');
 	expect(stream.state.workers).toBe(workers);
 	expect(stream.state.messages.slice(sent).some(isConfirm)).toBe(false);
 });
