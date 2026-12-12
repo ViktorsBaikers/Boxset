@@ -28,7 +28,7 @@ func TestInteropMigrationApplyReopen(t *testing.T) {
 	}
 	hashes := storedHashes(t, path)
 	last := hashes[len(hashes)-1]
-	if want := "40|" + fileSHA(t, "migrations/00040_interop.sql"); last != want {
+	if want := "41|" + fileSHA(t, "migrations/00041_handoff_fk_fixup.sql"); last != want {
 		t.Fatalf("last stored hash = %q, want %q (all: %v)", last, want, hashes)
 	}
 	if got := gooseVersions(t, path); !strings.Contains(got, ",40") && !strings.HasPrefix(got, "40,") && got != "40" {
@@ -58,7 +58,7 @@ func TestInteropMigrationPreservation(t *testing.T) {
 	}
 	prior := fstest.MapFS{}
 	for _, name := range all {
-		if name == "00040_interop.sql" {
+		if name == "00040_interop.sql" || name == "00041_handoff_fk_fixup.sql" {
 			continue
 		}
 		body, err := fs.ReadFile(src, name)
@@ -76,21 +76,21 @@ func TestInteropMigrationPreservation(t *testing.T) {
 		`INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:1', 'movie', 'Kept Title')`,
 	)
 	before := rawRows(t, path, `SELECT id, metadata_id, kind, name FROM title ORDER BY id`)
-	// Apply 00040 behind the backup hook shape production uses.
+	// Apply 00040 and 00041 behind the backup hook shape production uses.
 	var pending []Pending
 	closeIt(t, mustOpenSet(t, path, Options{BeforeMigrate: func(_ context.Context, p Pending) error {
 		pending = append(pending, p)
 		return nil
 	}}, mustSub(t)))
-	if len(pending) != 1 || pending[0].To != 40 {
-		t.Fatalf("preservation pending = %+v, want one apply to 40", pending)
+	if len(pending) != 1 || pending[0].To != 41 {
+		t.Fatalf("preservation pending = %+v, want one apply to 41", pending)
 	}
 	after := rawRows(t, path, `SELECT id, metadata_id, kind, name FROM title ORDER BY id`)
 	if !slices.Equal(before, after) {
 		t.Fatalf("whole-keyed preservation failed:\nbefore %v\nafter %v", before, after)
 	}
 	if !strings.Contains(tableNames(t, path), "interop_snapshot") {
-		t.Fatal("00040 did not apply after preservation open")
+		t.Fatal("interop objects did not apply after preservation open")
 	}
 }
 

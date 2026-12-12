@@ -1049,8 +1049,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 40 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 40", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 41 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 41", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -1059,6 +1059,7 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		"SELECT title_id FROM title_search_term WHERE term = 'bravo two' ORDER BY title_id LIMIT 10": "1",
 		"SELECT alias_count FROM alias_generation WHERE id = 1":                                      "1",
 		"SELECT count(*) FROM pragma_foreign_key_check":                                              "0",
+		"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND instr(sql, '_old') > 0":        "0",
 		"SELECT integrity_check FROM pragma_integrity_check":                                         "ok",
 		"SELECT count(*) FROM slot WHERE owner = 'local' AND is_primary = 1":                         "1",
 	} {
