@@ -236,6 +236,124 @@ func TestPlaceCrossDevice(t *testing.T) {
 	if got := readFile(t, srcRoot, "incoming/movie.mkv"); got != "cross device bytes" {
 		t.Fatalf("source bytes = %q, want import source preserved", got)
 	}
+
+	// Rename-mode EXDEV fallthrough: a same-root rename whose link crosses
+	// devices falls through to the copy publish and removes the source.
+	t.Run("rename cross device", func(t *testing.T) {
+		writeFile(t, srcRoot, "incoming/rename.mkv", "rename cross bytes")
+		renameSrc, err := filepath.Rel("/", filepath.Join(srcRoot, "incoming/rename.mkv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		renameDst, err := filepath.Rel("/", filepath.Join(dstRoot, "Renamed (2026)/rename.mkv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fileID := int64(7)
+		renamed, err := NewPlacer(reg, nil).Place(t.Context(), Request{
+			OperationID: 42, WorkKind: WorkRename, FileID: &fileID,
+			Source:         PathRef{RootID: "media", RootRevision: 1, RelativePath: filepath.ToSlash(renameSrc)},
+			Destination:    PathRef{RootID: "media", RootRevision: 1, RelativePath: filepath.ToSlash(renameDst)},
+			SourceIdentity: FileIdentity{SizeBytes: 18},
+			Mode:           ModeAuto, CanMoveFiles: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if renamed.State != "published" || renamed.Transfer == nil || renamed.Transfer.Mode != "copy" {
+			t.Fatalf("rename cross-device result = %+v transfers %+v, want published copy", renamed, renamed.Transfer)
+		}
+		if got := readFile(t, dstRoot, "Renamed (2026)/rename.mkv"); got != "rename cross bytes" {
+			t.Fatalf("renamed destination bytes = %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(srcRoot, "incoming/rename.mkv")); !os.IsNotExist(err) {
+			t.Fatalf("rename source still exists: %v", err)
+		}
+	})
+
+	// A colliding destination is preserved in the bin before publishing, so
+	// deleting the preserve path reds the bin-bytes assertions below.
+	t.Run("preserve collision", func(t *testing.T) {
+		reg2, root2 := testRegistry(t)
+		writeFile(t, root2, "incoming/replace2.mkv", "new collision bytes")
+		writeFile(t, root2, "Collision (2026)/movie.mkv", "old collision bytes")
+		collided, err := NewPlacer(reg2, nil).Place(t.Context(), Request{
+			OperationID: 43, WorkKind: WorkImport,
+			Selection:      &SelectionBinding{SelectionID: 1, SelectionRevision: 1, SelectedFileID: 1, AdmissionID: 1, AdmissionRevision: 1},
+			Source:         PathRef{RootID: "media", RootRevision: 1, RelativePath: "incoming/replace2.mkv"},
+			Destination:    PathRef{RootID: "media", RootRevision: 1, RelativePath: "Collision (2026)/movie.mkv"},
+			SourceIdentity: FileIdentity{SizeBytes: 19},
+			Mode:           ModeAuto, CanMoveFiles: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if collided.State != "published" || len(collided.BinEntries) != 1 {
+			t.Fatalf("collision result = %+v, want published with one bin entry", collided)
+		}
+		if got := readFile(t, root2, collided.BinEntries[0].RelativePath); got != "old collision bytes" {
+			t.Fatalf("preserved bin bytes = %q, want old destination bytes", got)
+		}
+		if got := readFile(t, root2, "Collision (2026)/movie.mkv"); got != "new collision bytes" {
+			t.Fatalf("collision destination bytes = %q", got)
+		}
+		if got := readFile(t, root2, "incoming/replace2.mkv"); got != "new collision bytes" {
+			t.Fatalf("collision source bytes = %q, want source preserved", got)
+		}
+	})
+
+	// Cross-device preserve: the bin sits at the spanning root ("/"), so
+	// renaming a destination on the test filesystem into it crosses devices
+	// and must copy+flush+remove. Only environments that can create the
+	// root bin dir (the dev container runs as root) can run this leg.
+	t.Run("preserve cross device", func(t *testing.T) {
+		if err := os.Mkdir("/.boxset-recycle", 0o700); err != nil && !os.IsExist(err) {
+			t.Skipf("root bin dir not creatable unprivileged: %v", err)
+		} else if err == nil {
+			t.Cleanup(func() { _ = os.RemoveAll("/.boxset-recycle") })
+		}
+		writeFile(t, dstRoot, "Preserve (2026)/movie.mkv", "old preserved bytes")
+		writeFile(t, srcRoot, "incoming/preserve.mkv", "new preserved bytes")
+		preserveSrc, err := filepath.Rel("/", filepath.Join(srcRoot, "incoming/preserve.mkv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		preserveDst, err := filepath.Rel("/", filepath.Join(dstRoot, "Preserve (2026)/movie.mkv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		preservedx, err := NewPlacer(reg, nil).Place(t.Context(), Request{
+			OperationID: 44, WorkKind: WorkImport,
+			Selection:      &SelectionBinding{SelectionID: 1, SelectionRevision: 1, SelectedFileID: 1, AdmissionID: 1, AdmissionRevision: 1},
+			Source:         PathRef{RootID: "media", RootRevision: 1, RelativePath: filepath.ToSlash(preserveSrc)},
+			Destination:    PathRef{RootID: "media", RootRevision: 1, RelativePath: filepath.ToSlash(preserveDst)},
+			SourceIdentity: FileIdentity{SizeBytes: 19},
+			Mode:           ModeAuto, CanMoveFiles: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if preservedx.State != "published" || preservedx.Transfer == nil || preservedx.Transfer.Mode != "copy" || len(preservedx.BinEntries) != 1 {
+			t.Fatalf("preserve cross-device result = %+v transfers %+v, want published copy with one bin entry", preservedx, preservedx.Transfer)
+		}
+		binPath := filepath.Join("/", preservedx.BinEntries[0].RelativePath)
+		body, err := os.ReadFile(binPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != "old preserved bytes" {
+			t.Fatalf("cross-device bin bytes = %q, want old destination bytes", body)
+		}
+		if preservedx.BinEntries[0].OriginalPath != filepath.ToSlash(preserveDst) {
+			t.Fatalf("bin original path = %q, want %q", preservedx.BinEntries[0].OriginalPath, preserveDst)
+		}
+		if got := readFile(t, dstRoot, "Preserve (2026)/movie.mkv"); got != "new preserved bytes" {
+			t.Fatalf("preserve destination bytes = %q", got)
+		}
+		if got := readFile(t, srcRoot, "incoming/preserve.mkv"); got != "new preserved bytes" {
+			t.Fatalf("preserve source bytes = %q, want source preserved", got)
+		}
+	})
 }
 
 // TestPlaceRename proves a same-root rename verifies the moved destination, not
