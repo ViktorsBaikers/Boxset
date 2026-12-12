@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -507,6 +508,134 @@ func TestM06BTNSourceReach(t *testing.T) {
 	if reloaded.Key != first.Key || reloaded.Seeders != first.Seeders || reloaded.Peers != first.Peers ||
 		reloaded.Torrent == nil || first.Torrent == nil || reloaded.Torrent.Hash != first.Torrent.Hash {
 		t.Fatalf("reloaded release = %+v torrent=%+v, want the SAME emitted facts", reloaded, reloaded.Torrent)
+	}
+}
+
+// TestM06FileListSourceReach drives the real filelist configured source
+// through the actual Server: save with the username:passkey pair, filelist
+// Test, authorized text query, then a reopened installation that still holds
+// the configuration and credential and emits the SAME facts. The Basic pair
+// travels only as an Authorization header to the configured origin, never in
+// the URL; peers are the admitted seeders+leechers sum.
+func TestM06FileListSourceReach(t *testing.T) {
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("filelist-user:secret-pass"))
+	var mu sync.Mutex
+	var lastMethod, lastPath, lastRaw, lastAuth string
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		lastMethod, lastPath, lastRaw, lastAuth = r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization")
+		mu.Unlock()
+		if r.Header.Get("Authorization") != wantAuth {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("action") == "latest-torrents" {
+			_, _ = fmt.Fprint(w, `[]`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `[{"id":1234,"name":"Neutral.Show.S01E01.1234.1080p","size":830512414,"seeders":12,"leechers":2,"imdb":"tt0000100","upload_date":"2024-01-02 03:04:05","freeleech":1,"internal":0}]`)
+	}))
+	defer provider.Close()
+
+	dir := t.TempDir()
+	db, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1705028645, 0) }})
+	srv.Attach(Backend{DB: db, Indexer: source, SchemaVersion: 4, Version: "test"})
+
+	input := api.IndexerInput{
+		Key: "filelist", Name: "FileList Tracker", Kind: "filelist", BaseURL: provider.URL, APIPath: "/api",
+		Username: "filelist-user", Passkey: "secret-pass", APILimit: 100, APIWindowSeconds: 3600, GrabLimit: 10, GrabWindowSeconds: 3600,
+	}
+	saved, err := srv.SaveIndexer(t.Context(), input, 0)
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if strings.Contains(saved.Masked, "secret-pass") || strings.Contains(saved.Masked, "filelist-user") {
+		t.Fatalf("masked = %q", saved.Masked)
+	}
+	caps, status, err := srv.TestIndexer(t.Context(), saved.ID)
+	if err != nil || status.State != "ok" || caps.Representation != "filelist" {
+		t.Fatalf("test = %+v %+v %v", caps, status, err)
+	}
+	input.Key, input.ExpectedRevision, input.Enabled = saved.Key, saved.ConfigRevision, true
+	input.Username, input.Passkey = "", ""
+	enabled, err := srv.SaveIndexer(t.Context(), input, saved.ID)
+	if err != nil || !enabled.Enabled {
+		t.Fatalf("enable = %+v %v", enabled, err)
+	}
+	result, err := srv.SearchIndexer(t.Context(), saved.ID, "reach")
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if result.State != "complete" || len(result.Releases) != 1 {
+		t.Fatalf("search = %+v", result)
+	}
+	first := result.Releases[0]
+	if !strings.HasSuffix(first.Key, "1234") || first.SizeBytes != 830512414 {
+		t.Fatalf("release = %+v", first)
+	}
+	if first.Seeders.State != indexer.FactKnown || first.Seeders.Value != 12 ||
+		first.Peers.State != indexer.FactKnown || first.Peers.Value != 14 {
+		t.Fatalf("counts = %+v peers %+v, want seeders 12 and summed peers 14", first.Seeders, first.Peers)
+	}
+	if first.Published != time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC).Unix() {
+		t.Fatalf("published = %d, want the naive upload_date read as UTC", first.Published)
+	}
+	if first.ProviderIdentities.IMDB == nil || first.ProviderIdentities.IMDB.Value != "tt0000100" {
+		t.Fatalf("imdb = %+v", first.ProviderIdentities.IMDB)
+	}
+	if fmt.Sprint(first.IndexerFlags) != "[freeleech]" {
+		t.Fatalf("flags = %v, want numeric-1 freeleech only", first.IndexerFlags)
+	}
+	mu.Lock()
+	method, path, raw, auth := lastMethod, lastPath, lastRaw, lastAuth
+	mu.Unlock()
+	if method != "GET" || path != "/api.php" || auth != wantAuth {
+		t.Fatalf("wire = %s %s auth %q", method, path, auth)
+	}
+	if strings.Contains(raw, "secret-pass") || strings.Contains(raw, "filelist-user") || strings.Contains(raw, "apikey") {
+		t.Fatalf("credential travelled in the URL query %q", raw)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	restarted, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenedSource := indexer.New(reopened, client, secret.New(reopened, dir), indexer.Config{Now: func() time.Time { return time.Unix(1705028645, 0) }})
+	restarted.Attach(Backend{DB: reopened, Indexer: reopenedSource, SchemaVersion: 4, Version: "test"})
+	list, err := restarted.ListIndexers(t.Context())
+	if err != nil || len(list) != 1 || list[0].Kind != "filelist" || !list[0].Enabled || strings.Contains(list[0].Masked, "secret-pass") {
+		t.Fatalf("reopened list = %+v %v", list, err)
+	}
+	afterRestart, err := restarted.SearchIndexer(t.Context(), list[0].ID, "reach")
+	if err != nil || afterRestart.State != "complete" || len(afterRestart.Releases) != 1 {
+		t.Fatalf("reopened search = %+v %v", afterRestart, err)
+	}
+	reloaded := afterRestart.Releases[0]
+	if reloaded.Key != first.Key || reloaded.Seeders != first.Seeders || reloaded.Peers != first.Peers ||
+		fmt.Sprint(reloaded.IndexerFlags) != fmt.Sprint(first.IndexerFlags) {
+		t.Fatalf("reloaded release = %+v, want the SAME emitted facts", reloaded)
 	}
 }
 
