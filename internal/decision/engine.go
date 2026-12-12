@@ -64,6 +64,10 @@ type Release struct {
 	Peers           int64
 	AgeDays         int64
 	SizeBytes       int64
+	// AuthorizedRedownload is the caller's explicit, authorized request to
+	// acquire the same release again. It never waives any other spec: it only
+	// lifts the same-release loop guard below.
+	AuthorizedRedownload bool
 }
 
 // DecideRequest selects one movie slot and the releases to decide.
@@ -206,6 +210,14 @@ func (e *Engine) Decide(ctx context.Context, tx *sql.Tx, req DecideRequest) (Res
 	if err != nil {
 		return Result{}, err
 	}
+	originals, err := ReadSlotOriginals(ctx, tx, state.SlotID)
+	if err != nil {
+		return Result{}, err
+	}
+	originalByID := make(map[string]OriginalFacts, len(originals))
+	for _, original := range originals {
+		originalByID[original.AcquisitionID] = original
+	}
 	result := Result{TitleID: state.TitleID, SlotID: state.SlotID, Kind: "release"}
 	positions, cutoff := profileIndex(prof)
 	now := e.now().UTC()
@@ -213,7 +225,7 @@ func (e *Engine) Decide(ctx context.Context, tx *sql.Tx, req DecideRequest) (Res
 	traces := make([]Trace, 0, len(req.Releases)*7)
 	var ordinal int64
 	for _, release := range req.Releases {
-		candidate, candidateTraces, parseErr := e.evaluateRelease(ctx, release, state, prof, positions, cutoff, blocked, events, req.MinimumAvailabilityDays, now, &ordinal)
+		candidate, candidateTraces, parseErr := e.evaluateRelease(ctx, release, state, prof, positions, cutoff, blocked, events, originalByID, req.MinimumAvailabilityDays, now, &ordinal)
 		if parseErr != nil {
 			return Result{}, parseErr
 		}
@@ -248,7 +260,7 @@ func readOneState(ctx context.Context, tx *sql.Tx, titleID int64) (MovieState, e
 	return states[0], nil
 }
 
-func (e *Engine) evaluateRelease(ctx context.Context, release Release, state MovieState, prof profile.Profile, positions map[string]int, cutoff int, blocked map[string]bool, events []ReleaseEvent, minimumDays int64, now time.Time, ordinal *int64) (Candidate, []Trace, error) {
+func (e *Engine) evaluateRelease(ctx context.Context, release Release, state MovieState, prof profile.Profile, positions map[string]int, cutoff int, blocked map[string]bool, events []ReleaseEvent, originals map[string]OriginalFacts, minimumDays int64, now time.Time, ordinal *int64) (Candidate, []Trace, error) {
 	candidate := Candidate{Release: release}
 	var traces []Trace
 	add := func(spec string, outcome Outcome, code, detail string) {
@@ -312,13 +324,28 @@ func (e *Engine) evaluateRelease(ctx context.Context, release Release, state Mov
 			bestFile = pos
 		}
 	}
-	if candidate.QualityIndex > 0 && bestFile >= candidate.QualityIndex {
+	// Same-release loop guard: a release already acquired for this slot keeps
+	// its retained original identity across renames and restarts, so it can
+	// never reappear as a new automatic improvement. Only an explicit
+	// authorized redownload lifts this one guard; every other spec still ran.
+	acquisitionID := AcquisitionIDFor(state.SlotID, release.Ref)
+	retained, sameRelease := originals[acquisitionID]
+	switch {
+	case sameRelease && !release.AuthorizedRedownload:
+		candidate.AlreadyHave = true
+		candidate.Outcome = OutcomeRejected
+		candidate.DecisionType = SpecAlreadyHave
+		candidate.DecisionCode = "same_release_already_acquired"
+		add(SpecAlreadyHave, TraceReject, candidate.DecisionCode, detailJSON(map[string]string{"acquisitionId": acquisitionID, "evidenceDigest": retained.EvidenceDigest}))
+	case candidate.QualityIndex > 0 && bestFile >= candidate.QualityIndex:
 		candidate.AlreadyHave = true
 		candidate.Outcome = OutcomeRejected
 		candidate.DecisionType = SpecAlreadyHave
 		candidate.DecisionCode = "already_have"
 		add(SpecAlreadyHave, TraceReject, candidate.DecisionCode, detailJSON(map[string]int{"file_quality_index": bestFile}))
-	} else {
+	case sameRelease:
+		add(SpecAlreadyHave, TraceAccept, "same_release_redownload_authorized", detailJSON(map[string]string{"acquisitionId": acquisitionID, "evidenceDigest": retained.EvidenceDigest}))
+	default:
 		add(SpecAlreadyHave, TraceAccept, "not_already_have", detailJSON(map[string]string{}))
 	}
 	if cutoff > 0 && bestFile >= cutoff {
@@ -546,8 +573,8 @@ func detailJSON(value any) string {
 func passDigest(releases []Release) string {
 	h := sha256.New()
 	for _, r := range releases {
-		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%d\x00%d\x00",
-			r.Ref, r.Title, r.Protocol, r.IndexerPriority, r.Seeders, r.Peers, r.AgeDays, r.SizeBytes)
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%d\x00%d\x00%t\x00",
+			r.Ref, r.Title, r.Protocol, r.IndexerPriority, r.Seeders, r.Peers, r.AgeDays, r.SizeBytes, r.AuthorizedRedownload)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

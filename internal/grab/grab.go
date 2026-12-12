@@ -1194,6 +1194,9 @@ func (s *Service) commitIntent(ctx context.Context, req Request, release Release
 		if err != nil {
 			return err
 		}
+		if err := retainGrabOriginals(ctx, tx, req, release, now); err != nil {
+			return err
+		}
 		submissionID, err := q.InsertGrabSubmission(ctx, storedb.InsertGrabSubmissionParams{
 			IntentID: intentID, Attempt: 1, State: "pending", Revision: 1, CreatedAt: now, UpdatedAt: now,
 		})

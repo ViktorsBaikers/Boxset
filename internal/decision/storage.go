@@ -668,3 +668,95 @@ func imdbID(value string) (string, bool) {
 	}
 	return value, true
 }
+
+// originalIdentity is the canonical imported identity of one acquisition
+// inside download_history. The history table is the append-only store this
+// record reuses: its unique imported identity and unique event key make the
+// first accepted original survive restarts and renames, while the queue
+// history surface excludes these internal rows (see queue.IsOriginalRow).
+func originalIdentity(acquisitionID string) string {
+	return OriginalIdentityPrefix + acquisitionID
+}
+
+// RetainOriginal persists one acquisition's original evidence in tx. The
+// same identity with the same digest returns the retained record unchanged
+// (created=false); the same identity with a different digest is
+// ErrOriginalConflict and writes nothing. A later filename or probe is never
+// consulted here, so it cannot overwrite the accepted original.
+func RetainOriginal(ctx context.Context, tx *sql.Tx, facts OriginalFacts) (OriginalFacts, bool, error) {
+	if err := facts.Validate(); err != nil {
+		return OriginalFacts{}, false, err
+	}
+	body, err := MarshalOriginal(facts)
+	if err != nil {
+		return OriginalFacts{}, false, err
+	}
+	identity := originalIdentity(facts.AcquisitionID)
+	var detail string
+	err = tx.QueryRowContext(ctx, `SELECT detail FROM download_history WHERE imported_identity = ?`, identity).Scan(&detail)
+	switch {
+	case err == nil:
+		existing, err := UnmarshalOriginal([]byte(detail))
+		if err != nil {
+			return OriginalFacts{}, false, err
+		}
+		if existing.EvidenceDigest != facts.digest() {
+			return OriginalFacts{}, false, fmt.Errorf("%w: acquisition %s", ErrOriginalConflict, facts.AcquisitionID)
+		}
+		return existing, false, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return OriginalFacts{}, false, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO download_history
+		(kind, title_id, slot_id, imported_identity, event_key, event_time, observed_at, detail, created_at)
+		VALUES ('imported_source', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		facts.TitleID, facts.SlotID, identity, identity, facts.AcceptedAt, facts.AcceptedAt, string(body), facts.AcceptedAt)
+	if err != nil {
+		return OriginalFacts{}, false, err
+	}
+	retained, err := UnmarshalOriginal(body)
+	return retained, err == nil, err
+}
+
+// ReadOriginal reads one retained acquisition by identity. A missing record
+// reports found=false; a malformed retained body is an error, never a
+// silently absent original.
+func ReadOriginal(ctx context.Context, tx *sql.Tx, acquisitionID string) (OriginalFacts, bool, error) {
+	var detail string
+	err := tx.QueryRowContext(ctx, `SELECT detail FROM download_history WHERE imported_identity = ?`, originalIdentity(acquisitionID)).Scan(&detail)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OriginalFacts{}, false, nil
+	}
+	if err != nil {
+		return OriginalFacts{}, false, err
+	}
+	facts, err := UnmarshalOriginal([]byte(detail))
+	return facts, err == nil, err
+}
+
+// ReadSlotOriginals reads every retained acquisition of one slot in
+// acceptance order. One malformed row fails the read closed.
+func ReadSlotOriginals(ctx context.Context, tx *sql.Tx, slotID int64) ([]OriginalFacts, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT detail FROM download_history
+		WHERE slot_id = ? AND imported_identity LIKE ? ORDER BY event_time, id`, slotID, OriginalIdentityPrefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []OriginalFacts{}
+	for rows.Next() {
+		var detail string
+		if err := rows.Scan(&detail); err != nil {
+			return nil, err
+		}
+		facts, err := UnmarshalOriginal([]byte(detail))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, facts)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

@@ -1043,10 +1043,10 @@ func ListHistory(ctx context.Context, tx *sql.Tx, q HistoryQuery) (HistoryPage, 
 	}
 	var total int64
 	if q.TitleID > 0 {
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_history WHERE title_id = ?`, q.TitleID).Scan(&total); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_history WHERE title_id = ? AND imported_identity NOT LIKE 'quality-original:%'`, q.TitleID).Scan(&total); err != nil {
 			return HistoryPage{}, err
 		}
-	} else if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_history`).Scan(&total); err != nil {
+	} else if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_history WHERE imported_identity NOT LIKE 'quality-original:%'`).Scan(&total); err != nil {
 		return HistoryPage{}, err
 	}
 	var rows *sql.Rows
@@ -1054,18 +1054,18 @@ func ListHistory(ctx context.Context, tx *sql.Tx, q HistoryQuery) (HistoryPage, 
 	switch {
 	case q.TitleID > 0 && q.BeforeTime > 0:
 		rows, err = tx.QueryContext(ctx, `SELECT `+historyColumns+` FROM download_history
-			WHERE title_id = ? AND (event_time, id) < (?, ?) ORDER BY event_time DESC, id DESC LIMIT ?`,
+			WHERE title_id = ? AND imported_identity NOT LIKE 'quality-original:%' AND (event_time, id) < (?, ?) ORDER BY event_time DESC, id DESC LIMIT ?`,
 			q.TitleID, q.BeforeTime, q.BeforeID, limit+1)
 	case q.TitleID > 0:
 		rows, err = tx.QueryContext(ctx, `SELECT `+historyColumns+` FROM download_history
-			WHERE title_id = ? AND id > ? ORDER BY id LIMIT ?`, q.TitleID, q.AfterID, limit+1)
+			WHERE title_id = ? AND imported_identity NOT LIKE 'quality-original:%' AND id > ? ORDER BY id LIMIT ?`, q.TitleID, q.AfterID, limit+1)
 	case q.BeforeTime > 0:
 		rows, err = tx.QueryContext(ctx, `SELECT `+historyColumns+` FROM download_history
-			WHERE (event_time, id) < (?, ?) ORDER BY event_time DESC, id DESC LIMIT ?`,
+			WHERE imported_identity NOT LIKE 'quality-original:%' AND (event_time, id) < (?, ?) ORDER BY event_time DESC, id DESC LIMIT ?`,
 			q.BeforeTime, q.BeforeID, limit+1)
 	default:
 		rows, err = tx.QueryContext(ctx, `SELECT `+historyColumns+` FROM download_history
-			WHERE id > ? ORDER BY id LIMIT ?`, q.AfterID, limit+1)
+			WHERE imported_identity NOT LIKE 'quality-original:%' AND id > ? ORDER BY id LIMIT ?`, q.AfterID, limit+1)
 	}
 	if err != nil {
 		return HistoryPage{}, err
