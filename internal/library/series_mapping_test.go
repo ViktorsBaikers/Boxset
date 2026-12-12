@@ -271,13 +271,27 @@ func TestSeriesMappingResultLink(t *testing.T) {
 	t.Run("principal guards", func(t *testing.T) {
 		anonymous := library.MappingPrincipal{}
 		noManage := library.MappingPrincipal{Subject: "reader"}
+		// A read-only principal may read mapping results and previews; only
+		// anonymous is refused reads, and review/apply always need Manage.
+		if got, err := w.lib.ReadMappingResult(t.Context(), noManage, w.title,
+			first.Operation.ID, library.MappingPage{}); err != nil || got.ID != first.Preview.ID {
+			t.Fatalf("no-manage result read = %+v, %v", got, err)
+		}
+		if got, err := w.lib.ReadMapping(t.Context(), noManage, w.title,
+			first.Preview.ID, library.MappingPage{}); err != nil || got.ID != first.Preview.ID {
+			t.Fatalf("no-manage preview read = %+v, %v", got, err)
+		}
+		if _, err := w.lib.ReadMappingResult(t.Context(), anonymous, w.title,
+			first.Operation.ID, library.MappingPage{}); !errors.Is(err, library.ErrMappingForbidden) {
+			t.Fatalf("anonymous result read error = %v", err)
+		}
+		if _, err := w.lib.ReadMapping(t.Context(), anonymous, w.title,
+			first.Preview.ID, library.MappingPage{}); !errors.Is(err, library.ErrMappingForbidden) {
+			t.Fatalf("anonymous preview read error = %v", err)
+		}
 		for name, principal := range map[string]library.MappingPrincipal{
 			"anonymous": anonymous, "no manage": noManage,
 		} {
-			if _, err := w.lib.ReadMappingResult(t.Context(), principal, w.title,
-				first.Operation.ID, library.MappingPage{}); !errors.Is(err, library.ErrMappingForbidden) {
-				t.Fatalf("%s read error = %v", name, err)
-			}
 			decisions := []library.MappingDecisionInput{{EntryID: first.Preview.Items[0].ID, Decision: library.MappingDecisionRetain}}
 			if _, err := w.lib.ReviewMapping(t.Context(), principal, w.title, first.Preview.ID,
 				first.Preview.Revision, decisions); !errors.Is(err, library.ErrMappingForbidden) {

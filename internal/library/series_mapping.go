@@ -67,6 +67,8 @@ type MappingPrincipal struct {
 
 func (p MappingPrincipal) allowed() bool { return p.Subject != "" && p.Manage }
 
+func (p MappingPrincipal) readable() bool { return p.Subject != "" }
+
 // MappingReleaseIdentity is one namespaced provider fact of the retained
 // release that names the source being mapped. It is the downward projection of
 // the canonical Release.ProviderIdentities; Library never imports the indexer.
@@ -313,7 +315,7 @@ func (l *Library) PrepareMapping(ctx context.Context, req PrepareMappingRequest)
 // ReadMappingResult resolves one preparation operation to its exact preview. It
 // never selects the latest preview, compares IDs or regenerates work.
 func (l *Library) ReadMappingResult(ctx context.Context, principal MappingPrincipal, titleID, prepareOperationID int64, page MappingPage) (MappingPreview, error) {
-	if !principal.allowed() {
+	if !principal.readable() {
 		return MappingPreview{}, ErrMappingForbidden
 	}
 	if titleID < 1 || prepareOperationID < 1 {
@@ -369,7 +371,7 @@ func readMappingResultTx(ctx context.Context, tx *sql.Tx, titleID, prepareOperat
 
 // ReadMapping reads one exact preview by its own identity.
 func (l *Library) ReadMapping(ctx context.Context, principal MappingPrincipal, titleID, previewID int64, page MappingPage) (MappingPreview, error) {
-	if !principal.allowed() {
+	if !principal.readable() {
 		return MappingPreview{}, ErrMappingForbidden
 	}
 	if titleID < 1 || previewID < 1 {
