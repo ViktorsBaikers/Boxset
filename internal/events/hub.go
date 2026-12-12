@@ -37,11 +37,12 @@ const (
 
 // The event names a committed transition publishes.
 const (
-	NameJob      = "job"
-	NameUsers    = "users"
-	NameSystem   = "system"
-	NameMovie    = "movie"
-	NameIndexers = "indexers"
+	NameJob         = "job"
+	NameUsers       = "users"
+	NameSystem      = "system"
+	NameMovie       = "movie"
+	NameIndexers    = "indexers"
+	NameConnections = "connections"
 )
 
 // The refusal reasons the operation maps to a status.
@@ -74,7 +75,7 @@ type EventHello struct {
 	RestoreEpoch   int64                `json:"restoreEpoch" minimum:"1"`
 	UserID         int64                `json:"userId" minimum:"0"`
 	Credential     string               `json:"credential" enum:"cookie,key,local_bypass"`
-	Rights         []string             `json:"rights" maxItems:"12" uniqueItems:"true" nullable:"false"`
+	Rights         []string             `json:"rights" maxItems:"14" uniqueItems:"true" nullable:"false"`
 	PermissionKey  string               `json:"permissionKey,omitempty" pattern:"^[0-9a-f]{64}$"`
 	ExactAuthority *auth.ExactAuthority `json:"exactAuthority,omitempty"`
 }
@@ -414,6 +415,8 @@ func rightFor(name string) (string, bool) {
 		return auth.RightLibraryRead, true
 	case NameIndexers:
 		return auth.RightProvidersManage, true
+	case NameConnections:
+		return auth.RightConnectionsRead, true
 	case NameSystem:
 		return "", true
 	}

@@ -4,7 +4,14 @@
 	import '../app.css';
 	import { ApiError, type EventsIdentity, type Session } from '../lib/api';
 	import { leaveEvents, startEvents, stopEvents } from '../lib/events/client';
-	import { access, type Access } from '../lib/session';
+	import {
+		announceProtectedInvalidation,
+		captureProtectedCommit,
+		clearRestorationNamespace,
+		closeProtectedGate,
+		listenForProtectedInvalidation
+	} from '../lib/restoration.svelte';
+	import { access, libraryScope, type Access } from '../lib/session';
 	import Shell from '../lib/shell/Shell.svelte';
 
 	let { children }: { children: Snippet } = $props();
@@ -36,6 +43,7 @@
 		() => queryClient
 	);
 	function retry() {
+		closeProtectedGate();
 		online = navigator.onLine;
 		confirmation++;
 	}
@@ -87,6 +95,8 @@
 					restoreEpoch: session.restoreEpoch
 				};
 				startEvents(identity, queryClient);
+				const scope = libraryScope(session);
+				if (scope) captureProtectedCommit(session, scope);
 				break;
 			}
 			if (confirmed) {
@@ -106,7 +116,10 @@
 				return error instanceof ApiError && (error.status === 401 || error.status === 403);
 			});
 			if (refused) {
+				const previousScope = readySession ? libraryScope(readySession) : undefined;
+				if (previousScope) void clearRestorationNamespace(previousScope);
 				readySession = undefined;
+				announceProtectedInvalidation();
 				stopEvents();
 			} else leaveEvents();
 		};
@@ -114,9 +127,13 @@
 		// A closing document is this tab leaving: without the signal its port would stay
 		// confirmed in the worker, so the installation's stream could outlive every tab.
 		const unload = () => leaveEvents();
+		const unlisten = listenForProtectedInvalidation();
+		// A BFCache restore reuses this document: its hidden-to-visible turn
+		// runs retry(), which closes the gate before reconfirming.
 		window.addEventListener('pagehide', unload);
 		return () => {
 			window.removeEventListener('pagehide', unload);
+			unlisten();
 			unsubscribe();
 		};
 	});

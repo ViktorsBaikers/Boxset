@@ -90,6 +90,10 @@ const (
 	// ReasonPolicyConflict is a configured allowance the call cannot charge: an
 	// invalid, stale or same-revision-changed policy, refused before any send.
 	ReasonPolicyConflict = "policy_conflict"
+	// ReasonPinMismatch is a peer whose presented certificate pin differs from
+	// the target's configured pin. Its parameters name the host and the pin
+	// the peer actually presented, so the operator can re-pin deliberately.
+	ReasonPinMismatch = "pin_mismatch"
 
 	// The artifact boundary vocabulary of Common §5. A streamed download or
 	// upload reports through these tokens; ordinary buffered calls never do. The
@@ -133,6 +137,10 @@ type Target struct {
 	Origin     Origin
 	Private    bool
 	Credential *Credential
+	// Pin is the lowercase hex SHA-256 SPKI pin the peer must present, or
+	// empty for no pin. It is checked in addition to normal verification on
+	// the approved origin only; a redirect hop never inherits it.
+	Pin string
 }
 
 // Op is one outbound call: where it goes and how it is scoped. Target and URL are
@@ -974,7 +982,11 @@ func (c *Client) exchange(ctx context.Context, op Op, hop *url.URL, approved Ori
 		request.Header.Set("Accept-Encoding", "identity")
 	}
 
-	var roundTripper http.RoundTripper = newTransport(origin, op.Target.Private && origin == approved, c.resolver)
+	pin := ""
+	if origin == approved {
+		pin = op.Target.Pin
+	}
+	var roundTripper http.RoundTripper = newTransportWithPin(origin, op.Target.Private && origin == approved, c.resolver, pin)
 	if c.wrap != nil {
 		roundTripper = c.wrap(roundTripper)
 	}

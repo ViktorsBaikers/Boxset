@@ -14,7 +14,7 @@ import (
 // which holds no identity, expiry or stored row.
 type Session struct {
 	User               *User                `json:"user,omitempty"`
-	Rights             []string             `json:"rights" maxItems:"12" uniqueItems:"true" nullable:"false"`
+	Rights             []string             `json:"rights" maxItems:"14" uniqueItems:"true" nullable:"false"`
 	Credential         string               `json:"credential" enum:"cookie,key,local_bypass"`
 	RestoreEpoch       int64                `json:"restoreEpoch" minimum:"1"`
 	InstallID          string               `json:"installId,omitempty" pattern:"^[0-9a-f]{12}$"`

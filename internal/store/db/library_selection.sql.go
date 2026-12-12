@@ -5,6 +5,7 @@
 package db
 
 import (
+	"context"
 	"database/sql/driver"
 
 	"golang.org/x/text/collate"
@@ -43,4 +44,51 @@ func init() {
 		}); err != nil {
 		panic(err)
 	}
+}
+
+const getLibrarySelection = `-- name: GetLibrarySelection :one
+SELECT id, revision, mode, state FROM library_selection WHERE id = ? AND revision = ?
+`
+
+type GetLibrarySelectionParams struct {
+	ID       int64
+	Revision int64
+}
+
+func (q *Queries) GetLibrarySelection(ctx context.Context, arg GetLibrarySelectionParams) (LibrarySelection, error) {
+	row := q.db.QueryRowContext(ctx, getLibrarySelection, arg.ID, arg.Revision)
+	var i LibrarySelection
+	err := row.Scan(&i.ID, &i.Revision, &i.Mode, &i.State)
+	return i, err
+}
+
+const listLibrarySelectionItems = `-- name: ListLibrarySelectionItems :many
+SELECT selection_id, selection_revision, ordinal, title_id, slot_id, library_id FROM library_selection_item WHERE selection_id = ? AND selection_revision = ? AND ordinal > ? ORDER BY ordinal LIMIT ?
+`
+
+type ListLibrarySelectionItemsParams struct {
+	SelectionID       int64
+	SelectionRevision int64
+	Ordinal           int64
+	Limit             int64
+}
+
+func (q *Queries) ListLibrarySelectionItems(ctx context.Context, arg ListLibrarySelectionItemsParams) ([]LibrarySelectionItem, error) {
+	rows, err := q.db.QueryContext(ctx, listLibrarySelectionItems, arg.SelectionID, arg.SelectionRevision, arg.Ordinal, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var items []LibrarySelectionItem
+	for rows.Next() {
+		var i LibrarySelectionItem
+		if err := rows.Scan(&i.SelectionID, &i.SelectionRevision, &i.Ordinal, &i.TitleID, &i.SlotID, &i.LibraryID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

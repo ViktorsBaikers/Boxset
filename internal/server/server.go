@@ -31,6 +31,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/bounded"
 	"github.com/ViktorsBaikers/Boxset/internal/client"
+	"github.com/ViktorsBaikers/Boxset/internal/connections"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
@@ -131,6 +132,9 @@ type Backend struct {
 	// Decision is the release decision engine the automatic search runs after
 	// its sources answer. Nil skips the pass; the search truth is unaffected.
 	Decision *decision.Engine
+	// Connections is the destination registry the connections operations
+	// call. Nil builds it from DB and Secrets on Attach.
+	Connections *connections.Service
 }
 
 // Server is one http.Server with the recorded runtime bounds and a lifecycle state.
@@ -282,6 +286,7 @@ func (s *Server) Attach(b Backend) {
 			s.current.Store(&published)
 		}
 	}
+	b.Connections = defaultConnections(b, s.connectionsAuthorize())
 	s.backend.Store(&b)
 }
 

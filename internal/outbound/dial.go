@@ -2,7 +2,11 @@ package outbound
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -61,7 +65,16 @@ type Resolver interface {
 // proves the certificate against the request URL's hostname even though the
 // connection is made to a resolved address.
 func newTransport(hop Origin, privateAllowed bool, resolver Resolver) *http.Transport {
-	return &http.Transport{
+	return newTransportWithPin(hop, privateAllowed, resolver, "")
+}
+
+// newTransportWithPin is newTransport plus an optional certificate pin: the
+// lowercase hex SHA-256 of the peer certificate's public key info. Normal
+// chain and hostname verification still run; the pin is an additional
+// requirement on the actual peer, never a substitute for verification and
+// never a switch that turns verification off. An empty pin pins nothing.
+func newTransportWithPin(hop Origin, privateAllowed bool, resolver Resolver, pin string) *http.Transport {
+	transport := &http.Transport{
 		Proxy:                  nil,
 		DialContext:            newDial(hop, privateAllowed, resolver),
 		DisableKeepAlives:      true,
@@ -71,6 +84,44 @@ func newTransport(hop Origin, privateAllowed bool, resolver Resolver) *http.Tran
 		ResponseHeaderTimeout:  responseHeaderTimeout,
 		MaxResponseHeaderBytes: maxResponseHeaderBytes,
 	}
+	if pin != "" {
+		expected := pin
+		transport.TLSClientConfig = &tls.Config{
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				actual, err := spkiPin(rawCerts)
+				if err != nil || actual != expected {
+					return &Error{
+						Reason: ReasonPinMismatch,
+						Params: map[string]string{"host": hop.Host, "actual": actual},
+					}
+				}
+				return nil
+			},
+		}
+	}
+	return transport
+}
+
+// SPKIPin is the pin form newTransportWithPin expects for one peer
+// certificate: the lowercase hex SHA-256 of its DER public key info.
+func SPKIPin(cert *x509.Certificate) string {
+	if cert == nil {
+		return ""
+	}
+	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	return hex.EncodeToString(sum[:])
+}
+
+// spkiPin computes the pin of the leaf certificate the peer presented.
+func spkiPin(rawCerts [][]byte) (string, error) {
+	if len(rawCerts) == 0 {
+		return "", errors.New("outbound: peer presented no certificate")
+	}
+	cert, err := x509.ParseCertificate(rawCerts[0])
+	if err != nil {
+		return "", err
+	}
+	return SPKIPin(cert), nil
 }
 
 // newDial dials hop and nothing else. The address must be the hop's own host and

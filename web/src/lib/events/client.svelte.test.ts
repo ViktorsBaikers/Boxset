@@ -15,6 +15,12 @@ import {
 	type Session
 } from '../api';
 import { leaveEvents, startEvents, stopEvents } from './client';
+import {
+	beginProtectedConfirmation,
+	canCommitProtected,
+	captureProtectedCommit,
+	protectedGate
+} from '../restoration.svelte';
 
 type Equals<A, B> =
 	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -247,6 +253,45 @@ test('a lost identity clears the protected projection for the route to redecide'
 	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1, indexers: 1 });
 	channel.port2.postMessage({ type: 'identity-lost' });
 	await expect.poll(counts).toEqual({ access: 3, status: 1, users: 1, other: 1, indexers: 1 });
+});
+
+test('a lost identity closes the protected restoration gate', async () => {
+	const scope = {
+		installId: identity.installId,
+		base: '',
+		userId: identity.userId,
+		restoreEpoch: identity.restoreEpoch,
+		credential: 'cookie' as const,
+		permissionKey: 'a'.repeat(64),
+		cacheSchema: 1,
+		buildCompatibility: 'boxset-web.1'
+	};
+	const session: Session = {
+		canLogout: true,
+		credential: 'cookie',
+		expiresAt: '2099-01-01T00:00:00.000Z',
+		installId: identity.installId,
+		localBypassEnabled: false,
+		permissionKey: scope.permissionKey,
+		restoreEpoch: identity.restoreEpoch,
+		rights: ['library:read'],
+		user: {
+			createdAt: '2026-01-01T00:00:00.000Z',
+			disabled: false,
+			id: identity.userId,
+			revision: 1,
+			role: 'member',
+			username: 'member'
+		}
+	};
+	startEvents(identity, queryClient, channel.port1);
+	beginProtectedConfirmation();
+	const commit = captureProtectedCommit(session, scope);
+	if (!commit) throw new Error('gate must open');
+	expect(protectedGate.open).toBe(true);
+	channel.port2.postMessage({ type: 'identity-lost' });
+	await expect.poll(() => protectedGate.open).toBe(false);
+	expect(canCommitProtected(commit, session, scope)).toBe(false);
 });
 
 test('a lost identity clears the protected projection before its refetch lands', async () => {
@@ -527,4 +572,20 @@ test('eventsStream accepts a data value at the 8,192-byte bound and refuses an u
 		)
 	);
 	await expect(eventsStream().next()).rejects.toMatchObject({ code: 'malformed_frame' });
+});
+
+test('a connections frame disturbs no projection a route holds', async () => {
+	startEvents(identity, queryClient, channel.port1);
+	channel.port2.postMessage({
+		type: 'frame',
+		frame: frame('connections', { connectionId: 1, change: 'created' })
+	});
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	expect(counts(), 'a connections frame invalidated a held projection').toEqual({
+		access: 1,
+		status: 1,
+		users: 1,
+		other: 1,
+		indexers: 1
+	});
 });

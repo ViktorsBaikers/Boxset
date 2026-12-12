@@ -18,12 +18,27 @@ import type {
 	addSeries,
 	seriesAuthority,
 	seriesWanted,
+	searchSeriesReleases,
+	getSeriesSearch,
+	grabSeriesRelease,
+	seriesFulfillment,
 	previewSeriesScope,
 	applySeriesScope,
 	seriesMappingResult,
 	reviewSeriesMapping,
 	applySeriesMapping,
-	tvdbAccess
+	tvdbAccess,
+	DestinationBinding,
+	versionDestination,
+	connections,
+	createConnection,
+	testConnection,
+	Connection,
+	ConnectionTest,
+	libraryConfigurations,
+	createLibrary,
+	membershipComparison,
+	removeMembership
 } from './api';
 
 type Equals<A, B> =
@@ -55,6 +70,18 @@ export const contract: [
 		MovieDecision['traces'][number]['specType'],
 		'allowed' | 'cutoff' | 'size' | 'already_have' | 'blocklist' | 'minimum_availability' | 'file'
 	>,
+	// Connections report credential presence only, never its value, and a
+	// test delivery settles in the closed attempt statuses.
+	Equals<Connection['credentialSet'], boolean>,
+	Equals<Connection['pinConfigured'], boolean>,
+	Equals<Connection['kind'], 'webhook'>,
+	Equals<
+		ConnectionTest['status'],
+		'delivered' | 'refused' | 'failed' | 'pin_changed' | 'outcome_unknown'
+	>,
+	Equals<Awaited<ReturnType<typeof connections>>, Connection[]>,
+	Equals<Awaited<ReturnType<typeof testConnection>>, ConnectionTest>,
+	Equals<Parameters<typeof createConnection>[0]['private'], boolean>,
 	// The client settings response reports a pin's presence and credential
 	// field names only, never their values.
 	Equals<ClientView['pinConfigured'], boolean>,
@@ -142,6 +169,13 @@ export const contract: [
 	true,
 	true,
 	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
 	true
 ];
 
@@ -158,7 +192,50 @@ export const seriesContract: [
 	Equals<Awaited<ReturnType<typeof reviewSeriesMapping>>, Schemas['MappingPreview']>,
 	Equals<Awaited<ReturnType<typeof applySeriesMapping>>, Schemas['SeriesOperation']>,
 	Equals<Awaited<ReturnType<typeof tvdbAccess>>, Schemas['MetadataAccess']>,
+	Equals<Awaited<ReturnType<typeof searchSeriesReleases>>, Schemas['SeriesSearchCheckpoint']>,
+	Equals<Awaited<ReturnType<typeof getSeriesSearch>>, Schemas['SeriesSearchPage']>,
+	Equals<Awaited<ReturnType<typeof grabSeriesRelease>>, Schemas['GrabResult']>,
+	Equals<Awaited<ReturnType<typeof seriesFulfillment>>, Schemas['Fulfillment']>,
 	Equals<Schemas['MappingPreview']['id'], number>,
 	Equals<Schemas['SeriesOperation']['action'], string>,
-	Equals<Schemas['MetadataAccess']['channel'], 'development' | 'release' | 'unavailable'>
-] = [true, true, true, true, true, true, true, true, true, true, true, true];
+	Equals<Schemas['MetadataAccess']['channel'], 'development' | 'release' | 'unavailable'>,
+	Equals<Schemas['SeriesReleaseSummary']['outcome'], 'accepted' | 'rejected' | 'review'>,
+	Equals<Schemas['Fulfillment']['episodeId'], string>,
+	Equals<Schemas['FulfillmentFile']['sizeBytes'], string>
+] = [
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true,
+	true
+];
+
+// The version destination read resolves through the same generated document.
+export const versionsContract: [
+	Equals<DestinationBinding, Schemas['DestinationBinding']>,
+	Equals<DestinationBinding['state'], 'resolved' | 'unavailable' | 'changed' | 'review'>,
+	Equals<Parameters<typeof versionDestination>[0], number>
+] = [true, true, true];
+
+// The M05 library-configuration surface resolves through api.ts helpers.
+export const libraryVersionsContract: [
+	Equals<Awaited<ReturnType<typeof libraryConfigurations>>, Schemas['LibraryConfigurationBody'][]>,
+	Equals<Awaited<ReturnType<typeof createLibrary>>, Schemas['LibraryConfigurationBody']>,
+	Equals<Awaited<ReturnType<typeof membershipComparison>>, Schemas['PolicyComparison'][]>,
+	Equals<Awaited<ReturnType<typeof removeMembership>>, Schemas['MembershipResult']>,
+	Equals<Schemas['LibraryConfigurationBody']['revision'], number>
+] = [true, true, true, true, true];

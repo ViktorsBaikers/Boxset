@@ -28,6 +28,7 @@
 	import SeriesAuthorityView from '../../lib/series/SeriesAuthority.svelte';
 	import SeriesMapping from '../../lib/series/SeriesMapping.svelte';
 	import SeriesScope from '../../lib/series/SeriesScope.svelte';
+	import SeriesSearch from '../../lib/series/SeriesSearch.svelte';
 	import TvdbAccess from '../../lib/series/TvdbAccess.svelte';
 	import Button from '../../lib/ui/Button.svelte';
 	import Field from '../../lib/ui/Field.svelte';
@@ -641,6 +642,14 @@
 						scopePreview = null;
 						lastScopeOperation = null;
 					}}
+				/>
+
+				<SeriesSearch
+					{titleId}
+					slotId={activeSlot}
+					episodes={rows}
+					{canManage}
+					ongrabbed={() => void wanted.refetch()}
 				/>
 
 				<section aria-labelledby="series-wanted-heading" class="flex flex-col gap-3">

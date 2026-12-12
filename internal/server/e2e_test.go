@@ -3161,3 +3161,64 @@ func cookieValue(cookie string) string {
 	_, value, _ := strings.Cut(cookie, "=")
 	return value
 }
+
+// TestSeriesImportBrowser drives the built SPA on the existing /series
+// route: sign in, open the fixture title, run the mounted scoped search
+// and read the accepted release and its out-of-scope sibling.
+func TestSeriesImportBrowser(t *testing.T) {
+	in, cookie, calls := seriesSearchFixture(t)
+	host := httptest.NewServer(in.h)
+	t.Cleanup(host.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	cmd := browserCommand(ctx, "bun", "-e", `
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+const browser = await chromium.launch({ headless: true });
+try {
+  const context = await browser.newContext();
+  try {
+    await context.addCookies([{
+      name: process.env.BOXSET_TEST_COOKIE_NAME,
+      value: process.env.BOXSET_TEST_COOKIE_VALUE,
+      url: process.env.S5_DEV_URL
+    }]);
+    const page = await context.newPage();
+    const failures = [];
+    page.on('console', (message) => {
+      if (message.type() === 'error') failures.push(message.text());
+    });
+    page.on('pageerror', (error) => failures.push(String(error)));
+    await page.goto(process.env.S5_DEV_URL + 'series');
+    await page.getByLabel('Title ID').fill('1');
+    await page.getByRole('button', { name: 'Open' }).click();
+    await page.getByText('Find releases for missing episodes').waitFor();
+    await page.getByRole('button', { name: 'Search selected scope' }).click();
+    await page.getByText('Night.Court.S01E02.1080p.WEB-DL.x264-GRP').waitFor();
+    await page.getByText(/Out of scope/).waitFor();
+    assert.deepEqual(failures, []);
+    console.log('SERIES-IMPORT-BROWSER-PASS');
+  } finally { await context.close(); }
+} catch (error) {
+  console.log('SERIES-IMPORT-BROWSER-FAIL ' + String(error?.message ?? error));
+  process.exitCode = 1;
+} finally { await browser.close(); }
+`)
+	cmd.Dir = filepath.Join("..", "..", "web")
+	cmd.Env = browserEnv(
+		"S5_DEV_URL="+host.URL+"/",
+		"BOXSET_TEST_COOKIE_NAME="+cookie.Name,
+		"BOXSET_TEST_COOKIE_VALUE="+cookie.Value,
+	)
+	output := &browserOutput{}
+	cmd.Stdout, cmd.Stderr = output, output
+	err := cmd.Run()
+	t.Log(output.String())
+	if err != nil || output.overflow || !strings.Contains(output.String(), "SERIES-IMPORT-BROWSER-PASS") {
+		t.Fatalf("series import browser: %v overflow=%t", err, output.overflow)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("physical sends = %d, want exactly the one mounted search", calls.Load())
+	}
+}

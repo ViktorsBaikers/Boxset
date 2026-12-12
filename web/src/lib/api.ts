@@ -11,6 +11,10 @@ export type Status = components['schemas']['Status'];
 export type Session = components['schemas']['Session'];
 export type Profile = components['schemas']['Profile'];
 export type ProfilePatch = components['schemas']['ProfilePatch'];
+export type Connection = components['schemas']['Connection'];
+export type ConnectionCreate = components['schemas']['ConnectionCreate'];
+export type ConnectionPatch = components['schemas']['ConnectionPatch'];
+export type ConnectionTest = components['schemas']['ConnectionTest'];
 export type Movie = components['schemas']['Movie'];
 export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
@@ -80,6 +84,14 @@ export type MappingPreparation = components['schemas']['MappingPreparation'];
 export type SeriesFollow = components['schemas']['SeriesFollow'];
 export type SeriesRefreshResult = components['schemas']['SeriesRefreshResult'];
 export type SeriesMetadataAccess = components['schemas']['MetadataAccess'];
+export type SeriesSearchCheckpoint = components['schemas']['SeriesSearchCheckpoint'];
+export type SeriesSearchPage = components['schemas']['SeriesSearchPage'];
+export type SeriesReleaseSummary = components['schemas']['SeriesReleaseSummary'];
+export type SeriesFulfillment = components['schemas']['Fulfillment'];
+export type SeriesSearchBody =
+	paths['/api/v1/series/{id}/searches']['post']['requestBody']['content']['application/json'];
+export type SeriesGrabBody =
+	paths['/api/v1/series/{id}/searches/{searchId}/grabs']['post']['requestBody']['content']['application/json'];
 export type AddSeriesBody =
 	paths['/api/v1/series']['post']['requestBody']['content']['application/json'];
 export type ScopePreviewBody =
@@ -203,6 +215,65 @@ export async function updateProfile(name: string, patch: ProfilePatch): Promise<
 		result = await client.PATCH('/api/v1/settings/profiles/{name}', {
 			params: { path: { name } },
 			body: patch
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function connections(signal?: AbortSignal): Promise<Connection[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/connections', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function createConnection(input: ConnectionCreate): Promise<Connection> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/connections', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function updateConnection(id: number, patch: ConnectionPatch): Promise<Connection> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/connections/{id}', {
+			params: { path: { id } },
+			body: patch
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function deleteConnection(id: number): Promise<void> {
+	let result;
+	try {
+		result = await client.DELETE('/api/v1/connections/{id}', { params: { path: { id } } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.response.status !== 204) throw failure(result.response, result.error);
+}
+
+export async function testConnection(id: number): Promise<ConnectionTest> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/connections/{id}/test', {
+			params: { path: { id } }
 		});
 	} catch {
 		throw new ApiError(0, 'offline');
@@ -449,6 +520,91 @@ export async function seriesWanted(
 	try {
 		result = await client.GET('/api/v1/series/{id}/wanted', {
 			params: { path: { id }, query },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function searchSeriesReleases(
+	id: number,
+	body: SeriesSearchBody,
+	signal?: AbortSignal
+): Promise<SeriesSearchCheckpoint> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/searches', {
+			params: { path: { id } },
+			body,
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function getSeriesSearch(
+	id: number,
+	searchId: number,
+	limit = 50,
+	cursor?: string,
+	signal?: AbortSignal
+): Promise<SeriesSearchPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}/searches/{searchId}', {
+			params: { path: { id, searchId }, query: { limit, cursor } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function grabSeriesRelease(
+	id: number,
+	searchId: number,
+	body: SeriesGrabBody
+): Promise<GrabResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/searches/{searchId}/grabs', {
+			params: { path: { id, searchId } },
+			body
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type SeriesFulfillmentQuery = {
+	slotId: string;
+	limit?: number;
+	fileCursor?: string;
+	historyCursor?: string;
+};
+
+export async function seriesFulfillment(
+	id: string,
+	episodeId: string,
+	query: SeriesFulfillmentQuery,
+	signal?: AbortSignal
+): Promise<SeriesFulfillment> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}/episodes/{episodeId}/fulfillment', {
+			params: { path: { id, episodeId }, query },
 			cache: 'no-store',
 			signal
 		});
@@ -943,6 +1099,7 @@ export type EventsFrame =
 	| { id: string; event: 'users'; data: components['schemas']['EventUsers'] }
 	| { id: string; event: 'movie'; data: components['schemas']['EventMovie'] }
 	| { id: string; event: 'indexers'; data: components['schemas']['EventIndexers'] }
+	| { id: string; event: 'connections'; data: components['schemas']['EventConnections'] }
 	| { id: string; event: 'system'; data: components['schemas']['EventSystem'] };
 
 // The identity a tab confirms its shared stream with: exactly the values its own
@@ -1046,6 +1203,12 @@ function frame(event: string, value: unknown): EventsFrame | undefined {
 			const system = value as components['schemas']['EventSystem'] | undefined;
 			if (typeof system?.state !== 'string') return undefined;
 			return { id: '', event: 'system', data: system };
+		}
+		case 'connections': {
+			const connections = value as components['schemas']['EventConnections'] | undefined;
+			if (typeof connections?.connectionId !== 'number' || typeof connections.change !== 'string')
+				return undefined;
+			return { id: '', event: 'connections', data: connections };
 		}
 	}
 	return undefined;
@@ -1454,6 +1617,126 @@ export async function activityBlocklist(
 			params: { query: { after, limit } },
 			cache: 'no-store',
 			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type DestinationBinding = components['schemas']['DestinationBinding'];
+
+// Reads one version's current rooted destination admission. The binding is
+// comparison evidence only; no media moves on a read.
+export async function versionDestination(
+	slotId: number,
+	signal?: AbortSignal
+): Promise<DestinationBinding> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/versions/{id}/destination', {
+			params: { path: { id: slotId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type LibraryConfiguration = components['schemas']['LibraryConfigurationBody'];
+export type LibrarySettings = components['schemas']['LibrarySettings'];
+export type CreationDefaults = components['schemas']['CreationDefaults'];
+export type PolicyComparison = components['schemas']['PolicyComparison'];
+export type MembershipResult = components['schemas']['MembershipResult'];
+
+function newRequestId(): string {
+	const bytes = new Uint8Array(16);
+	crypto.getRandomValues(bytes);
+	return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function libraryConfigurations(signal?: AbortSignal): Promise<LibraryConfiguration[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/libraries/configurations', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data.items;
+	throw failure(result.response, result.error);
+}
+
+export async function createLibrary(configuration: LibrarySettings): Promise<LibraryConfiguration> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/libraries', {
+			body: { requestId: newRequestId(), configuration }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type LibraryChanges = {
+	name?: string;
+	templates?: { key: string; primary: boolean }[];
+	defaults?: CreationDefaults;
+	restrictions?: string[];
+};
+
+export async function configureLibrary(
+	id: number,
+	expectedRevision: number,
+	changes: LibraryChanges
+): Promise<LibraryConfiguration> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/libraries/{id}', {
+			params: { path: { id } },
+			body: { requestId: newRequestId(), expectedRevision, changes }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function membershipComparison(
+	libraryId: number,
+	titleId: number,
+	signal?: AbortSignal
+): Promise<PolicyComparison[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/libraries/{id}/memberships/{titleId}/comparison', {
+			params: { path: { id: libraryId, titleId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data.items;
+	throw failure(result.response, result.error);
+}
+
+export async function removeMembership(
+	libraryId: number,
+	titleId: number,
+	expectedRevision: number
+): Promise<MembershipResult> {
+	let result;
+	try {
+		result = await client.DELETE('/api/v1/libraries/{id}/memberships/{titleId}', {
+			params: { path: { id: libraryId, titleId } },
+			body: { requestId: newRequestId(), expectedRevision }
 		});
 	} catch {
 		throw new ApiError(0, 'offline');

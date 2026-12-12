@@ -1,0 +1,14 @@
+[
+  {"name": "plain https", "url": "HTTPS://Hooks.Example.com:8443/notify?x=1", "private": false, "pin": "", "wantURL": "https://hooks.example.com:8443/notify?x=1", "wantHost": "hooks.example.com", "wantPort": 8443},
+  {"name": "default port elided", "url": "https://hooks.example.com/notify", "private": false, "pin": "", "wantURL": "https://hooks.example.com/notify", "wantHost": "hooks.example.com", "wantPort": 443},
+  {"name": "non-http scheme", "url": "ftp://hooks.example.com/notify", "private": false, "pin": "", "wantReason": "target_scheme_refused"},
+  {"name": "userinfo refused", "url": "https://user:pass@hooks.example.com/notify", "private": false, "pin": "", "wantReason": "target_userinfo_refused"},
+  {"name": "loopback refused without private", "url": "http://127.0.0.1:9000/hook", "private": false, "pin": "", "wantReason": "target_host_refused"},
+  {"name": "loopback admitted when private", "url": "http://127.0.0.1:9000/hook", "private": true, "pin": "", "wantURL": "http://127.0.0.1:9000/hook", "wantHost": "127.0.0.1", "wantPort": 9000},
+  {"name": "metadata refused even when private", "url": "http://169.254.169.254/latest", "private": true, "pin": "", "wantReason": "target_metadata_refused"},
+  {"name": "link-local refused even when private", "url": "http://[fe80::1]/hook", "private": true, "pin": "", "wantReason": "target_metadata_refused"},
+  {"name": "localhost refused without private", "url": "http://localhost:9000/hook", "private": false, "pin": "", "wantReason": "target_host_refused"},
+  {"name": "private range refused without private", "url": "http://192.168.1.20/hook", "private": false, "pin": "", "wantReason": "target_host_refused"},
+  {"name": "bad pin refused", "url": "https://hooks.example.com/notify", "private": false, "pin": "not-hex", "wantReason": "target_pin_invalid"},
+  {"name": "uppercase pin normalized", "url": "https://hooks.example.com/notify", "private": false, "pin": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "wantURL": "https://hooks.example.com/notify", "wantHost": "hooks.example.com", "wantPort": 443, "wantPin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+]

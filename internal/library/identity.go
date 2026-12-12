@@ -239,36 +239,42 @@ func (l *Library) ListLibraries(ctx context.Context) ([]LibraryInfo, error) {
 
 // AddLibrary creates a library with its template.
 func (l *Library) AddLibrary(ctx context.Context, spec LibrarySpec) (LibraryID, error) {
-	tpl, err := spec.validate()
-	if err != nil {
-		return 0, err
-	}
 	var id LibraryID
-	err = l.db.Write(ctx, func(tx *sql.Tx) error {
-		d := spec.Defaults
-		res, err := tx.ExecContext(ctx, `INSERT INTO library
-			(name, default_monitored, default_naming_language, default_search_language, default_profile)
-			VALUES (?, ?, ?, ?, ?)`, spec.Name, b2i(d.Monitored), d.NamingLanguage, d.SearchLanguage, d.Profile)
-		if err != nil {
-			return err
-		}
-		n, err := res.LastInsertId()
-		if err != nil {
-			return err
-		}
-		for _, t := range tpl {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO library_template (library_id, slot_key, is_primary) VALUES (?, ?, ?)`,
-				n, t.Key, b2i(t.Primary)); err != nil {
-				return err
-			}
-		}
-		id = LibraryID(n)
-		return nil
+	err := l.db.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		id, err = addLibraryTx(ctx, tx, spec)
+		return err
 	})
 	if err != nil {
 		return 0, err
 	}
 	return id, nil
+}
+
+// addLibraryTx inserts the library and its validated template in tx.
+func addLibraryTx(ctx context.Context, tx *sql.Tx, spec LibrarySpec) (LibraryID, error) {
+	tpl, err := spec.validate()
+	if err != nil {
+		return 0, err
+	}
+	d := spec.Defaults
+	res, err := tx.ExecContext(ctx, `INSERT INTO library
+		(name, default_monitored, default_naming_language, default_search_language, default_profile)
+		VALUES (?, ?, ?, ?, ?)`, spec.Name, b2i(d.Monitored), d.NamingLanguage, d.SearchLanguage, d.Profile)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	for _, t := range tpl {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO library_template (library_id, slot_key, is_primary) VALUES (?, ?, ?)`,
+			n, t.Key, b2i(t.Primary)); err != nil {
+			return 0, err
+		}
+	}
+	return LibraryID(n), nil
 }
 
 // AddPersona maps a persona to a slot key. The mapping is immutable: the same
@@ -827,31 +833,7 @@ func (s LibrarySpec) validate() ([]TemplateSlot, error) {
 	if err := s.Defaults.validate(); err != nil {
 		return nil, err
 	}
-	if len(s.Template) == 0 || len(s.Template) > maxTemplate {
-		return nil, invalid("template", "must have 1-"+strconv.Itoa(maxTemplate)+" slots")
-	}
-	tpl := append([]TemplateSlot(nil), s.Template...)
-	seen := make(map[string]bool, len(tpl))
-	primaries := 0
-	for _, t := range tpl {
-		if err := checkKey("template slot_key", t.Key); err != nil {
-			return nil, err
-		}
-		if seen[t.Key] {
-			return nil, invalid("template", "repeats slot_key "+t.Key)
-		}
-		seen[t.Key] = true
-		if t.Primary {
-			primaries++
-		}
-	}
-	switch {
-	case primaries > 1:
-		return nil, invalid("template", "has more than one primary slot")
-	case primaries == 0:
-		tpl[0].Primary = true
-	}
-	return tpl, nil
+	return s.validateTemplatesOnly()
 }
 
 // instance ids share the owner column with "local" and "unresolved".

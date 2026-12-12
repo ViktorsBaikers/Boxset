@@ -1,10 +1,29 @@
 <script lang="ts">
-	import { createQuery } from '@tanstack/svelte-query';
+	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
-	import { ApiError, indexers as listIndexers, session } from '../../lib/api';
+	import {
+		ApiError,
+		createLibrary,
+		indexers as listIndexers,
+		libraryConfigurations,
+		membershipComparison,
+		removeMembership,
+		session,
+		versionDestination
+	} from '../../lib/api';
+	import { libraryScope } from '../../lib/session';
+	import {
+		canCommitProtected,
+		currentProtectedCommit,
+		persistLibraryPage,
+		restoreLibraryPage,
+		type ProtectedCommit
+	} from '../../lib/restoration.svelte';
+	import { libraryQueryKey, type LibraryQuery } from '../../lib/library/query';
+	import Destination from '../../lib/versions/Destination.svelte';
+	import Libraries from '../../lib/versions/Libraries.svelte';
 	import MovieLibrary from '../../lib/movies/library.svelte';
 	import PosterLibrary from '../../lib/library/Library.svelte';
-	import type { LibraryQueryScope } from '../../lib/library/query';
 	import SearchModal from '../../lib/movies/search-modal.svelte';
 	import Button from '../../lib/ui/Button.svelte';
 	import Status from '../../lib/ui/Status.svelte';
@@ -23,19 +42,55 @@
 	const canManage = $derived(rights.includes('library:manage'));
 	// The poster page binds the installation and current representation before
 	// it reads; no cached page paints without a confirmed session.
-	const browseScope = $derived.by((): LibraryQueryScope | undefined => {
-		const s = current.data;
-		if (!s) return undefined;
-		return {
-			installId: s.installId ?? '',
-			base: '',
-			userId: s.user?.id ?? 0,
-			restoreEpoch: s.restoreEpoch,
-			credential: s.credential,
-			permissionKey: s.permissionKey ?? '',
-			cacheSchema: 1,
-			buildCompatibility: 'boxset-web.1'
+	const browseScope = $derived.by(() => (current.data ? libraryScope(current.data) : undefined));
+	// The exact query the poster page runs for an empty search box.
+	const browseQuery: LibraryQuery = { language: 'en', sort: 'title', direction: 'asc', limit: 50 };
+	const queryClient = useQueryClient();
+	let restoredFor = $state('');
+	$effect(() => {
+		const sessionNow = current.data;
+		const scope = browseScope;
+		const commit = currentProtectedCommit();
+		if (!sessionNow || !scope || !commit || !canRead) return;
+		const stamp = `${commit.generation}:${scope.installId}:${scope.userId}:${scope.restoreEpoch}:${scope.permissionKey}`;
+		if (restoredFor === stamp) return;
+		restoredFor = stamp;
+		let cancelled = false;
+		void (async () => {
+			const data = await restoreLibraryPage({
+				commit,
+				session: sessionNow,
+				scope,
+				query: browseQuery
+			});
+			if (cancelled || !data) return;
+			if (!canCommitProtected(commit, sessionNow, scope)) return;
+			const key = libraryQueryKey(scope, browseQuery);
+			if (queryClient.getQueryData(key) === undefined) queryClient.setQueryData(key, data);
+		})();
+		return () => {
+			cancelled = true;
 		};
+	});
+	$effect(() => {
+		const sessionNow = current.data;
+		const scope = browseScope;
+		const commit = currentProtectedCommit() as ProtectedCommit | undefined;
+		if (!sessionNow || !scope || !commit || !canRead) return;
+		const key = libraryQueryKey(scope, browseQuery);
+		let lastWritten = '';
+		const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+			if (event.type !== 'updated' || JSON.stringify(event.query.queryKey) !== JSON.stringify(key))
+				return;
+			const data = event.query.state.data as
+				Parameters<typeof persistLibraryPage>[0]['data'] | undefined;
+			if (!data || event.query.state.status !== 'success') return;
+			const fingerprint = JSON.stringify(data.pages[0] ?? null);
+			if (fingerprint === lastWritten) return;
+			lastWritten = fingerprint;
+			void persistLibraryPage({ commit, session: sessionNow, scope, query: browseQuery, data });
+		});
+		return unsubscribe;
 	});
 	// Search needs the release API and its indexer sources: one right alone
 	// leaves no working entry point, so no entry is shown.
@@ -53,6 +108,33 @@
 	const sourcesReady = $derived(sources.isSuccess && sourceList.length > 0);
 	let query = $state('');
 	let submitted = $state('');
+	let destinationSlotInput = $state('');
+	let destinationSlot = $state(0);
+	const destination = createQuery(() => ({
+		queryKey: ['version-destination', destinationSlot],
+		queryFn: ({ signal }) => versionDestination(destinationSlot, signal),
+		enabled: canRead && destinationSlot > 0,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const destinationDenied = $derived.by(() => {
+		const status = destination.error instanceof ApiError ? destination.error.status : 0;
+		return status === 401 || status === 403;
+	});
+	const destinationFailed = $derived(destination.isError && !destinationDenied);
+	const libraries = createQuery(() => ({
+		queryKey: ['library-configurations'],
+		queryFn: ({ signal }) => libraryConfigurations(signal),
+		enabled: canRead,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	let comparison = $state<Awaited<ReturnType<typeof membershipComparison>>>([]);
+
 	const failure = $derived.by(() => {
 		const status = current.error instanceof ApiError ? current.error.status : 0;
 		if (status === 401) return m.session_required();
@@ -122,5 +204,68 @@
 		{/if}
 		<PosterLibrary scope={browseScope} language="en" enabled={canRead} />
 		<MovieLibrary editable={canManage} />
+		<Libraries
+			configurations={libraries.data ?? []}
+			{comparison}
+			loading={libraries.isPending}
+			error={libraries.isError ? m.library_error() : undefined}
+			{canManage}
+			onCreate={async (name, profileName, templateKey) => {
+				await createLibrary({
+					name,
+					templates: [{ key: templateKey, primary: true }],
+					defaults: { monitored: true, profileName, namingLanguage: 'en', searchLanguage: 'en' },
+					restrictions: []
+				});
+				await libraries.refetch();
+			}}
+			onCompare={async (libraryId, titleId) => {
+				comparison = await membershipComparison(libraryId, titleId);
+			}}
+			onRemoveMembership={async (libraryId, titleId) => {
+				const cfg = (libraries.data ?? []).find((c) => c.id === libraryId);
+				await removeMembership(libraryId, titleId, cfg?.revision ?? 1);
+				comparison = [];
+				await libraries.refetch();
+			}}
+		/>
+		{#if canRead}
+			<form
+				class="flex flex-wrap items-end gap-2"
+				onsubmit={(event) => {
+					event.preventDefault();
+					const parsed = Number.parseInt(destinationSlotInput.trim(), 10);
+					destinationSlot = Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+					if (
+						destinationSlot > 0 &&
+						destinationSlot === Number.parseInt(destinationSlotInput.trim(), 10)
+					)
+						void destination.refetch();
+				}}
+			>
+				<label class="flex flex-col gap-1 text-label text-ink-muted">
+					{m.version_destination_title()}
+					<input
+						type="number"
+						min="1"
+						inputmode="numeric"
+						class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
+						bind:value={destinationSlotInput}
+					/>
+				</label>
+				<Button type="submit" variant="ghost" disabled={!destinationSlotInput.trim()}>
+					{m.version_destination_title()}
+				</Button>
+			</form>
+			{#if destinationSlot > 0}
+				<Destination
+					binding={destination.data}
+					loading={destination.isPending}
+					denied={destinationDenied}
+					failed={destinationFailed}
+					onretry={() => void destination.refetch()}
+				/>
+			{/if}
+		{/if}
 	{/if}
 </main>

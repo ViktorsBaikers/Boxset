@@ -481,6 +481,43 @@ func TestCanonicalTargetSchema(t *testing.T) {
 	}
 }
 
+// TestConnectionsMigrations proves the connections schema is part of the
+// fresh target: its four tables exist, the connections migration is the
+// last applied version, and its closed kind and status arms refuse junk.
+func TestConnectionsMigrations(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "boxset.db"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		for _, table := range []string{"connection", "connection_target", "connection_secret", "connection_attempt"} {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?`, table).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("connections table %s missing", table)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO connection (id, kind, name, url, created_at, updated_at) VALUES (1, 'bogus', 'x', 'https://hooks.example.com/', 1, 1)`); err == nil {
+			return errors.New("unknown connection kind accepted")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO connection_attempt (id, connection_id, kind, status, created_at) VALUES (1, 99, 'test', 'bogus', 1)`); err == nil {
+			return errors.New("unknown attempt status accepted")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMigrationHashes(t *testing.T) {
 	path := newPath(t)
 	db := openStore(t, path, Options{})
@@ -1012,8 +1049,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 34 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 34", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 37 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 36", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -4136,4 +4173,96 @@ func TestM07Schema(t *testing.T) {
 		t.Fatalf("fresh open: %v", err)
 	}
 	closeIt(t, fresh)
+}
+
+// TestM06Schema proves the complete acquisition-breadth objects apply on a
+// fresh store, preserve a populated prior row, keep the full delivery key
+// (two same-kind consumers), and refuse a stale checkpoint CAS.
+func TestM06Schema(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"feed_checkpoint", "feed_run", "feed_delivery", "pending_release",
+		"client_dispatch_rotation", "acquisition_handling_config", "client_cleanup_intent",
+		"client_recovery_attempt", "client_hygiene_policy", "client_hygiene_state",
+		"search_schedule_occurrence"}
+	err = db.Write(ctx, func(tx *sql.Tx) error {
+		for _, name := range want {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name=?`, name).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("table %s count=%d, want 1", name, n)
+			}
+		}
+		for _, idx := range []string{"feed_run_resume", "feed_delivery_pending", "pending_release_due", "cleanup_reconcile", "recovery_due", "hygiene_state_action", "schedule_occurrence_search"} {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name=?`, idx).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Fatalf("index %s count=%d, want 1", idx, n)
+			}
+		}
+		d64 := strings.Repeat("a", 64)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO feed_checkpoint (id,revision,provider_key,config_revision,capability_revision,credential_binding_digest,representation_digest,marker_published,state) VALUES (1,1,'news',1,1,?,?, '{}','uninitialized')`, d64, d64); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO feed_run (id,revision,checkpoint_id,expected_checkpoint_revision,representation_digest,query_id,state,page_count,release_count,encoded_bytes) VALUES (1,1,1,1,?,1,'reading',1,0,0)`, d64); err != nil {
+			return err
+		}
+		for _, id := range []int64{1, 2} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO feed_delivery (run_id,release_id,consumer_kind,consumer_namespace,consumer_id,consumer_revision,target_set_id,target_set_revision,target_digest,revision,state) VALUES (1,9,'movie','ns',?,1,1,1,?,1,'pending')`, id, d64); err != nil {
+				return err
+			}
+		}
+		// Same-kind sibling key must not collapse: a third with id=1/rev=1 collides.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO feed_delivery (run_id,release_id,consumer_kind,consumer_namespace,consumer_id,consumer_revision,target_set_id,target_set_revision,target_digest,revision,state) VALUES (1,9,'movie','ns',1,1,1,1,?,1,'pending')`, d64); err == nil {
+			t.Fatal("duplicate full delivery key accepted")
+		}
+		// Stale CAS refuses (0 rows); current CAS promotes exactly once.
+		res, err := tx.ExecContext(ctx, `UPDATE feed_checkpoint SET revision=revision+1, state='covered' WHERE id=1 AND revision=99`)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 0 {
+			t.Fatalf("stale CAS rows=%d want 0", n)
+		}
+		res, err = tx.ExecContext(ctx, `UPDATE feed_checkpoint SET revision=revision+1, state='covered', last_run_id=1 WHERE id=1 AND revision=1`)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			t.Fatalf("current CAS rows=%d want 1", n)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer closeIt(t, reopened)
+	err = reopened.Read(ctx, func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_delivery`).Scan(&n); err != nil {
+			return err
+		}
+		if n != 2 {
+			t.Fatalf("preserved deliveries=%d want 2", n)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }

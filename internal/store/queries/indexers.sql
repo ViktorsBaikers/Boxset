@@ -124,3 +124,59 @@ UPDATE indexer_settings SET rss_limit = ?, revision = revision + 1 WHERE id = 1 
 
 -- name: GetMovieTitleIDByMetadataID :one
 SELECT id FROM title WHERE kind = 'movie' AND metadata_id = ?;
+
+-- Feed delivery (00036): capture and per-consumer references commit before
+-- checkpoint CAS; acknowledge only after durable owner handling.
+
+-- name: GetFeedCheckpoint :one
+SELECT id, revision, provider_key, config_revision, capability_revision, credential_binding_digest, representation_digest, marker_key_digest, marker_published, state, last_run_id
+FROM feed_checkpoint WHERE id = ?;
+
+-- name: GetFeedCheckpointByScope :one
+SELECT id, revision, provider_key, config_revision, capability_revision, credential_binding_digest, representation_digest, marker_key_digest, marker_published, state, last_run_id
+FROM feed_checkpoint WHERE provider_key = ? AND credential_binding_digest = ? AND representation_digest = ?;
+
+-- name: InsertFeedCheckpoint :one
+INSERT INTO feed_checkpoint (revision, provider_key, config_revision, capability_revision, credential_binding_digest, representation_digest, marker_key_digest, marker_published, state, last_run_id)
+VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id;
+
+-- name: CASFeedCheckpoint :execrows
+UPDATE feed_checkpoint SET revision = revision + 1, state = ?, marker_key_digest = ?, marker_published = ?, last_run_id = ?
+WHERE id = ? AND revision = ?;
+
+-- name: InsertFeedRun :one
+INSERT INTO feed_run (revision, checkpoint_id, expected_checkpoint_revision, representation_digest, query_id, state, page_count, release_count, encoded_bytes, newest_key_digest, oldest_published, stop, reason)
+VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id;
+
+-- name: GetFeedRun :one
+SELECT id, revision, checkpoint_id, expected_checkpoint_revision, representation_digest, query_id, state, page_count, release_count, encoded_bytes, newest_key_digest, oldest_published, stop, reason
+FROM feed_run WHERE id = ?;
+
+-- name: CASFeedRun :execrows
+UPDATE feed_run SET revision = revision + 1, state = ?, release_count = ?, stop = ?, reason = ?
+WHERE id = ? AND revision = ? AND checkpoint_id = ?;
+
+-- name: ListResumableFeedRuns :many
+SELECT id, revision, checkpoint_id, expected_checkpoint_revision, representation_digest, query_id, state, page_count, release_count, encoded_bytes, newest_key_digest, oldest_published, stop, reason
+FROM feed_run WHERE state IN ('reading','staged') ORDER BY id LIMIT ?;
+
+-- name: InsertFeedDelivery :exec
+INSERT INTO feed_delivery (run_id, release_id, consumer_kind, consumer_namespace, consumer_id, consumer_revision, target_set_id, target_set_revision, target_digest, revision, state, handling_namespace, handling_id, handling_revision, handled_at, reason)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, NULL, NULL, NULL, '');
+
+-- name: GetFeedDelivery :one
+SELECT run_id, release_id, consumer_kind, consumer_namespace, consumer_id, consumer_revision, target_set_id, target_set_revision, target_digest, revision, state, handling_namespace, handling_id, handling_revision, handled_at, reason
+FROM feed_delivery WHERE run_id = ? AND release_id = ? AND consumer_kind = ? AND consumer_namespace = ? AND consumer_id = ? AND consumer_revision = ?;
+
+-- name: ListPendingFeedDeliveries :many
+SELECT run_id, release_id, consumer_kind, consumer_namespace, consumer_id, consumer_revision, target_set_id, target_set_revision, target_digest, revision, state, handling_namespace, handling_id, handling_revision, handled_at, reason
+FROM feed_delivery WHERE consumer_namespace = ? AND state = 'pending' ORDER BY run_id, release_id LIMIT ?;
+
+-- name: AcknowledgeFeedDelivery :execrows
+UPDATE feed_delivery SET revision = revision + 1, state = 'handled', handling_namespace = ?, handling_id = ?, handling_revision = ?, handled_at = ?, reason = ?
+WHERE run_id = ? AND release_id = ? AND consumer_kind = ? AND consumer_namespace = ? AND consumer_id = ? AND consumer_revision = ? AND revision = ? AND state = 'pending';
+
+-- name: CountFeedDeliveries :one
+SELECT COUNT(*) FROM feed_delivery WHERE run_id = ?;

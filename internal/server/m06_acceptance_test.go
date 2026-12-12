@@ -986,3 +986,86 @@ func TestM06TorrentPotatoSourceReach(t *testing.T) {
 		t.Fatalf("reloaded size = %d, want the SAME exact %d", afterRestart.Releases[0].SizeBytes, size)
 	}
 }
+
+// TestM06FeedReach drives the real configured source through the actual
+// Server: one shared RSS fetch is captured for two same-kind consumers and
+// both deliveries survive a reopen without a new fetch.
+func TestM06FeedReach(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	feedHits := 0
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("apikey") != "secret-key" {
+			http.Error(w, "wrong key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get("t") == "caps" {
+			_, _ = fmt.Fprint(w, m06Caps)
+			return
+		}
+		mu.Lock()
+		feedHits++
+		mu.Unlock()
+		_, _ = fmt.Fprint(w, m06Feed)
+	}))
+	defer provider.Close()
+	db, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	srv.Attach(Backend{DB: db, Indexer: source, SchemaVersion: 4, Version: "test"})
+	saved, err := srv.SaveIndexer(t.Context(), api.IndexerInput{
+		Key: "news", Name: "News", Kind: "newznab", BaseURL: provider.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}, 0)
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if _, status, err := srv.TestIndexer(t.Context(), saved.ID); err != nil || status.State != "ok" {
+		t.Fatalf("test: %+v %v", status, err)
+	}
+	enable := api.IndexerInput{
+		Key: saved.Key, Name: "News", Kind: "newznab", BaseURL: provider.URL, APIPath: "/api",
+		APIKey: "", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+		Enabled: true, ExpectedRevision: saved.ConfigRevision,
+	}
+	if _, err := srv.SaveIndexer(t.Context(), enable, saved.ID); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	digest := strings.Repeat("b", 64)
+	consumer := func(id int64) indexer.FeedConsumer {
+		return indexer.FeedConsumer{Kind: "movie", Namespace: "reach-ns", ID: id, Revision: 1, TargetSetID: 1, TargetSetRevision: 1, TargetDigest: digest}
+	}
+	capture, result, err := source.RSSDeliver(t.Context(), indexer.SourceID(saved.ID), 30, nil, []indexer.FeedConsumer{consumer(1), consumer(2)})
+	if err != nil || capture.Deliveries != 2 || len(result.Releases) != 1 {
+		t.Fatalf("deliver = %+v releases=%d %v", capture, len(result.Releases), err)
+	}
+	mu.Lock()
+	hits := feedHits
+	mu.Unlock()
+	if hits != 1 {
+		t.Fatalf("physical feed fetches = %d, want 1 shared", hits)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	reSource := indexer.New(reopened, client, secret.New(reopened, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	pending, err := reSource.PendingFeedDeliveries(t.Context(), "reach-ns", 10)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending after reopen = %d, %v want both retained", len(pending), err)
+	}
+}

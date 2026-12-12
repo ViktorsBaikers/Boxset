@@ -41,6 +41,8 @@ const (
 	RightIdentityManage   = "identity:manage"
 	RightKeysManage       = "keys:manage"
 	RightSystemRecover    = "system:recover"
+	RightConnectionsRead  = "connections:read"
+	RightConnectionsWrite = "connections:write"
 )
 
 // MaxUsernameRunes bounds a username in Unicode characters.

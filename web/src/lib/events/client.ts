@@ -3,6 +3,7 @@
 // QueryClient, so a frame becomes the same refetch a rendered route would ask for.
 import type { QueryClient } from '@tanstack/svelte-query';
 import { resolve } from '$app/paths';
+import { announceProtectedInvalidation, closeProtectedGate } from '../restoration.svelte';
 import type { EventsFrame, EventsIdentity, EventHello } from '../api';
 
 type Message =
@@ -25,6 +26,7 @@ const affected: Record<EventsFrame['event'], readonly string[]> = {
 	users: ['access'],
 	movie: ['library', 'series'],
 	indexers: ['settings-indexers'],
+	connections: ['settings-connections'],
 	system: ['access']
 };
 const protectedKeys = new Set(['access', 'library', 'series']);
@@ -72,6 +74,7 @@ function invalidate(keys: readonly string[]): void {
 // state. Nothing is confirmed here; the layout hands the new identity over once its own
 // session response carries it.
 function reset(): void {
+	announceProtectedInvalidation();
 	if (!client) return;
 	deferred = new Set();
 	for (const query of client.getQueryCache().getAll()) {
@@ -119,6 +122,7 @@ export function startEvents(
 	if (stale && same(stale, identity)) return;
 	stale = undefined;
 	confirmed = identity;
+	closeProtectedGate();
 	if (shared && port !== shared) {
 		port = shared;
 		port.onmessage = receive;

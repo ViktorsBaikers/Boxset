@@ -131,7 +131,7 @@ func New(mux *http.ServeMux, svc Service) (huma.API, []Route) {
 func registerEvents(a huma.API) {
 	registry := a.OpenAPI().Components.Schemas
 	refs := make([]*huma.Schema, 0, 6)
-	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}, EventIndexers{}} {
+	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}, EventIndexers{}, EventConnections{}} {
 		refs = append(refs, registry.Schema(reflect.TypeOf(payload), true, ""))
 	}
 	op := a.OpenAPI().Paths[Prefix+"/events"].Get
@@ -211,12 +211,15 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, seriesOperations(h)...)
 	ops = append(ops, libraryOperations(h)...)
 	ops = append(ops, artworkOperations(h)...)
+	ops = append(ops, seriesImportOperations(h)...)
+	ops = append(ops, versionsOperations(h)...)
 	ops = append(ops, grabOperations(h)...)
 	ops = append(ops, acquisitionOperations(h)...)
 	ops = append(ops, clientOperations(h)...)
 	ops = append(ops, managementOperations(h)...)
 	ops = append(ops, activityOperations(h)...)
 	ops = append(ops, filesOperations(h)...)
+	ops = append(ops, connectionsOperations(h)...)
 	return ops
 }
 

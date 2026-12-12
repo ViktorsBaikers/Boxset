@@ -205,9 +205,9 @@ func roleRights(role string) []string {
 func scopeRights(scope string) []string {
 	switch scope {
 	case "read":
-		return []string{RightStatusRead, RightUsersRead, RightLibraryRead, RightRequestsReadOwn}
+		return []string{RightStatusRead, RightUsersRead, RightLibraryRead, RightRequestsReadOwn, RightConnectionsRead}
 	case "write":
-		return []string{RightStatusRead, RightUsersRead, RightLibraryRead, RightLibraryManage, RightRequestsReadOwn, RightRequestsWriteOwn}
+		return []string{RightStatusRead, RightUsersRead, RightLibraryRead, RightLibraryManage, RightRequestsReadOwn, RightRequestsWriteOwn, RightConnectionsRead}
 	case "indexer-admin":
 		return []string{RightStatusRead, RightUsersRead, RightLibraryRead, RightProvidersManage}
 	case "admin":
@@ -227,7 +227,7 @@ func allRights() []string {
 		RightStatusRead, RightUsersRead, RightLibraryRead, RightLibraryManage,
 		RightProvidersManage, RightRequestsReadOwn, RightRequestsWriteOwn,
 		RightRequestsApprove, RightAccountsManage, RightIdentityManage,
-		RightKeysManage, RightSystemRecover,
+		RightKeysManage, RightSystemRecover, RightConnectionsRead, RightConnectionsWrite,
 	}
 }
 
