@@ -17,6 +17,7 @@ type FilesService interface {
 	Catalogue(ctx context.Context) (files.Catalogue, error)
 	ScanCatalogue(ctx context.Context, rootPath string) (files.Generation, error)
 	DiagnosePath(ctx context.Context, rootPath string) (files.PathReport, error)
+	PreviewTransfer(ctx context.Context, in files.AdmissionInput) (files.TransferPreview, error)
 }
 
 // CatalogueOutput is the active inventory view.
@@ -86,6 +87,48 @@ func (h *handlers) diagnosePath(ctx context.Context, in *DiagnosePathInput) (*Di
 	return &DiagnosePathOutput{Body: report}, nil
 }
 
+// PreviewTransferInput requests one truthful transfer admission.
+type PreviewTransferInput struct {
+	Body struct {
+		RootPath           string `json:"rootPath" minLength:"1" maxLength:"2048"`
+		SourcePath         string `json:"sourcePath" minLength:"1" maxLength:"1024"`
+		DestinationPath    string `json:"destinationPath" minLength:"1" maxLength:"1024"`
+		SizeBytes          int64  `json:"sizeBytes" minimum:"0"`
+		Mode               string `json:"mode,omitempty" enum:"auto,hardlink,copy,rename"`
+		HardlinkOnly       bool   `json:"hardlinkOnly,omitempty"`
+		ExpectedRootDigest string `json:"expectedRootDigest,omitempty" maxLength:"64"`
+	}
+}
+
+// PreviewTransferOutput is the admitted transfer truth.
+type PreviewTransferOutput struct {
+	Body files.TransferPreview
+}
+
+func (h *handlers) previewTransfer(ctx context.Context, in *PreviewTransferInput) (*PreviewTransferOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, ok := h.svc.(FilesService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	preview, err := svc.PreviewTransfer(ctx, files.AdmissionInput{
+		RootPath: in.Body.RootPath, SourcePath: in.Body.SourcePath,
+		DestinationPath: in.Body.DestinationPath, SizeBytes: in.Body.SizeBytes,
+		RequestedMode: in.Body.Mode, HardlinkOnly: in.Body.HardlinkOnly,
+		ExpectedRootDigest: in.Body.ExpectedRootDigest,
+	})
+	if err != nil {
+		return nil, filesProblem(err)
+	}
+	return &PreviewTransferOutput{Body: preview}, nil
+}
+
 func (h *handlers) scanCatalogue(ctx context.Context, in *ScanCatalogueInput) (*ScanCatalogueOutput, error) {
 	p, ok := auth.PrincipalFrom(ctx)
 	if !ok {
@@ -133,6 +176,17 @@ func filesOperations(h *handlers) []operation {
 		http.StatusServiceUnavailable:  {"draining", "recovering"},
 	}
 	return []operation{
+		{
+			op:       huma.Operation{OperationID: "previewTransfer", Method: http.MethodPost, Path: Prefix + "/files/transfer/preview", Summary: "Preview one truthful transfer admission", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.previewTransfer) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: map[int][]string{
+				http.StatusBadRequest:          {"body_invalid", "secret_in_url"},
+				http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+				http.StatusForbidden:           {"forbidden"},
+				http.StatusUnprocessableEntity: {"validation_failed"},
+				http.StatusServiceUnavailable:  {"draining", "recovering"},
+			},
+		},
 		{
 			op:       huma.Operation{OperationID: "diagnosePath", Method: http.MethodPost, Path: Prefix + "/files/path/diagnose", Summary: "Diagnose one rooted path", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.diagnosePath) }, class: ClassPrincipal, right: auth.RightLibraryRead,

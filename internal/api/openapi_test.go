@@ -148,6 +148,9 @@ var expected = map[string]struct {
 	"POST /api/v1/files/path/diagnose": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"POST /api/v1/files/transfer/preview": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"PATCH /api/v1/settings/profiles/{name}": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"}, "404": {"profile_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed", "profile_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},

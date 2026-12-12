@@ -33,6 +33,10 @@ func (c composedFiles) DiagnosePath(ctx context.Context, rootPath string) (files
 	return c.svc.DiagnosePath(ctx, rootPath)
 }
 
+func (c composedFiles) PreviewTransfer(ctx context.Context, in files.AdmissionInput) (files.TransferPreview, error) {
+	return c.svc.PreviewTransfer(ctx, in)
+}
+
 func filesHTTPServer(t *testing.T, rights ...string) *httptest.Server {
 	t.Helper()
 	dir := t.TempDir()
@@ -121,6 +125,23 @@ func TestM07CatalogueHTTP(t *testing.T) {
 		"rootPath": filepath.Join(root, "missing"),
 	}, &unavailable); code != http.StatusOK || unavailable.State != "unavailable" {
 		t.Fatalf("missing diagnosis = %d %+v, want a 200 unavailable report", code, unavailable)
+	}
+
+	var preview files.TransferPreview
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/files/transfer/preview", map[string]any{
+		"rootPath": root, "sourcePath": "Movie.2024.mkv", "destinationPath": "copy.mkv",
+		"sizeBytes": 830512414, "mode": "auto",
+	}, &preview); code != http.StatusOK {
+		t.Fatalf("preview = %d %+v", code, preview)
+	}
+	if preview.Mode != "hardlink" || preview.RequiredBytes != 0 || !preview.Sufficient {
+		t.Fatalf("transfer preview = %+v, want zero-charge hardlink on this root", preview)
+	}
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/files/transfer/preview", map[string]any{
+		"rootPath": root, "sourcePath": "Movie.2024.mkv", "destinationPath": "copy.mkv",
+		"sizeBytes": 1, "mode": "copy", "expectedRootDigest": "stale",
+	}, &preview); code != http.StatusOK || preview.Mode != "none" || preview.Reason != "root_changed" {
+		t.Fatalf("stale preview = %d %+v, want root_changed refusal", code, preview)
 	}
 
 	// A principal without the manage right is refused before any scan.

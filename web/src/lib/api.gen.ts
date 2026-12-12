@@ -174,6 +174,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/transfer/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview one truthful transfer admission */
+        post: operations["previewTransfer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/grabs": {
         parameters: {
             query?: never;
@@ -2267,6 +2284,17 @@ export interface components {
             provider: "tmdb" | "tvdb";
             requestId: string;
         };
+        PreviewTransferInputBody: {
+            destinationPath: string;
+            expectedRootDigest?: string;
+            hardlinkOnly?: boolean;
+            /** @enum {string} */
+            mode?: "auto" | "hardlink" | "copy" | "rename";
+            rootPath: string;
+            /** Format: int64 */
+            sizeBytes: number;
+            sourcePath: string;
+        };
         Problem: {
             code: string;
             /** Format: int64 */
@@ -2879,6 +2907,25 @@ export interface components {
             hash: components["schemas"]["FactString"];
             minimumRatioMilli: components["schemas"]["FactInt64"];
             minimumSeedTimeSeconds: components["schemas"]["FactInt64"];
+        };
+        TransferPreview: {
+            diagnosis: components["schemas"]["PathReport"];
+            /** Format: int64 */
+            freeBytes?: number;
+            hardlinkOnly: boolean;
+            hardlinkSupported: boolean;
+            mode: string;
+            /** Format: int64 */
+            observedAt: number;
+            reason?: string;
+            requestedMode: string;
+            /** Format: int64 */
+            requiredBytes: number;
+            rootDigest?: string;
+            /** Format: int64 */
+            sizeBytes: number;
+            sufficient: boolean;
+            sufficientKnown: boolean;
         };
         User: {
             /** Format: date-time */
@@ -3689,6 +3736,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PathReport"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    previewTransfer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreviewTransferInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransferPreview"];
                 };
             };
             /** @description Bad Request */
