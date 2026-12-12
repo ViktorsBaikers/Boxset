@@ -213,6 +213,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, artworkOperations(h)...)
 	ops = append(ops, seriesImportOperations(h)...)
 	ops = append(ops, versionsOperations(h)...)
+	ops = append(ops, librarySelectionOperations(h)...)
 	ops = append(ops, grabOperations(h)...)
 	ops = append(ops, acquisitionOperations(h)...)
 	ops = append(ops, clientOperations(h)...)
@@ -220,6 +221,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, activityOperations(h)...)
 	ops = append(ops, filesOperations(h)...)
 	ops = append(ops, connectionsOperations(h)...)
+	ops = append(ops, updateOperations(h)...)
 	return ops
 }
 
@@ -431,6 +433,10 @@ type Problem struct {
 	Params          ProblemParams  `json:"params,omitempty"`
 	Errors          []ProblemError `json:"errors,omitempty" maxItems:"32" nullable:"false"`
 	CurrentRevision int64          `json:"currentRevision,omitempty" minimum:"1"`
+	// CurrentResourceRevision is the additive decimal-string revision of a
+	// new resource conflict. It is set only after current resource
+	// authorization; legacy numeric currentRevision stays for old shapes.
+	CurrentResourceRevision string `json:"currentResourceRevision,omitempty" pattern:"^[1-9][0-9]{0,18}$"`
 }
 
 // ProblemError is one validation failure.

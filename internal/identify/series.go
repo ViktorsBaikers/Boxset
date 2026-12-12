@@ -3,10 +3,16 @@
 package identify
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -343,4 +349,198 @@ func packPlanDigest(p SeriesPackPlan) string {
 		_, _ = fmt.Fprintf(h, "a:%s\n", k)
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Contextual series assignment: only labelled season/episode evidence in the
+// member's own name may assign it. File order, position in a pack and a bare
+// leading ordinal never decide identity; conflicting or duplicate labels
+// and a season-less number stay ambiguous with their own reason.
+const (
+	CodeSeriesConflictingLabels = "conflicting_labels"
+	CodeSeriesDuplicateLabel    = "duplicate_label"
+	CodeSeriesSeasonUnlabelled  = "season_unlabelled"
+	CodeSeriesUnlabelled        = "unlabelled"
+	CodeSeriesOutsideScope      = "outside_scope"
+	CodeSeriesRequiredPart      = "required_part_ambiguous"
+	CodeSeriesSeasonSpan        = "season_span"
+)
+
+var (
+	seriesLabelRe = regexp.MustCompile(`(?i)\bs(\d{1,2})\s*(?:e|\.|_|-)?\s*(\d{1,3})(?:e(\d{1,3}))?`)
+)
+
+// SeriesContextClaims reads the labelled season/episode evidence from one
+// file name. A multi-episode label (S01E03E04) yields one claim per number;
+// two seasons, a repeated label or a bare number yield no claim and the
+// reason that keeps the member reviewable.
+func SeriesContextClaims(filename string) ([]SeriesEpisodeClaim, string) {
+	base := path.Base(filename)
+	m := seriesLabelRe.FindAllStringSubmatch(base, -1)
+	if len(m) == 0 {
+		if leadingOrdinal(base) {
+			return nil, CodeSeriesSeasonUnlabelled
+		}
+		// A lone trailing number with no season label has two meanings:
+		// episode number or part of the title. Never guess.
+		if bareTrailingNumber(base) {
+			return nil, CodeSeriesSeasonUnlabelled
+		}
+		return nil, CodeSeriesUnlabelled
+	}
+	var claims []SeriesEpisodeClaim
+	seen := map[[2]int]bool{}
+	seasons := map[int]bool{}
+	for _, g := range m {
+		season, err1 := strconv.Atoi(g[1])
+		number, err2 := strconv.Atoi(g[2])
+		if err1 != nil || err2 != nil {
+			return nil, CodeSeriesUnlabelled
+		}
+		claim := SeriesEpisodeClaim{Season: season, Number: number}
+		if seen[[2]int{season, number}] {
+			return nil, CodeSeriesDuplicateLabel
+		}
+		seen[[2]int{season, number}] = true
+		seasons[season] = true
+		claims = append(claims, claim)
+		if g[3] != "" {
+			extra, err := strconv.Atoi(g[3])
+			if err != nil {
+				return nil, CodeSeriesUnlabelled
+			}
+			if seen[[2]int{season, extra}] {
+				return nil, CodeSeriesDuplicateLabel
+			}
+			seen[[2]int{season, extra}] = true
+			claims = append(claims, SeriesEpisodeClaim{Season: season, Number: extra})
+		}
+	}
+	if len(seasons) > 1 {
+		return nil, CodeSeriesConflictingLabels
+	}
+	return claims, ""
+}
+
+func bareTrailingNumber(base string) bool {
+	fields := strings.FieldsFunc(base, func(r rune) bool {
+		return r == '.' || r == '_' || r == '-' || r == ' ' || r == '[' || r == ']'
+	})
+	for _, f := range fields {
+		if len(f) >= 1 && len(f) <= 2 {
+			if _, err := strconv.Atoi(f); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SeriesAssignment is one member's contextual resolution.
+type SeriesAssignment struct {
+	State   string // assigned | ambiguous
+	Reason  string
+	Targets []SeriesEpisodeClaim // resolved canonical claims when assigned
+}
+
+var ErrSeriesAssignment = errors.New("identify: series assignment refused")
+
+// AssignSeriesMember resolves one retained member from its labelled name
+// against the slot's canonical episodes/required parts in the same
+// transaction. Unique consistent labels insert the exact target rows;
+// every other outcome records the member ambiguous with its reason and no
+// target row. An already assigned or published member is never rewritten.
+func AssignSeriesMember(ctx context.Context, tx *sql.Tx, workID, slotID int64, filename string, now int64) (SeriesAssignment, error) {
+	if workID <= 0 || slotID <= 0 || now < 0 {
+		return SeriesAssignment{}, fmt.Errorf("%w: member identity", ErrSeriesAssignment)
+	}
+	var titleID int64
+	var state string
+	err := tx.QueryRowContext(ctx, `SELECT title_id, state FROM series_import_member WHERE selected_work_id = ? AND slot_id = ?`, workID, slotID).Scan(&titleID, &state)
+	if err != nil {
+		return SeriesAssignment{}, fmt.Errorf("%w: member not retained", ErrSeriesAssignment)
+	}
+	if state == "assigned" || state == "published" {
+		return SeriesAssignment{}, fmt.Errorf("%w: member already %s", ErrSeriesAssignment, state)
+	}
+	claims, reason := SeriesContextClaims(filename)
+	ambiguous := func(code string) (SeriesAssignment, error) {
+		if _, err := tx.ExecContext(ctx, `UPDATE series_import_member SET state = 'ambiguous', reason = ?, revision = revision + 1, updated_at = ? WHERE selected_work_id = ? AND slot_id = ?`, code, now, workID, slotID); err != nil {
+			return SeriesAssignment{}, err
+		}
+		return SeriesAssignment{State: "ambiguous", Reason: code}, nil
+	}
+	if reason != "" {
+		return ambiguous(reason)
+	}
+	type target struct {
+		episodeID, partID, season, number, mappingRevision, authorityRevision int64
+	}
+	byCoord := map[[2]int][]target{}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT e.id, p.id, e.season, e.number, COALESCE((SELECT mapping_revision FROM episode_coordinate c WHERE c.episode_id = e.id AND c.title_id = e.title_id AND c.active = 1 ORDER BY c.mapping_revision DESC LIMIT 1), 1),
+		       COALESCE((SELECT authority_revision FROM episode_coordinate c WHERE c.episode_id = e.id AND c.title_id = e.title_id AND c.active = 1 ORDER BY c.authority_revision DESC LIMIT 1), 1)
+		FROM slot_episode se
+		JOIN episode e ON e.id = se.episode_id AND e.title_id = se.title_id
+		JOIN episode_required_part p ON p.episode_id = e.id AND p.title_id = e.title_id
+		WHERE se.slot_id = ? AND se.title_id = ? AND se.monitored = 1`, slotID, titleID)
+	if err != nil {
+		return SeriesAssignment{}, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var t target
+		if err := rows.Scan(&t.episodeID, &t.partID, &t.season, &t.number, &t.mappingRevision, &t.authorityRevision); err != nil {
+			return SeriesAssignment{}, err
+		}
+		byCoord[[2]int{int(t.season), int(t.number)}] = append(byCoord[[2]int{int(t.season), int(t.number)}], t)
+	}
+	if err := rows.Err(); err != nil {
+		return SeriesAssignment{}, err
+	}
+	var resolved []SeriesEpisodeClaim
+	for _, c := range claims {
+		cands := byCoord[[2]int{c.Season, c.Number}]
+		if len(cands) == 0 {
+			return ambiguous(CodeSeriesOutsideScope)
+		}
+		if len(cands) > 1 {
+			return ambiguous(CodeSeriesRequiredPart)
+		}
+		t := cands[0]
+		claim := c
+		claim.EpisodeID = t.episodeID
+		claim.RequiredPartID = t.partID
+		resolved = append(resolved, claim)
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d/%d/%s/%d/%d/%d/med:%d", workID, slotID, path.Base(filename), t.episodeID, t.partID, c.Season, c.Number)))
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO series_member_target (selected_work_id, slot_id, title_id, episode_id, required_part_id, season, number, mapping_revision, authority_revision, evidence_sha256, assigned_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, workID, slotID, titleID, t.episodeID, t.partID, t.season, t.number, t.mappingRevision, t.authorityRevision, hex.EncodeToString(sum[:]), now); err != nil {
+			return SeriesAssignment{}, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE series_import_member SET state = 'assigned', reason = '', revision = revision + 1, updated_at = ? WHERE selected_work_id = ? AND slot_id = ?`, now, workID, slotID); err != nil {
+		return SeriesAssignment{}, err
+	}
+	return SeriesAssignment{State: "assigned", Targets: resolved}, nil
+}
+
+// RecordSeriesEpisodeLink links one published file to its canonical
+// episode/required part and marks the member published, in the caller's
+// transaction. The publication receipt reference is the real fileplace
+// receipt id the placement committed.
+func RecordSeriesEpisodeLink(ctx context.Context, tx *sql.Tx, workID, slotID, episodeID, requiredPartID, fileID, mappingRevision, revision, now int64, receiptID int64) error {
+	if workID <= 0 || slotID <= 0 || episodeID <= 0 || requiredPartID <= 0 || fileID <= 0 || receiptID <= 0 || mappingRevision <= 0 || revision <= 0 {
+		return fmt.Errorf("%w: episode link identity", ErrSeriesAssignment)
+	}
+	var titleID int64
+	if err := tx.QueryRowContext(ctx, `SELECT title_id FROM series_member_target WHERE selected_work_id = ? AND slot_id = ? AND episode_id = ? AND required_part_id = ?`, workID, slotID, episodeID, requiredPartID).Scan(&titleID); err != nil {
+		return fmt.Errorf("%w: no assigned target for link", ErrSeriesAssignment)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO episode_file_part (episode_id, title_id, required_part_id, slot_id, file_id, publication_receipt_ref, selection_member_ref, mapping_revision, revision)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, episodeID, titleID, requiredPartID, slotID, fileID, strconv.FormatInt(receiptID, 10), fmt.Sprintf("%d/%d", workID, slotID), mappingRevision, revision); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE series_import_member SET state = 'published', revision = revision + 1, updated_at = ? WHERE selected_work_id = ? AND slot_id = ?`, now, workID, slotID)
+	return err
 }

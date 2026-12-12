@@ -354,3 +354,101 @@ func TestActivityRefusals(t *testing.T) {
 		t.Fatal("an anonymous request answered a queue")
 	}
 }
+
+// TestHandoffProjection drives the mounted queue read over a real handoff:
+// the manager sees the redacted handed_off projection with unknown
+// downstream state and age, never the watch path; an anonymous reader is
+// refused before any handoff row is answered.
+func TestHandoffProjection(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	digest := strings.Repeat("a", 64)
+	subjectKey := strings.Repeat("b", 64)
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		for _, query := range []string{
+			`INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+				origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
+				remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
+			 VALUES ('hole', 1, 'torrent_blackhole', 'Hole', 1, 'torrent', 5, 'torrent_blackhole', '1', '1',
+				'https', 'blackhole.invalid', 443, NULL, '', 1, '{}', NULL, NULL, 1, 1)`,
+			`INSERT INTO indexer_config (key, name, kind, base_url, api_path, secret_id, enabled, priority,
+				config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+			 VALUES ('news', 'News', 'newznab', 'https://indexer.test', '/api', 1, 1, 5, 1, 1, 10, 60, 5, 60, 1, 1)`,
+			`INSERT INTO indexer_search (id, source_id, mode, state, accepted_at, completed_queries, total_queries,
+				physical_reserved, physical_finished, revision)
+			 VALUES (2, 1, 'interactive', 'complete', 1, 1, 1, 1, 1, 1)`,
+			`INSERT INTO indexer_query (id, search_id, campaign_id, mode, query, state, physical_used, result_count, reason, revision)
+			 VALUES (3, 2, NULL, 'movie', 'Dune', 'complete', 1, 1, '', 1)`,
+			`INSERT INTO release_artifact (id, kind, sha256, infohash_v1, infohash_v2, size_bytes, expires_at, staging, locator, decoded_length, created_at)
+			 VALUES (4, 'magnet', NULL, NULL, NULL, NULL, NULL, 'unknown', '', NULL, 1)`,
+			`INSERT INTO release_cache (id, source_id, search_id, query_id, key, revision, protocol, name, artifact_id, body, created_at)
+			 VALUES (1, 1, 2, 3, 'rel-1', 5, 'torrent', 'Dune', 4, '{"title":"Dune","protocol":"torrent"}', 1)`,
+			`INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:1', 'movie', 'Dune')`,
+			`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			 VALUES (1, 1, 'primary', 'Dune', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', NULL)`,
+			`INSERT INTO auth_execution (id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id,
+				subject_kind, subject_key, subject_user_id, credential_kind, credential_revision, permission_revision,
+				identity_config_revision, restore_epoch, accepted_rights, payload_sha256, binding_sha256, expires_at, created_at)
+			 VALUES (6, 'aaaaaaaaaaaa', 'user_execution', 'grab', 1, 'release', 1, 'user', '` + subjectKey + `', 7,
+				'key', 1, 1, 1, 1, '["library:read"]', '` + digest + `', '` + digest + `', 999999999, 1)`,
+			`INSERT INTO selected_work (id, client_id, release_id, execution_id, installation_id, subject_kind, subject_key,
+				protocol, release_key, state, revision, created_at, updated_at)
+			 VALUES (1, 'hole', 1, 6, 'aaaaaaaaaaaa', 'user', '` + subjectKey + `', 'torrent', 'rel-1', 'accepted', 1, 1, 1)`,
+			`INSERT INTO grab_intent (id, selected_work_id, client_id, release_id, release_revision, search_id, query_id,
+				artifact_id, execution_id, protocol, kind, title, manifest_sha256, intent_sha256, state, revision, created_at, updated_at)
+			 VALUES (1, 1, 'hole', 1, 5, 2, 3, 4, 6, 'torrent', 'magnet', 'Dune', '` + digest + `', '` + digest + `', 'pending', 1, 1, 1)`,
+			`INSERT INTO fileplace_file_operation (id, revision, work_kind, state, authority_id, source_root, source_path,
+				destination_root, destination_path, created_at, updated_at)
+			 VALUES (1, 1, 'handoff', 'accepted', 6, 'hole', 'magnet', 'hole', 'secret-watch/object.magnet', 1, 1)`,
+			`INSERT INTO handoff (id, revision, submission_intent_id, operation_id, execution_id, client_id, kind,
+				payload_digest, state, downstream_state, object_count, reason, created_at, updated_at)
+			 VALUES (1, 1, 1, 1, 6, 'hole', 'magnet', '` + digest + `', 'handed_off', 'unknown', 1, 'downstream_unknown', 100, 100)`,
+			`INSERT INTO handoff_object (handoff_id, ordinal, relative_path, sha256, size_bytes)
+			 VALUES (1, 0, 'secret-watch/object.magnet', '` + digest + `', 42)`,
+		} {
+			if _, err := tx.ExecContext(ctx, query); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	machine := queue.NewMachine(db)
+	mux := http.NewServeMux()
+	New(mux, &historyService{machine: machine})
+	request := func(principal bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, Prefix+"/activity/queue", nil)
+		if principal {
+			r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: []string{auth.RightLibraryManage}}))
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w
+	}
+	w := request(true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("queue = %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "secret-watch") {
+		t.Fatalf("queue leaked a watch path: %s", w.Body.String())
+	}
+	var page queue.QueuePage
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Handoffs) != 1 {
+		t.Fatalf("handoffs = %+v, want one projection", page.Handoffs)
+	}
+	got := page.Handoffs[0]
+	if got.State != "handed_off" || got.DownstreamState != "unknown" || got.ClientID != "hole" || got.Kind != "magnet" || got.ObjectCount != 1 {
+		t.Fatalf("projection = %+v", got)
+	}
+	if denied := request(false); denied.Code == http.StatusOK {
+		t.Fatalf("anonymous queue answered handoffs: %s", denied.Body.String())
+	}
+}

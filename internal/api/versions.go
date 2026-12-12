@@ -9,6 +9,7 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/profile"
 )
 
 // LibraryConfigurationService is the library-configuration capability behind
@@ -122,7 +123,13 @@ func versionsProblem(err error) error {
 		return NewProblem(http.StatusConflict, "request_conflict")
 	case errors.Is(err, library.ErrIdentityConflict):
 		return NewProblem(http.StatusConflict, "identity_conflict")
+	case errors.Is(err, library.ErrRetirementRequired):
+		return NewProblem(http.StatusConflict, "retirement_required")
+	case errors.Is(err, library.ErrPatchEmpty):
+		return NewProblem(http.StatusUnprocessableEntity, "patch_empty")
 	case errors.Is(err, library.ErrInvalidInput):
+		return NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	case errors.Is(err, profile.ErrProfileNotFound):
 		return NewProblem(http.StatusUnprocessableEntity, "validation_failed")
 	}
 	return NewProblem(http.StatusInternalServerError, "internal_error")
@@ -253,11 +260,148 @@ func (h *handlers) removeMembership(ctx context.Context, in *membershipBody) (*m
 	return &membershipOutput{Body: res}, nil
 }
 
-// VersionsService is the current-destination capability. The composition
+// VersionsService is the version-policy capability. The composition
 // supplies it when the Library owner is attached; operations refuse
 // recovering without it.
 type VersionsService interface {
 	VersionDestination(ctx context.Context, slotID library.SlotID) (library.DestinationBinding, error)
+	CreateVersion(ctx context.Context, titleID library.TitleID, in library.VersionCreate) (library.VersionSummary, string, error)
+	PatchVersion(ctx context.Context, slotID library.SlotID, patch library.VersionPatch) (library.VersionSummary, string, error)
+	ReadVersion(ctx context.Context, slotID library.SlotID) (library.VersionSummary, error)
+	ListTitleVersions(ctx context.Context, titleID library.TitleID) ([]library.VersionSummary, error)
+}
+
+func versionPolicyService(h *handlers) (VersionsService, error) {
+	svc, ok := h.svc.(VersionsService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return svc, nil
+}
+
+// VersionListInput addresses one title's versions.
+type VersionListInput struct {
+	ID int64 `path:"id" minimum:"1" doc:"The stable title id."`
+}
+
+// VersionListOutput is one title's version policies.
+type VersionListOutput struct {
+	Body struct {
+		Items []library.VersionSummary `json:"items" nullable:"false"`
+	}
+}
+
+// VersionCreateInput creates one version of a title.
+type VersionCreateInput struct {
+	ID   int64 `path:"id" minimum:"1" doc:"The stable title id."`
+	Body library.VersionCreate
+}
+
+// VersionCreateOutput is the created or replayed version.
+type VersionCreateOutput struct {
+	Status int
+	Body   library.VersionSummary
+}
+
+// VersionPatchInput patches one version by stable slot id.
+type VersionPatchInput struct {
+	ID   int64 `path:"id" minimum:"1" doc:"The stable slot id."`
+	Body library.VersionPatch
+}
+
+// VersionPatchOutput is the patched version summary.
+type VersionPatchOutput struct {
+	Body library.VersionSummary
+}
+
+// VersionReadOutput is one version summary.
+type VersionReadOutput struct {
+	Body library.VersionSummary
+}
+
+func (h *handlers) listTitleVersions(ctx context.Context, in *VersionListInput) (*VersionListOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, err := versionPolicyService(h)
+	if err != nil {
+		return nil, err
+	}
+	items, err := svc.ListTitleVersions(ctx, library.TitleID(in.ID))
+	if err != nil {
+		return nil, versionsProblem(err)
+	}
+	if items == nil {
+		items = []library.VersionSummary{}
+	}
+	out := &VersionListOutput{}
+	out.Body.Items = items
+	return out, nil
+}
+
+func (h *handlers) createVersion(ctx context.Context, in *VersionCreateInput) (*VersionCreateOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryManage) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, err := versionPolicyService(h)
+	if err != nil {
+		return nil, err
+	}
+	sum, status, err := svc.CreateVersion(ctx, library.TitleID(in.ID), in.Body)
+	if err != nil {
+		return nil, versionsProblem(err)
+	}
+	code := http.StatusCreated
+	if status == "replayed" {
+		code = http.StatusOK
+	}
+	return &VersionCreateOutput{Status: code, Body: sum}, nil
+}
+
+func (h *handlers) readVersion(ctx context.Context, in *VersionDestinationInput) (*VersionReadOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, err := versionPolicyService(h)
+	if err != nil {
+		return nil, err
+	}
+	sum, err := svc.ReadVersion(ctx, library.SlotID(in.ID))
+	if err != nil {
+		return nil, versionsProblem(err)
+	}
+	return &VersionReadOutput{Body: sum}, nil
+}
+
+func (h *handlers) patchVersion(ctx context.Context, in *VersionPatchInput) (*VersionPatchOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryManage) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, err := versionPolicyService(h)
+	if err != nil {
+		return nil, err
+	}
+	sum, _, err := svc.PatchVersion(ctx, library.SlotID(in.ID), in.Body)
+	if err != nil {
+		return nil, versionsProblem(err)
+	}
+	return &VersionPatchOutput{Body: sum}, nil
 }
 
 // VersionDestinationInput addresses one slot's destination admission.
@@ -302,7 +446,7 @@ func versionsOperations(h *handlers) []operation {
 			http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
 			http.StatusForbidden:           {"forbidden", "cross_origin_denied"},
 			http.StatusNotFound:            {"resource_not_found"},
-			http.StatusConflict:            {"revision_conflict", "request_conflict", "identity_conflict"},
+			http.StatusConflict:            {"revision_conflict", "request_conflict", "identity_conflict", "retirement_required"},
 			http.StatusUnprocessableEntity: {"validation_failed", "patch_empty"},
 			http.StatusServiceUnavailable:  {"draining", "recovering"},
 		}
@@ -355,6 +499,26 @@ func versionsOperations(h *handlers) []operation {
 				http.StatusUnprocessableEntity: {"validation_failed"},
 				http.StatusServiceUnavailable:  {"draining", "recovering"},
 			},
+		},
+		{
+			op:       huma.Operation{OperationID: "listTitleVersions", Method: http.MethodGet, Path: Prefix + "/titles/{id}/versions", Summary: "List one title's explicit version policies", Tags: []string{"versions"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listTitleVersions) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: errorsFor(nil),
+		},
+		{
+			op:       huma.Operation{OperationID: "createVersion", Method: http.MethodPost, Path: Prefix + "/titles/{id}/versions", Summary: "Add an explicit version to a title", Tags: []string{"versions"}, DefaultStatus: http.StatusCreated, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.createVersion) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: errorsFor(nil),
+		},
+		{
+			op:       huma.Operation{OperationID: "readVersion", Method: http.MethodGet, Path: Prefix + "/versions/{id}", Summary: "Read one version policy", Tags: []string{"versions"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.readVersion) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: errorsFor(nil),
+		},
+		{
+			op:       huma.Operation{OperationID: "patchVersion", Method: http.MethodPatch, Path: Prefix + "/versions/{id}", Summary: "Patch one version policy at its expected revision", Tags: []string{"versions"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.patchVersion) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: errorsFor(nil),
 		},
 	}
 }

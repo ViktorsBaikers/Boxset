@@ -135,6 +135,16 @@ type Backend struct {
 	// Connections is the destination registry the connections operations
 	// call. Nil builds it from DB and Secrets on Attach.
 	Connections *connections.Service
+	// Outbound is the shared outbound client the update checker spends.
+	// Nil means honest unavailable, never a direct fetch.
+	Outbound *outbound.Client
+	// UpdateFetch replaces the provider exchange (tests only); nil builds
+	// the shared-outbound fetcher from the URLs below.
+	UpdateFetch func(ctx context.Context, channel string) (version, sourceRevision string, err error)
+	// StableUpdateURL and EdgeUpdateURL override the qualified metadata
+	// sources. Empty edge means no qualified producer: unavailable.
+	StableUpdateURL string
+	EdgeUpdateURL   string
 }
 
 // Server is one http.Server with the recorded runtime bounds and a lifecycle state.

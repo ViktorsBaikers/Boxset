@@ -94,6 +94,7 @@ const (
 	WorkImport  = "import"
 	WorkRename  = "rename"
 	WorkRestore = "restore"
+	WorkHandoff = "handoff"
 )
 
 // Transfer modes.

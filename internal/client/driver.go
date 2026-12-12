@@ -44,8 +44,9 @@ const (
 type ClientKind string
 
 const (
-	ClientQBittorrent ClientKind = "qbittorrent"
-	ClientSABnzbd     ClientKind = "sabnzbd"
+	ClientQBittorrent      ClientKind = "qbittorrent"
+	ClientSABnzbd          ClientKind = "sabnzbd"
+	ClientTorrentBlackhole ClientKind = "torrent_blackhole"
 )
 
 // SaveMode is the closed configuration write mode.
@@ -668,6 +669,8 @@ func NewDriver(ctx context.Context, service *ConfigService, httpClient *outbound
 		return NewQBittorrent(cfg, httpClient, creds)
 	case ClientSABnzbd:
 		return NewSABnzbd(cfg, httpClient, creds)
+	case ClientTorrentBlackhole:
+		return NewTorrentBlackhole(cfg)
 	}
 	return nil, ErrConfigField
 }
@@ -963,6 +966,9 @@ func defaultConfig(save ConfigSave) ClientConfig {
 	switch save.Kind {
 	case ClientQBittorrent:
 		cfg.Protocol = ProtocolTorrent
+	case ClientTorrentBlackhole:
+		cfg.Protocol = ProtocolTorrent
+		cfg.OriginScheme, cfg.OriginHost, cfg.OriginPort = "https", "blackhole.invalid", 443
 	case ClientSABnzbd:
 		cfg.Protocol = ProtocolUsenet
 	}
@@ -1076,6 +1082,10 @@ func validateConfig(cfg ClientConfig, _ ConfigSchema) error {
 		}
 	}
 	switch cfg.Kind {
+	case ClientTorrentBlackhole:
+		if cfg.Protocol != ProtocolTorrent || cfg.Settings["watchDirectory"] == "" {
+			return ErrConfigField
+		}
 	case ClientQBittorrent:
 		if cfg.Protocol != ProtocolTorrent {
 			return ErrConfigField
@@ -1368,6 +1378,15 @@ func defaultSchema(kind ClientKind, implementation, version, apiVersion string) 
 			{Field: "category", Type: "text", MaxLength: 64},
 			{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
 			{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},
+		}
+	case ClientTorrentBlackhole:
+		if implementation != string(ClientTorrentBlackhole) {
+			return ConfigSchema{}, ErrConfigSchema
+		}
+		fields = []FieldSchema{
+			{Field: "watchDirectory", Type: "text", Required: true, MaxLength: 1024},
+			{Field: "watchRelativePath", Type: "text", MaxLength: 256},
+			{Field: "readOnly", Type: "boolean"},
 		}
 	default:
 		return ConfigSchema{}, ErrConfigSchema

@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "set": "ops-updates",
+  "provenance": {
+    "source": "synthetic",
+    "redistribution": "repository-tests-only"
+  },
+  "channel": "stable",
+  "source": "github_releases",
+  "exchanges": [
+    {
+      "name": "stable_current",
+      "request": {
+        "method": "GET",
+        "url": "http://127.0.0.1:8080/releases/latest"
+      },
+      "response": {
+        "status": 200,
+        "header": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "body": "eyJ0YWdfbmFtZSI6ICJ2MS4yLjMifQ=="
+      }
+    },
+    {
+      "name": "stable_available",
+      "request": {
+        "method": "GET",
+        "url": "http://127.0.0.1:8080/releases/latest"
+      },
+      "response": {
+        "status": 200,
+        "header": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "body": "eyJ0YWdfbmFtZSI6ICJ2MS4zLjAiLCAiaWQiOiA0Mn0="
+      }
+    },
+    {
+      "name": "invalid_missing_version",
+      "request": {
+        "method": "GET",
+        "url": "http://127.0.0.1:8080/releases/latest"
+      },
+      "response": {
+        "status": 200,
+        "header": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "body": "eyJpZCI6IDQyfQ=="
+      }
+    }
+  ],
+  "notes": "Recorded synthetic provider payloads for the update checker; no live provider was called. Required fields tag_name/version must be present and <=64 chars or the check is an honest invalid-response failure."
+}

@@ -222,6 +222,7 @@ type Receipt struct {
 	State          string          `json:"state"`
 	Reason         string          `json:"reason,omitempty"`
 	ItemID         string          `json:"itemId,omitempty"`
+	HandoffID      int64           `json:"handoffId,omitempty"`
 	Magnet         string          `json:"magnet,omitempty"`
 	Revision       int64           `json:"revision" minimum:"1"`
 	Replayed       bool            `json:"replayed"`
@@ -362,6 +363,9 @@ func (s *Service) Grab(ctx context.Context, actor auth.Actor, req Request) (Rece
 		return receipt, err
 	}
 	submission := client.Submission{ReleaseKey: retained.Key, Title: retained.Title, Protocol: retained.Protocol, ClientID: req.ClientID}
+	if hd, ok := driver.(client.HandoffDriver); ok {
+		return s.dispatchHandoff(ctx, actor, req.Execution, receipt, retained, hd, magnet, artifact)
+	}
 
 	if magnet != "" {
 		adder, ok := driver.(MagnetAdder)
@@ -1003,6 +1007,12 @@ func (s *Service) existingReceipt(ctx context.Context, req Request) (Receipt, bo
 			return Receipt{}, false, err
 		}
 		receipt.Magnet = locator
+	}
+	if view, ok, err := s.handoffByIntent(ctx, intent.ID); err != nil {
+		return Receipt{}, false, err
+	} else if ok {
+		receipt.HandoffID = view.ID
+		receipt.State, receipt.Reason, receipt.ItemID = view.State, view.Reason, ""
 	}
 	return receipt, true, nil
 }
@@ -1756,4 +1766,410 @@ func magnetInfohash(magnet string) string {
 		return ""
 	}
 	return value
+}
+
+// --- Durable torrent blackhole handoff -------------------------------------
+// One accepted submission owns at most one handoff. AcceptHandoff runs in
+// the caller's transaction, rechecks the retained execution (a live actor
+// when one is supplied, the automation owner otherwise), and commits the
+// rooted operation and its fixed stage/publish steps before any physical
+// publish. The physical result and the immutable local receipt commit in
+// one later transaction; a lost acknowledgement keeps the same operation
+// in unknown and is never republished under a new identity.
+
+// HandoffRequest names the accepted intent a handoff binds. Actor is
+// optional only for an automation-origin execution, whose recheck runs
+// through auth.RecheckAutomationExecution inside the same transaction.
+type HandoffRequest struct {
+	IntentID    int64
+	ExecutionID int64
+	ClientID    string
+	Kind        string
+	ObjectPath  string
+	Actor       auth.Actor
+	HasActor    bool
+}
+
+// HandoffObjectView is one published watch-directory object.
+type HandoffObjectView struct {
+	Ordinal      int64  `json:"ordinal"`
+	RelativePath string `json:"relativePath"`
+	SHA256       string `json:"sha256"`
+	SizeBytes    int64  `json:"sizeBytes"`
+}
+
+// HandoffView is the durable handoff and its exact ancestry.
+type HandoffView struct {
+	ID              int64               `json:"id"`
+	Revision        int64               `json:"revision"`
+	IntentID        int64               `json:"intentId"`
+	OperationID     int64               `json:"operationId"`
+	ClientID        string              `json:"clientId"`
+	Kind            string              `json:"kind"`
+	State           string              `json:"state"`
+	DownstreamState string              `json:"downstreamState"`
+	Reason          string              `json:"reason,omitempty"`
+	Objects         []HandoffObjectView `json:"objects,omitempty"`
+	CreatedAt       int64               `json:"createdAt"`
+}
+
+func handoffPayloadDigest(intentSHA, kind, objectPath string) string {
+	return sha256String(strings.Join([]string{"boxset.handoff.payload", "1", intentSHA, kind, objectPath}, "\x00"))
+}
+
+func validHandoffObjectPath(p string) bool {
+	if p == "" || len(p) > 1024 || strings.HasPrefix(p, "/") || strings.ContainsRune(p, 0) {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// AcceptHandoff commits the handoff, its rooted operation and fixed steps
+// inside tx. An exact replay returns the existing handoff; the same intent
+// with different bytes is a conflict.
+func (s *Service) AcceptHandoff(ctx context.Context, tx *sql.Tx, req HandoffRequest) (HandoffView, error) {
+	if req.IntentID <= 0 || req.ExecutionID <= 0 || req.ClientID == "" || len(req.ClientID) > 128 ||
+		(req.Kind != "torrent" && req.Kind != "magnet") || !validHandoffObjectPath(req.ObjectPath) {
+		return HandoffView{}, ErrInvalidRequest
+	}
+	q := storedb.New(tx)
+	intent, err := q.GetGrabIntent(ctx, req.IntentID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return HandoffView{}, ErrIntentConflict
+		}
+		return HandoffView{}, err
+	}
+	if intent.ExecutionID != req.ExecutionID || intent.ClientID != req.ClientID {
+		return HandoffView{}, ErrIntentConflict
+	}
+	var origin, instID, subjKind, subjKey, opKind, resKind, payload, binding string
+	var resID, expiresAt int64
+	err = tx.QueryRowContext(ctx, `SELECT origin, installation_id, subject_kind, subject_key,
+		operation_kind, resource_kind, resource_id, payload_sha256, binding_sha256, expires_at
+		FROM auth_execution WHERE id = ?`, req.ExecutionID).
+		Scan(&origin, &instID, &subjKind, &subjKey, &opKind, &resKind, &resID, &payload, &binding, &expiresAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return HandoffView{}, ErrIntentConflict
+		}
+		return HandoffView{}, err
+	}
+	if expiresAt <= s.now().Unix() {
+		return HandoffView{}, ErrIntentConflict
+	}
+	if req.HasActor {
+		principal, err := req.Actor.Recheck(ctx, q, auth.RightLibraryManage, s.now().UTC(), s.current)
+		if err != nil {
+			return HandoffView{}, err
+		}
+		subject, err := auth.PersistentSubjectFor(principal)
+		if err != nil {
+			return HandoffView{}, err
+		}
+		if string(subject.Kind) != subjKind || string(subject.Key) != subjKey {
+			return HandoffView{}, ErrIntentConflict
+		}
+	} else if origin == string(auth.ExecutionOriginClientPolicy) {
+		bound := auth.ExecutionBinding{OperationKind: opKind, ResourceKind: resKind, ResourceID: resID, PayloadSHA256: payload, BindingSHA256: binding}
+		if err := auth.RecheckAutomationExecution(ctx, tx, auth.ExecutionID(req.ExecutionID), bound, s.now().UTC(), s.current); err != nil {
+			return HandoffView{}, err
+		}
+	} else {
+		return HandoffView{}, ErrInvalidRequest
+	}
+	digest := handoffPayloadDigest(intent.IntentSha256, req.Kind, req.ObjectPath)
+	var existing HandoffView
+	err = scanHandoff(ctx, tx, `SELECT id, revision, submission_intent_id, operation_id, client_id, kind,
+		state, downstream_state, reason, created_at FROM handoff WHERE submission_intent_id = ?`, req.IntentID, &existing)
+	if err == nil {
+		var existingDigest string
+		if err := tx.QueryRowContext(ctx, `SELECT payload_digest FROM handoff WHERE id = ?`, existing.ID).Scan(&existingDigest); err != nil {
+			return HandoffView{}, err
+		}
+		if existingDigest != digest {
+			return HandoffView{}, ErrIntentConflict
+		}
+		existing.Objects, err = handoffObjects(ctx, tx, existing.ID)
+		return existing, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return HandoffView{}, err
+	}
+	now := s.now().Unix()
+	var operationID int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO fileplace_file_operation
+		(revision, work_kind, state, authority_id, source_root, source_path, destination_root, destination_path, created_at, updated_at)
+		VALUES (1, 'handoff', 'accepted', ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		req.ExecutionID, req.ClientID, req.Kind, req.ClientID, req.ObjectPath, now, now).Scan(&operationID)
+	if err != nil {
+		return HandoffView{}, err
+	}
+	for _, step := range []struct {
+		ord         int64
+		kind, state string
+	}{
+		{1, "stage", "accepted"},
+		{2, "publish", "prepared"},
+	} {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO fileplace_effect_step
+			(operation_id, ordinal, revision, kind, state, authority_id, source_root, source_path,
+			 destination_root, destination_path, input_sha256, result_sha256, reason, accepted_at, observed_at)
+			VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, NULL)`,
+			operationID, step.ord, step.kind, step.state, req.ExecutionID, req.ClientID, req.Kind,
+			req.ClientID, req.ObjectPath, digest, now); err != nil {
+			return HandoffView{}, err
+		}
+	}
+	var handoffID int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO handoff
+		(revision, submission_intent_id, operation_id, execution_id, client_id, kind, payload_digest,
+		 state, downstream_state, object_count, reason, created_at, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, 'pending', 'unknown', 1, '', ?, ?) RETURNING id`,
+		req.IntentID, operationID, req.ExecutionID, req.ClientID, req.Kind, digest, now, now).Scan(&handoffID)
+	if err != nil {
+		return HandoffView{}, err
+	}
+	return HandoffView{ID: handoffID, Revision: 1, IntentID: req.IntentID, OperationID: operationID,
+		ClientID: req.ClientID, Kind: req.Kind, State: "pending", DownstreamState: "unknown", CreatedAt: now}, nil
+}
+
+func scanHandoff(ctx context.Context, tx *sql.Tx, query string, arg any, view *HandoffView) error {
+	return tx.QueryRowContext(ctx, query, arg).Scan(&view.ID, &view.Revision, &view.IntentID,
+		&view.OperationID, &view.ClientID, &view.Kind, &view.State, &view.DownstreamState, &view.Reason, &view.CreatedAt)
+}
+
+func handoffObjects(ctx context.Context, tx *sql.Tx, handoffID int64) ([]HandoffObjectView, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT ordinal, relative_path, sha256, size_bytes
+		FROM handoff_object WHERE handoff_id = ? ORDER BY ordinal`, handoffID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []HandoffObjectView
+	for rows.Next() {
+		var o HandoffObjectView
+		if err := rows.Scan(&o.Ordinal, &o.RelativePath, &o.SHA256, &o.SizeBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+// RecordHandoffStep advances one fixed step of the handoff operation. A
+// step outside prepared/accepted is immutable evidence and refuses.
+func (s *Service) RecordHandoffStep(ctx context.Context, tx *sql.Tx, handoffID, ordinal int64, state, resultSHA, reason string) error {
+	if handoffID <= 0 || (ordinal != 1 && ordinal != 2) || len(resultSHA) > 64 || len(reason) > 4096 {
+		return ErrInvalidRequest
+	}
+	switch state {
+	case "applied", "unknown", "not_applied":
+	default:
+		return ErrInvalidRequest
+	}
+	var opID int64
+	if err := tx.QueryRowContext(ctx, `SELECT operation_id FROM handoff WHERE id = ?`, handoffID).Scan(&opID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrIntentConflict
+		}
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE fileplace_effect_step SET state = ?, result_sha256 = COALESCE(NULLIF(?, ''), result_sha256),
+		reason = ?, observed_at = ?, revision = revision + 1
+		WHERE operation_id = ? AND ordinal = ? AND state IN ('prepared', 'accepted')`, state, resultSHA, reason, s.now().Unix(), opID, ordinal)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		return ErrIntentConflict
+	}
+	return nil
+}
+
+// CommitHandoff records the physical result, the publication receipt entry
+// and the immutable handoff receipt in the caller's transaction. A replay
+// returns the committed view without a second receipt.
+func (s *Service) CommitHandoff(ctx context.Context, tx *sql.Tx, handoffID int64, result client.HandoffResult) (HandoffView, error) {
+	if handoffID <= 0 || !validHandoffObjectPath(result.RelativePath) || len(result.SHA256) != 64 || result.SizeBytes < 0 {
+		return HandoffView{}, ErrInvalidRequest
+	}
+	var view HandoffView
+	if err := scanHandoff(ctx, tx, `SELECT id, revision, submission_intent_id, operation_id, client_id, kind,
+		state, downstream_state, reason, created_at FROM handoff WHERE id = ?`, handoffID, &view); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return HandoffView{}, ErrIntentConflict
+		}
+		return HandoffView{}, err
+	}
+	if view.State == "handed_off" {
+		objs, err := handoffObjects(ctx, tx, view.ID)
+		view.Objects = objs
+		return view, err
+	}
+	if view.State != "pending" && view.State != "staged" && view.State != "unknown" && view.State != "reconciling" {
+		return HandoffView{}, ErrIntentConflict
+	}
+	now := s.now().Unix()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO handoff_object (handoff_id, ordinal, relative_path, sha256, size_bytes)
+		VALUES (?, 0, ?, ?, ?) ON CONFLICT (handoff_id, ordinal) DO NOTHING`, view.ID, result.RelativePath, result.SHA256, result.SizeBytes); err != nil {
+		return HandoffView{}, err
+	}
+	var receiptID int64
+	err := tx.QueryRowContext(ctx, `INSERT INTO fileplace_publication_receipt
+		(operation_id, work_kind, file_id, source_root, source_path, destination_root, destination_path,
+		 transfer_mode, bytes_read, bytes_written, source_sha256, destination_sha256, sha256, state, verified_at, committed_at)
+		VALUES (?, 'handoff', NULL, ?, ?, ?, ?, 'rename', ?, ?, ?, ?, ?, 'verified', ?, ?) RETURNING id`,
+		view.OperationID, view.ClientID, view.Kind, view.ClientID, result.RelativePath,
+		result.SizeBytes, result.SizeBytes, result.SHA256, result.SHA256, result.SHA256, now, now).Scan(&receiptID)
+	if err != nil {
+		return HandoffView{}, err
+	}
+	_ = receiptID
+	if _, err := tx.ExecContext(ctx, `INSERT INTO handoff_receipt (handoff_id, operation_id, sha256, state, committed_at)
+		VALUES (?, ?, ?, 'verified', ?)`, view.ID, view.OperationID, result.SHA256, now); err != nil {
+		return HandoffView{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE fileplace_effect_step SET state = 'applied', result_sha256 = ?,
+		observed_at = ?, revision = revision + 1 WHERE operation_id = ? AND ordinal = 2 AND state IN ('prepared', 'accepted')`,
+		result.SHA256, now, view.OperationID); err != nil {
+		return HandoffView{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE handoff SET state = 'handed_off', reason = 'downstream_unknown',
+		revision = revision + 1, updated_at = ? WHERE id = ?`, now, view.ID); err != nil {
+		return HandoffView{}, err
+	}
+	view.State = "handed_off"
+	view.Reason = "downstream_unknown"
+	view.Objects = []HandoffObjectView{{Ordinal: 0, RelativePath: result.RelativePath, SHA256: result.SHA256, SizeBytes: result.SizeBytes}}
+	return view, nil
+}
+
+// ReadHandoff reads one handoff and its objects by identity.
+func (s *Service) ReadHandoff(ctx context.Context, handoffID int64) (HandoffView, error) {
+	if handoffID <= 0 {
+		return HandoffView{}, ErrInvalidRequest
+	}
+	var view HandoffView
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		if err := scanHandoff(ctx, tx, `SELECT id, revision, submission_intent_id, operation_id, client_id, kind,
+			state, downstream_state, reason, created_at FROM handoff WHERE id = ?`, handoffID, &view); err != nil {
+			return err
+		}
+		var err error
+		view.Objects, err = handoffObjects(ctx, tx, view.ID)
+		return err
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return HandoffView{}, ErrIntentConflict
+	}
+	return view, err
+}
+
+func (s *Service) markHandoff(ctx context.Context, handoffID int64, state, reason string) error {
+	return s.db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE handoff SET state = ?, reason = ?, revision = revision + 1, updated_at = ?
+			WHERE id = ? AND state NOT IN ('handed_off')`, state, reason, s.now().Unix(), handoffID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrIntentConflict
+		}
+		return nil
+	})
+}
+
+func (s *Service) handoffByIntent(ctx context.Context, intentID int64) (HandoffView, bool, error) {
+	var view HandoffView
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		if err := scanHandoff(ctx, tx, `SELECT id, revision, submission_intent_id, operation_id, client_id, kind,
+			state, downstream_state, reason, created_at FROM handoff WHERE submission_intent_id = ?`, intentID, &view); err != nil {
+			return err
+		}
+		var err2 error
+		view.Objects, err2 = handoffObjects(ctx, tx, view.ID)
+		return err2
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return HandoffView{}, false, nil
+	}
+	return view, err == nil, err
+}
+
+// dispatchHandoff runs the blackhole capability for one committed intent.
+// It never calls Add: a handed-off submission has no remote item, and an
+// unknown outcome suppresses any second publish.
+func (s *Service) dispatchHandoff(ctx context.Context, actor auth.Actor, execution Execution, receipt Receipt, retained Release, hd client.HandoffDriver, magnet string, artifact client.Artifact) (Receipt, error) {
+	kind := "torrent"
+	if magnet != "" {
+		kind = "magnet"
+	}
+	objectPath := client.HandoffObjectName(retained.Key, kind)
+	var view HandoffView
+	err := s.db.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		view, err = s.AcceptHandoff(ctx, tx, HandoffRequest{
+			IntentID: receipt.IntentID, ExecutionID: execution.ID, ClientID: receipt.ClientID,
+			Kind: kind, ObjectPath: objectPath, Actor: actor, HasActor: true,
+		})
+		return err
+	})
+	if err != nil {
+		return receipt, err
+	}
+	receipt.HandoffID = view.ID
+	if view.State == "handed_off" {
+		receipt.State, receipt.Reason, receipt.Replayed = "handed_off", "downstream_unknown", true
+		return receipt, nil
+	}
+	if view.State == "unknown" || view.State == "reconciling" {
+		receipt.State, receipt.Reason = "unknown", view.Reason
+		return receipt, ErrUnknownOutcome
+	}
+	if view.State == "failed" {
+		receipt.State, receipt.Reason = "failed", view.Reason
+		return receipt, nil
+	}
+	submission := client.Submission{ReleaseKey: retained.Key, Title: retained.Title, Protocol: retained.Protocol, ClientID: receipt.ClientID}
+	var result client.HandoffResult
+	if magnet != "" {
+		result, err = hd.HandoffMagnet(ctx, submission, magnet)
+	} else {
+		result, err = hd.Handoff(ctx, submission, artifact)
+	}
+	if err != nil {
+		if errors.Is(err, client.ErrHandoffUnsupported) {
+			_ = s.markHandoff(ctx, view.ID, "failed", "handoff_unsupported")
+			receipt.State, receipt.Reason = "failed", "handoff_unsupported"
+			if perr := s.failSubmission(ctx, receipt, receipt.Reason); perr != nil {
+				return receipt, perr
+			}
+			return receipt, nil
+		}
+		_ = s.markHandoff(ctx, view.ID, "unknown", "handoff_unknown")
+		receipt.State, receipt.Reason = "unknown", "handoff_unknown"
+		return receipt, errors.Join(ErrUnknownOutcome, err)
+	}
+	if result.RelativePath != objectPath {
+		// The driver published somewhere else than the accepted object:
+		// retain unknown on the accepted identity, never a second name.
+		_ = s.markHandoff(ctx, view.ID, "unknown", "handoff_unknown")
+		receipt.State, receipt.Reason = "unknown", "handoff_unknown"
+		return receipt, ErrUnknownOutcome
+	}
+	err = s.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := s.CommitHandoff(ctx, tx, view.ID, result)
+		return err
+	})
+	if err != nil {
+		return receipt, err
+	}
+	receipt.State, receipt.Reason, receipt.Replayed = "handed_off", "downstream_unknown", result.Replayed
+	return receipt, nil
 }

@@ -32,6 +32,24 @@ type MovieService interface {
 	DeleteUnusedTag(context.Context, string) error
 }
 
+// MoviePolicyService is the title-level patch of a movie's primary version:
+// the same explicit-policy writer as the version patch, sharing one slot
+// policy revision in both directions.
+type MoviePolicyService interface {
+	PatchMovie(context.Context, int64, library.MoviePatch) (library.VersionSummary, string, error)
+}
+
+// MoviePatchInput patches one movie's primary version policy.
+type MoviePatchInput struct {
+	ID   int64 `path:"id" minimum:"1"`
+	Body library.MoviePatch
+}
+
+// MoviePatchOutput is the patched version summary.
+type MoviePatchOutput struct {
+	Body library.VersionSummary
+}
+
 // MetadataService is the provider capability behind the metadata settings and
 // movie search operations.
 type MetadataService interface {
@@ -799,6 +817,20 @@ func (h *handlers) movieDetail(ctx context.Context, in *MovieInput) (*MovieOutpu
 	}
 	return &MovieOutput{Body: body}, nil
 }
+func (h *handlers) patchMovie(ctx context.Context, in *MoviePatchInput) (*MoviePatchOutput, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MoviePolicyService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	sum, _, err := svc.PatchMovie(ctx, in.ID, in.Body)
+	if err != nil {
+		return nil, versionsProblem(err)
+	}
+	return &MoviePatchOutput{Body: sum}, nil
+}
 
 func (h *handlers) tagMovie(ctx context.Context, in *TagInput) (*TagOutput, error) {
 	if err := movieManager(ctx); err != nil {
@@ -1139,6 +1171,11 @@ func movieOperations(h *handlers) []operation {
 			op:       huma.Operation{OperationID: "getMovie", Method: http.MethodGet, Path: Prefix + "/movies/{id}", Summary: "Read a movie", Tags: []string{"movies"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.movieDetail) }, class: ClassPrincipal, right: auth.RightLibraryRead,
 			errors: map[int][]string{400: {"secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"movie_not_found"}, 422: {"validation_failed"}, 503: {"recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "patchMovie", Method: http.MethodPatch, Path: Prefix + "/movies/{id}", Summary: "Patch a movie's primary version policy", Tags: []string{"movies"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.patchMovie) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden", "cross_origin_denied"}, 404: {"resource_not_found"}, 409: {"revision_conflict", "request_conflict", "identity_conflict", "retirement_required"}, 413: {"body_too_large"}, 422: {"validation_failed", "patch_empty"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "tagMovie", Method: http.MethodPost, Path: Prefix + "/movies/{id}/tags", Summary: "Tag a movie", Tags: []string{"movies"}, MaxBodyBytes: nativeJSONBodyBytes},

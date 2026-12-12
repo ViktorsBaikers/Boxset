@@ -694,3 +694,79 @@ func TestMovieSQLClosure(t *testing.T) {
 		t.Fatalf("seek page = %+v total=%d more=%v err=%v", page, total, more, err)
 	}
 }
+
+// TestMoviePolicyActions proves Movie and M05 version writers share one slot
+// policy revision: a patch through either path is visible through the
+// other, stale CAS refuses in both directions, the movie_policy mirror
+// follows, and ordinary unmonitor refuses as retirement_required.
+func TestMoviePolicyActions(t *testing.T) {
+	ctx := t.Context()
+	l, db := testLibrary(t)
+	lib := seedLibrary(t, l)
+	detail, err := l.AddMovie(ctx, AddMovieRequest{LibraryID: lib, Profile: "HD-1080p", Monitored: true, Facts: facts()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	titleID := detail.ID
+	slotID := detail.SlotID
+	if slotID == 0 {
+		t.Fatal("primary slot id = 0")
+	}
+
+	patched, status, err := l.PatchMovie(ctx, titleID, MoviePatch{
+		RequestID: versionReq(40), ExpectedRevision: 1, ProfileName: new("any"),
+	})
+	if err != nil {
+		t.Fatalf("PatchMovie: %v", err)
+	}
+	if status != "created" || patched.Policy.Revision != 2 || patched.Policy.ProfileName != "any" || patched.Policy.SlotID != slotID {
+		t.Fatalf("PatchMovie = %+v %q", patched.Policy, status)
+	}
+	cur, err := l.ReadVersion(ctx, slotID)
+	if err != nil || cur.Policy.ProfileName != "any" || cur.Policy.Revision != 2 {
+		t.Fatalf("ReadVersion after PatchMovie = %+v %v", cur.Policy, err)
+	}
+	var mp MoviePolicy
+	if err := db.Read(ctx, func(tx *sql.Tx) error { var e error; mp, e = ReadMoviePolicy(ctx, tx, titleID); return e }); err != nil {
+		t.Fatal(err)
+	}
+	if mp.Profile != "any" || !mp.Monitored {
+		t.Fatalf("movie_policy mirror = %+v, want profile any monitored", mp)
+	}
+
+	if _, _, err := l.PatchVersion(ctx, slotID, VersionPatch{
+		RequestID: versionReq(41), ExpectedRevision: 1, Label: new("Stale"),
+	}); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale version patch err = %v, want ErrRevisionConflict", err)
+	}
+	if _, _, err := l.PatchVersion(ctx, slotID, VersionPatch{
+		RequestID: versionReq(42), ExpectedRevision: 2, Label: new("ver label"),
+	}); err != nil {
+		t.Fatalf("PatchVersion current: %v", err)
+	}
+	if _, _, err := l.PatchMovie(ctx, titleID, MoviePatch{
+		RequestID: versionReq(43), ExpectedRevision: 2, Label: new("Stale movie"),
+	}); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale movie patch err = %v, want ErrRevisionConflict", err)
+	}
+
+	if _, _, err := l.PatchMovie(ctx, titleID, MoviePatch{
+		RequestID: versionReq(44), ExpectedRevision: 3, Monitored: new(false),
+	}); !errors.Is(err, ErrRetirementRequired) {
+		t.Fatalf("movie unmonitor err = %v, want ErrRetirementRequired", err)
+	}
+	cur, err = l.ReadVersion(ctx, slotID)
+	if err != nil || cur.Policy.Revision != 3 || !cur.Policy.Monitored || cur.Policy.Label != "ver label" {
+		t.Fatalf("after refusals = %+v %v, want revision 3 monitored ver label", cur.Policy, err)
+	}
+
+	replay, status, err := l.PatchMovie(ctx, titleID, MoviePatch{
+		RequestID: versionReq(40), ExpectedRevision: 1, ProfileName: new("any"),
+	})
+	if err != nil {
+		t.Fatalf("PatchMovie replay: %v", err)
+	}
+	if status != "replayed" || replay.Policy.Revision != 2 {
+		t.Fatalf("replay = %+v %q, want revision 2 replayed", replay.Policy, status)
+	}
+}

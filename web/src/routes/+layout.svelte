@@ -2,6 +2,7 @@
 	import { createQuery, QueryClient, QueryClientProvider } from '@tanstack/svelte-query';
 	import { onMount, type Snippet } from 'svelte';
 	import '../app.css';
+	import { m } from '../../.svelte-kit/paraglide/messages.js';
 	import { ApiError, type EventsIdentity, type Session } from '../lib/api';
 	import { leaveEvents, startEvents, stopEvents } from '../lib/events/client';
 	import {
@@ -12,6 +13,7 @@
 		listenForProtectedInvalidation
 	} from '../lib/restoration.svelte';
 	import { access, libraryScope, type Access } from '../lib/session';
+	import { applyUpdate, updateWaiting, watchForUpdates } from '../lib/updates.svelte';
 	import Shell from '../lib/shell/Shell.svelte';
 
 	let { children }: { children: Snippet } = $props();
@@ -58,6 +60,13 @@
 	// values its own session response carries, and the client invalidates through this
 	// one QueryClient, never a second instance.
 	onMount(() => {
+		void watchForUpdates({
+			hasPendingMutations: () =>
+				queryClient
+					.getMutationCache()
+					.getAll()
+					.some((mutation) => mutation.state.status === 'pending')
+		});
 		const seenSuffixes: number[] = [confirmation];
 		const projection = () => {
 			const queries = queryClient.getQueryCache().findAll({ queryKey: ['access'] });
@@ -142,6 +151,14 @@
 <svelte:window ononline={retry} onoffline={retry} />
 <svelte:document onvisibilitychange={visibility} />
 
+{#if updateWaiting.waiting}
+	<div class="flex items-center gap-3 bg-ground px-4 py-2 text-ink" role="status">
+		<p class="text-control">{m.update_ready()}</p>
+		<button type="button" class="text-control underline" onclick={() => applyUpdate()}>
+			{m.update_apply()}
+		</button>
+	</div>
+{/if}
 <QueryClientProvider client={queryClient}>
 	<Shell open={readySession !== undefined}>{@render children()}</Shell>
 </QueryClientProvider>

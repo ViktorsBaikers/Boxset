@@ -84,6 +84,21 @@ test('first access names the token command for the detected environment and labe
 	expect(setupMock).not.toHaveBeenCalled();
 });
 
+test('the shared-catalogue policy is readable before the create control and submits nothing on its own', async () => {
+	await renderPage();
+	const disclosure = page.getByText(
+		'Everyone who uses this Boxset sees the same catalogue. Requests a person makes are private: only that person and the admin can see them. Kids is a way to organise titles for younger viewers — it does not hide titles or restrict who can see what.'
+	);
+	await expect.element(disclosure).toBeVisible();
+	const submit = page.getByRole('button', { name: 'Create admin' });
+	await expect.element(submit).toBeEnabled();
+	expect(
+		disclosure.element().compareDocumentPosition(submit.element()) &
+			Node.DOCUMENT_POSITION_FOLLOWING
+	).toBeTruthy();
+	expect(setupMock).not.toHaveBeenCalled();
+});
+
 test('a native install names the plain command', async () => {
 	document.documentElement.dataset.boxsetEnv = 'native';
 	await renderPage();

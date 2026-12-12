@@ -56,6 +56,7 @@ func fakeDist(t *testing.T) fstest.MapFS {
 		"_app/immutable/plain.js.gz": {Data: gz.Bytes()},
 		"_app/immutable/based.js":    {Data: []byte("const b=`/__boxset_base__`;")},
 		"_app/version.json":          {Data: []byte(`{"version":"1"}`)},
+		"service-worker.js":          {Data: []byte("const b=`/__boxset_base__`;")},
 	}
 }
 
@@ -637,6 +638,30 @@ func TestShellEnvAttribute(t *testing.T) {
 	page := serve(realServer(t, ""), "GET", "/")
 	if !strings.Contains(page.Body.String(), `data-boxset-env="`+hostEnv()+`"`) {
 		t.Errorf("the real shell does not name the environment %q", hostEnv())
+	}
+}
+
+// The worker script is served under the base, rewritten, and never immutable:
+// a new build must be revalidated, and a placeholder-bearing worker with a
+// compressed sibling is refused like any other shell file.
+func TestPublicShellWorkerRoute(t *testing.T) {
+	for _, base := range []string{"", "/media"} {
+		h := mustServer(t, fakeDist(t), base)
+		w := serve(h, "GET", base+"/service-worker.js")
+		want := "const b=`" + base + "`;"
+		if w.Code != http.StatusOK || w.Body.String() != want ||
+			!strings.HasPrefix(w.Header().Get("Content-Type"), "text/javascript") ||
+			w.Header().Get("Cache-Control") != "no-cache" ||
+			w.Header().Get("Service-Worker-Allowed") != base+"/" {
+			t.Errorf("GET %s/service-worker.js = %d %q %q %q: want rewritten %q no-cache",
+				base, w.Code, w.Body.String(), w.Header().Get("Cache-Control"),
+				w.Header().Get("Service-Worker-Allowed"), want)
+		}
+	}
+	dist := fakeDist(t)
+	dist["service-worker.js.br"] = dist["_app/immutable/plain.js.br"]
+	if _, err := newServer(dist, ""); err == nil {
+		t.Error("a placeholder-bearing worker with a compressed sibling was accepted")
 	}
 }
 

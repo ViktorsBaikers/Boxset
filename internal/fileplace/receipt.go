@@ -57,6 +57,38 @@ type BinAdoption struct {
 	Created      bool
 }
 
+// HandoffReceiptRef is the immutable local publication receipt of one
+// handoff. It proves the historical publish only; the object may since
+// have been consumed by the watcher.
+type HandoffReceiptRef struct {
+	ID          int64  `json:"id"`
+	HandoffID   int64  `json:"handoffId"`
+	OperationID int64  `json:"operationId"`
+	SHA256      string `json:"sha256"`
+	State       string `json:"state"`
+	CommittedAt int64  `json:"committedAt"`
+}
+
+var ErrHandoffReceiptNotFound = errors.New("fileplace: handoff receipt not found")
+
+// ReadHandoffReceipt reads the exact committed receipt by handoff identity.
+// A missing or foreign reference is an error, never an empty success.
+func (p *Placer) ReadHandoffReceipt(ctx context.Context, handoffID int64) (HandoffReceiptRef, error) {
+	if p == nil || p.DB == nil || handoffID <= 0 {
+		return HandoffReceiptRef{}, ErrHandoffReceiptNotFound
+	}
+	var ref HandoffReceiptRef
+	err := p.DB.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT id, handoff_id, operation_id, sha256, state, committed_at
+			FROM handoff_receipt WHERE handoff_id = ?`, handoffID).
+			Scan(&ref.ID, &ref.HandoffID, &ref.OperationID, &ref.SHA256, &ref.State, &ref.CommittedAt)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return HandoffReceiptRef{}, ErrHandoffReceiptNotFound
+	}
+	return ref, err
+}
+
 // BinRetainUntil is the purge instant for one adoption: seven days from the
 // adoption itself, never sooner than the 24-hour floor from that same instant.
 // A later observation never extends it.

@@ -220,6 +220,19 @@ func TestMediaListMigrationState(t *testing.T) {
 	if want := "11|" + hex.EncodeToString(sum[:]); hashes[10] != want {
 		t.Errorf("migration 11 = %s, want %s", hashes[10], want)
 	}
+	// The chain head is pinned by its ordinal and its body hash together:
+	// the series import migration (00038) is the last recorded row.
+	headBody, err := os.ReadFile(filepath.Join("..", "store", "migrations", "00038_series_import.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSum := sha256.Sum256(headBody)
+	if last := hashes[len(hashes)-1]; last != "38|"+hex.EncodeToString(headSum[:]) {
+		t.Errorf("chain head = %s, want 38|%s (ordinal and hash together)", last, hex.EncodeToString(headSum[:]))
+	}
+	if got, want := migrationChainHead(t), int64(38); got != want {
+		t.Errorf("chain head ordinal = %d, want %d", got, want)
+	}
 
 	var ddl string
 	if err := db.Read(t.Context(), func(tx *sql.Tx) error {

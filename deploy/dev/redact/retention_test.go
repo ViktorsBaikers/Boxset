@@ -49,7 +49,7 @@ func retentionOriginalNativeState() string {
 		if i != 0 {
 			out.WriteByte(',')
 		}
-		out.WriteString(`["`+key+`",`)
+		out.WriteString(`["` + key + `",`)
 		switch {
 		case i == 2:
 			out.WriteString(shell)
@@ -200,8 +200,8 @@ func readTerminalBytes(t *testing.T, dir string) []byte {
 func TestBenchRetentionQSlotWriteFailure(t *testing.T) {
 	h, budget, _ := retentionQFixture(t)
 	h.owner.launch.purpose = "acquire"
-	call, err := decodeRetainQCall(`["qcall1","diagnostic","main","1",null,["`+
-		strings.Repeat("3", 64)+`","5000"],["0","after","before_begin",null,"0","5000"]]`)
+	call, err := decodeRetainQCall(`["qcall1","diagnostic","main","1",null,["` +
+		strings.Repeat("3", 64) + `","5000"],["0","after","before_begin",null,"0","5000"]]`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func TestBenchRetentionQMetadataFinalAdmission(t *testing.T) {
 	defer func() { _ = directory.Close() }() // read-only cleanup
 	now := int64(0)
 	budget, err := newRetainBudget("10000", "5000", func() (int64, int64, error) {
-		return now/100, now%100*10000000, nil
+		return now / 100, now % 100 * 10000000, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -297,7 +297,7 @@ func TestBenchRetentionQMetadataFinalAdmission(t *testing.T) {
 func TestBenchRetentionQSlotLease(t *testing.T) {
 	h, budget, _ := retentionQFixture(t)
 	h.owner.launch.purpose = "acquire"
-	raw := `["qcall1","diagnostic","main","1",null,["`+strings.Repeat("3", 64)+`","5000"],["0","after","before_begin",null,"0","5000"]]`
+	raw := `["qcall1","diagnostic","main","1",null,["` + strings.Repeat("3", 64) + `","5000"],["0","after","before_begin",null,"0","5000"]]`
 	call, err := decodeRetainQCall(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +353,10 @@ func TestBenchRetentionQSlotLease(t *testing.T) {
 	if err := h.writeQSlot("envelope", []byte("{}"), budget); err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct{ index int; want string }{{7, "255\n"}, {8, ""}, {9, "ran\n"}, {18, "{}"}} {
+	for _, test := range []struct {
+		index int
+		want  string
+	}{{7, "255\n"}, {8, ""}, {9, "ran\n"}, {18, "{}"}} {
 		got, err := h.readQRecord(test.index, h.owner.expected.qSlotLimit(test.index), budget)
 		if err != nil || string(got) != test.want {
 			t.Fatalf("original slot %d = %q, %v; want %q", test.index, got, err, test.want)
@@ -525,7 +528,7 @@ func TestBenchRetentionChildDiagUnavailableRelation(t *testing.T) {
 func TestBenchRetentionProtocol(t *testing.T) {
 	t.Run("original publication ingress requires canonical explicit pair", func(t *testing.T) {
 		a := `{"run":"bench-20261031T120000Z","attempt":"11111111111111111111111111111111","image":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","inputs":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","protocol":"56f25580d210ddc76388c5f2bbe7c0953d0b87998f8ee69ad6c327fa4ac7f42b","fixture":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","build":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}`
-		p := []string{"sha256:"+strings.Repeat("a", 64), strings.Repeat("b", 64),
+		p := []string{"sha256:" + strings.Repeat("a", 64), strings.Repeat("b", 64),
 			"56f25580d210ddc76388c5f2bbe7c0953d0b87998f8ee69ad6c327fa4ac7f42b",
 			strings.Repeat("d", 64), strings.Repeat("e", 64)}
 		base := string(encodeJSON([]any{a, nil}))
@@ -539,8 +542,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			t.Fatalf("test-owner publication projection = %+v, %v", expected, err)
 		}
 		for _, bad := range []string{a, string(encodeJSON(a)), "null", `[]`, `["x",null]`,
-			base+"\n", " "+base, "["+string(encodeJSON(a))+"]",
-			"["+string(encodeJSON(a))+",false]", qualified+",null", strings.Repeat(" ", 1025)} {
+			base + "\n", " " + base, "[" + string(encodeJSON(a)) + "]",
+			"[" + string(encodeJSON(a)) + ",false]", qualified + ",null", strings.Repeat(" ", 1025)} {
 			if _, err := parseRetainExpectedPublication(bad); retainReachedLeaf(err) !=
 				"BD-AUTHORITY:prepare:context:validate:original_record:shape" {
 				t.Fatalf("original malformed pair %q = %v", bad, err)
@@ -549,7 +552,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		for index := range p {
 			changed := append([]string(nil), p...)
 			if index == 0 {
-				changed[index] = "sha256:"+strings.Repeat("f", 64)
+				changed[index] = "sha256:" + strings.Repeat("f", 64)
 			} else {
 				changed[index] = strings.Repeat("f", 64)
 			}
@@ -559,7 +562,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			}
 		}
 		if _, err := retainExpectedEnvironment([]string{
-			"BOXSET_BENCH_ORIGINAL_CONTEXT7="+base, "BOXSET_BENCH_ORIGINAL_CONTEXT7="+base}); err == nil {
+			"BOXSET_BENCH_ORIGINAL_CONTEXT7=" + base, "BOXSET_BENCH_ORIGINAL_CONTEXT7=" + base}); err == nil {
 			t.Fatal("duplicate original expected context accepted")
 		}
 		if _, err := retainExpectedEnvironment(nil); err == nil {
@@ -648,7 +651,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			t.Fatalf("original call = %+v, %v", call, err)
 		}
 		for _, bad := range []string{
-			raw+"\n", " "+raw, strings.Replace(raw, `"main"`, `"sampler"`, 1),
+			raw + "\n", " " + raw, strings.Replace(raw, `"main"`, `"sampler"`, 1),
 			strings.Replace(raw, `"1",null`, `"0",null`, 1),
 			strings.Replace(raw, `"1",null`, `"01",null`, 1),
 			strings.Replace(raw, `"1",null`, `"2",null`, 1),
@@ -671,7 +674,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		h := &retainHeldInput{qPath: t.TempDir()}
 		id := retentionIdentityFixture(strings.Repeat("1", 32))
 		h.owner.expected = retentionExpectedFixture(t, id)
-		common := "BOXSET_BENCH_ORIGINAL_CONTEXT7="+h.owner.expected.raw
+		common := "BOXSET_BENCH_ORIGINAL_CONTEXT7=" + h.owner.expected.raw
 		h.owner.launch.raw = strings.Join([]string{"launch1", "acquire", strings.Repeat("a", 64),
 			strings.Repeat("b", 64), strings.Repeat("c", 64), "epoch", "owner",
 			strings.Repeat("d", 64), strings.Repeat("e", 64), strings.Repeat("f", 64),
@@ -718,7 +721,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 					continue
 				}
 				opposed := append([]string(nil), env...)
-				opposed[i] = key+"=opposed"
+				opposed[i] = key + "=opposed"
 				if _, err := h.validateRoleEnvironment(role, source, opposed, "1001", "1000"); err == nil {
 					t.Fatalf("%s consumer accepted opposed %s", role, key)
 				}
@@ -769,9 +772,9 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"PATH=/usr/bin:/bin", "HOME=/fixture", common, "T="+h.qPath,
-			"STAGE=before", "RUNID=bench-20261031T120000Z", "IMG=sha256:"+strings.Repeat("a", 64),
-			"INPUTS="+strings.Repeat("b", 64), "HAVE_BENCHDATA=0",
+		want := []string{"PATH=/usr/bin:/bin", "HOME=/fixture", common, "T=" + h.qPath,
+			"STAGE=before", "RUNID=bench-20261031T120000Z", "IMG=sha256:" + strings.Repeat("a", 64),
+			"INPUTS=" + strings.Repeat("b", 64), "HAVE_BENCHDATA=0",
 			"TOPO_CPUS=4", "TOPO_CORES=4", "TOPO_TPC=1", "TOPO_SIBOUT=0", "TOPO_NUMA=1",
 			"FACT_MEM=4294967296", "FACT_SWAP=0", "FACT_CPUSET=true", "FACT_RO=true"}
 		if strings.Join(env, "\x00") != strings.Join(want, "\x00") {
@@ -781,7 +784,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if _, err := h.roleEnvironment("callback", call, id, base, "1001", "1000", 8192); err == nil {
 			t.Fatal("encode call qualified callback role")
 		}
-		diagnostic := `["qcall1","diagnostic","main","1",null,["`+strings.Repeat("3", 64)+`","1001"],["0","after","before_begin",null,"1","1000"]]`
+		diagnostic := `["qcall1","diagnostic","main","1",null,["` + strings.Repeat("3", 64) + `","1001"],["0","after","before_begin",null,"1","1000"]]`
 		call, err = decodeRetainQCall(diagnostic)
 		if err != nil {
 			t.Fatal(err)
@@ -797,10 +800,10 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			t.Fatal(err)
 		}
 		expected := []string{"PATH=/usr/bin:/bin", "HOME=/fixture", common, "DR_NAME=closure-diagnostic.json",
-			"BOXSET_BENCH_Q_CALL="+diagnostic, "BOXSET_BENCH_Q_LAUNCH="+h.owner.launch.raw,
+			"BOXSET_BENCH_Q_CALL=" + diagnostic, "BOXSET_BENCH_Q_LAUNCH=" + h.owner.launch.raw,
 			"BOXSET_BENCH_ORIGINAL_BUDGET_CS=1001:1000", "DR_CAP=8192", "DR_R=/proc/self/fd/4",
-			"DR_WHY="+h.qPath+"/dwhy", "DR_SEEN="+h.qPath+"/dseen", "DR_RS="+h.qPath+"/drs",
-			"DR_OUT="+h.qPath+"/diag/envelope"}
+			"DR_WHY=" + h.qPath + "/dwhy", "DR_SEEN=" + h.qPath + "/dseen", "DR_RS=" + h.qPath + "/drs",
+			"DR_OUT=" + h.qPath + "/diag/envelope"}
 		if strings.Join(callback, "\x00") != strings.Join(expected, "\x00") {
 			t.Fatalf("callback original context = %q", callback)
 		}
@@ -810,22 +813,22 @@ func TestBenchRetentionProtocol(t *testing.T) {
 				t.Fatalf("accepted unqualified envelope budget %d", cap)
 			}
 		}
-		overlap := `["qcall1","overlap","sampler","1",null,["during_live"," 0 1 2 3"," 4 5","`+
-			strings.Repeat("3", 64)+`","/proc","/sys","1001"],["1","during_live","before_begin",null,"1","1000"]]`
+		overlap := `["qcall1","overlap","sampler","1",null,["during_live"," 0 1 2 3"," 4 5","` +
+			strings.Repeat("3", 64) + `","/proc","/sys","1001"],["1","during_live","before_begin",null,"1","1000"]]`
 		call, err = decodeRetainQCall(overlap)
 		if err != nil {
 			t.Fatal(err)
 		}
 		projected, err := h.roleEnvironment("overlap-awk", call, id, base, "1001", "1000", 8192)
-		expected = []string{"PATH=/usr/bin:/bin", "HOME=/fixture", common, "T="+h.qPath,
-			"BENCHLIST= 0 1 2 3", "TOPO_SIBLIST= 4 5", "CID="+strings.Repeat("3", 64),
+		expected = []string{"PATH=/usr/bin:/bin", "HOME=/fixture", common, "T=" + h.qPath,
+			"BENCHLIST= 0 1 2 3", "TOPO_SIBLIST= 4 5", "CID=" + strings.Repeat("3", 64),
 			"PROCROOT=/proc", "SYSROOT=/sys"}
 		if err != nil || strings.Join(projected, "\x00") != strings.Join(expected, "\x00") {
 			t.Fatalf("overlap original spelling or role isolation = %q, %v", projected, err)
 		}
 		checkConsumer("overlap-awk", call, projected, "")
-		sample := `["qcall1","sample","main","1",null,["docs/spikes/issue-drafts","2","`+
-			strings.Repeat("3", 64)+`","1001"],["0","after","before_begin",null,"1","1000"]]`
+		sample := `["qcall1","sample","main","1",null,["docs/spikes/issue-drafts","2","` +
+			strings.Repeat("3", 64) + `","1001"],["0","after","before_begin",null,"1","1000"]]`
 		call, err = decodeRetainQCall(sample)
 		if err != nil {
 			t.Fatal(err)
@@ -838,10 +841,10 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		checkConsumer("listing", call, projected, "")
 		projected, err = h.roleEnvironment("callback", call, id, base, "1001", "1000", 8192)
 		expected = []string{"PATH=/usr/bin:/bin", "HOME=/fixture", common, "DR_NAME=s5-tools.md",
-			"BOXSET_BENCH_Q_CALL="+sample, "BOXSET_BENCH_Q_LAUNCH="+h.owner.launch.raw,
+			"BOXSET_BENCH_Q_CALL=" + sample, "BOXSET_BENCH_Q_LAUNCH=" + h.owner.launch.raw,
 			"BOXSET_BENCH_ORIGINAL_BUDGET_CS=1001:1000", "DR_CAP=65536", "DR_R=/proc/self/fd/4",
-			"DR_WHY="+h.qPath+"/dwhy", "DR_SEEN="+h.qPath+"/dseen", "DR_RS="+h.qPath+"/drs",
-			"DR_OUT="+h.qPath+"/p/s5-tools.md"}
+			"DR_WHY=" + h.qPath + "/dwhy", "DR_SEEN=" + h.qPath + "/dseen", "DR_RS=" + h.qPath + "/drs",
+			"DR_OUT=" + h.qPath + "/p/s5-tools.md"}
 		if err != nil || strings.Join(projected, "\x00") != strings.Join(expected, "\x00") {
 			t.Fatalf("sample callback projection = %q, %v", projected, err)
 		}
@@ -944,7 +947,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	t.Run("Q actual slot and directory releases keep distinct outcomes and bytes", func(t *testing.T) {
 		for _, item := range []struct {
 			index int
-			leaf string
+			leaf  string
 		}{{3, "BD-QCONTROL:diagnostic:control_slots:close:held_slot:status"},
 			{0, "BD-QCONTROL:diagnostic:control_slots:close:control_roots:status"}} {
 			t.Run(strconv.Itoa(item.index), func(t *testing.T) {
@@ -1097,7 +1100,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err := h.writeQRecord(0, 3, []byte("123"), budget); err != nil {
 			t.Fatal(err)
 		}
-		old := path+".survivor"
+		old := path + ".survivor"
 		if err := os.Rename(path, old); err != nil {
 			t.Fatal(err)
 		}
@@ -1136,7 +1139,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if reportErr := reportRetainFailure(&report, err); reportErr != nil {
 			t.Fatal(reportErr)
 		}
-		want := "retention: BD-QCONTROL:diagnostic:control_slots:write:complete_record:write\n"+
+		want := "retention: BD-QCONTROL:diagnostic:control_slots:write:complete_record:write\n" +
 			"retention: BD-QCONTROL:diagnostic:control_slots:close:written_slot:status\n"
 		if report.String() != want {
 			t.Fatalf("original write/Close relation = %q", report.String())
@@ -1279,7 +1282,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = read.Close() }() // already closed on the success path
+		defer func() { _ = read.Close() }()  // already closed on the success path
 		defer func() { _ = write.Close() }() // cleanup after the child exited
 		var stdout, stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, os.Args[0], "-bench-retain", "owner-input", deadline, "10")
@@ -1310,7 +1313,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		defer func() {
 			if !waited {
 				_ = cmd.Process.Kill() // the child may have exited already
-				_ = cmd.Wait() // reap only; the test already failed
+				_ = cmd.Wait()         // reap only; the test already failed
 			}
 		}()
 		for {
@@ -1354,7 +1357,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = read.Close() }() // already closed on the success path
+		defer func() { _ = read.Close() }()  // already closed on the success path
 		defer func() { _ = write.Close() }() // cleanup; the sink assertions already ran
 		sink := retainDiagnosticSink{writer: write}
 		if n, err := sink.Write([]byte("diagnostic")); err != nil || n != 10 || sink.err != nil {
@@ -1517,8 +1520,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		}
 		for _, tc := range []struct {
 			name, declaration, want, decision string
-			reader io.Reader
-			dups int
+			reader                            io.Reader
+			dups                              int
 		}{
 			{"nonempty", owner, "BD-PURGE:purge:inventory:validate:empty_stdin:shape", "protocol", strings.NewReader("x"), 0},
 			{"overbound", owner, "BD-PURGE:purge:inventory:validate:empty_stdin:shape", "protocol", strings.NewReader("xx"), 0},
@@ -2018,8 +2021,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 					t.Fatalf("exact %s codec = %v", kind, err)
 				}
 				overflow()
-				if _, err := retainInventoryPass(root, launch, budget, nil, false, realRetainOps());
-					retainReachedLeaf(err) != "BD-PURGE:purge:work:validate:inventory:bounds" {
+				if _, err := retainInventoryPass(root, launch, budget, nil, false, realRetainOps()); retainReachedLeaf(err) != "BD-PURGE:purge:work:validate:inventory:bounds" {
 					t.Fatalf("%s +1 = %v", kind, err)
 				}
 			})
@@ -2247,7 +2249,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			Nlink: 1, Size: 7, Mtim: syscall.Timespec{Sec: -2}, Ctim: syscall.Timespec{Sec: 1, Nsec: 999999999}}}
 		for _, tc := range []struct {
 			name, count, entriesHex, digest string
-			entries []retainInventoryEntry
+			entries                         []retainInventoryEntry
 		}{
 			{"root", "\x00\x00\x00\x01", rootHex, "5470780012d44bb56123c38b85db8a89682f6fccf3137413cab7dae32a09a7b3", []retainInventoryEntry{root}},
 			{"raw path", "\x00\x00\x00\x02", rootHex + fileHex, "9ac7c0ba9df1ad0b67c92c89fa34a3ef8faaaec1600128cf5bb0b1161efac64c", []retainInventoryEntry{root, file}},
@@ -2351,8 +2353,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(path, "late"), []byte("foreign bytes"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := retainInventoryPass(root, launch, budget, entries, true, realRetainOps());
-			retainReachedLeaf(err) != "BD-PURGE:purge:work:validate:ownership:identity" {
+		if _, err := retainInventoryPass(root, launch, budget, entries, true, realRetainOps()); retainReachedLeaf(err) != "BD-PURGE:purge:work:validate:ownership:identity" {
 			t.Fatalf("changed namespace accepted: %v", err)
 		}
 		for _, name := range []string{"../original", "/original", "original/", "a//b", "./original", "a/../original"} {
@@ -2440,7 +2441,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 
 	t.Run("native writer faults precede qualification", func(t *testing.T) {
 		for _, tc := range []struct {
-			token string
+			token          string
 			command, calls int
 		}{
 			{"", -1, 3},
@@ -2523,8 +2524,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			t.Fatal(err)
 		}
 		domain := retainDomain{
-			root: [7]string{"259", "1", fmt.Sprint(original.Ino), "1001", "2001", fmt.Sprint(original.Uid), "0700"},
-			fs: [10]string{"", "", "", "", "4096", "25", "100", "", "1", "2"},
+			root:      [7]string{"259", "1", fmt.Sprint(original.Ino), "1001", "2001", fmt.Sprint(original.Uid), "0700"},
+			fs:        [10]string{"", "", "", "", "4096", "25", "100", "", "1", "2"},
 			occupancy: [8]string{"", "", "8192", "99"},
 		}
 		deviceCalls, statfsCalls, mountCalls := 0, 0, 0
@@ -2593,7 +2594,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 
 	t.Run("native restoration operation failures", func(t *testing.T) {
 		for _, tc := range []struct {
-			name, token string
+			name, token             string
 			ordinal, actions, masks int
 		}{
 			{"healthy", "", 0, 124, 2},
@@ -2743,8 +2744,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 
 	t.Run("ordinary runner wait observation", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			exit int
+			name   string
+			exit   int
 			signal syscall.Signal
 		}{{name: "zero"}, {name: "nonzero", exit: 7}, {name: "signal", signal: syscall.SIGTERM}} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2809,7 +2810,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				deadline := time.Now().Add(5*time.Second)
+				deadline := time.Now().Add(5 * time.Second)
 				for {
 					if err := retainRunnerWaitid(cmd.Process.Pid, &info); err != nil {
 						t.Fatal(err)
@@ -2840,7 +2841,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 				waited = true
 				want := tc.exit
 				if tc.signal != 0 {
-					want = 128+int(tc.signal)
+					want = 128 + int(tc.signal)
 				}
 				if got := procStatus(cmd.ProcessState, err); got != want {
 					t.Fatalf("original direct Wait status = %d/%v, want %d", got, err, want)
@@ -2875,7 +2876,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			t.Fatalf("literal stat = %+v/%v, want %+v", got, ok, want)
 		}
 		for _, raw := range []string{
-			strings.TrimSuffix(stat, "\n"), stat+"\n", stat+"0\n",
+			strings.TrimSuffix(stat, "\n"), stat + "\n", stat + "0\n",
 			strings.Replace(stat, " S ", " ? ", 1),
 			strings.Replace(stat, " 12345 ", " 0 ", 1),
 			strings.Replace(stat, " 12345 ", " 18446744073709551616 ", 1),
@@ -2884,7 +2885,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			strings.Replace(stat, " -1 ", " -9223372036854775809 ", 1),
 			strings.Replace(stat, " 20 ", " 9223372036854775808 ", 1),
 			strings.Replace(stat, " 1000 ", "  1000 ", 1),
-			stat[:strings.Index(stat, " 1000 ") ]+"\n",
+			stat[:strings.Index(stat, " 1000 ")] + "\n",
 		} {
 			if got, ok := retainNativeStat([]byte(raw)); ok {
 				t.Fatalf("malformed stat accepted: %q: %+v", raw, got)
@@ -2899,7 +2900,7 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			t.Fatalf("literal status IDs = %d/%d/%v", pid, tgid, ok)
 		}
 		for _, raw := range []string{
-			"", strings.TrimSuffix(status, "\n"), status+"Pid:\t7\n",
+			"", strings.TrimSuffix(status, "\n"), status + "Pid:\t7\n",
 			strings.Replace(status, "Pid:\t7\n", "", 1),
 			strings.Replace(status, "Tgid:\t1\n", "", 1),
 			strings.Replace(status, "Pid:\t7", "Pid:\t07", 1),
@@ -3614,10 +3615,10 @@ func TestBenchRetentionProtocol(t *testing.T) {
 			})
 		}
 		for _, tc := range []struct {
-			name string
+			name   string
 			reader io.Reader
 			writer io.Writer
-			want string
+			want   string
 		}{
 			{"failed original EOF", &errReader{data: original}, io.Discard, "BD-AUTHORITY:prepare:owner_input:read:bounded_record:read"},
 			{"failed original output", bytes.NewReader(original), failWriter{}, "BD-AUTHORITY:prepare:owner_input:write:validated_record:write"},
@@ -3684,11 +3685,11 @@ func TestBenchRetentionProtocol(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var stdout, stderr bytes.Buffer
-				env := []string{retainBudgetEnv+"="+tc.pair, "BOXSET_BENCH_ORIGINAL_CONTEXT7="+expectedPair}
+				env := []string{retainBudgetEnv + "=" + tc.pair, "BOXSET_BENCH_ORIGINAL_CONTEXT7=" + expectedPair}
 				status := runRetain([]string{"context", "99999999999", "500", launch, expectedPair, tc.actual}, env, nil, &stdout, &stderr)
 				wantDiagnostic := ""
 				if tc.want != "" {
-					wantDiagnostic = "retention: "+tc.want+"\n"
+					wantDiagnostic = "retention: " + tc.want + "\n"
 				}
 				if stdout.Len() != 0 || (status == 0) != (tc.want == "") || stderr.String() != wantDiagnostic {
 					t.Fatalf("context = %d, %q, %q; want %s", status, stdout.Bytes(), stderr.String(), tc.want)
@@ -3878,9 +3879,9 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	if got := countPrefix(retentionTable, "BC-"); got != retainChildLeaves {
 		t.Fatalf("child leaves = %d, want %d", got, retainChildLeaves)
 	}
-	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 993 || len(retentionLibraryTable) != retainLibraryLeaves || len(retentionWantedTable) != retainWantedLeaves {
-		t.Fatalf("compatibility/operations/index/library/wanted = %d/%d/%d/%d/%d, want 713/205/993/30/45",
-			len(retentionTable), len(retentionOperations), len(retentionByID), len(retentionLibraryTable), len(retentionWantedTable))
+	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 999 || len(retentionLibraryTable) != retainLibraryLeaves || len(retentionWantedTable) != retainWantedLeaves || len(retentionVersionTable) != retainVersionLeaves {
+		t.Fatalf("compatibility/operations/index/library/wanted/version = %d/%d/%d/%d/%d/%d, want 713/205/999/30/45/6",
+			len(retentionTable), len(retentionOperations), len(retentionByID), len(retentionLibraryTable), len(retentionWantedTable), len(retentionVersionTable))
 	}
 	if leaf, ok := lookupRetention("BD-RETAIN-FINAL:retention:terminal:unlink:pending_predecessor:status"); !ok || leaf.Decision != "retain" {
 		t.Fatalf("pending predecessor unlink = %+v, %v", leaf, ok)
@@ -3992,9 +3993,9 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	t.Run("original budget precision", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, deadline, cap string
-			first, next        [2]int64
-			want               time.Duration
-			leaf               string
+			first, next         [2]int64
+			want                time.Duration
+			leaf                string
 		}{
 			{"fraction retained", "1000", "2", [2]int64{1, 990000000}, [2]int64{2, 9999999}, time.Nanosecond, ""},
 			{"equal observation", "201", "20", [2]int64{2, 9000000}, [2]int64{2, 9000000}, time.Millisecond, ""},
@@ -4876,104 +4877,104 @@ func TestBenchRetentionDiagnosticRun(t *testing.T) {
 		if err := child.PrepareManagedOwner(); err != nil {
 			t.Fatal(err)
 		}
-	t.Run("original managed result observations", func(t *testing.T) {
-		for _, tc := range []struct {
-			name, script, attempt, boundary string
-			id                              child.AttemptID
-			exit                            int64
-			timedOut                        bool
-		}{
-			{"zero", "exit 0", "01000000000000000000000000000000", "none", child.AttemptID{1}, 0, false},
-			{"nonzero", "exit 7", "02000000000000000000000000000000", "none", child.AttemptID{2}, 7, false},
-			{"timeout", "exec sleep 30", "03000000000000000000000000000000", "BC-ART-SRC:execution:child:poll:context:status", child.AttemptID{3}, -1, true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				spec := child.Spec{Path: "/bin/sh", Args: []string{"-c", tc.script}, Dir: t.TempDir(),
-					AttemptID: tc.id, Timeout: 10 * time.Second}
-				if tc.timedOut {
-					spec.Timeout = 2 * time.Second
-				}
-				result, runErr := child.Run(t.Context(), spec)
-				if runErr != nil {
-					t.Fatalf("original run error changed: %v", runErr)
-				}
-				if result.Completion.AttemptID != tc.id || result.Completion.State != child.TreeQuiescent {
-					t.Fatalf("original completion = %+v", result.Completion)
-				}
-				exit, exitKnown, timedOut, timeoutKnown := result.DiagnosticResult()
-				if exit != int(tc.exit) || !exitKnown || timedOut != tc.timedOut || !timeoutKnown ||
-					result.DiagnosticBoundary() != tc.boundary {
-					t.Fatalf("original observations = %d/%v/%v/%v/%s", exit, exitKnown,
-						timedOut, timeoutKnown, result.DiagnosticBoundary())
-				}
-				view, err := retainManagedResult(spec.AttemptID, result.Completion.AttemptID,
-					string(result.Completion.State), result, runErr)
-				if err != nil {
-					t.Fatal(err)
-				}
-				want := fmt.Sprintf(`{"schema":1,"representation":"inline","attempt_id":%q,"exit":%d,"exit_known":true,"timed_out":%t,"timeout_known":true,"completion":"tree_quiescent"}`,
-					tc.attempt, tc.exit, tc.timedOut)
-				if got := string(encodeJSON(view)); got != want {
-					t.Fatalf("actual result view = %s; want %s", got, want)
-				}
-				decoded, err := decodeRetainSourceResult([]byte(want))
-				if err != nil || *decoded != *view {
-					t.Fatalf("canonical result readback = %+v, %v", decoded, err)
-				}
-				foreign := spec.AttemptID
-				foreign[15] = 1
-				if _, err := retainManagedResult(foreign, result.Completion.AttemptID,
-					string(result.Completion.State), result, runErr); err == nil {
-					t.Fatal("foreign original invocation accepted")
-				}
-				copied := result
-				repeated, err := retainManagedResult(spec.AttemptID, copied.Completion.AttemptID,
-					string(copied.Completion.State), copied, nil)
-				if err != nil || *repeated != *view {
-					t.Fatalf("value copy changed observations: %+v, %v", repeated, err)
-				}
-			})
-		}
-	})
-	t.Run("original failed target result", func(t *testing.T) {
-		spec := child.Spec{Path: filepath.Join(t.TempDir(), "absent"), Timeout: 10 * time.Second,
-			AttemptID: child.AttemptID{4}}
-		result, runErr := child.Run(t.Context(), spec)
-		const origin = "BC-ART-SRC:execution:child:tree:target_start:status"
-		if runErr == nil || result.Completion.AttemptID != spec.AttemptID ||
-			result.Completion.State != child.CompletionUnknown {
-			t.Fatalf("original refusal = %+v, %v", result, runErr)
-		}
-		var paired retainResultObservation
-		if !errors.As(runErr, &paired) {
-			t.Fatal("original private error omitted canonical observations")
-		}
-		for _, original := range []retainResultObservation{result, paired} {
-			exit, known, timedOut, timeoutKnown := original.DiagnosticResult()
-			if exit != -1 || known || timedOut || timeoutKnown || original.DiagnosticBoundary() != origin {
-				t.Fatalf("original refused snapshot = %d/%v/%v/%v/%s", exit, known, timedOut,
-					timeoutKnown, original.DiagnosticBoundary())
+		t.Run("original managed result observations", func(t *testing.T) {
+			for _, tc := range []struct {
+				name, script, attempt, boundary string
+				id                              child.AttemptID
+				exit                            int64
+				timedOut                        bool
+			}{
+				{"zero", "exit 0", "01000000000000000000000000000000", "none", child.AttemptID{1}, 0, false},
+				{"nonzero", "exit 7", "02000000000000000000000000000000", "none", child.AttemptID{2}, 7, false},
+				{"timeout", "exec sleep 30", "03000000000000000000000000000000", "BC-ART-SRC:execution:child:poll:context:status", child.AttemptID{3}, -1, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					spec := child.Spec{Path: "/bin/sh", Args: []string{"-c", tc.script}, Dir: t.TempDir(),
+						AttemptID: tc.id, Timeout: 10 * time.Second}
+					if tc.timedOut {
+						spec.Timeout = 2 * time.Second
+					}
+					result, runErr := child.Run(t.Context(), spec)
+					if runErr != nil {
+						t.Fatalf("original run error changed: %v", runErr)
+					}
+					if result.Completion.AttemptID != tc.id || result.Completion.State != child.TreeQuiescent {
+						t.Fatalf("original completion = %+v", result.Completion)
+					}
+					exit, exitKnown, timedOut, timeoutKnown := result.DiagnosticResult()
+					if exit != int(tc.exit) || !exitKnown || timedOut != tc.timedOut || !timeoutKnown ||
+						result.DiagnosticBoundary() != tc.boundary {
+						t.Fatalf("original observations = %d/%v/%v/%v/%s", exit, exitKnown,
+							timedOut, timeoutKnown, result.DiagnosticBoundary())
+					}
+					view, err := retainManagedResult(spec.AttemptID, result.Completion.AttemptID,
+						string(result.Completion.State), result, runErr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := fmt.Sprintf(`{"schema":1,"representation":"inline","attempt_id":%q,"exit":%d,"exit_known":true,"timed_out":%t,"timeout_known":true,"completion":"tree_quiescent"}`,
+						tc.attempt, tc.exit, tc.timedOut)
+					if got := string(encodeJSON(view)); got != want {
+						t.Fatalf("actual result view = %s; want %s", got, want)
+					}
+					decoded, err := decodeRetainSourceResult([]byte(want))
+					if err != nil || *decoded != *view {
+						t.Fatalf("canonical result readback = %+v, %v", decoded, err)
+					}
+					foreign := spec.AttemptID
+					foreign[15] = 1
+					if _, err := retainManagedResult(foreign, result.Completion.AttemptID,
+						string(result.Completion.State), result, runErr); err == nil {
+						t.Fatal("foreign original invocation accepted")
+					}
+					copied := result
+					repeated, err := retainManagedResult(spec.AttemptID, copied.Completion.AttemptID,
+						string(copied.Completion.State), copied, nil)
+					if err != nil || *repeated != *view {
+						t.Fatalf("value copy changed observations: %+v, %v", repeated, err)
+					}
+				})
 			}
-		}
-		view, err := retainManagedResult(spec.AttemptID, result.Completion.AttemptID,
-			string(result.Completion.State), result, runErr)
-		if err != nil || view.Exit != -1 || view.ExitKnown || view.TimedOut || view.TimeoutKnown ||
-			view.Completion != "unknown" {
-			t.Fatalf("retained original refusal = %+v, %v", view, err)
-		}
-	})
-	t.Run("manual scalars create no knowledge", func(t *testing.T) {
-		result := child.Result{Exit: 255, TimedOut: true}
-		exit, known, timedOut, timeoutKnown := result.DiagnosticResult()
-		if exit != 255 || known || !timedOut || timeoutKnown || result.DiagnosticBoundary() != "none" {
-			t.Fatalf("manual raw value = %d/%v/%v/%v/%s", exit, known, timedOut, timeoutKnown,
-				result.DiagnosticBoundary())
-		}
-		if _, err := retainManagedResult(child.AttemptID{5}, result.Completion.AttemptID,
-			string(result.Completion.State), result, nil); err == nil {
-			t.Fatal("unstarted completion became an invocation")
-		}
-	})
+		})
+		t.Run("original failed target result", func(t *testing.T) {
+			spec := child.Spec{Path: filepath.Join(t.TempDir(), "absent"), Timeout: 10 * time.Second,
+				AttemptID: child.AttemptID{4}}
+			result, runErr := child.Run(t.Context(), spec)
+			const origin = "BC-ART-SRC:execution:child:tree:target_start:status"
+			if runErr == nil || result.Completion.AttemptID != spec.AttemptID ||
+				result.Completion.State != child.CompletionUnknown {
+				t.Fatalf("original refusal = %+v, %v", result, runErr)
+			}
+			var paired retainResultObservation
+			if !errors.As(runErr, &paired) {
+				t.Fatal("original private error omitted canonical observations")
+			}
+			for _, original := range []retainResultObservation{result, paired} {
+				exit, known, timedOut, timeoutKnown := original.DiagnosticResult()
+				if exit != -1 || known || timedOut || timeoutKnown || original.DiagnosticBoundary() != origin {
+					t.Fatalf("original refused snapshot = %d/%v/%v/%v/%s", exit, known, timedOut,
+						timeoutKnown, original.DiagnosticBoundary())
+				}
+			}
+			view, err := retainManagedResult(spec.AttemptID, result.Completion.AttemptID,
+				string(result.Completion.State), result, runErr)
+			if err != nil || view.Exit != -1 || view.ExitKnown || view.TimedOut || view.TimeoutKnown ||
+				view.Completion != "unknown" {
+				t.Fatalf("retained original refusal = %+v, %v", view, err)
+			}
+		})
+		t.Run("manual scalars create no knowledge", func(t *testing.T) {
+			result := child.Result{Exit: 255, TimedOut: true}
+			exit, known, timedOut, timeoutKnown := result.DiagnosticResult()
+			if exit != 255 || known || !timedOut || timeoutKnown || result.DiagnosticBoundary() != "none" {
+				t.Fatalf("manual raw value = %d/%v/%v/%v/%s", exit, known, timedOut, timeoutKnown,
+					result.DiagnosticBoundary())
+			}
+			if _, err := retainManagedResult(child.AttemptID{5}, result.Completion.AttemptID,
+				string(result.Completion.State), result, nil); err == nil {
+				t.Fatal("unstarted completion became an invocation")
+			}
+		})
 
 		return
 	}
@@ -5057,7 +5058,7 @@ func TestBenchRetentionDiagnosticRun(t *testing.T) {
 	}
 	var secOut, secErr bytes.Buffer
 	if status := runRetain([]string{"diagnostic", "-dir", dir, "-child-exit", "1"},
-		retentionFixtureEnvironment(expectedPublication, []string{"BOXSET_TEST_SECRET="+secret}),
+		retentionFixtureEnvironment(expectedPublication, []string{"BOXSET_TEST_SECRET=" + secret}),
 		bytes.NewReader(secretData), &secOut, &secErr); status != 0 ||
 		secOut.String() != want+"\n" || secErr.Len() != 0 {
 		t.Fatalf("selected-secret envelope = %d %q %q", status, secOut.String(), secErr.String())
@@ -6378,7 +6379,11 @@ func TestBenchRetentionSourceView(t *testing.T) {
 			before := append([]byte(nil), body...)
 			for _, mutate := range []func(*retainDiagnostic){
 				func(d *retainDiagnostic) { d.OriginalSources = nil },
-				func(d *retainDiagnostic) { d.OriginalSources = []json.RawMessage{}; d.SourcePrimary = 0; d.Failure = json.RawMessage(`"none"`) },
+				func(d *retainDiagnostic) {
+					d.OriginalSources = []json.RawMessage{}
+					d.SourcePrimary = 0
+					d.Failure = json.RawMessage(`"none"`)
+				},
 				func(d *retainDiagnostic) { d.SourcePrimary = 0; d.Failure = json.RawMessage(`"none"`) },
 				func(d *retainDiagnostic) { d.State = "complete" },
 				func(d *retainDiagnostic) { d.Protocol = strings.Repeat("f", 64) },
@@ -6429,10 +6434,10 @@ func TestBenchRetentionSourceView(t *testing.T) {
 
 func TestBenchRetentionQFixedEnd(t *testing.T) {
 	for _, tc := range []struct {
-		name string
+		name                     string
 		deadline, remaining, now int64
-		start, allowance, end uint64
-		leaf string
+		start, allowance, end    uint64
+		leaf                     string
 	}{
 		{"copy", 10000, 9000, 0, 0, 6000, 6000, ""},
 		{"copy after metadata window", 10000, 9000, 600, 0, 6000, 6000, ""},
@@ -6453,7 +6458,7 @@ func TestBenchRetentionQFixedEnd(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			now := int64(0)
 			budget, err := newRetainBudget(strconv.FormatInt(tc.deadline, 10), strconv.FormatInt(tc.remaining, 10),
-				func() (int64, int64, error) { return now/100, now%100*10000000, nil })
+				func() (int64, int64, error) { return now / 100, now % 100 * 10000000, nil })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -6535,7 +6540,7 @@ func TestBenchRetentionJournalStream(t *testing.T) {
 	line := func(sequence int64) []byte {
 		event := retainEvent{Schema: 1, Attempt: id.Attempt, Seq: sequence,
 			BoundaryID: "BD-STORAGE:before:work:df:backing:read",
-			Stage: "before", Resource: "work", Emitter: "df", Predicate: "backing", Check: "read",
+			Stage:      "before", Resource: "work", Emitter: "df", Predicate: "backing", Check: "read",
 			Family: "observation", Outcome: "unavailable", Reason: "df_read_failed",
 			OriginalExit: exitValue{Value: 1}, ProducerExit: exitValue{Unavailable: true},
 			SinkExit: exitValue{Unavailable: true}}
@@ -6546,12 +6551,12 @@ func TestBenchRetentionJournalStream(t *testing.T) {
 		countOverflow = append(countOverflow, line(sequence)...)
 	}
 	for _, tc := range []struct {
-		name string
-		data []byte
+		name  string
+		data  []byte
 		count int64
-		torn bool
+		torn  bool
 		fault string
-		want error
+		want  error
 	}{
 		{"empty", nil, 0, false, "", nil},
 		{"committed", append(line(1), line(2)...), 2, false, "", nil},
@@ -6764,9 +6769,9 @@ func launchWaitAwaitError(t *testing.T, failStart bool) error {
 
 func TestBenchRetentionStoreExpiryOwnership(t *testing.T) {
 	for _, tc := range []struct {
-		step string
+		step                         string
 		reads, writes, syncs, closes int
-		complete, fileHeld bool
+		complete, fileHeld           bool
 	}{
 		{"read healthy", 2, 0, 0, 3, true, false},
 		{"read", 1, 0, 0, 1, false, true},
@@ -6848,7 +6853,7 @@ func TestBenchRetentionStoreExpiryOwnership(t *testing.T) {
 			} else {
 				err = store.create("terminal.json.part", []byte("original"), retainLeaves{
 					write: "BD-RETAIN-FINAL:retention:terminal:write:complete_snapshot:write",
-					sync: "BD-RETAIN-SYNC:retention:terminal:sync:private_part:sync"})
+					sync:  "BD-RETAIN-SYNC:retention:terminal:sync:private_part:sync"})
 			}
 			err = errors.Join(err, store.close())
 			if tc.complete {
@@ -7098,7 +7103,7 @@ func TestBenchRetentionRecount(t *testing.T) {
 	line := func(sequence int64) []byte {
 		return append(encodeJSON(retainEvent{Schema: 1, Attempt: id.Attempt, Seq: sequence,
 			BoundaryID: "BD-STORAGE:before:work:df:backing:read",
-			Stage: "before", Resource: "work", Emitter: "df", Predicate: "backing", Check: "read",
+			Stage:      "before", Resource: "work", Emitter: "df", Predicate: "backing", Check: "read",
 			Family: "observation", Outcome: "unavailable", Reason: "df_read_failed",
 			OriginalExit: exitValue{Value: 1}, ProducerExit: exitValue{Unavailable: true},
 			SinkExit: exitValue{Unavailable: true}}), '\n')
@@ -7168,9 +7173,9 @@ func TestBenchRetentionRecount(t *testing.T) {
 
 type retentionOutput struct {
 	bytes.Buffer
-	fault string
+	fault          string
 	writes, closes int
-	advance func()
+	advance        func()
 }
 
 func (output *retentionOutput) Write(data []byte) (int, error) {
@@ -7530,5 +7535,33 @@ func TestSeriesWantedGoldenCrossFeed(t *testing.T) {
 	corrupt := bytes.Replace(golden, []byte(strings.Repeat("c", 64)), []byte(strings.Repeat("z", 64)), 1)
 	if _, _, err := decodeRetainSourceOccurrence(corrupt, identity, expected); err == nil {
 		t.Fatal("corrupted golden accepted by retainer")
+	}
+}
+
+// TestM05Retention proves the D05 seams introduced by the explicit version
+// policy writer are declared leaves: authority, revision, commit, and the
+// cleanup-survival rule (cleanup appends its cause and cannot delete or
+// overwrite the retained primary/terminal; the store writer tests prove the
+// mechanism, this table binds the M05 origin to it).
+func TestM05Retention(t *testing.T) {
+	want := []string{
+		"BC-M05:execution:version:authorize:owner:identity",
+		"BC-M05:execution:version:validate:policy_revision:identity",
+		"BC-M05:execution:version:validate:retirement_path:status",
+		"BC-M05:execution:version:commit:required_intent:status",
+		"BC-M05:execution:version:commit:transaction:status",
+		"BC-M05:cleanup:terminal:append:cause:status",
+	}
+	for _, id := range want {
+		leaf, ok := retentionByID[id]
+		if !ok {
+			t.Fatalf("m05 seam %q is not a declared retention leaf", id)
+		}
+		if leaf.Family != "BC-M05" {
+			t.Fatalf("m05 seam %q family = %q, want BC-M05", id, leaf.Family)
+		}
+	}
+	if got := countPrefix(retentionVersionTable, "BC-M05"); got != retainVersionLeaves {
+		t.Fatalf("m05 leaves = %d, want %d", got, retainVersionLeaves)
 	}
 }

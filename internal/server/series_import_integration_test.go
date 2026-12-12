@@ -3,19 +3,22 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/json"
-	"net/http"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/identify"
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
+	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -254,5 +257,451 @@ func TestSeriesImportIntegration(t *testing.T) {
 	}
 	if facts.EpisodeID != "102" || len(facts.Files) != 1 || facts.Files[0].Path != "Night Court S01E02.mkv" {
 		t.Fatalf("fulfillment = %+v, want the committed E02 file", facts)
+	}
+}
+
+// TestSeriesImportReplacementNativeBoundary merges two single-episode files
+// into one combined file through the native fileplace boundary over the real
+// store: the run stops after the link commit, the store is reopened, and
+// reconciliation finishes it. New links name the combined bytes and both old
+// bodies survive in the bin; monitoring scope is unchanged.
+func TestSeriesImportReplacementNativeBoundary(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "boxset.db")
+	db, err := store.Open(ctx, dbPath, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "media")
+	if err := os.MkdirAll(filepath.Join(root, "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "incoming"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hashOf := func(body string) (string, int64) {
+		sum := sha256.Sum256([]byte(body))
+		return hex.EncodeToString(sum[:]), int64(len(body))
+	}
+	writeBody := func(rel, body string) fileplace.FileIdentity {
+		if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(rel)), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sha, size := hashOf(body)
+		return fileplace.FileIdentity{SizeBytes: size, SHA256: sha}
+	}
+	old1 := writeBody("lib/ep1.mkv", "old-episode-one")
+	old2 := writeBody("lib/ep2.mkv", "old-episode-two")
+	combined := writeBody("incoming/combined.mkv", "combined-episode-one-two")
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		stmts := []string{
+			`INSERT INTO title (id, metadata_id, kind, name, year) VALUES (1, 'tmdb:1', 'series', 'Neutral Show', 2026)`,
+			`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			 VALUES (11, 1, 'primary', 'Neutral Show', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'on_disk', NULL)`,
+			`INSERT INTO episode (id, title_id, ord, season, number, air_utc, air_precision) VALUES (101, 1, 1, 1, 1, NULL, 'unknown')`,
+			`INSERT INTO episode (id, title_id, ord, season, number, air_utc, air_precision) VALUES (102, 1, 2, 1, 2, NULL, 'unknown')`,
+			`INSERT INTO slot_episode (slot_id, episode_id, title_id, ord, monitored, state, size_bytes, air_utc) VALUES (11, 101, 1, 1, 1, 'on_disk', 15, NULL)`,
+			`INSERT INTO slot_episode (slot_id, episode_id, title_id, ord, monitored, state, size_bytes, air_utc) VALUES (11, 102, 1, 2, 1, 'on_disk', 15, NULL)`,
+			`INSERT INTO episode_required_part (id, title_id, episode_id, revision, label, evidence) VALUES (901, 1, 101, 1, 'whole', '{}')`,
+			`INSERT INTO episode_required_part (id, title_id, episode_id, revision, label, evidence) VALUES (902, 1, 102, 1, 'whole', '{}')`,
+			fmt.Sprintf(`INSERT INTO file (id, slot_id, root_key, relative_path, size_bytes) VALUES (1, 11, 'media', 'lib/ep1.mkv', %d)`, old1.SizeBytes),
+			fmt.Sprintf(`INSERT INTO file (id, slot_id, root_key, relative_path, size_bytes) VALUES (2, 11, 'media', 'lib/ep2.mkv', %d)`, old2.SizeBytes),
+			`INSERT INTO episode_file_part (episode_id, title_id, required_part_id, slot_id, file_id, publication_receipt_ref, selection_member_ref, mapping_revision, revision)
+			 VALUES (101, 1, 901, 11, 1, 'old-receipt-1', 'seed', 1, 1)`,
+			`INSERT INTO episode_file_part (episode_id, title_id, required_part_id, slot_id, file_id, publication_receipt_ref, selection_member_ref, mapping_revision, revision)
+			 VALUES (102, 1, 902, 11, 2, 'old-receipt-2', 'seed', 1, 1)`,
+		}
+		for _, s := range stmts {
+			if _, err := tx.ExecContext(ctx, s); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := fileplace.NewRegistry()
+	if err := reg.Register("media", root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.ObserveRoot(ctx, "media"); err != nil {
+		t.Fatal(err)
+	}
+	commitLinks := func(cur *store.DB) func(context.Context, []fileplace.SeriesLinkAssignment) error {
+		return func(ctx context.Context, assignments []fileplace.SeriesLinkAssignment) error {
+			return cur.Write(ctx, func(tx *sql.Tx) error {
+				for _, a := range assignments {
+					var fileID int64
+					if err := tx.QueryRowContext(ctx, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes)
+						VALUES (?, ?, ?, ?) ON CONFLICT (root_key, relative_path) DO UPDATE SET size_bytes = excluded.size_bytes
+						RETURNING id`, a.Key.SlotID, string(a.RootID), a.Path, a.SizeBytes).Scan(&fileID); err != nil {
+						return err
+					}
+					if _, err := tx.ExecContext(ctx, `INSERT INTO episode_file_part
+						(episode_id, title_id, required_part_id, slot_id, file_id, publication_receipt_ref, selection_member_ref, mapping_revision, revision)
+						VALUES (?, 1, ?, ?, ?, ?, 'series-replace', 1, 1)
+						ON CONFLICT (episode_id, required_part_id, slot_id) DO UPDATE SET
+						file_id = excluded.file_id, publication_receipt_ref = excluded.publication_receipt_ref,
+						selection_member_ref = excluded.selection_member_ref, revision = episode_file_part.revision + 1`,
+						a.Key.EpisodeID, a.Key.RequiredPartID, a.Key.SlotID, fileID, a.ReceiptSHA); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+	}
+	ref := func(rel string) fileplace.PathRef {
+		return fileplace.PathRef{RootID: "media", RootRevision: 1, RelativePath: rel}
+	}
+	ep1 := fileplace.SeriesLinkKey{SlotID: 11, EpisodeID: 101, RequiredPartID: 901}
+	ep2 := fileplace.SeriesLinkKey{SlotID: 11, EpisodeID: 102, RequiredPartID: 902}
+	req := fileplace.SeriesReplaceRequest{
+		Direction: fileplace.ReplaceMerge, Mode: fileplace.ModeAuto,
+		Selection:  &fileplace.SelectionBinding{SelectionID: 1, SelectionRevision: 1},
+		LinkCommit: commitLinks(db),
+		Barrier: func(phase string) error {
+			if phase == fileplace.ReplaceAfterLink {
+				return fmt.Errorf("simulated interruption after link commit")
+			}
+			return nil
+		},
+		NewFiles: []fileplace.SeriesReplacedFile{{
+			OperationID: 71, Source: ref("incoming/combined.mkv"), Destination: ref("lib/combined.mkv"),
+			SourceIdentity: combined, Links: []fileplace.SeriesLinkKey{ep1, ep2},
+		}},
+		OldFiles: []fileplace.SeriesRetiredFile{
+			{Path: ref("lib/ep1.mkv"), Identity: old1, Links: []fileplace.SeriesLinkKey{ep1}},
+			{Path: ref("lib/ep2.mkv"), Identity: old2, Links: []fileplace.SeriesLinkKey{ep2}},
+		},
+	}
+	if _, err := fileplace.NewPlacer(reg, db).ReplaceSeriesFiles(ctx, req); err == nil {
+		t.Fatal("after-link barrier did not stop replacement")
+	}
+	// Links committed but old media not yet preserved: both byte sets exist.
+	for _, rel := range []string{"lib/combined.mkv", "lib/ep1.mkv", "lib/ep2.mkv"} {
+		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
+			t.Fatalf("after interruption %s missing: %v", rel, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(ctx, dbPath, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	req.LinkCommit = commitLinks(db)
+	req.Barrier = nil
+	res, err := fileplace.NewPlacer(reg, db).ReconcileSeriesReplacement(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.State != "replaced" || len(res.Links) != 2 {
+		t.Fatalf("reconcile = %+v", res)
+	}
+	// Independent oracle: DB links, on-disk bytes and bin contents agree.
+	var paths []string
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT f.relative_path FROM episode_file_part p
+			JOIN file f ON f.id = p.file_id WHERE p.title_id = 1 ORDER BY p.episode_id`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				return err
+			}
+			paths = append(paths, p)
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 2 || paths[0] != "lib/combined.mkv" || paths[1] != "lib/combined.mkv" {
+		t.Fatalf("db links = %v, want both combined", paths)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "lib/combined.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "combined-episode-one-two" {
+		t.Fatalf("combined bytes = %q", data)
+	}
+	binEntries, err := os.ReadDir(filepath.Join(root, fileplace.BinDirectory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binned := map[string]bool{}
+	for _, e := range binEntries {
+		body, err := os.ReadFile(filepath.Join(root, fileplace.BinDirectory, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		binned[string(body)] = true
+	}
+	if !binned["old-episode-one"] || !binned["old-episode-two"] {
+		t.Fatalf("bin bodies = %v, want both old bodies preserved", binned)
+	}
+	for _, rel := range []string{"lib/ep1.mkv", "lib/ep2.mkv"} {
+		if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
+			t.Fatalf("old path %s still present after reconciliation", rel)
+		}
+	}
+	var monitored int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM slot_episode WHERE title_id = 1 AND monitored = 1`).Scan(&monitored)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if monitored != 2 {
+		t.Fatalf("monitored = %d, want 2 unchanged", monitored)
+	}
+}
+
+// TestSeriesImportMembershipNativeImport drives accept -> assign -> close/reopen ->
+// rooted Place -> outcome/link between assignment and publication; every row must survive.
+func TestSeriesImportMembershipNativeImport(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "boxset.db")
+	db, err := store.Open(ctx, dbPath, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var installation string
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seed := func(tx *sql.Tx) error {
+		stmts := []string{
+			`INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+				origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
+				remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
+			 VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+				'http', '127.0.0.1', 8080, NULL, '', 1, '{}', NULL, NULL, 1, 1)`,
+			`INSERT INTO indexer_config (key, name, kind, base_url, api_path, secret_id, enabled, priority,
+				config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+			 VALUES ('news', 'News', 'newznab', 'https://indexer.test', '/api', 1, 1, 5, 1, 1, 10, 60, 5, 60, 1, 1)`,
+			`INSERT INTO indexer_search (id, source_id, mode, state, accepted_at, completed_queries, total_queries,
+				physical_reserved, physical_finished, revision)
+			 VALUES (1, 1, 'interactive', 'complete', 1, 1, 1, 1, 1, 1)`,
+			`INSERT INTO indexer_query (id, search_id, mode, query, state, physical_used, result_count, reason, revision)
+			 VALUES (1, 1, 'movie', 'Neutral Show', 'complete', 1, 1, '', 1)`,
+			`INSERT INTO release_artifact (id, kind, sha256, infohash_v1, infohash_v2, size_bytes, expires_at, staging, locator, decoded_length, created_at)
+			 VALUES (1, 'torrent', NULL, NULL, NULL, NULL, NULL, 'unknown', '', NULL, 1)`,
+			`INSERT INTO release_cache (id, source_id, search_id, query_id, key, revision, protocol, name, artifact_id, body, created_at)
+			 VALUES (1, 1, 1, 1, 'rel-1', 1, 'torrent', 'Neutral Show pack', 1, '{"title":"Neutral Show pack"}', 1)`,
+			`INSERT INTO auth_execution (id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id,
+				subject_kind, subject_key, subject_user_id, credential_kind, credential_revision, permission_revision,
+				identity_config_revision, restore_epoch, accepted_rights, payload_sha256, binding_sha256, expires_at, created_at)
+			 VALUES (1, '` + installation + `', 'user_execution', 'grab', 1, 'release', 1, 'user', '` + strings.Repeat("a", 64) + `', 7,
+				'key', 1, 1, 1, 1, '["library:read"]', '` + strings.Repeat("b", 64) + `', '` + strings.Repeat("c", 64) + `', 999999, 1)`,
+			`INSERT INTO title (id, metadata_id, kind, name, year) VALUES (1, 'tmdb:1', 'series', 'Neutral Show', 2026)`,
+			`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			 VALUES (11, 1, 'primary', 'Neutral Show', 'HD-1080p', 1, 'local', 1, 'en', 'en', 'missing', NULL)`,
+			`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+			 VALUES (12, 1, 'alt-4k', 'Neutral Show 4K', 'UHD-2160p', 0, 'local', 1, 'en', 'en', 'missing', NULL)`,
+			`INSERT INTO selected_work (id, client_id, release_id, execution_id, installation_id, subject_kind, subject_key,
+				protocol, release_key, state, revision, created_at, updated_at)
+			 VALUES (1, 'cinema', 1, 1, '` + installation + `', 'user', '` + strings.Repeat("a", 64) + `',
+				'torrent', 'rel-1', 'submitted', 1, 1, 1)`,
+			`INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state) VALUES (1, 11, 1, 'admitted')`,
+			`INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state) VALUES (1, 12, 2, 'admitted')`,
+		}
+		eps := []struct{ id, season, number int64 }{{101, 1, 1}, {102, 1, 2}, {201, 2, 1}}
+		for i, e := range eps {
+			stmts = append(stmts,
+				fmt.Sprintf(`INSERT INTO episode (id, title_id, ord, season, number, air_utc, air_precision) VALUES (%d, 1, %d, %d, %d, NULL, 'unknown')`, e.id, i+1, e.season, e.number),
+				fmt.Sprintf(`INSERT INTO episode_required_part (id, title_id, episode_id, revision, label, evidence) VALUES (%d, 1, %d, 1, 'main', '{}')`, e.id*10+1, e.id))
+			for _, slot := range []int64{11, 12} {
+				stmts = append(stmts, fmt.Sprintf(
+					`INSERT INTO slot_episode (slot_id, episode_id, title_id, ord, monitored, state, size_bytes, air_utc) VALUES (%d, %d, 1, %d, 1, 'missing', 0, NULL)`,
+					slot, e.id, e.season*100+e.number))
+			}
+		}
+		for _, s := range stmts {
+			if _, err := tx.ExecContext(ctx, s); err != nil {
+				return err
+			}
+		}
+		n, err := queue.AcceptSeriesSelection(ctx, tx, 1, 1, 1000)
+		if err == nil && n != 2 {
+			err = fmt.Errorf("accepted %d members, want complete 2", n)
+		}
+		return err
+	}
+	if err := db.Write(ctx, seed); err != nil {
+		t.Fatal(err)
+	}
+	// Reverse-order assignment: B (bare ordinal) first, A (labelled) second.
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		b, err := identify.AssignSeriesMember(ctx, tx, 1, 12, "Neutral.Show.02.1080p.mkv", 1001)
+		if err != nil {
+			return err
+		}
+		if b.State != "ambiguous" || b.Reason != identify.CodeSeriesSeasonUnlabelled {
+			t.Fatalf("member B = %+v, want ambiguous season_unlabelled", b)
+		}
+		a, err := identify.AssignSeriesMember(ctx, tx, 1, 11, "tvshow s01 02.mkv", 1002)
+		if err != nil {
+			return err
+		}
+		if a.State != "assigned" || len(a.Targets) != 1 || a.Targets[0].EpisodeID != 102 || a.Targets[0].RequiredPartID != 1021 {
+			t.Fatalf("member A = %+v, want assigned E02/part 1021", a)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Interruption: reopen proves assignment durability before publication.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(ctx, dbPath, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	root := filepath.Join(dir, "media")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reg := fileplace.NewRegistry()
+	if err := reg.Register("media", root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.ObserveRoot(ctx, "media"); err != nil {
+		t.Fatal(err)
+	}
+	body := "real s01e02 bytes"
+	srcRel := "incoming/tvshow s01 02.mkv"
+	if err := os.MkdirAll(filepath.Join(root, "incoming"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(srcRel)), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(body))
+	srcSHA := hex.EncodeToString(sum[:])
+	rootID, ok := reg.Default()
+	if !ok {
+		t.Fatal("no default root")
+	}
+	_, rootRev, ok := reg.Lookup(rootID)
+	if !ok {
+		t.Fatal("root lookup failed")
+	}
+	dest, err := reg.ResolveMovieDestination(ctx, rootID, rootRev, "Neutral Show/Season 01", "tvshow s01 02.mkv", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fileID int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM series_import_member WHERE selected_work_id = 1 AND slot_id = 11`).Scan(new(string)); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes) VALUES (11, 'media', ?, ?)`, dest.RelativePath, len(body))
+		if err != nil {
+			return err
+		}
+		fileID, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = queue.AdvanceOutcome(ctx, tx, 1, 11, queue.OutcomeImporting, "", queue.Placement{}, 1003)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	placed, err := fileplace.NewPlacer(reg, db).Place(ctx, fileplace.Request{
+		OperationID: 5001,
+		WorkKind:    fileplace.WorkImport,
+		FileID:      &fileID,
+		Selection: &fileplace.SelectionBinding{
+			SelectionID: 1, SelectionRevision: 1,
+		},
+		Source: fileplace.PathRef{
+			RootID: rootID, RootRevision: rootRev, RelativePath: srcRel,
+		},
+		Destination: fileplace.PathRef{
+			RootID: rootID, RootRevision: rootRev, RelativePath: dest.RelativePath,
+		},
+		SourceIdentity: fileplace.FileIdentity{SizeBytes: int64(len(body)), SHA256: srcSHA},
+		Mode:           fileplace.ModeAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if placed.Transfer == nil || placed.Transfer.Destination.SHA256 != srcSHA || placed.Publication == nil {
+		t.Fatalf("placed = %+v transfer=%+v, want verified receipt", placed, placed.Transfer)
+	}
+	receiptID := placed.Publication.ID
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := queue.AdvanceOutcome(ctx, tx, 1, 11, queue.OutcomeImported, "", queue.Placement{
+			OperationID: &placed.OperationID, PublicationReceiptID: &receiptID,
+			EvidenceSHA256: placed.Publication.SHA256, CheckState: "verified",
+		}, 1004); err != nil {
+			return err
+		}
+		var outcomeID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM download_outcome WHERE selected_work_id = 1 AND slot_id = 11`).Scan(&outcomeID); err != nil {
+			return err
+		}
+		if err := queue.AttestSeriesOutcome(ctx, tx, outcomeID, 1, 11, 102, 1021, &receiptID, placed.Publication.SHA256, 1005); err != nil {
+			return err
+		}
+		return identify.RecordSeriesEpisodeLink(ctx, tx, 1, 11, 102, 1021, fileID, 1, 1, 1006, receiptID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(dest.RelativePath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != body {
+		t.Fatalf("published bytes = %q, want %q", data, body)
+	}
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		var stateA, stateB string
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM series_import_member WHERE selected_work_id = 1 AND slot_id = 11`).Scan(&stateA); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM series_import_member WHERE selected_work_id = 1 AND slot_id = 12`).Scan(&stateB); err != nil {
+			return err
+		}
+		if stateA != "published" || stateB != "ambiguous" {
+			t.Fatalf("members A=%s B=%s, want published/ambiguous", stateA, stateB)
+		}
+		var atReceipt int64
+		if err := tx.QueryRowContext(ctx, `SELECT publication_receipt_id FROM series_member_outcome_attestation WHERE outcome_id = (SELECT id FROM download_outcome WHERE selected_work_id = 1 AND slot_id = 11)`).Scan(&atReceipt); err != nil {
+			return err
+		}
+		if atReceipt != receiptID {
+			t.Fatalf("attestation receipt = %d, want real receipt %d", atReceipt, receiptID)
+		}
+		var linkedFile int64
+		if err := tx.QueryRowContext(ctx, `SELECT file_id FROM episode_file_part WHERE episode_id = 102 AND slot_id = 11`).Scan(&linkedFile); err != nil {
+			return err
+		}
+		if linkedFile != fileID {
+			t.Fatalf("episode link file = %d, want %d", linkedFile, fileID)
+		}
+		outcomes, err := queue.ListOutcomes(ctx, tx, 1)
+		if err != nil {
+			return err
+		}
+		if len(outcomes) != 2 || outcomes[0].State != queue.OutcomeImported || outcomes[1].State != queue.OutcomePending {
+			t.Fatalf("outcomes = %+v, want A imported / B still pending", outcomes)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

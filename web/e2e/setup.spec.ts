@@ -53,6 +53,25 @@ for (const [base, origin] of Object.entries(origins)) {
 		await expect(page.locator('body')).not.toContainText('server-message-secret');
 		await expect(page.locator('body')).not.toContainText('property-secret');
 	});
+	test(`${base}: account policy disclosure precedes the create control`, async ({ page }) => {
+		expect(origin).toBeTruthy();
+		await page.goto(`${origin}setup`);
+		const disclosure = page.getByText('Everyone who uses this Boxset sees the same catalogue.');
+		await expect(disclosure).toBeVisible();
+		await expect(
+			page.getByText('Kids is a way to organise titles for younger viewers')
+		).toBeVisible();
+		const position = await disclosure.evaluate((element) => {
+			const submit = [...document.querySelectorAll('button')].find(
+				(button) => button.textContent?.trim() === 'Create admin'
+			);
+			return Boolean(
+				submit && element.compareDocumentPosition(submit) & Node.DOCUMENT_POSITION_FOLLOWING
+			);
+		});
+		expect(position).toBe(true);
+		await inspect(page);
+	});
 	test(`${base}: setup states reflow under production CSP`, async ({ browser }) => {
 		test.setTimeout(180000);
 		expect(origin).toBeTruthy();

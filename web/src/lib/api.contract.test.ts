@@ -38,7 +38,11 @@ import type {
 	libraryConfigurations,
 	createLibrary,
 	membershipComparison,
-	removeMembership
+	removeMembership,
+	updateStatus,
+	checkUpdate,
+	UpdateStatus,
+	UpdateCheck
 } from './api';
 
 type Equals<A, B> =
@@ -239,3 +243,22 @@ export const libraryVersionsContract: [
 	Equals<Awaited<ReturnType<typeof removeMembership>>, Schemas['MembershipResult']>,
 	Equals<Schemas['LibraryConfigurationBody']['revision'], number>
 ] = [true, true, true, true, true];
+
+// The update surface resolves through api.ts helpers; new 64-bit values are
+// decimal strings, and the conflict revision never rides the legacy field.
+export const updatesContract: [
+	Equals<Awaited<ReturnType<typeof updateStatus>>, Schemas['UpdateStatus']>,
+	Equals<Awaited<ReturnType<typeof checkUpdate>>, Schemas['UpdateStatus']>,
+	Equals<UpdateStatus, Schemas['UpdateStatus']>,
+	Equals<UpdateCheck, Schemas['UpdateCheck']>,
+	Equals<Schemas['UpdateStatus']['revision'], string>,
+	Equals<Schemas['UpdateStatus']['restoreEpoch'], string>,
+	Equals<
+		Schemas['UpdateStatus']['state'],
+		'unchecked' | 'checking' | 'current' | 'available' | 'stale' | 'unavailable' | 'error'
+	>,
+	Equals<Schemas['UpdateStatus']['channel'], 'stable' | 'edge'>,
+	Equals<Schemas['UpdateStatus']['source'], 'github_releases' | 'main_image'>,
+	Equals<Schemas['Problem']['currentResourceRevision'], string | undefined>,
+	Equals<Schemas['Problem']['currentRevision'], number | undefined>
+] = [true, true, true, true, true, true, true, true, true, true, true];

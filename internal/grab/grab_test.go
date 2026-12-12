@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1864,4 +1865,135 @@ func TestSelectedCorrection(t *testing.T) {
 	if _, err := svc.RecordCorrection(t.Context(), fx.actor, changed, members); !errors.Is(err, ErrCorrectionConflict) {
 		t.Fatalf("changed selected correction = %v, want ErrCorrectionConflict", err)
 	}
+}
+
+// fakeHandoffDriver is a blackhole-capable driver double: it records every
+// physical call so the dispatch test can prove Add is never used and an
+// unknown outcome is never republished.
+type fakeHandoffDriver struct {
+	*fakeDriver
+	mu         sync.Mutex
+	handoffs   int
+	magnetHits int
+	err        error
+}
+
+func (d *fakeHandoffDriver) Handoff(_ context.Context, sub client.Submission, artifact client.Artifact) (client.HandoffResult, error) {
+	d.mu.Lock()
+	d.handoffs++
+	d.mu.Unlock()
+	if d.err != nil {
+		return client.HandoffResult{}, d.err
+	}
+	var body []byte
+	if artifact.Open != nil {
+		r, err := artifact.Open(context.Background())
+		if err != nil {
+			return client.HandoffResult{}, err
+		}
+		defer func() { _ = r.Close() }()
+		body, _ = io.ReadAll(r)
+	}
+	sum := sha256.Sum256(body)
+	return client.HandoffResult{Kind: "torrent", RelativePath: client.HandoffObjectName(sub.ReleaseKey, "torrent"), SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(body))}, nil
+}
+
+func (d *fakeHandoffDriver) HandoffMagnet(_ context.Context, sub client.Submission, magnet string) (client.HandoffResult, error) {
+	d.mu.Lock()
+	d.magnetHits++
+	d.mu.Unlock()
+	if d.err != nil {
+		return client.HandoffResult{}, d.err
+	}
+	sum := sha256.Sum256([]byte(magnet + "\n"))
+	return client.HandoffResult{Kind: "magnet", RelativePath: client.HandoffObjectName(sub.ReleaseKey, "magnet"), SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(magnet) + 1)}, nil
+}
+
+func (d *fakeHandoffDriver) HandoffPresent(context.Context, string) (bool, error) { return false, nil }
+
+func (d *fakeHandoffDriver) handoffCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.handoffs + d.magnetHits
+}
+
+func TestHandoffDispatch(t *testing.T) {
+	magnet := "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune"
+	newSvc := func(t *testing.T, hd *fakeHandoffDriver) (*grabFixture, *Service) {
+		t.Helper()
+		fx := newGrabFixture(t)
+		fx.setArtifactKind(t, "magnet")
+		fx.release.Protocol = client.ProtocolTorrent
+		if err := fx.db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), `UPDATE release_cache SET protocol = 'torrent' WHERE id = ?`, fx.release.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fx.authorize(t)
+		svc := fx.service(t, &fakeFetcher{magnet: magnet}, DriverFunc(func(context.Context, string) (client.Driver, error) {
+			return hd, nil
+		}))
+		return fx, svc
+	}
+
+	t.Run("handed off once with no Add and exact receipt read", func(t *testing.T) {
+		hd := &fakeHandoffDriver{fakeDriver: &fakeDriver{}}
+		fx, svc := newSvc(t, hd)
+		receipt, err := svc.Grab(t.Context(), fx.actor, fx.request())
+		if err != nil {
+			t.Fatalf("grab: %v", err)
+		}
+		if receipt.State != "handed_off" || receipt.Reason != "downstream_unknown" || receipt.HandoffID <= 0 || receipt.ItemID != "" {
+			t.Fatalf("receipt = %+v, want handed_off/downstream_unknown/no item", receipt)
+		}
+		if hd.addCount() != 0 || hd.handoffCount() != 1 {
+			t.Fatalf("adds=%d handoffs=%d, want 0/1", hd.addCount(), hd.handoffCount())
+		}
+		view, err := svc.ReadHandoff(t.Context(), receipt.HandoffID)
+		if err != nil || view.State != "handed_off" || view.DownstreamState != "unknown" || len(view.Objects) != 1 {
+			t.Fatalf("view = %+v, %v", view, err)
+		}
+		if view.Objects[0].RelativePath != client.HandoffObjectName(fx.release.Key, "magnet") {
+			t.Fatalf("object path = %q", view.Objects[0].RelativePath)
+		}
+		replay, err := svc.Grab(t.Context(), fx.actor, fx.request())
+		if err != nil || !replay.Replayed || replay.State != "handed_off" || replay.HandoffID != receipt.HandoffID {
+			t.Fatalf("replay = %+v, %v", replay, err)
+		}
+		if hd.handoffCount() != 1 || hd.addCount() != 0 {
+			t.Fatalf("replay published again: adds=%d handoffs=%d", hd.addCount(), hd.handoffCount())
+		}
+	})
+
+	t.Run("unknown outcome suppresses a second publish", func(t *testing.T) {
+		hd := &fakeHandoffDriver{fakeDriver: &fakeDriver{}, err: errors.New("publish ack lost")}
+		fx, svc := newSvc(t, hd)
+		receipt, err := svc.Grab(t.Context(), fx.actor, fx.request())
+		if !errors.Is(err, ErrUnknownOutcome) || receipt.State != "unknown" {
+			t.Fatalf("grab = %+v, %v; want unknown receipt + ErrUnknownOutcome", receipt, err)
+		}
+		if hd.handoffCount() != 1 {
+			t.Fatalf("handoffs = %d, want 1", hd.handoffCount())
+		}
+		again, err := svc.Grab(t.Context(), fx.actor, fx.request())
+		if err != nil || again.State != "unknown" {
+			t.Fatalf("second grab = %+v, %v; want retained unknown", again, err)
+		}
+		if hd.handoffCount() != 1 || hd.addCount() != 0 {
+			t.Fatalf("unknown republished: adds=%d handoffs=%d", hd.addCount(), hd.handoffCount())
+		}
+	})
+
+	t.Run("unsupported handoff fails without Add fallback", func(t *testing.T) {
+		hd := &fakeHandoffDriver{fakeDriver: &fakeDriver{}, err: client.ErrHandoffUnsupported}
+		fx, svc := newSvc(t, hd)
+		receipt, err := svc.Grab(t.Context(), fx.actor, fx.request())
+		if err != nil || receipt.State != "failed" || receipt.Reason != "handoff_unsupported" {
+			t.Fatalf("grab = %+v, %v", receipt, err)
+		}
+		if hd.addCount() != 0 {
+			t.Fatalf("fallback Add called %d times", hd.addCount())
+		}
+	})
 }

@@ -3,11 +3,11 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
@@ -25,6 +25,30 @@ type composedVersions struct {
 
 func (c composedVersions) VersionDestination(ctx context.Context, slotID library.SlotID) (library.DestinationBinding, error) {
 	return c.lib.VersionDestination(ctx, c.roots, slotID)
+}
+
+func (c composedVersions) CreateVersion(ctx context.Context, titleID library.TitleID, in library.VersionCreate) (library.VersionSummary, string, error) {
+	return c.lib.CreateVersion(ctx, titleID, in)
+}
+
+func (c composedVersions) PatchVersion(ctx context.Context, slotID library.SlotID, patch library.VersionPatch) (library.VersionSummary, string, error) {
+	return c.lib.PatchVersion(ctx, slotID, patch)
+}
+
+func (c composedVersions) ReadVersion(ctx context.Context, slotID library.SlotID) (library.VersionSummary, error) {
+	return c.lib.ReadVersion(ctx, slotID)
+}
+
+func (c composedVersions) ListTitleVersions(ctx context.Context, titleID library.TitleID) ([]library.VersionSummary, error) {
+	return c.lib.ListTitleVersions(ctx, titleID)
+}
+
+func (c composedVersions) PatchVersions(ctx context.Context, items []library.VersionPatchItem) ([]library.VersionSummary, error) {
+	return c.lib.PatchVersions(ctx, items)
+}
+
+func (c composedVersions) PatchMovie(ctx context.Context, titleID int64, patch library.MoviePatch) (library.VersionSummary, string, error) {
+	return c.lib.PatchMovie(ctx, titleID, patch)
 }
 
 func versionsHTTPServer(t *testing.T, rights ...string) (*httptest.Server, library.SlotID) {
@@ -223,4 +247,73 @@ func TestVersionsLibraryWire(t *testing.T) {
 			t.Fatalf("comparison = %+v", got)
 		}
 	})
+}
+
+// TestVersionPolicyHTTP proves the mounted handlers over the real Library:
+// read/patch/list/create, stale CAS and the retirement guard as wire
+// problems, and the bulk batch refusing before any mutation.
+func TestVersionPolicyHTTP(t *testing.T) {
+	ts, slotID := versionsHTTPServer(t, auth.RightLibraryRead, auth.RightLibraryManage)
+	versionURL := ts.URL + "/api/v1/versions/" + itoa(int64(slotID))
+
+	var sum library.VersionSummary
+	if code := doJSON(t, http.MethodGet, versionURL, nil, &sum); code != http.StatusOK {
+		t.Fatalf("read version = %d %+v, want 200", code, sum)
+	}
+	if sum.Policy.Revision != 1 || sum.Policy.Key != "hd" {
+		t.Fatalf("initial = %+v, want revision 1 key hd", sum.Policy)
+	}
+	titleID := sum.Policy.TitleID
+
+	patchBody := json.RawMessage(`{"requestId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","expectedRevision":1,"label":"Main","profileName":"any"}`)
+	if code := doJSON(t, http.MethodPatch, versionURL, patchBody, &sum); code != http.StatusOK {
+		t.Fatalf("patch = %d %+v, want 200", code, sum)
+	}
+	if sum.Policy.Revision != 2 || sum.Policy.Label != "Main" || sum.Policy.Profile.Name != "any" {
+		t.Fatalf("patched = %+v, want revision 2 Main derived any", sum.Policy)
+	}
+
+	var problem Problem
+	stale := json.RawMessage(`{"requestId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","expectedRevision":1,"label":"Stale"}`)
+	if code := doJSON(t, http.MethodPatch, versionURL, stale, &problem); code != http.StatusConflict || problem.Code != "revision_conflict" {
+		t.Fatalf("stale = %d %+v, want 409 revision_conflict", code, problem)
+	}
+	unmonitor := json.RawMessage(`{"requestId":"cccccccccccccccccccccccccccccccc","expectedRevision":2,"monitored":false}`)
+	if code := doJSON(t, http.MethodPatch, versionURL, unmonitor, &problem); code != http.StatusConflict || problem.Code != "retirement_required" {
+		t.Fatalf("unmonitor = %d %+v, want 409 retirement_required", code, problem)
+	}
+	movieURL := ts.URL + "/api/v1/movies/" + itoa(int64(titleID))
+	movieStale := json.RawMessage(`{"requestId":"dddddddddddddddddddddddddddddddd","expectedRevision":1,"label":"Stale"}`)
+	if code := doJSON(t, http.MethodPatch, movieURL, movieStale, &problem); code != http.StatusConflict || problem.Code != "revision_conflict" {
+		t.Fatalf("stale movie patch = %d %+v, want 409 revision_conflict", code, problem)
+	}
+
+	createBody := json.RawMessage(`{"requestId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","key":"uhd","label":"UHD","policy":{"monitored":true,"profileName":"any","namingLanguage":"en","searchLanguage":"en"}}`)
+	var created library.VersionSummary
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/titles/"+itoa(int64(titleID))+"/versions", createBody, &created); code != http.StatusCreated {
+		t.Fatalf("create version = %d %+v, want 201", code, created)
+	}
+	if created.Policy.Revision != 1 || created.Policy.SlotID == slotID {
+		t.Fatalf("created = %+v, want revision 1 new slot", created.Policy)
+	}
+	var list struct {
+		Items []library.VersionSummary `json:"items"`
+	}
+	if code := doJSON(t, http.MethodGet, ts.URL+"/api/v1/titles/"+itoa(int64(titleID))+"/versions", nil, &list); code != http.StatusOK {
+		t.Fatalf("list versions = %d, want 200", code)
+	}
+	if len(list.Items) != 2 || list.Items[0].Policy.SlotID != slotID || list.Items[1].Policy.SlotID != created.Policy.SlotID {
+		t.Fatalf("list = %+v, want both slots in order", list.Items)
+	}
+
+	batch := json.RawMessage(`{"items":[{"slotId":` + itoa(int64(slotID)) + `,"patch":{"requestId":"ffffffffffffffffffffffffffffffff","expectedRevision":2,"label":"Batch","monitored":false}}]}`)
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/versions/patch-batch", batch, &problem); code != http.StatusConflict || problem.Code != "retirement_required" {
+		t.Fatalf("batch unmonitor = %d %+v, want 409 retirement_required", code, problem)
+	}
+	if code := doJSON(t, http.MethodGet, versionURL, nil, &sum); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	if sum.Policy.Revision != 2 || sum.Policy.Label != "Main" {
+		t.Fatalf("after refused batch = %+v, want unchanged revision 2 Main", sum.Policy)
+	}
 }

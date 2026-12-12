@@ -4,6 +4,7 @@ import { cleanup, render } from 'vitest-browser-svelte';
 import Destination from './Destination.svelte';
 import type { DestinationBinding } from '../api';
 import Libraries from './Libraries.svelte';
+import VersionEditor from './VersionEditor.svelte';
 import type { LibraryConfiguration } from '../api';
 
 afterEach(async () => {
@@ -96,4 +97,43 @@ test('Libraries shows retained versus proposed policy and removes membership onl
 	expect(document.body.textContent).toContain('Retained versus proposed policy');
 	expect(document.body.textContent).toContain('profile');
 	expect(document.body.textContent).toContain('Remove membership only');
+});
+
+test('VersionEditor shows the retained policy and names a retirement refusal', async () => {
+	const summary = {
+		policy: {
+			slotId: 7,
+			titleId: 3,
+			key: 'hd',
+			label: 'Main',
+			revision: 2,
+			profileName: 'any',
+			profile: { ID: 1, Revision: 1, Name: 'any' },
+			edition: { state: 'unknown' as const },
+			monitored: true,
+			namingLanguage: 'en',
+			searchLanguage: 'en',
+			wanted: { kind: 'movie', existing: true, future: false },
+			stopping: {
+				upgradesAllowed: true,
+				cutoffPolicyId: 1,
+				cutoffRevision: 1,
+				finiteState: 'none' as const
+			},
+			ownership: { state: 'local' as const, revision: 1 },
+			restrictionRevision: 1,
+			retirementRevision: 1
+		}
+	};
+	await render(VersionEditor, {
+		props: { summary, error: 'retirement_required', onsave: () => {} }
+	});
+	await expect.element(page.getByText('Version policy')).toBeVisible();
+	await expect
+		.element(page.getByText(/Lowering this version's wanted scope needs retirement/))
+		.toBeVisible();
+	const label = document.querySelector<HTMLInputElement>('#version-editor-label');
+	expect(label?.value).toBe('Main');
+	const profile = document.querySelector<HTMLInputElement>('#version-editor-profile');
+	expect(profile?.value).toBe('any');
 });

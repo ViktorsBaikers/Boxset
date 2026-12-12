@@ -85,3 +85,41 @@ func (s *Server) VersionDestination(ctx context.Context, slotID library.SlotID) 
 	}
 	return b.Library.VersionDestination(ctx, b.Roots, slotID)
 }
+
+// CreateVersion is the VersionsService create arm over the canonical
+// explicit-policy writer.
+func (s *Server) CreateVersion(ctx context.Context, titleID library.TitleID, in library.VersionCreate) (library.VersionSummary, string, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.VersionSummary{}, "", api.NewProblem(503, "recovering")
+	}
+	return b.Library.CreateVersion(ctx, titleID, in)
+}
+
+// PatchVersion is the VersionsService patch arm over the canonical
+// explicit-policy writer.
+func (s *Server) PatchVersion(ctx context.Context, slotID library.SlotID, patch library.VersionPatch) (library.VersionSummary, string, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.VersionSummary{}, "", api.NewProblem(503, "recovering")
+	}
+	return b.Library.PatchVersion(ctx, slotID, patch)
+}
+
+// ReadVersion reads one slot's current explicit policy.
+func (s *Server) ReadVersion(ctx context.Context, slotID library.SlotID) (library.VersionSummary, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.VersionSummary{}, api.NewProblem(503, "recovering")
+	}
+	return b.Library.ReadVersion(ctx, slotID)
+}
+
+// ListTitleVersions lists one title's version policies in slot order.
+func (s *Server) ListTitleVersions(ctx context.Context, titleID library.TitleID) ([]library.VersionSummary, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return nil, api.NewProblem(503, "recovering")
+	}
+	return b.Library.ListTitleVersions(ctx, titleID)
+}

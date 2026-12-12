@@ -19,31 +19,32 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strings"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const (
-	retainSchema         = 1
-	retainHostLeaves     = 618
-	retainChildLeaves    = 95
-	retainTotalLeaves    = 713
-	retainLibraryLeaves  = 30
-	retainWantedLeaves   = 45
-	retainMaxRecord      = 2048
-	retainMaxEvents      = 256
-	retainMaxEventsBytes = 262144
-	retainMaxIdentity    = 8192
-	retainMaxTerminal    = 16384
-	retainMaxGeneration  = 10000000
-	retainMaxOperation   = 10000000
-	retainMaxName        = 128
+	retainSchema          = 1
+	retainHostLeaves      = 618
+	retainChildLeaves     = 95
+	retainTotalLeaves     = 713
+	retainLibraryLeaves   = 30
+	retainWantedLeaves    = 45
+	retainVersionLeaves   = 6
+	retainMaxRecord       = 2048
+	retainMaxEvents       = 256
+	retainMaxEventsBytes  = 262144
+	retainMaxIdentity     = 8192
+	retainMaxTerminal     = 16384
+	retainMaxGeneration   = 10000000
+	retainMaxOperation    = 10000000
+	retainMaxName         = 128
 	retainMaxSourceResult = 256
 )
 
@@ -347,6 +348,13 @@ BC-WANTED	publish	samples	mkdir	staging	write=preserve prior evidence repair sta
 BC-WANTED	publish	samples	chmod	staged_file	status=withhold unsafe staged file	publish
 BC-WANTED	publish	samples	close	staged_file	status=preserve staged bytes and original primary	retain`
 
+const retentionVersionTSV = `BC-M05	execution	version	authorize	owner	identity=deny new work and correct the exact authority binding	identity
+BC-M05	execution	version	validate	policy_revision	identity=stale expected revision refuses without overwrite	protocol
+BC-M05	execution	version	validate	retirement_path	status=ordinary scope reduction refuses as retirement_required	protocol
+BC-M05	execution	version	commit	required_intent	status=explicit version transaction requires its intent in the same commit	child
+BC-M05	execution	version	commit	transaction	status=enclosing commit acknowledgement	terminal
+BC-M05	cleanup	terminal	append	cause	status=cleanup appends its cause and never deletes or overwrites the retained primary or terminal	cleanup`
+
 const retentionOperationTSV = `BD-RETAIN-WRITE	retention	diagnostics	close	store_root	status=owned store directory release fails	retain
 BD-AUTHORITY	prepare	manifest,p,h,q,r,w1,w2,w3,w4,w5,w6,w7,runner	close	construction_handles	status=owned no-follow construction handle release fails	retain
 BD-AUTHORITY	prepare	manifest,p,h,q,r,w1,w2,w3,w4,w5,w6,w7,runner	close	held_object	status=owned admitted object release fails	retain
@@ -452,10 +460,9 @@ BD-AUTHORITY	execution	runner	write	diagnostic_sink	write=original borrowed diag
 BD-AUTHORITY	retention	result	write	failure_report	write=original safe failure reporter write fails	retain
 BD-DOMAIN	execution	host_namespace	close	mnt,pid,pid_for_children,user,net,uts,ipc,cgroup,time,time_for_children	status=original own namespace release fails	retain`
 
-
 type retainNativeMapping struct {
 	token, id, decision string
-	zero, cleanup bool
+	zero, cleanup       bool
 }
 
 var retainNativeMappings = []retainNativeMapping{
@@ -543,7 +550,7 @@ func retainNativeMap(token string) (retainNativeMapping, bool) {
 		default:
 			continue
 		}
-		return retainNativeMapping{token, "BD-DOMAIN:execution:self_"+retainSelfNames[i]+":"+emitter+":object:"+check,
+		return retainNativeMapping{token, "BD-DOMAIN:execution:self_" + retainSelfNames[i] + ":" + emitter + ":object:" + check,
 			decision, zero, cleanup}, true
 	}
 	switch token {
@@ -597,13 +604,14 @@ func expandRetention(rows []retentionRow) ([]retentionLeaf, error) {
 }
 
 var (
-	retentionRows      = mustRetentionRows()
-	retentionTable     = mustRetentionLeaves(retentionRows)
+	retentionRows         = mustRetentionRows()
+	retentionTable        = mustRetentionLeaves(retentionRows)
 	retentionLibraryTable = mustRetentionLibraryLeaves()
 	retentionWantedTable  = mustRetentionWantedLeaves()
+	retentionVersionTable = mustRetentionVersionLeaves()
 	retentionOperations   = mustRetentionOperations()
-	retentionByID         = retentionIndex(retentionTable, retentionOperations, retentionLibraryTable, retentionWantedTable)
-	retentionDecisions = map[string]bool{
+	retentionByID         = retentionIndex(retentionTable, retentionOperations, retentionLibraryTable, retentionWantedTable, retentionVersionTable)
+	retentionDecisions    = map[string]bool{
 		"prepare": true, "access": true, "parser": true, "identity": true, "eligibility": true,
 		"protocol": true, "child": true, "transport": true, "terminal": true, "cleanup": true,
 		"publish": true, "retain": true,
@@ -700,6 +708,26 @@ func mustRetentionWantedLeaves() []retentionLeaf {
 	}
 	if len(leaves) != retainWantedLeaves || countPrefix(leaves, "BC-WANTED") != retainWantedLeaves {
 		panic("series wanted leaf count drifted")
+	}
+	return leaves
+}
+
+// mustRetentionVersionLeaves expands the separately registered M05 version
+// table. It is indexed beside the closure tables for lookup but never
+// counted in the closure, Library or Wanted partitions. The cleanup row
+// names the survival rule the writer tests assert: cleanup appends its
+// cause and can never delete or overwrite the retained primary/terminal.
+func mustRetentionVersionLeaves() []retentionLeaf {
+	rows, err := parseRetentionRows(retentionVersionTSV)
+	if err != nil {
+		panic(err)
+	}
+	leaves, err := expandRetention(rows)
+	if err != nil {
+		panic(err)
+	}
+	if len(leaves) != retainVersionLeaves || countPrefix(leaves, "BC-M05") != retainVersionLeaves {
+		panic("m05 version leaf count drifted")
 	}
 	return leaves
 }
@@ -877,24 +905,24 @@ func (e *exitValue) UnmarshalJSON(data []byte) error {
 }
 
 type retainEvent struct {
-	Schema       int64     `json:"schema"`
-	Attempt      string    `json:"attempt"`
-	Seq          int64     `json:"seq"`
-	BoundaryID   string    `json:"boundary_id"`
-	Stage        string    `json:"stage"`
-	Resource     string    `json:"resource"`
-	Emitter      string    `json:"emitter"`
-	Predicate    string    `json:"predicate"`
-	Check        string    `json:"check"`
-	Family       string    `json:"family"`
-	Outcome      string    `json:"outcome"`
-	OriginalExit exitValue `json:"original_exit"`
-	ProducerExit exitValue `json:"producer_exit"`
-	SinkExit     exitValue `json:"sink_exit"`
-	Observation  int64     `json:"observation"`
-	Operation    int64     `json:"operation"`
-	Completed    int64     `json:"completed"`
-	Reason       string    `json:"reason"`
+	Schema         int64           `json:"schema"`
+	Attempt        string          `json:"attempt"`
+	Seq            int64           `json:"seq"`
+	BoundaryID     string          `json:"boundary_id"`
+	Stage          string          `json:"stage"`
+	Resource       string          `json:"resource"`
+	Emitter        string          `json:"emitter"`
+	Predicate      string          `json:"predicate"`
+	Check          string          `json:"check"`
+	Family         string          `json:"family"`
+	Outcome        string          `json:"outcome"`
+	OriginalExit   exitValue       `json:"original_exit"`
+	ProducerExit   exitValue       `json:"producer_exit"`
+	SinkExit       exitValue       `json:"sink_exit"`
+	Observation    int64           `json:"observation"`
+	Operation      int64           `json:"operation"`
+	Completed      int64           `json:"completed"`
+	Reason         string          `json:"reason"`
 	OriginalSource json.RawMessage `json:"original_source,omitempty"`
 }
 
@@ -1179,72 +1207,72 @@ func reportRetainFailure(w io.Writer, err error) error {
 // and directory operations; the delegated Sync/Rename leaves are reached by
 // passing a failing operation from the test, never by a production flag.
 type retainOps struct {
-	closeRoot func(*os.Root) error
-	open      func(string, int, os.FileMode) (*os.File, error)
-	openAt func(int, string, int, os.FileMode) (*os.File, error)
-	dirent    func(int, []byte) (int, error)
-	stat      func(string, *syscall.Stat_t) error
-	readlink  func(string, []byte) (int, error)
-	fstat     func(int, *syscall.Stat_t) error
-	fstatAt func(int, string, *syscall.Stat_t) error
-	pread     func(int, []byte, int64) (int, error)
-	fstatfs   func(int, *syscall.Statfs_t) error
-	mountID   func(int, bool) (uint64, error)
-	physicalDevice func(int, uint64) (uint64, error)
-	physicalStatfs func(int, *syscall.Statfs_t) error
+	closeRoot       func(*os.Root) error
+	open            func(string, int, os.FileMode) (*os.File, error)
+	openAt          func(int, string, int, os.FileMode) (*os.File, error)
+	dirent          func(int, []byte) (int, error)
+	stat            func(string, *syscall.Stat_t) error
+	readlink        func(string, []byte) (int, error)
+	fstat           func(int, *syscall.Stat_t) error
+	fstatAt         func(int, string, *syscall.Stat_t) error
+	pread           func(int, []byte, int64) (int, error)
+	fstatfs         func(int, *syscall.Statfs_t) error
+	mountID         func(int, bool) (uint64, error)
+	physicalDevice  func(int, uint64) (uint64, error)
+	physicalStatfs  func(int, *syscall.Statfs_t) error
 	physicalMountID func(int, bool) (uint64, error)
-	physicalOpen func(string, int, os.FileMode) (*os.File, error)
-	fcntl     func(uintptr, int, int) (uintptr, error)
-	pipe          func() (*os.File, *os.File, error)
-	readDeadline  func(*os.File, time.Time) error
-	writeDeadline func(*os.File, time.Time) error
-	setrlimit func(int, *syscall.Rlimit) error
-	getrlimit func(int, *syscall.Rlimit) error
-	signalAction func(int, *retainNativeAction, *retainNativeAction) error
-	signalMask func(*uint64, bool) error
-	getcwd func([]byte) (int, error)
-	getaffinity func(int, []byte) (int, error)
-	personality func(uintptr) (uintptr, error)
-	nativeWrite func(int, []byte) (int, error)
-	startClient func(*exec.Cmd) (int, error)
-	waitid func(int, *retainRunnerSiginfo) error
-	signalClient func(int, syscall.Signal) error
-	close    func(*os.File) error
-	write    func(*os.File, []byte) (int, error)
-	read     func(*os.File, []byte) (int, error)
-	sync     func(*os.File) error
-	renameAt func(int, string, int, string) error
-	exchange func(int, string, int, string) error
-	unlinkAt func(int, string) error
-	verify   func(string, syscall.Stat_t, os.FileMode) error
+	physicalOpen    func(string, int, os.FileMode) (*os.File, error)
+	fcntl           func(uintptr, int, int) (uintptr, error)
+	pipe            func() (*os.File, *os.File, error)
+	readDeadline    func(*os.File, time.Time) error
+	writeDeadline   func(*os.File, time.Time) error
+	setrlimit       func(int, *syscall.Rlimit) error
+	getrlimit       func(int, *syscall.Rlimit) error
+	signalAction    func(int, *retainNativeAction, *retainNativeAction) error
+	signalMask      func(*uint64, bool) error
+	getcwd          func([]byte) (int, error)
+	getaffinity     func(int, []byte) (int, error)
+	personality     func(uintptr) (uintptr, error)
+	nativeWrite     func(int, []byte) (int, error)
+	startClient     func(*exec.Cmd) (int, error)
+	waitid          func(int, *retainRunnerSiginfo) error
+	signalClient    func(int, syscall.Signal) error
+	close           func(*os.File) error
+	write           func(*os.File, []byte) (int, error)
+	read            func(*os.File, []byte) (int, error)
+	sync            func(*os.File) error
+	renameAt        func(int, string, int, string) error
+	exchange        func(int, string, int, string) error
+	unlinkAt        func(int, string) error
+	verify          func(string, syscall.Stat_t, os.FileMode) error
 }
 
 var (
-	errRetainLock     = errors.New("lock")
-	errRetainRoot     = errors.New("root")
-	errRetainIdentity = errors.New("identity")
+	errRetainLock           = errors.New("lock")
+	errRetainRoot           = errors.New("root")
+	errRetainIdentity       = errors.New("identity")
 	errRetainCustodyBinding = errors.New("custody binding")
-	errRetainCap      = errors.New("cap")
-	errRetainTorn     = errors.New("partial event suffix")
-	errRetainDeadline = errors.New("helper deadline")
+	errRetainCap            = errors.New("cap")
+	errRetainTorn           = errors.New("partial event suffix")
+	errRetainDeadline       = errors.New("helper deadline")
 )
 
 func realRetainOps() retainOps {
 	return retainOps{
-		write:    func(f *os.File, p []byte) (int, error) { return f.Write(p) },
-		sync:     func(f *os.File) error { return f.Sync() },
-		renameAt: func(od int, op string, nd int, np string) error { return syscall.Renameat(od, op, nd, np) },
-		exchange: func(od int, op string, nd int, np string) error { return renameExchangeAt(od, op, nd, np) },
-		unlinkAt: func(dirfd int, name string) error { return syscall.Unlinkat(dirfd, name) },
-		setrlimit: syscall.Setrlimit,
-		getrlimit: syscall.Getrlimit,
+		write:        func(f *os.File, p []byte) (int, error) { return f.Write(p) },
+		sync:         func(f *os.File) error { return f.Sync() },
+		renameAt:     func(od int, op string, nd int, np string) error { return syscall.Renameat(od, op, nd, np) },
+		exchange:     func(od int, op string, nd int, np string) error { return renameExchangeAt(od, op, nd, np) },
+		unlinkAt:     func(dirfd int, name string) error { return syscall.Unlinkat(dirfd, name) },
+		setrlimit:    syscall.Setrlimit,
+		getrlimit:    syscall.Getrlimit,
 		signalAction: retainNativeSignalAction,
-		signalMask: retainNativeSignalMask,
-		getcwd: syscall.Getcwd,
-		getaffinity: retainNativeAffinity,
-		personality: retainNativePersonality,
-		nativeWrite: syscall.Write,
-		startClient: retainStartClient,
+		signalMask:   retainNativeSignalMask,
+		getcwd:       syscall.Getcwd,
+		getaffinity:  retainNativeAffinity,
+		personality:  retainNativePersonality,
+		nativeWrite:  syscall.Write,
+		startClient:  retainStartClient,
 	}
 }
 
@@ -1302,11 +1330,11 @@ type retainLeaves struct {
 // retainStore is one held diagnostic-directory descriptor. Every mutation is
 // serialized by the nonblocking lock on that descriptor.
 type retainStore struct {
-	dir string
-	f   *os.File
-	ops retainOps
-	expected retainExpectedPublication
-	owner *retainHeldInput
+	dir              string
+	f                *os.File
+	ops              retainOps
+	expected         retainExpectedPublication
+	owner            *retainHeldInput
 	expectedIdentity retainIdentity
 	identityPinned   bool
 }
@@ -1725,7 +1753,7 @@ func (s *retainStore) selectTerminal(t *retainTerminal, identity retainIdentity,
 	var sequences [65]int64
 	var references [65]bool
 	var selected [65]json.RawMessage
-	count := 1+len(t.Cleanup)
+	count := 1 + len(t.Cleanup)
 	rawAt := func(index int) json.RawMessage {
 		if index == 0 {
 			return t.Primary
@@ -1812,13 +1840,13 @@ func (s *retainStore) selectTerminal(t *retainTerminal, identity retainIdentity,
 // precedence over interpretations of bytes whose transport did not complete.
 type retainJournalSummary struct {
 	count, sourceCount, bytes int64
-	primary int64
-	stage string
-	incomplete bool
+	primary                   int64
+	stage                     string
+	incomplete                bool
 }
 
 type retainJournalReader struct {
-	reader io.Reader
+	reader  io.Reader
 	failure error
 }
 
@@ -1950,7 +1978,7 @@ func (s *retainStore) appendEventAfter(e retainEvent, identity retainIdentity, j
 	if journal.incomplete {
 		return retainLeaf(appendWrite, errRetainTorn)
 	}
-	e.Seq = journal.count+1
+	e.Seq = journal.count + 1
 	if journal.count >= int64(s.expected.capacities().events) {
 		return retainLeaf(validateBounds, errRetainCap)
 	}
@@ -2159,20 +2187,20 @@ func encodeJSON(v any) []byte {
 // retainDiagnostic is the child's fixed envelope. The host validates it against
 // the artifact's own identity; nothing child-controlled becomes a host ID.
 type retainDiagnostic struct {
-	Schema    int64           `json:"schema"`
-	Attempt   string          `json:"attempt"`
-	Run       string          `json:"run"`
-	Image     string          `json:"image"`
-	Inputs    string          `json:"inputs"`
-	Protocol  string          `json:"protocol"`
-	Fixture   string          `json:"fixture"`
-	Build     string          `json:"build"`
-	State     string          `json:"state"`
-	Stage     string          `json:"stage"`
-	Operation int64           `json:"operation"`
-	Completed int64           `json:"completed"`
-	ChildExit exitValue       `json:"child_exit"`
-	Failure   json.RawMessage `json:"failure"`
+	Schema          int64             `json:"schema"`
+	Attempt         string            `json:"attempt"`
+	Run             string            `json:"run"`
+	Image           string            `json:"image"`
+	Inputs          string            `json:"inputs"`
+	Protocol        string            `json:"protocol"`
+	Fixture         string            `json:"fixture"`
+	Build           string            `json:"build"`
+	State           string            `json:"state"`
+	Stage           string            `json:"stage"`
+	Operation       int64             `json:"operation"`
+	Completed       int64             `json:"completed"`
+	ChildExit       exitValue         `json:"child_exit"`
+	Failure         json.RawMessage   `json:"failure"`
 	OriginalSources []json.RawMessage `json:"original_sources"`
 	SourcePrimary   int64             `json:"source_primary"`
 }
@@ -2278,7 +2306,7 @@ func (h *retainHeldInput) acceptDiagnostic(dir string, data []byte, childExit in
 	journalBytes := journal.bytes
 	var primary int64
 	var primaryFailure retainFailure
-	pendingCount := int64(len(diagnostic.OriginalSources)-committed)
+	pendingCount := int64(len(diagnostic.OriginalSources) - committed)
 	for index, raw := range diagnostic.OriginalSources {
 		occurrence, source, err := decodeRetainSourceOccurrence(raw, id, expected)
 		if err != nil {
@@ -2302,7 +2330,7 @@ func (h *retainHeldInput) acceptDiagnostic(dir string, data []byte, childExit in
 		if _, err := event.valid(id, expected); err != nil {
 			return "", refuse("shape")
 		}
-		size := len(encodeJSON(event))+1
+		size := len(encodeJSON(event)) + 1
 		if size > expected.capacities().record {
 			return "", refuse("shape")
 		}
@@ -2813,8 +2841,8 @@ const retainBudgetEnv = "BOXSET_BENCH_ORIGINAL_BUDGET_CS"
 
 type retainBudget struct {
 	deadline, cap, end, phaseEnd, previous int64
-	clock                       func() (int64, int64, error)
-	mu sync.Mutex
+	clock                                  func() (int64, int64, error)
+	mu                                     sync.Mutex
 }
 
 func retainDecimal(s string) (int64, error) {
@@ -2991,23 +3019,23 @@ func parseRetainLaunch(raw string) (retainLaunch, error) {
 type retainExpectedKind uint8
 
 const (
-	retainExpectedNotApplicable retainExpectedKind = iota+1
+	retainExpectedNotApplicable retainExpectedKind = iota + 1
 	retainExpectedAcquire
 )
 
 type retainPublicationKind uint8
 
 const (
-	retainPublicationAbsent retainPublicationKind = iota+1
+	retainPublicationAbsent retainPublicationKind = iota + 1
 	retainPublicationPresent
 )
 
 type retainExpectedPublication struct {
-	kind retainExpectedKind
+	kind            retainExpectedKind
 	publicationKind retainPublicationKind
-	raw, context string
-	identity retainIdentity
-	publication [5]string
+	raw, context    string
+	identity        retainIdentity
+	publication     [5]string
 }
 
 func parseRetainExpectedPublication(raw string) (retainExpectedPublication, error) {
@@ -3203,9 +3231,9 @@ type retainHostBinding struct {
 }
 
 type retainSourceBinding struct {
-	Pins       []string    `json:"pins"`
-	Artifacts  [][2]string `json:"artifacts"`
-	Exclusions []string    `json:"exclusions"`
+	Pins        []string           `json:"pins"`
+	Artifacts   [][2]string        `json:"artifacts"`
+	Exclusions  []string           `json:"exclusions"`
 	NativeState retainNativeSource `json:"native_state"`
 }
 
@@ -3216,19 +3244,19 @@ type retainNativeState struct {
 }
 
 type retainNativeSource struct {
-	Restore  [4]string                 `json:"restore"`
-	Limits   [15][3]string             `json:"limits"`
-	Variants [14][2]json.RawMessage     `json:"variants"`
+	Restore  [4]string              `json:"restore"`
+	Limits   [15][3]string          `json:"limits"`
+	Variants [14][2]json.RawMessage `json:"variants"`
 }
 
 type retainNativeVariant struct {
-	uids, gids [4]uint32
-	groups     []uint32
-	caps       [5]uint64
+	uids, gids                         [4]uint32
+	groups                             []uint32
+	caps                               [5]uint64
 	nnp, seccomp, filters, personality uint64
-	umask      uint32
-	affinity   []uint32
-	present    bool
+	umask                              uint32
+	affinity                           []uint32
+	present                            bool
 }
 
 type retainOriginalNativeState struct {
@@ -3359,7 +3387,7 @@ func retainNativeIndices(raw json.RawMessage, cap int, maximum uint64, nonempty 
 		if raw[offset] != '"' {
 			return nil, errRetainIdentity
 		}
-		start := offset+1
+		start := offset + 1
 		offset = start
 		for offset < len(raw)-1 && raw[offset] >= '0' && raw[offset] <= '9' {
 			offset++
@@ -3392,7 +3420,7 @@ func retainNativeIndices(raw json.RawMessage, cap int, maximum uint64, nonempty 
 		}
 		n, _ := retainUnsigned(string(raw[offset:end]))
 		values[i] = uint32(n)
-		offset = end+3
+		offset = end + 3
 	}
 	return values, nil
 }
@@ -3550,7 +3578,7 @@ func decodeRetainNativeMetadata(args, safe []string) (retainNativeMetadata, erro
 	}
 	metadata.directory = object[2]
 	metadata.fifo.Dev = uint64((object[0]&0xfff)<<8 | (object[0]&^uint64(0xfff))<<32 |
-		(object[1]&0xff) | (object[1]&^uint64(0xff))<<12)
+		(object[1] & 0xff) | (object[1]&^uint64(0xff))<<12)
 	metadata.fifo.Ino, metadata.fifo.Uid, metadata.fifo.Gid = object[3], uint32(object[4]), uint32(object[5])
 	var original [4]string
 	copy(original[:], args[start+6:start+10])
@@ -3764,7 +3792,7 @@ func retainNativeSourceRead(path, base string, buffer []byte, ops retainOps) (in
 	}
 	file, err := open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return 0, retainNativeError{token: base+"o", errno: retainNativeErrno(err)}
+		return 0, retainNativeError{token: base + "o", errno: retainNativeErrno(err)}
 	}
 	read := ops.read
 	if read == nil {
@@ -3775,19 +3803,19 @@ func retainNativeSourceRead(path, base string, buffer []byte, ops retainOps) (in
 	for {
 		n, err := read(file, buffer[size:])
 		if n < 0 || n > len(buffer)-size {
-			failure.token = base+"d"
+			failure.token = base + "d"
 			break
 		}
 		size += n
 		if size == len(buffer) {
-			failure.token = base+"d"
+			failure.token = base + "d"
 			break
 		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil || n == 0 {
-			failure = retainNativeError{token: base+"r", errno: retainNativeErrno(err)}
+			failure = retainNativeError{token: base + "r", errno: retainNativeErrno(err)}
 			break
 		}
 	}
@@ -3810,7 +3838,7 @@ func retainNativeStat(data []byte) (retainNativeStatValues, bool) {
 		return values, false
 	}
 	values.pid = pid
-	remaining := data[close+2:len(data)-1]
+	remaining := data[close+2 : len(data)-1]
 	for field := 3; field <= 52; field++ {
 		end := bytes.IndexByte(remaining, ' ')
 		if field == 52 {
@@ -3876,7 +3904,7 @@ func retainNativeStatusIDs(data []byte) (uint64, uint64, bool) {
 		data = data[end+1:]
 		for i, name := range [...]string{"Pid:\t", "Tgid:\t"} {
 			if bytes.HasPrefix(line, []byte(name)) {
-				bit := uint8(1<<i)
+				bit := uint8(1 << i)
 				n, err := retainUnsigned(string(line[len(name):]))
 				if err != nil || n == 0 || n > 2147483647 || seen&bit != 0 {
 					return 0, 0, false
@@ -3914,7 +3942,7 @@ func retainNativeObject(role int, scratch []byte, ops retainOps) (syscall.Stat_t
 			return st, digest, true, retainNativeError{}
 		}
 		if err != nil {
-			return st, digest, false, retainNativeError{token: base+"l", errno: retainNativeErrno(err)}
+			return st, digest, false, retainNativeError{token: base + "l", errno: retainNativeErrno(err)}
 		}
 		name := retainSelfNames[role]
 		switch name {
@@ -3923,13 +3951,13 @@ func retainNativeObject(role int, scratch []byte, ops retainOps) (syscall.Stat_t
 		case "time_for_children":
 			name = "time"
 		}
-		prefix := name+":["
+		prefix := name + ":["
 		if n <= len(prefix)+1 || n >= 64 || !bytes.HasPrefix(scratch[:n], []byte(prefix)) || scratch[n-1] != ']' {
-			return st, digest, false, retainNativeError{token: base+"d"}
+			return st, digest, false, retainNativeError{token: base + "d"}
 		}
-		namespace, err = retainUnsigned(string(scratch[len(prefix):n-1]))
+		namespace, err = retainUnsigned(string(scratch[len(prefix) : n-1]))
 		if err != nil || namespace == 0 {
-			return st, digest, false, retainNativeError{token: base+"d"}
+			return st, digest, false, retainNativeError{token: base + "d"}
 		}
 	}
 	open := ops.open
@@ -3938,7 +3966,7 @@ func retainNativeObject(role int, scratch []byte, ops retainOps) (syscall.Stat_t
 	}
 	file, err := open(path, flags, 0)
 	if err != nil {
-		return st, digest, false, retainNativeError{token: base+"o", errno: retainNativeErrno(err)}
+		return st, digest, false, retainNativeError{token: base + "o", errno: retainNativeErrno(err)}
 	}
 	fd, err := retainFileFD(file)
 	var failure retainNativeError
@@ -3950,12 +3978,12 @@ func retainNativeObject(role int, scratch []byte, ops retainOps) (syscall.Stat_t
 		err = stat(fd, &st)
 	}
 	if err != nil {
-		failure = retainNativeError{token: base+"f", errno: retainNativeErrno(err)}
+		failure = retainNativeError{token: base + "f", errno: retainNativeErrno(err)}
 	} else if st.Mtim.Sec < 0 || st.Ctim.Sec < 0 || st.Mtim.Nsec < 0 || st.Mtim.Nsec >= 1000000000 ||
 		st.Ctim.Nsec < 0 || st.Ctim.Nsec >= 1000000000 || st.Size < 0 ||
 		role < 2 && st.Mode&syscall.S_IFMT != syscall.S_IFDIR ||
 		role == 2 && (st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || st.Size == 0 || st.Size > 33554432 || st.Mode&0022 != 0) {
-		failure.token = base+"d"
+		failure.token = base + "d"
 	} else if role >= 3 {
 		statfs := ops.fstatfs
 		if statfs == nil {
@@ -3963,9 +3991,9 @@ func retainNativeObject(role int, scratch []byte, ops retainOps) (syscall.Stat_t
 		}
 		var fs syscall.Statfs_t
 		if err := statfs(fd, &fs); err != nil {
-			failure = retainNativeError{token: base+"v", errno: retainNativeErrno(err)}
+			failure = retainNativeError{token: base + "v", errno: retainNativeErrno(err)}
 		} else if fs.Type != 0x6e736673 {
-			failure.token = base+"d"
+			failure.token = base + "d"
 		} else if st.Ino != namespace {
 			failure.token = "nsb"
 		}
@@ -4074,7 +4102,7 @@ func retainNativeSelf(run string, buffer *[1024]byte, ops retainOps) (int, retai
 		out = binary.LittleEndian.AppendUint64(out, n)
 	}
 	length := len(out)
-	n, err := ops.getcwd(buffer[length+2:length+131])
+	n, err := ops.getcwd(buffer[length+2 : length+131])
 	if err != nil {
 		return 0, retainNativeError{token: "cwdget", errno: retainNativeErrno(err)}
 	}
@@ -4134,7 +4162,7 @@ func retainNativeSelf(run string, buffer *[1024]byte, ops retainOps) (int, retai
 			out = binary.LittleEndian.AppendUint64(out, value)
 		}
 	}
-	size := len(out)-28
+	size := len(out) - 28
 	const digits = "0123456789abcdef"
 	for i := range 4 {
 		buffer[23+i] = digits[(size>>uint((3-i)*4))&15]
@@ -4479,12 +4507,12 @@ func retainNativeWorkState(scratch *[1024]byte, ops retainOps) retainNativeError
 				failure.token = "fd"
 				break
 			}
-			size := int(binary.LittleEndian.Uint16(scratch[offset+16:offset+18]))
+			size := int(binary.LittleEndian.Uint16(scratch[offset+16 : offset+18]))
 			if size < 20 || size > n-offset {
 				failure.token = "fd"
 				break
 			}
-			entry := scratch[offset+19:offset+size]
+			entry := scratch[offset+19 : offset+size]
 			end := bytes.IndexByte(entry, 0)
 			if end < 0 {
 				failure.token = "fd"
@@ -4801,50 +4829,50 @@ const (
 )
 
 type retainActionResult struct {
-	data []byte
+	data   []byte
 	status int
-	err error
+	err    error
 }
 
 type retainActionOperation struct {
 	started bool
 	pending bool
-	done chan retainActionResult
-	result retainActionResult
+	done    chan retainActionResult
+	result  retainActionResult
 }
 
 type retainHeldInput struct {
-	ops      retainOps
-	borrowed bool
-	owner    retainOwnerInput
-	manifest retainManifest
-	domains  []retainDomain
-	files    [13]*os.File
-	checker  *os.File
-	actions [retainActionPhases]retainActionOperation
-	stdin io.Reader
-	stdout, stderr io.Writer
-	cmd *exec.Cmd
-	pipes [4]*retainPipe
-	work, parent *os.File
-	workRelay *os.File
-	q [22]*os.File
-	qWriter *os.File
-	qWriters [19]*os.File
-	qPath string
-	qCall retainQCall
-	qPipeline bool
-	budget *retainBudget
-	store *retainStore
-	storeFile *os.File
+	ops                          retainOps
+	borrowed                     bool
+	owner                        retainOwnerInput
+	manifest                     retainManifest
+	domains                      []retainDomain
+	files                        [13]*os.File
+	checker                      *os.File
+	actions                      [retainActionPhases]retainActionOperation
+	stdin                        io.Reader
+	stdout, stderr               io.Writer
+	cmd                          *exec.Cmd
+	pipes                        [4]*retainPipe
+	work, parent                 *os.File
+	workRelay                    *os.File
+	q                            [22]*os.File
+	qWriter                      *os.File
+	qWriters                     [19]*os.File
+	qPath                        string
+	qCall                        retainQCall
+	qPipeline                    bool
+	budget                       *retainBudget
+	store                        *retainStore
+	storeFile                    *os.File
 	storeFileName, storeFileRole string
-	frozen atomic.Bool
+	frozen                       atomic.Bool
 }
 
 type retainQSlot struct {
 	directory int
-	name string
-	cap int64
+	name      string
+	cap       int64
 }
 
 var retainQSlots = [...]retainQSlot{
@@ -4924,7 +4952,7 @@ func retainQMetadata(value syscall.Stat_t, directory bool, device uint64) bool {
 
 func (h *retainHeldInput) qDescriptor(index int) (int, error) {
 	if h.borrowed {
-		return 20+index, nil
+		return 20 + index, nil
 	}
 	return retainFileFD(h.q[index])
 }
@@ -4966,7 +4994,7 @@ func (h *retainHeldInput) createQNamespace(budget *retainBudget) error {
 	if err != nil {
 		return retainQFailure("open", "control_roots", "read", err)
 	}
-	name := "boxset-dev-run."+h.owner.launch.origin
+	name := "boxset-dev-run." + h.owner.launch.origin
 	h.qPath = filepath.Join(h.owner.roots[2], name)
 	for i, leaf := range [...]string{name, "f", "diag"} {
 		if err := h.releaseReady(budget); err != nil {
@@ -5108,24 +5136,24 @@ func (h *retainHeldInput) relayWork(fd int, budget *retainBudget) error {
 }
 
 type retainQPrior struct {
-	reply string
-	exit any
+	reply   string
+	exit    any
 	closure string
 }
 
 type retainQSource struct {
 	active, stage, phase string
-	begin *retainQPrior
-	start, allowance uint64
+	begin                *retainQPrior
+	start, allowance     uint64
 }
 
 type retainQCall struct {
 	raw, operation, lane, stage string
-	generation, end uint64
-	previous *retainQPrior
-	source retainQSource
-	facts [10]string
-	operands []string
+	generation, end             uint64
+	previous                    *retainQPrior
+	source                      retainQSource
+	facts                       [10]string
+	operands                    []string
 }
 
 func retainQCallError(err error) error {
@@ -5412,7 +5440,7 @@ func retainRoleKey(key string) bool {
 
 type retainRoleBinding struct {
 	key, a, b, c string
-	number int64
+	number       int64
 }
 
 func (v *retainRoleBinding) matches(value string) bool {
@@ -5532,7 +5560,7 @@ func (h *retainHeldInput) roleEnvironment(role string, call retainQCall, identit
 			var digits [20]byte
 			text := strconv.AppendInt(digits[:0], value.number, 10)
 			var entry strings.Builder
-			entry.Grow(len(value.key)+1+len(text))
+			entry.Grow(len(value.key) + 1 + len(text))
 			entry.WriteString(value.key)
 			entry.WriteByte('=')
 			entry.Write(text)
@@ -5652,7 +5680,7 @@ func (h *retainHeldInput) validateQNamespace(limits [19]int64, budget *retainBud
 	if err != nil {
 		return retainQFailure("open", "control_roots", "read", err)
 	}
-	name := "boxset-dev-run."+h.owner.launch.origin
+	name := "boxset-dev-run." + h.owner.launch.origin
 	var directories [3]syscall.Stat_t
 	for i := range directories {
 		if err := h.releaseReady(budget); err != nil {
@@ -5701,7 +5729,7 @@ func (h *retainHeldInput) validateQNamespace(limits [19]int64, budget *retainBud
 		if err := h.releaseReady(budget); err != nil {
 			return err
 		}
-		fd, err := h.qDescriptor(i+3)
+		fd, err := h.qDescriptor(i + 3)
 		if err != nil {
 			return retainQFailure("open", "rooted_slot", "read", err)
 		}
@@ -5738,7 +5766,7 @@ func (h *retainHeldInput) validateQNamespace(limits [19]int64, budget *retainBud
 		readlink = syscall.Readlink
 	}
 	var target [4097]byte
-	lookup := "/proc/self/fd/"+strconv.Itoa(fd)
+	lookup := "/proc/self/fd/" + strconv.Itoa(fd)
 	if err := h.releaseReady(budget); err != nil {
 		return err
 	}
@@ -5790,7 +5818,7 @@ func (h *retainHeldInput) openQWriter(index int, limit int64, budget *retainBudg
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return nil, retainQFailure("lock", "sole_writer", "status", err)
 	}
-	pinFD, err := h.qDescriptor(index+3)
+	pinFD, err := h.qDescriptor(index + 3)
 	if err != nil {
 		return nil, retainQFailure("open", "rooted_slot", "read", err)
 	}
@@ -5872,7 +5900,7 @@ func (h *retainHeldInput) readQRecord(index int, limit int64, budget *retainBudg
 	if err := h.releaseReady(budget); err != nil {
 		return nil, err
 	}
-	fd, err := h.qDescriptor(index+3)
+	fd, err := h.qDescriptor(index + 3)
 	if err != nil {
 		return nil, retainQFailure("open", "rooted_slot", "read", err)
 	}
@@ -5968,7 +5996,7 @@ func (h *retainHeldInput) writeQOnce(index int, data []byte, budget *retainBudge
 	if err != nil {
 		return err
 	}
-	fd, err := h.qDescriptor(index+3)
+	fd, err := h.qDescriptor(index + 3)
 	if err != nil {
 		return retainQFailure("open", "rooted_slot", "read", err)
 	}
@@ -6064,7 +6092,7 @@ func (h *retainHeldInput) qFailureDirectory(budget *retainBudget) (string, error
 		int(parent.Uid) != os.Geteuid() || parent.Nlink < 2 {
 		return "", retainLeaf(retainOpenLeaf(errRetainIdentity), errRetainIdentity)
 	}
-	return "/proc/self/fd/"+strconv.Itoa(root)+"/"+h.owner.launch.run+"/diagnostics", nil
+	return "/proc/self/fd/" + strconv.Itoa(root) + "/" + h.owner.launch.run + "/diagnostics", nil
 }
 
 func (h *retainHeldInput) recordQFailure(failure error, environ []string, budget *retainBudget) (result error) {
@@ -6111,7 +6139,7 @@ func (h *retainHeldInput) recordQFailure(failure error, environ []string, budget
 	if leaf.Resource == "foreign_tasks" {
 		selected, reason = "ineligible", "ineligible_observation"
 	}
-	ordinal := journal.count+1
+	ordinal := journal.count + 1
 	event := retainEvent{Schema: retainSchema, Attempt: identity.Attempt, Seq: ordinal,
 		BoundaryID: leaf.ID(), Stage: leaf.Stage, Resource: leaf.Resource, Emitter: leaf.Emitter,
 		Predicate: leaf.Predicate, Check: leaf.Check, Family: "observation",
@@ -7240,7 +7268,6 @@ func retainCompareContext(launch retainLaunch, original, actual string) error {
 	return nil
 }
 
-
 func retainEnvironmentPair(environ []string) (string, string, error) {
 	var literal string
 	count := 0
@@ -7293,7 +7320,7 @@ func (writer retainFileWriter) Write(data []byte) (int, error) {
 }
 
 type retainAdmittedReader struct {
-	owner *retainHeldInput
+	owner  *retainHeldInput
 	budget *retainBudget
 	reader io.Reader
 }
@@ -7334,7 +7361,6 @@ func (h *retainHeldInput) readInput(cap int64, budget *retainBudget) ([]byte, re
 	return result.data, disposition, result.err
 }
 
-
 func retainReadFile(file *os.File, cap int64, ops retainOps) ([]byte, error) {
 	if ops.read != nil {
 		return retainReadBounded(retainFileReader{file, ops.read}, cap)
@@ -7359,7 +7385,7 @@ func (h *retainHeldInput) writeFile(file *os.File, data []byte, budget *retainBu
 }
 
 type retainAdmittedWriter struct {
-	owner *retainHeldInput
+	owner  *retainHeldInput
 	budget *retainBudget
 	writer io.Writer
 }
@@ -7456,13 +7482,13 @@ func retainPlacementValue(held *retainHeldInput, workFD int, budget *retainBudge
 		launch.role[1] < '1' || launch.role[1] > '7' {
 		return refuse(errRetainIdentity)
 	}
-	index := int(launch.role[1]-'1')
+	index := int(launch.role[1] - '1')
 	if len(held.domains) != 11 || len(held.manifest.Recipe.Slots) != 7 ||
 		held.domains[index+4].role != launch.role || held.manifest.Recipe.Slots[index] != launch.slot {
 		return refuse(errRetainIdentity)
 	}
 	domain := held.domains[index+4]
-	domainFD, err := held.descriptor(index+5)
+	domainFD, err := held.descriptor(index + 5)
 	if err != nil {
 		return nil, retainLeaf("BC-PLACEMENT:prepare:parent_root:fstat:metadata:read", err)
 	}
@@ -7471,7 +7497,10 @@ func retainPlacementValue(held *retainHeldInput, workFD int, budget *retainBudge
 		stat = syscall.Fstat
 	}
 	var root, work, parent, named, after syscall.Stat_t
-	for _, item := range [...]struct{ fd int; target *syscall.Stat_t }{
+	for _, item := range [...]struct {
+		fd     int
+		target *syscall.Stat_t
+	}{
 		{domainFD, &root}, {workFD, &work},
 	} {
 		if _, err := budget.remaining(true); err != nil {
@@ -7488,8 +7517,11 @@ func retainPlacementValue(held *retainHeldInput, workFD int, budget *retainBudge
 		work.Ino == 0 || work.Ino == root.Ino || work.Dev != root.Dev {
 		return refuse(errRetainIdentity)
 	}
-	workPath := launch.run+"/work"
-	for _, item := range [...]struct{ path string; target *syscall.Stat_t }{
+	workPath := launch.run + "/work"
+	for _, item := range [...]struct {
+		path   string
+		target *syscall.Stat_t
+	}{
 		{launch.run, &parent}, {workPath, &named}, {launch.run, &after},
 	} {
 		if _, err := budget.remaining(true); err != nil {
@@ -7634,7 +7666,6 @@ func retainHelperInput(held *retainHeldInput, args, environ []string, expected r
 	return budget, disposition, result.err
 }
 
-
 func retainRunnerEnvironment(environ []string, owner retainOwnerInput, d, r string) []string {
 	var result []string
 	for _, entry := range environ {
@@ -7657,15 +7688,15 @@ func retainRunnerEnvironment(environ []string, owner retainOwnerInput, d, r stri
 
 type retainCustodyHolder struct {
 	state, container string
-	pid, start uint64
+	pid, start       uint64
 }
 
 type retainCustodyFacts struct {
-	work [4]uint64
+	work       [4]uint64
 	generation int64
-	finalizer int
-	closure string
-	holders [3]retainCustodyHolder
+	finalizer  int
+	closure    string
+	holders    [3]retainCustodyHolder
 }
 
 func (facts retainCustodyFacts) settled() bool {
@@ -7891,11 +7922,11 @@ func retainCustodyAction(args, environ []string, stdin io.Reader, stderr io.Writ
 // shortcut: fixed Linux/amd64 ABI keeps cold target stdlib-only; revisit if host-redact changes.
 type retainRunnerSiginfo struct {
 	signo, errno, code int32
-	_ [4]byte
-	pid int32
-	uid uint32
-	status int32
-	_ [100]byte
+	_                  [4]byte
+	pid                int32
+	uid                uint32
+	status             int32
+	_                  [100]byte
 }
 
 func retainRunnerWaitid(pid int, info *retainRunnerSiginfo) error {
@@ -7929,7 +7960,7 @@ func retainRunnerTerminal(info *retainRunnerSiginfo, pid int) (bool, error) {
 
 type retainDiagnosticSink struct {
 	writer io.Writer
-	err error
+	err    error
 }
 
 func (sink *retainDiagnosticSink) Write(data []byte) (int, error) {
@@ -8242,7 +8273,7 @@ func retainLaunchRunner(h *retainHeldInput, budget *retainBudget, d, r string, a
 }
 
 type retainFrameResult struct {
-	read, write error
+	read, write   error
 	shape, bounds bool
 }
 
@@ -8256,7 +8287,7 @@ func retainArchiveNumber(field []byte) (uint64, bool) {
 		if digit < '0' || digit > '7' || value > (^uint64(0)-uint64(digit-'0'))/8 {
 			return 0, false
 		}
-		value = value*8+uint64(digit-'0')
+		value = value*8 + uint64(digit-'0')
 	}
 	return value, true
 }
@@ -8327,7 +8358,7 @@ func retainFrameArchive(input io.Reader, output io.Writer, name string, cap int6
 	}
 	var header, scratch [512]byte
 	padding := func(size uint64) bool {
-		count := (512-size%512)%512
+		count := (512 - size%512) % 512
 		if !full(scratch[:count]) {
 			return false
 		}
@@ -8373,7 +8404,7 @@ func retainFrameArchive(input io.Reader, output io.Writer, name string, cap int6
 					result.shape = true
 					return result
 				}
-				length = length*10+uint64(value-'0')
+				length = length*10 + uint64(value-'0')
 			}
 			if length > remaining || length < consumed+3 {
 				result.shape = true
@@ -8404,7 +8435,7 @@ func retainFrameArchive(input io.Reader, output io.Writer, name string, cap int6
 				return result
 			}
 			previous = current
-			valueSize := length-consumed-1
+			valueSize := length - consumed - 1
 			var number [64]byte
 			if current != "SCHILY.xattr.security.capability" {
 				if valueSize == 0 || valueSize > uint64(len(number)) || !full(number[:valueSize]) {
@@ -8558,17 +8589,17 @@ func retainOpenAt(fd int, path string, flags int, mode os.FileMode, ops retainOp
 }
 
 type retainPurgeOriginal struct {
-	Custody string `json:"custody"`
-	RunnerExit json.RawMessage `json:"runner_exit"`
-	RunnerClosure string `json:"runner_closure"`
-	Transcript string `json:"transcript_sha256"`
+	Custody       string          `json:"custody"`
+	RunnerExit    json.RawMessage `json:"runner_exit"`
+	RunnerClosure string          `json:"runner_closure"`
+	Transcript    string          `json:"transcript_sha256"`
 }
 
 type retainPurgeRequest struct {
-	Schema int `json:"schema"`
-	Kind string `json:"kind"`
-	Launch string `json:"launch"`
-	Grant [13]string `json:"grant"`
+	Schema   int                 `json:"schema"`
+	Kind     string              `json:"kind"`
+	Launch   string              `json:"launch"`
+	Grant    [13]string          `json:"grant"`
 	Original retainPurgeOriginal `json:"original"`
 }
 
@@ -9246,7 +9277,7 @@ func retainWorkRoot(h *retainHeldInput, budget *retainBudget) (*os.File, *os.Fil
 	}
 	var pstat, wstat, dstat syscall.Stat_t
 	for _, source := range [...]struct {
-		fd int
+		fd   int
 		stat *syscall.Stat_t
 	}{{parentFD, &pstat}, {workFD, &wstat}, {domainFD, &dstat}} {
 		if _, err := budget.remaining(true); err != nil {

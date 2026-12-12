@@ -39,7 +39,7 @@ var (
 
 // shellRoutes are the only paths (below the base) that answer with the shell. The SPA's
 // +page.svelte routes must equal this list (TestShellRoutesMatchSPA).
-var shellRoutes = []string{"/", "/setup", "/sign-in", "/settings", "/settings/acquisition", "/settings/files", "/settings/system", "/library", "/wanted", "/activity", "/movies/{id}", "/series"}
+var shellRoutes = []string{"/", "/setup", "/sign-in", "/settings", "/settings/acquisition", "/settings/connections", "/settings/files", "/settings/system", "/library", "/wanted", "/activity", "/movies/{id}", "/series"}
 
 // placeholder is the base the web build is written under (web/vite.config.ts); loading
 // replaces every occurrence with the runtime base.
@@ -69,6 +69,7 @@ type shell struct {
 	base   string
 	html   []byte
 	csp    string
+	worker []byte            // public-shell service worker, rewritten for the base; nil when the build has none
 	assets map[string]*asset // keyed by path below the base, e.g. "/_app/version.json"
 }
 
@@ -136,6 +137,13 @@ func loadShell(fsys fs.FS, rawBase, env string) (*shell, error) {
 	}
 	html = envAttr.ReplaceAll(html, []byte(`${1}data-boxset-env="`+env+`"`))
 	sh := &shell{base: base, html: html, csp: contentSecurityPolicy(html), assets: map[string]*asset{}}
+	if raw, ok := files["service-worker.js"]; ok {
+		body, _, err := rewrite("service-worker.js", raw)
+		if err != nil {
+			return nil, err
+		}
+		sh.worker = body
+	}
 
 	for name, b := range files {
 		if !strings.HasPrefix(name, "_app/") || isSibling(name, files) {
@@ -223,8 +231,23 @@ func (sh *shell) register(mux *http.ServeMux) []string {
 		mux.HandleFunc(pattern, sh.servePage)
 		patterns = append(patterns, pattern)
 	}
+	if sh.worker != nil {
+		mux.HandleFunc("GET /service-worker.js", sh.serveWorker)
+		patterns = append(patterns, "GET /service-worker.js")
+	}
 	mux.HandleFunc("GET /_app/", sh.serveAsset)
 	return append(patterns, "GET /_app/")
+}
+
+// serveWorker answers the public-shell worker script. It is never cached as
+// an immutable asset: browsers must revalidate it to see a new generation,
+// and its scope is the base it is served under.
+func (sh *shell) serveWorker(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "text/javascript; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Service-Worker-Allowed", sh.base+"/")
+	http.ServeContent(w, r, "service-worker.js", time.Time{}, bytes.NewReader(sh.worker))
 }
 
 func (sh *shell) servePage(w http.ResponseWriter, r *http.Request) {

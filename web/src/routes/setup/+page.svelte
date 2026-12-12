@@ -147,6 +147,7 @@
 			<div class="flex flex-col gap-3">
 				<h1 id="setup-title" class="text-headline">{m.setup_title()}</h1>
 				<p class="text-ink-muted">{m.setup_intro()}</p>
+				<p class="text-ink-muted">{m.account_policy_disclosure()}</p>
 				<p class="text-ink-muted">{m.setup_token_help()}</p>
 				<code
 					class="rounded-control border border-rule bg-board px-3 py-2 text-data wrap-anywhere text-ink"

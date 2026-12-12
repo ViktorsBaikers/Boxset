@@ -1,0 +1,2 @@
+{"direction":"merge","oldFiles":2,"newFiles":1,"oldLinks":["s11/e101/p901","s11/e102/p902"],"newLinks":["s11/e101/p901","s11/e102/p902"],"barriers":["before_publish","after_publish","after_verify","after_link","after_preserve","after_ack"]}
+{"direction":"split","oldFiles":1,"newFiles":2,"oldLinks":["s11/e101/p901","s11/e102/p902"],"newLinks":["s11/e101/p901","s11/e102/p902"],"barriers":["before_publish","after_publish","after_verify","after_link","after_preserve","after_ack"]}

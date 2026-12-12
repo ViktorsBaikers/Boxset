@@ -176,6 +176,71 @@ func (l *Library) AddMovie(ctx context.Context, req AddMovieRequest) (MovieDetai
 	return l.MovieDetail(ctx, titleID)
 }
 
+// MoviePatch is the title-level patch of a movie's primary version. It is
+// the same explicit-policy writer as PatchVersion, addressed by title: the
+// expected revision is the shared slot policy revision, so a stale movie
+// patch and a stale version patch both refuse, in either order.
+type MoviePatch struct {
+	RequestID        string  `json:"requestId"`
+	ExpectedRevision int64   `json:"expectedRevision"`
+	Label            *string `json:"label,omitempty"`
+	ProfileName      *string `json:"profileName,omitempty"`
+	Monitored        *bool   `json:"monitored,omitempty"`
+	NamingLanguage   *string `json:"namingLanguage,omitempty"`
+	SearchLanguage   *string `json:"searchLanguage,omitempty"`
+}
+
+// PatchMovie applies a title-level patch to the movie's primary slot
+// through the canonical version writer. Unmonitoring refuses with
+// ErrRetirementRequired before anything changes.
+func (l *Library) PatchMovie(ctx context.Context, titleID int64, p MoviePatch) (VersionSummary, string, error) {
+	if titleID <= 0 {
+		return VersionSummary{}, "", invalid("title_id", "must be positive")
+	}
+	if err := checkRequestID(p.RequestID); err != nil {
+		return VersionSummary{}, "", err
+	}
+	if p.ExpectedRevision <= 0 {
+		return VersionSummary{}, "", invalid("expected_revision", "must be positive")
+	}
+	vp := VersionPatch{
+		RequestID: p.RequestID, ExpectedRevision: p.ExpectedRevision,
+		Label: p.Label, ProfileName: p.ProfileName, Monitored: p.Monitored,
+		NamingLanguage: p.NamingLanguage, SearchLanguage: p.SearchLanguage,
+	}
+	if vp.empty() {
+		return VersionSummary{}, "", fmt.Errorf("%w: patch changes no field", ErrPatchEmpty)
+	}
+	var out VersionSummary
+	status := "created"
+	err := l.db.Write(ctx, func(tx *sql.Tx) error {
+		if err := l.authorize(ctx, tx); err != nil {
+			return err
+		}
+		var slotID int64
+		err := tx.QueryRowContext(ctx, `SELECT id FROM slot WHERE title_id = ? AND is_primary = 1`, titleID).Scan(&slotID)
+		if err != nil {
+			return notFound(err, "movie "+strconv.FormatInt(titleID, 10))
+		}
+		sum, replayed, noop, err := l.patchVersionTx(ctx, tx, SlotID(slotID), vp, true)
+		if err != nil {
+			return err
+		}
+		out = sum
+		switch {
+		case replayed:
+			status = "replayed"
+		case noop:
+			status = "no-op"
+		}
+		return nil
+	})
+	if err != nil {
+		return VersionSummary{}, "", err
+	}
+	return out, status, nil
+}
+
 // MediaFileRecord is one imported material file of a slot. Quality, edition
 // and release group carry the release-name facts the identifier recorded; an
 // empty quality means the material facts are unknown, never guessed.

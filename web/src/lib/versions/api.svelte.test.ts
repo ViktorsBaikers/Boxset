@@ -1,5 +1,12 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import { ApiError, createLibrary, libraryConfigurations, versionDestination } from '../api';
+import {
+	ApiError,
+	createLibrary,
+	libraryConfigurations,
+	patchVersionPolicy,
+	versionDestination,
+	type VersionSummary
+} from '../api';
 
 const binding = {
 	slotId: 7,
@@ -100,4 +107,64 @@ test('libraryConfigurations reads through api.ts and create sends a 32-hex reque
 	} finally {
 		vi.unstubAllGlobals();
 	}
+});
+
+const summary: VersionSummary = {
+	policy: {
+		slotId: 7,
+		titleId: 3,
+		key: 'hd',
+		label: 'Main',
+		revision: 2,
+		profileName: 'any',
+		profile: { ID: 1, Revision: 1, Name: 'any' },
+		edition: { state: 'unknown' },
+		monitored: true,
+		namingLanguage: 'en',
+		searchLanguage: 'en',
+		wanted: { kind: 'movie', existing: true, future: false },
+		stopping: { upgradesAllowed: true, cutoffPolicyId: 1, cutoffRevision: 1, finiteState: 'none' },
+		ownership: { state: 'local', revision: 1 },
+		restrictionRevision: 1,
+		retirementRevision: 1
+	}
+};
+
+test('patchVersionPolicy sends the expected revision with a fresh request id', async () => {
+	const seen: { url: string; method: string; body: string }[] = [];
+	vi.stubGlobal(
+		'fetch',
+		vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const request = input instanceof Request ? input : undefined;
+			seen.push({
+				url: String(request?.url ?? input),
+				method: String(init?.method ?? request?.method ?? 'GET'),
+				body: String(init?.body ?? (request ? await request.clone().text() : ''))
+			});
+			return Response.json(summary);
+		})
+	);
+	await expect(patchVersionPolicy(7, { expectedRevision: 1, label: 'Renamed' })).resolves.toEqual(
+		summary
+	);
+	expect(seen[0]?.url).toContain('/api/v1/versions/7');
+	expect(seen[0]?.method).toBe('PATCH');
+	const body = JSON.parse(seen[0]?.body ?? '{}') as { requestId: string; expectedRevision: number };
+	expect(body.requestId).toMatch(/^[0-9a-f]{32}$/);
+	expect(body.expectedRevision).toBe(1);
+});
+
+test('patchVersionPolicy surfaces retirement_required as an ApiError code', async () => {
+	vi.stubGlobal(
+		'fetch',
+		vi.fn(async () =>
+			Response.json(
+				{ title: 'Conflict', status: 409, code: 'retirement_required' },
+				{ status: 409 }
+			)
+		)
+	);
+	await expect(
+		patchVersionPolicy(7, { expectedRevision: 2, monitored: false })
+	).rejects.toMatchObject({ status: 409, code: 'retirement_required' });
 });

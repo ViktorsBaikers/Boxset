@@ -1135,13 +1135,29 @@ func (m *Machine) Blocklist(ctx context.Context, after int64, limit int) (Blockl
 // owns. The review rows carry no title or slot: the client's own observation is
 // all that is known until an operator resolves it.
 type QueuePage struct {
-	Items       []QueueItem   `json:"items"`
-	Review      []QueueReview `json:"review,omitempty"`
-	Total       int64         `json:"total"`
-	More        bool          `json:"more"`
-	ReviewTotal int64         `json:"reviewTotal"`
-	ReviewMore  bool          `json:"reviewMore"`
-	ReviewNext  int64         `json:"reviewNext,omitempty"`
+	Items       []QueueItem         `json:"items"`
+	Review      []QueueReview       `json:"review,omitempty"`
+	Total       int64               `json:"total"`
+	More        bool                `json:"more"`
+	ReviewTotal int64               `json:"reviewTotal"`
+	ReviewMore  bool                `json:"reviewMore"`
+	ReviewNext  int64               `json:"reviewNext,omitempty"`
+	Handoffs    []HandoffProjection `json:"handoffs,omitempty"`
+	HandoffMore bool                `json:"handoffMore,omitempty"`
+}
+
+// HandoffProjection is the redacted current view of one local handoff: its
+// state and age, never a watch path, URI or remote item claim.
+type HandoffProjection struct {
+	ID              int64  `json:"id"`
+	ClientID        string `json:"clientId"`
+	Kind            string `json:"kind"`
+	State           string `json:"state"`
+	DownstreamState string `json:"downstreamState"`
+	Reason          string `json:"reason,omitempty"`
+	ObjectCount     int64  `json:"objectCount"`
+	AgeSeconds      int64  `json:"ageSeconds"`
+	CreatedAt       int64  `json:"createdAt"`
 }
 
 // QueueReview is one restored client item surfaced for review.
@@ -1238,11 +1254,58 @@ func (m *Machine) untrackedObservations(ctx context.Context, afterID int64, limi
 	return page, err
 }
 
+// Handoffs reads one keyset page of redacted handoff projections with
+// ages computed against the machine clock.
+func (m *Machine) Handoffs(ctx context.Context, after int64, limit int) ([]HandoffProjection, bool, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		return nil, false, fmt.Errorf("%w: page limit", ErrObservationInvalid)
+	}
+	var out []HandoffProjection
+	err := m.DB.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id, client_id, kind, state, downstream_state, reason, object_count, created_at
+			FROM handoff WHERE id > ? ORDER BY id LIMIT ?`, after, limit+1)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var p HandoffProjection
+			if err := rows.Scan(&p.ID, &p.ClientID, &p.Kind, &p.State, &p.DownstreamState, &p.Reason, &p.ObjectCount, &p.CreatedAt); err != nil {
+				return err
+			}
+			out = append(out, p)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	more := false
+	if len(out) > limit {
+		out = out[:limit]
+		more = true
+	}
+	now := m.now()
+	for i := range out {
+		if age := now - out[i].CreatedAt; age > 0 {
+			out[i].AgeSeconds = age
+		}
+	}
+	return out, more, nil
+}
+
 // Queue is the queue service read of one tracked item page.
 func (m *Machine) Queue(ctx context.Context, after int64, limit int) (QueuePage, error) {
 	items, total, more, err := m.ListItems(ctx, after, limit)
 	if err != nil {
 		return QueuePage{}, err
 	}
-	return QueuePage{Items: items, Total: total, More: more}, nil
+	handoffs, handoffMore, err := m.Handoffs(ctx, 0, limit)
+	if err != nil {
+		return QueuePage{}, err
+	}
+	return QueuePage{Items: items, Total: total, More: more, Handoffs: handoffs, HandoffMore: handoffMore}, nil
 }

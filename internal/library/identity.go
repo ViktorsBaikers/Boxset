@@ -521,7 +521,12 @@ func (l *Library) SetLibraryDefaults(ctx context.Context, id LibraryID, d Librar
 	})
 }
 
-// RelabelSlot changes a slot's mutable label and profile. Its id and key never change.
+// RelabelSlot changes a slot's mutable label and profile through the one
+// canonical explicit-policy writer, so a relabel advances the same slot
+// policy revision every other writer CASes against. Its id and key never
+// change. The profile text is not resolved here: this legacy internal path
+// keeps its historical text-only validation, while the public patch paths
+// validate the name at the profile owner.
 func (l *Library) RelabelSlot(ctx context.Context, id SlotID, label, profile string) error {
 	if err := checkText("label", label, maxText); err != nil {
 		return err
@@ -529,9 +534,14 @@ func (l *Library) RelabelSlot(ctx context.Context, id SlotID, label, profile str
 	if err := checkText("profile", profile, maxText); err != nil {
 		return err
 	}
+	requestID, err := randomRequestID()
+	if err != nil {
+		return err
+	}
+	patch := VersionPatch{RequestID: requestID, Label: &label, ProfileName: &profile}
 	return l.db.Write(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE slot SET label = ?, profile = ? WHERE id = ?`, label, profile, int64(id))
-		return needRow(res, err, "slot "+strconv.FormatInt(int64(id), 10))
+		_, _, _, err := l.patchVersionTx(ctx, tx, id, patch, false)
+		return err
 	})
 }
 

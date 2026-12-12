@@ -1049,8 +1049,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 37 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 36", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 39 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 39", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -4266,3 +4266,133 @@ func TestM06Schema(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestSeriesImportMigration proves the complete series import migration
+// applies through the public store (five tables, the wait_for_title flag,
+// no FK violations) and survives a reopen unchanged.
+func TestSeriesImportMigration(t *testing.T) {
+	ctx := t.Context()
+	path := newPath(t)
+	db := openStore(t, path, Options{})
+	for _, table := range []string{"series_import_member", "series_member_target", "series_member_outcome_attestation", "series_skip_member", "series_selection_carry"} {
+		var n int
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name=?`, table).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("missing series import table %s", table)
+		}
+	}
+	var waitForTitle int
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT wait_for_title FROM file_naming_config WHERE id=1`).Scan(&waitForTitle)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if waitForTitle != 0 {
+		t.Fatalf("wait_for_title=%d want seeded 0", waitForTitle)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mustOpenSet(t, path, Options{}, mustSub(t))
+}
+
+func TestHandoffMigration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	old := mustOpenSet(t, path, Options{}, migrationsThrough(t, 37))
+	if err := old.Write(ctx, func(tx *sql.Tx) error {
+		rows := []string{
+			`INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+				origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
+				remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
+			 VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+				'http', '127.0.0.1', 8080, NULL, '', 1, '{}', NULL, NULL, 1, 1)`,
+			`INSERT INTO fileplace_file_operation (id, revision, work_kind, state, authority_id, source_root, source_path,
+				destination_root, destination_path, created_at, updated_at)
+			 VALUES (7, 1, 'import', 'committed', 0, 'media', 'a/b.mkv', 'media', 'c/d.mkv', 1, 1)`,
+		}
+		for _, row := range rows {
+			if _, err := tx.ExecContext(ctx, row); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
+			remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
+			VALUES ('hole', 1, 'torrent_blackhole', 'Hole', 1, 'torrent', 5, 'torrent_blackhole', '1', '1',
+			'https', 'blackhole.invalid', 443, NULL, '', 1, '{}', NULL, NULL, 1, 1)`); err == nil {
+			return errors.New("torrent_blackhole kind accepted before the handoff migration")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO fileplace_file_operation (id, revision, work_kind, state, authority_id, source_root, source_path,
+			destination_root, destination_path, created_at, updated_at)
+			VALUES (8, 1, 'handoff', 'pending', 0, 'hole', 'x', 'hole', 'y.torrent', 1, 1)`); err == nil {
+			return errors.New("handoff work kind accepted before the handoff migration")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, old)
+	next, err := Open(ctx, path, Options{BeforeMigrate: anyBackup(new(int))})
+	if err != nil {
+		t.Fatalf("38->39: %v", err)
+	}
+	kept := map[string]string{
+		`SELECT id, kind, name FROM client_config ORDER BY id`:                             "cinema|qbittorrent|Cinema",
+		`SELECT id, work_kind, destination_path FROM fileplace_file_operation ORDER BY id`: "7|import|c/d.mkv",
+	}
+	for query, want := range kept {
+		if got := strings.Join(rawRows(t, path, query), "\n"); got != want {
+			t.Fatalf("%s = %q, want %q preserved", query, got, want)
+		}
+	}
+	if got := rawRows(t, path, `PRAGMA foreign_key_check`); len(got) != 0 {
+		t.Fatalf("foreign_key_check = %v, want no violations", got)
+	}
+	if err := next.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
+			remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
+			VALUES ('hole', 1, 'torrent_blackhole', 'Hole', 1, 'torrent', 5, 'torrent_blackhole', '1', '1',
+			'https', 'blackhole.invalid', 443, NULL, '', 1, '{}', NULL, NULL, 1, 1)`); err != nil {
+			return fmt.Errorf("torrent_blackhole refused after handoff migration: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO fileplace_file_operation (id, revision, work_kind, state, authority_id, source_root, source_path,
+			destination_root, destination_path, created_at, updated_at)
+			VALUES (8, 1, 'handoff', 'pending', 0, 'hole', 'x', 'hole', 'y.torrent', 1, 1)`); err != nil {
+			return fmt.Errorf("handoff work kind refused after handoff migration: %w", err)
+		}
+		for _, table := range []string{"handoff", "handoff_object", "handoff_receipt"} {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name=?`, table).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				return fmt.Errorf("table %s count=%d, want 1", table, n)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+			origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
+			remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
+			VALUES ('bogus', 1, 'bogus', 'Bogus', 1, 'torrent', 5, 'bogus', '1', '1',
+			'https', 'bogus.invalid', 443, NULL, '', 1, '{}', NULL, NULL, 1, 1)`); err == nil {
+			return errors.New("unknown kind accepted after the handoff migration")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, next)
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatalf("reopen after 39: %v", err)
+	}
+	closeIt(t, reopened)
+}
+
+// (body hash verification happens in the reopen: Open refuses a recorded
+// migration body whose hash no longer matches the embedded 00039.)

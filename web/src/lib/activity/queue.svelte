@@ -28,9 +28,21 @@
 		reconcile: boolean;
 	};
 
+	export type HandoffRow = {
+		id: number;
+		clientId: string;
+		kind: string;
+		state: string;
+		downstreamState: string;
+		reason?: string;
+		objectCount: number;
+		ageSeconds: number;
+	};
+
 	type Props = {
 		rows: QueueRow[];
 		review?: QueueReview[];
+		handoffs?: HandoffRow[];
 		total?: number;
 		reviewMore?: boolean;
 		reviewLoading?: boolean;
@@ -44,6 +56,7 @@
 	let {
 		rows,
 		review = [],
+		handoffs = [],
 		total = rows.length,
 		reviewMore = false,
 		reviewLoading = false,
@@ -61,7 +74,8 @@
 		import_blocked: m.activity_queue_state_import_blocked(),
 		importing: m.activity_queue_state_importing(),
 		imported: m.activity_queue_state_imported(),
-		ignored: m.activity_queue_state_ignored()
+		ignored: m.activity_queue_state_ignored(),
+		handed_off: m.activity_queue_state_handed_off()
 	};
 
 	function delay(row: QueueRow): string {
@@ -113,7 +127,7 @@
 			{/if}
 		</section>
 	{/if}
-	{#if !loading && !error && !denied && rows.length === 0 && review.length === 0}
+	{#if !loading && !error && !denied && rows.length === 0 && review.length === 0 && handoffs.length === 0}
 		<Status>{m.activity_empty_queue()}</Status>
 	{:else if !loading && !error && !denied}
 		<ul class="flex flex-col gap-2">
@@ -132,6 +146,24 @@
 					{#if delay(row)}
 						<p class="text-data text-ink-muted">{delay(row)}</p>
 					{/if}
+				</li>
+			{/each}
+		</ul>
+	{/if}
+	{#if !loading && !error && !denied && handoffs.length > 0}
+		<ul class="flex flex-col gap-2" aria-label={m.activity_queue_state_handed_off()}>
+			{#each handoffs as item (item.id)}
+				<li class="rounded-control border border-rule bg-board p-3">
+					<div class="flex flex-wrap items-baseline justify-between gap-2">
+						<p class="text-control text-ink">{labels[item.state] ?? item.state}</p>
+						<p class="text-data text-ink-muted">{m.activity_handoff_downstream_unknown()}</p>
+					</div>
+					<p class="text-data text-ink-muted">
+						{m.activity_client()}: {item.clientId} · {item.kind}
+					</p>
+					<p class="text-data text-ink-muted">
+						{m.activity_handoff_age({ seconds: String(item.ageSeconds) })}
+					</p>
 				</li>
 			{/each}
 		</ul>

@@ -340,6 +340,41 @@ export async function status(signal?: AbortSignal): Promise<Status> {
 	throw failure(result.response, result.error);
 }
 
+export type UpdateStatus = components['schemas']['UpdateStatus'];
+export type UpdateCheck = components['schemas']['UpdateCheck'];
+export type UpdateChannel = UpdateStatus['channel'];
+
+// Reads one update channel's durable status. The server decides current
+// private authority; this call only carries the channel.
+export async function updateStatus(
+	channel: UpdateChannel,
+	signal?: AbortSignal
+): Promise<UpdateStatus> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/updates', {
+			params: { query: { channel } },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Runs one attributed check. Checking never installs anything.
+export async function checkUpdate(check: UpdateCheck): Promise<UpdateStatus> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/system/updates/check', { body: check });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type BinScopeInput = {
 	rootPath: string;
 	centralBinPath?: string;
@@ -1744,3 +1779,131 @@ export async function removeMembership(
 	if (result.data) return result.data;
 	throw failure(result.response, result.error);
 }
+
+export type VersionSummary = components['schemas']['VersionSummary'];
+export type VersionPolicy = components['schemas']['VersionPolicy'];
+export type VersionPatch = components['schemas']['VersionPatch'];
+export type VersionCreate = components['schemas']['VersionCreate'];
+export type MoviePatch = components['schemas']['MoviePatch'];
+export type VersionPatchItem = components['schemas']['VersionPatchItem'];
+
+// Lists one title's explicit version policies in stable slot order.
+export async function listTitleVersions(
+	titleId: number,
+	signal?: AbortSignal
+): Promise<VersionSummary[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/titles/{id}/versions', {
+			params: { path: { id: titleId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data.items;
+	throw failure(result.response, result.error);
+}
+
+// Reads one version's current explicit policy.
+export async function readVersionPolicy(
+	slotId: number,
+	signal?: AbortSignal
+): Promise<VersionSummary> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/versions/{id}', {
+			params: { path: { id: slotId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Adds one explicit version to a title; the server allocates its id.
+export async function createVersion(
+	titleId: number,
+	body: Omit<VersionCreate, 'requestId'>
+): Promise<VersionSummary> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/titles/{id}/versions', {
+			params: { path: { id: titleId } },
+			body: { ...body, requestId: newRequestId() }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Patches one version at its expected revision. Ordinary unmonitoring and
+// scope reduction come back as a 409 retirement_required ApiError.
+export async function patchVersionPolicy(
+	slotId: number,
+	body: Omit<VersionPatch, 'requestId'>
+): Promise<VersionSummary> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/versions/{id}', {
+			params: { path: { id: slotId } },
+			body: { ...body, requestId: newRequestId() }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Patches a movie's primary version through the title-level path; both
+// paths share the one slot policy revision.
+export async function patchMoviePolicy(
+	titleId: number,
+	body: Omit<MoviePatch, 'requestId'>
+): Promise<VersionSummary> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/movies/{id}', {
+			params: { path: { id: titleId } },
+			body: { ...body, requestId: newRequestId() }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Applies a bounded batch of version patches; the server validates the
+// whole batch before changing any slot.
+export async function patchVersionsBatch(
+	items: VersionPatchItemInput[]
+): Promise<VersionSummary[]> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/versions/patch-batch', {
+			body: {
+				items: items.map((item) => ({
+					slotId: item.slotId,
+					patch: { ...item.patch, requestId: newRequestId() }
+				}))
+			}
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data.items;
+	throw failure(result.response, result.error);
+}
+
+export type VersionPatchItemInput = {
+	slotId: number;
+	patch: Omit<VersionPatch, 'requestId'>;
+};

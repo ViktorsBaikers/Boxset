@@ -1,0 +1,37 @@
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Page } from '@playwright/test';
+
+declare const process: { env: Record<string, string | undefined> };
+
+const origin = process.env.BOXSET_OPERATIONS_URL;
+const password = 'correct horse battery staple';
+
+async function signIn(page: Page) {
+	await page.goto(new URL('sign-in', origin).href);
+	await page.getByLabel('Username').fill('owner');
+	await page.getByLabel('Password', { exact: true }).fill(password);
+	await page.getByRole('button', { name: 'Sign in' }).click();
+	await page.waitForURL((url) => !url.pathname.endsWith('/sign-in'));
+}
+
+test('updates panel shows the durable channel state and checks without installing', async ({
+	page
+}) => {
+	if (!origin) throw new Error('BOXSET_OPERATIONS_URL is required');
+	await signIn(page);
+	await expect(page.getByRole('heading', { name: 'Updates' })).toBeVisible();
+	await expect(page.getByText('Current version')).toBeVisible();
+	const check = page.getByRole('button', { name: 'Check for updates' });
+	await expect(check).toBeEnabled();
+	await check.click();
+	// The result is one of the honest terminal states; a fabricated current
+	// from a failed provider would still be a state, so the visible version
+	// line must remain and no install control may appear.
+	await expect(page.getByText('Current version')).toBeVisible();
+	expect(await page.getByRole('button', { name: /install/i }).count()).toBe(0);
+	const scan = await new AxeBuilder({ page })
+		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
+		.analyze();
+	expect(scan.violations).toEqual([]);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
