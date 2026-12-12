@@ -2,6 +2,7 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { ApiError, session } from '../../../lib/api';
 	import Catalogue from '../../../lib/files/Catalogue.svelte';
+	import Path from '../../../lib/files/Path.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -36,5 +37,6 @@
 		<Status tone="fault">{m.files_catalogue_denied()}</Status>
 	{:else}
 		<Catalogue editable={canManage} />
+		<Path editable={canRead} />
 	{/if}
 </main>

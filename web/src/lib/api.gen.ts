@@ -157,6 +157,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/path/diagnose": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Diagnose one rooted path */
+        post: operations["diagnosePath"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/grabs": {
         parameters: {
             query?: never;
@@ -1352,6 +1369,9 @@ export interface components {
             /** Format: int64 */
             rootRevision: number;
         };
+        DiagnosePathInputBody: {
+            rootPath: string;
+        };
         EventHello: {
             /** @enum {string} */
             credential: "cookie" | "key" | "local_bypass";
@@ -2219,6 +2239,25 @@ export interface components {
         PathRef: {
             relativePath: string;
             rootId: string;
+        };
+        PathReport: {
+            binRename: string;
+            case: string;
+            /** Format: int64 */
+            device?: number;
+            evidence?: string;
+            hardlink: string;
+            /** Format: int64 */
+            inode?: number;
+            inodeStable: boolean;
+            normalize: string;
+            /** Format: int64 */
+            observedAt: number;
+            rootDigest?: string;
+            rootPath: string;
+            selfSameFile?: boolean;
+            state: string;
+            writable: boolean;
         };
         PrepareMappingRequest: {
             /** Format: int64 */
@@ -3572,6 +3611,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Generation"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    diagnosePath: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiagnosePathInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PathReport"];
                 };
             };
             /** @description Bad Request */

@@ -2,11 +2,13 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { cleanup, render } from 'vitest-browser-svelte';
 import Catalogue from './Catalogue.svelte';
+import Path from './Path.svelte';
 import { ApiError } from '../api';
 
 const api = vi.hoisted(() => ({
 	catalogue: vi.fn(),
-	scanCatalogue: vi.fn()
+	scanCatalogue: vi.fn(),
+	diagnosePath: vi.fn()
 }));
 
 vi.mock('../api', async (importOriginal) => {
@@ -14,7 +16,8 @@ vi.mock('../api', async (importOriginal) => {
 	return {
 		...actual,
 		catalogue: api.catalogue,
-		scanCatalogue: api.scanCatalogue
+		scanCatalogue: api.scanCatalogue,
+		diagnosePath: api.diagnosePath
 	};
 });
 
@@ -95,4 +98,51 @@ test('scanning reloads the inventory, and an unavailable root keeps it', async (
 		)
 		.toBeVisible();
 	await expect.element(page.getByText('Movie.2024.mkv')).toBeVisible();
+});
+
+const availableReport = {
+	rootPath: '/media',
+	observedAt: 1705028645,
+	state: 'available',
+	case: 'sensitive',
+	normalize: 'none',
+	hardlink: 'supported',
+	binRename: 'same_filesystem',
+	inodeStable: true,
+	device: 1,
+	inode: 2,
+	rootDigest: 'digest-a',
+	writable: true
+};
+
+test('a diagnosis shows the dated route facts for the folder', async () => {
+	api.diagnosePath.mockResolvedValue(availableReport);
+	render(Path, { editable: true });
+	await userEvent.type(page.getByLabelText('Folder path'), '/media');
+	await userEvent.click(page.getByRole('button', { name: 'Diagnose folder' }));
+	await expect.element(page.getByText(/available/)).toBeVisible();
+	await expect.element(page.getByText(/sensitive/)).toBeVisible();
+	await expect.element(page.getByText(/same_filesystem/)).toBeVisible();
+	await expect.element(page.getByText(/digest-a/)).toBeVisible();
+	expect(api.diagnosePath).toHaveBeenCalledWith('/media');
+});
+
+test('an unavailable diagnosis is shown as unavailable, and a changed identity warns', async () => {
+	api.diagnosePath.mockResolvedValue(availableReport);
+	render(Path, { editable: true });
+	await userEvent.type(page.getByLabelText('Folder path'), '/media');
+	await userEvent.click(page.getByRole('button', { name: 'Diagnose folder' }));
+	await expect.element(page.getByText(/digest-a/)).toBeVisible();
+
+	api.diagnosePath.mockResolvedValueOnce({ ...availableReport, rootDigest: 'digest-b' });
+	await userEvent.click(page.getByRole('button', { name: 'Diagnose folder' }));
+	await expect.element(page.getByText(/changed since the last diagnosis/)).toBeVisible();
+
+	api.diagnosePath.mockResolvedValueOnce({
+		...availableReport,
+		state: 'unavailable',
+		rootDigest: undefined
+	});
+	await userEvent.click(page.getByRole('button', { name: 'Diagnose folder' }));
+	await expect.element(page.getByText(/That folder is unavailable/)).toBeVisible();
 });

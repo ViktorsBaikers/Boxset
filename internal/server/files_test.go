@@ -37,6 +37,13 @@ func TestM07CatalogueServer(t *testing.T) {
 	if err != nil || gen.State != "complete" || gen.EntryCount != 1 {
 		t.Fatalf("scan = %+v %v", gen, err)
 	}
+	report, err := srv.DiagnosePath(t.Context(), root)
+	if err != nil || report.State != "available" || report.Case != "sensitive" || report.RootDigest == "" {
+		t.Fatalf("diagnose = %+v %v", report, err)
+	}
+	if missing, err := srv.DiagnosePath(t.Context(), filepath.Join(dir, "missing")); err != nil || missing.State != "unavailable" {
+		t.Fatalf("missing diagnose = %+v %v, want an unavailable report", missing, err)
+	}
 	view, err := srv.Catalogue(t.Context())
 	if err != nil || view.Generation == nil || view.Generation.ID != gen.ID || len(view.Observations) != 1 ||
 		view.Observations[0].RawRelativePath != "Movie.2024.mkv" {

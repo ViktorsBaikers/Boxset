@@ -89,6 +89,7 @@ export type MappingPrepareBody =
 export type Catalogue = components['schemas']['Catalogue'];
 export type CatalogueGeneration = components['schemas']['Generation'];
 export type CatalogueObservation = components['schemas']['Observation'];
+export type PathReport = components['schemas']['PathReport'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -216,6 +217,17 @@ export async function scanCatalogue(rootPath: string): Promise<CatalogueGenerati
 	let result;
 	try {
 		result = await client.POST('/api/v1/files/catalogue/scan', { body: { rootPath } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function diagnosePath(rootPath: string): Promise<PathReport> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/files/path/diagnose', { body: { rootPath } });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

@@ -2,7 +2,7 @@
 // generated openapi-fetch client to the files routes. No second fetch
 // wrapper is allowed.
 import { afterEach, expect, test } from 'vitest';
-import { catalogue, scanCatalogue } from '../api';
+import { catalogue, diagnosePath, scanCatalogue } from '../api';
 
 const original = globalThis.fetch;
 
@@ -34,4 +34,11 @@ test('catalogue read and scan use the generated files routes', async () => {
 	await scanCatalogue('/media');
 	expect(calls[1]).toMatchObject({ method: 'POST', path: '/api/v1/files/catalogue/scan' });
 	expect(JSON.parse(calls[1].body)).toEqual({ rootPath: '/media' });
+});
+
+test('diagnose posts the path to the generated diagnose route', async () => {
+	const calls = record();
+	await diagnosePath('/media');
+	expect(calls[0]).toMatchObject({ method: 'POST', path: '/api/v1/files/path/diagnose' });
+	expect(JSON.parse(calls[0].body)).toEqual({ rootPath: '/media' });
 });

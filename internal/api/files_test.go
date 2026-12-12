@@ -29,6 +29,10 @@ func (c composedFiles) ScanCatalogue(ctx context.Context, rootPath string) (file
 	return c.svc.Scan(ctx, rootPath)
 }
 
+func (c composedFiles) DiagnosePath(ctx context.Context, rootPath string) (files.PathReport, error) {
+	return c.svc.DiagnosePath(ctx, rootPath)
+}
+
 func filesHTTPServer(t *testing.T, rights ...string) *httptest.Server {
 	t.Helper()
 	dir := t.TempDir()
@@ -101,6 +105,22 @@ func TestM07CatalogueHTTP(t *testing.T) {
 	}
 	if o := byPath["notes.txt"]; o.Kind != "unknown" || o.Classification != "unmatched" {
 		t.Fatalf("notes observation = %+v", o)
+	}
+
+	var report files.PathReport
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/files/path/diagnose", map[string]any{
+		"rootPath": root,
+	}, &report); code != http.StatusOK {
+		t.Fatalf("diagnose = %d %+v", code, report)
+	}
+	if report.State != "available" || report.Case != "sensitive" || report.RootDigest == "" {
+		t.Fatalf("diagnosis = %+v", report)
+	}
+	var unavailable files.PathReport
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/files/path/diagnose", map[string]any{
+		"rootPath": filepath.Join(root, "missing"),
+	}, &unavailable); code != http.StatusOK || unavailable.State != "unavailable" {
+		t.Fatalf("missing diagnosis = %d %+v, want a 200 unavailable report", code, unavailable)
 	}
 
 	// A principal without the manage right is refused before any scan.

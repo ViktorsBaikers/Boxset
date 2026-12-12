@@ -16,6 +16,7 @@ import (
 type FilesService interface {
 	Catalogue(ctx context.Context) (files.Catalogue, error)
 	ScanCatalogue(ctx context.Context, rootPath string) (files.Generation, error)
+	DiagnosePath(ctx context.Context, rootPath string) (files.PathReport, error)
 }
 
 // CatalogueOutput is the active inventory view.
@@ -52,6 +53,37 @@ func (h *handlers) getCatalogue(ctx context.Context, _ *struct{}) (*CatalogueOut
 		return nil, filesProblem(err)
 	}
 	return &CatalogueOutput{Body: view}, nil
+}
+
+// DiagnosePathInput probes one rooted path live.
+type DiagnosePathInput struct {
+	Body struct {
+		RootPath string `json:"rootPath" minLength:"1" maxLength:"2048"`
+	}
+}
+
+// DiagnosePathOutput is the dated route evidence for one path.
+type DiagnosePathOutput struct {
+	Body files.PathReport
+}
+
+func (h *handlers) diagnosePath(ctx context.Context, in *DiagnosePathInput) (*DiagnosePathOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, ok := h.svc.(FilesService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	report, err := svc.DiagnosePath(ctx, in.Body.RootPath)
+	if err != nil {
+		return nil, filesProblem(err)
+	}
+	return &DiagnosePathOutput{Body: report}, nil
 }
 
 func (h *handlers) scanCatalogue(ctx context.Context, in *ScanCatalogueInput) (*ScanCatalogueOutput, error) {
@@ -101,6 +133,17 @@ func filesOperations(h *handlers) []operation {
 		http.StatusServiceUnavailable:  {"draining", "recovering"},
 	}
 	return []operation{
+		{
+			op:       huma.Operation{OperationID: "diagnosePath", Method: http.MethodPost, Path: Prefix + "/files/path/diagnose", Summary: "Diagnose one rooted path", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.diagnosePath) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: map[int][]string{
+				http.StatusBadRequest:          {"body_invalid", "secret_in_url"},
+				http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+				http.StatusForbidden:           {"forbidden"},
+				http.StatusUnprocessableEntity: {"validation_failed"},
+				http.StatusServiceUnavailable:  {"draining", "recovering"},
+			},
+		},
 		{
 			op:       huma.Operation{OperationID: "getCatalogue", Method: http.MethodGet, Path: Prefix + "/files/catalogue", Summary: "Read the active media catalogue", Tags: []string{"files"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getCatalogue) }, class: ClassPrincipal, right: auth.RightLibraryRead,
