@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/base64"
@@ -17,6 +18,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ViktorsBaikers/Boxset/internal/api"
+	"github.com/ViktorsBaikers/Boxset/internal/media"
 )
 
 // The embedded dist is written by `bun --cwd web run build` and only ever inside a runner
@@ -35,7 +39,7 @@ var (
 
 // shellRoutes are the only paths (below the base) that answer with the shell. The SPA's
 // +page.svelte routes must equal this list (TestShellRoutesMatchSPA).
-var shellRoutes = []string{"/", "/setup", "/sign-in", "/settings", "/settings/acquisition", "/settings/files", "/library", "/wanted", "/activity", "/movies/{id}", "/series"}
+var shellRoutes = []string{"/", "/setup", "/sign-in", "/settings", "/settings/acquisition", "/settings/files", "/settings/system", "/library", "/wanted", "/activity", "/movies/{id}", "/series"}
 
 // placeholder is the base the web build is written under (web/vite.config.ts); loading
 // replaces every occurrence with the runtime base.
@@ -285,4 +289,40 @@ func negotiate(accept string, have map[string][]byte) string {
 		}
 	}
 	return ""
+}
+
+// CacheInventory is the CacheService read arm over the attached publisher.
+func (s *Server) CacheInventory(ctx context.Context) (media.CacheInventory, error) {
+	b := s.backend.Load()
+	if b == nil || b.Artwork == nil {
+		return media.CacheInventory{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return media.NewCacheService(b.Artwork).Inventory(ctx)
+}
+
+// SaveCacheCap is the CacheService cap arm.
+func (s *Server) SaveCacheCap(ctx context.Context, capv media.CacheCap) (media.CacheCap, error) {
+	b := s.backend.Load()
+	if b == nil || b.Artwork == nil {
+		return media.CacheCap{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return media.NewCacheService(b.Artwork).SaveCap(capv)
+}
+
+// ClearArtworkCache is the CacheService clear arm.
+func (s *Server) ClearArtworkCache(ctx context.Context) (media.ClearResult, error) {
+	b := s.backend.Load()
+	if b == nil || b.Artwork == nil {
+		return media.ClearResult{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return media.NewCacheService(b.Artwork).Clear(ctx)
+}
+
+// EvictArtworkCache is the CacheService evict arm.
+func (s *Server) EvictArtworkCache(ctx context.Context) (media.EvictResult, error) {
+	b := s.backend.Load()
+	if b == nil || b.Artwork == nil {
+		return media.EvictResult{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return media.NewCacheService(b.Artwork).EvictLRU(ctx)
 }

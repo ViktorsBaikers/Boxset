@@ -95,6 +95,10 @@ export type BinScope = components['schemas']['BinScope'];
 export type BinScopeReport = components['schemas']['BinScopeReport'];
 export type ScanDelta = components['schemas']['ScanDelta'];
 export type InspectionResult = components['schemas']['InspectionResult'];
+export type ArtworkCacheInventory = components['schemas']['CacheInventory'];
+export type ArtworkCacheCap = components['schemas']['CacheCap'];
+export type ArtworkClearResult = components['schemas']['ClearResult'];
+export type ArtworkEvictResult = components['schemas']['EvictResult'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -301,6 +305,50 @@ export async function inspectFile(
 	let result;
 	try {
 		result = await client.POST('/api/v1/files/inspection', { body: { rootPath, relativePath } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function artworkCache(signal?: AbortSignal): Promise<ArtworkCacheInventory> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/artwork/cache', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function saveArtworkCacheCap(cap: ArtworkCacheCap): Promise<ArtworkCacheCap> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/artwork/cache/cap', { body: cap });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function clearArtworkCache(): Promise<ArtworkClearResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/artwork/cache/clear');
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function evictArtworkCache(): Promise<ArtworkEvictResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/artwork/cache/evict');
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
