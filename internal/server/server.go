@@ -34,6 +34,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
+	"github.com/ViktorsBaikers/Boxset/internal/files"
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/identify"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
@@ -105,6 +106,8 @@ type Backend struct {
 	Artwork *media.Publisher
 	// Indexer is the installation's configured source owner.
 	Indexer *indexer.Source
+	// Files is the read-only media catalogue owner. Nil builds it from DB on Attach.
+	Files *files.Service
 	// Grab is the selected-work owner; GrabDrivers builds one configured
 	// download client participant.
 	Grab        *grab.Service
@@ -236,6 +239,9 @@ func (s *Server) Attach(b Backend) {
 	}
 	if b.Posters == nil && b.Metadata != nil && b.DB != nil {
 		b.Posters = media.NewPosterCache(posterSource{metadata: b.Metadata}, posterRights{metadata: b.Metadata}, 64<<20, media.MaxPosterBytes)
+	}
+	if b.Files == nil && b.DB != nil {
+		b.Files = files.New(b.DB, files.Config{})
 	}
 	input := auth.BypassConfig{
 		Enabled:        len(b.LocalBypass) > 0,

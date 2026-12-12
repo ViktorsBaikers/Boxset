@@ -1,0 +1,115 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/danielgtaylor/huma/v2"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/files"
+)
+
+// FilesService is the catalogue capability. The composition supplies it
+// when the files owner is attached; operations refuse recovering without it.
+type FilesService interface {
+	Catalogue(ctx context.Context) (files.Catalogue, error)
+	ScanCatalogue(ctx context.Context, rootPath string) (files.Generation, error)
+}
+
+// CatalogueOutput is the active inventory view.
+type CatalogueOutput struct {
+	Body files.Catalogue
+}
+
+// ScanCatalogueInput starts one bounded rooted inventory.
+type ScanCatalogueInput struct {
+	Body struct {
+		RootPath string `json:"rootPath" minLength:"1" maxLength:"2048"`
+	}
+}
+
+// ScanCatalogueOutput is the sealed generation a scan produced.
+type ScanCatalogueOutput struct {
+	Body files.Generation
+}
+
+func (h *handlers) getCatalogue(ctx context.Context, _ *struct{}) (*CatalogueOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, ok := h.svc.(FilesService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	view, err := svc.Catalogue(ctx)
+	if err != nil {
+		return nil, filesProblem(err)
+	}
+	return &CatalogueOutput{Body: view}, nil
+}
+
+func (h *handlers) scanCatalogue(ctx context.Context, in *ScanCatalogueInput) (*ScanCatalogueOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryManage) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, ok := h.svc.(FilesService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	gen, err := svc.ScanCatalogue(ctx, in.Body.RootPath)
+	if err != nil {
+		return nil, filesProblem(err)
+	}
+	return &ScanCatalogueOutput{Body: gen}, nil
+}
+
+func filesProblem(err error) error {
+	var problem *Problem
+	if errors.As(err, &problem) {
+		return problem
+	}
+	if errors.Is(err, files.ErrRootUnavailable) {
+		return NewProblem(http.StatusUnprocessableEntity, "root_unavailable")
+	}
+	return NewProblem(http.StatusInternalServerError, "internal_error")
+}
+
+// filesOperations registers the read-only catalogue surface: read the last
+// complete inventory, or run one bounded rooted scan that only activates
+// on a complete pass.
+func filesOperations(h *handlers) []operation {
+	readErrors := map[int][]string{
+		http.StatusUnauthorized:       {"unauthenticated", "credential_invalid"},
+		http.StatusForbidden:          {"forbidden"},
+		http.StatusServiceUnavailable: {"draining", "recovering"},
+	}
+	scanErrors := map[int][]string{
+		http.StatusBadRequest:          {"body_invalid", "secret_in_url"},
+		http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+		http.StatusForbidden:           {"forbidden"},
+		http.StatusUnprocessableEntity: {"validation_failed", "root_unavailable"},
+		http.StatusServiceUnavailable:  {"draining", "recovering"},
+	}
+	return []operation{
+		{
+			op:       huma.Operation{OperationID: "getCatalogue", Method: http.MethodGet, Path: Prefix + "/files/catalogue", Summary: "Read the active media catalogue", Tags: []string{"files"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getCatalogue) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: readErrors,
+		},
+		{
+			op:       huma.Operation{OperationID: "scanCatalogue", Method: http.MethodPost, Path: Prefix + "/files/catalogue/scan", Summary: "Scan one rooted tree into the catalogue", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.scanCatalogue) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: scanErrors,
+		},
+	}
+}

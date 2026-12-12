@@ -18,6 +18,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
+	"github.com/ViktorsBaikers/Boxset/internal/files"
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/identify"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
@@ -60,6 +61,7 @@ type Effects struct {
 	Identify *identify.Importer
 	Log      *slog.Logger
 	Decision *decision.Engine
+	Files    *files.Service
 }
 
 // NewEffects builds the composition around an open store and the installation's
@@ -334,6 +336,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Placer:   placer,
 		Identify: importer,
 		Log:      log,
+		Files:    files.New(db, files.Config{}),
 		Decision: engine,
 	}, nil
 }

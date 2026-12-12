@@ -54,13 +54,21 @@ type migration struct {
 	sha256  string
 }
 
-// migrationSet is the embedded migrations in version order, 1, 2, ... without a gap.
+// migrationSet is the embedded migrations in strictly increasing version
+// order. Versions are allocated per workspace, so the sequence may carry
+// gaps owned by other workspaces not yet built in this tree (27-33 before
+// 34); a gap is never renumbered away.
 type migrationSet struct {
 	src  fs.FS
 	list []migration
 }
 
-func (s *migrationSet) max() int64 { return int64(len(s.list)) }
+func (s *migrationSet) max() int64 {
+	if len(s.list) == 0 {
+		return 0
+	}
+	return s.list[len(s.list)-1].version
+}
 
 // loadMigrations reads every NNNNN_name.sql file of src. A file is refused when
 // its version breaks the sequence or it asks for NO TRANSACTION: a migration
@@ -78,8 +86,12 @@ func loadMigrations(src fs.FS) (*migrationSet, error) {
 		}
 		digits, _, ok := strings.Cut(name, "_")
 		version, err := strconv.ParseInt(digits, 10, 64)
-		if !ok || len(digits) != 5 || strings.Trim(digits, "0123456789") != "" || err != nil || version != set.max()+1 {
-			return nil, fmt.Errorf("store: migration file %q: want NNNNN_name.sql with the versions 1, 2, ... in order", name)
+		prev := int64(0)
+		if len(set.list) > 0 {
+			prev = set.list[len(set.list)-1].version
+		}
+		if !ok || len(digits) != 5 || strings.Trim(digits, "0123456789") != "" || err != nil || version <= prev {
+			return nil, fmt.Errorf("store: migration file %q: want NNNNN_name.sql with strictly increasing versions", name)
 		}
 		body, err := fs.ReadFile(src, name)
 		if err != nil {
@@ -588,7 +600,20 @@ func verifyRecorded(ctx context.Context, tx *sql.Tx, set *migrationSet, hs *hash
 	if top > set.max() {
 		return fmt.Errorf("%w: the file records version %d, this binary embeds up to %d", ErrSchemaNewer, top, set.max())
 	}
-	for v := int64(1); v <= top; v++ {
+	embedded := make(map[int64]bool, len(set.list))
+	for _, m := range set.list {
+		embedded[m.version] = true
+	}
+	for v := range applied {
+		if !embedded[v] {
+			return fmt.Errorf("%w: migration %d is applied but not embedded in this binary", ErrSchemaMismatch, v)
+		}
+	}
+	for _, m := range set.list {
+		v := m.version
+		if v > top {
+			break
+		}
 		got, hashed := hashes[v]
 		switch {
 		case !applied[v] && !hashed:

@@ -491,9 +491,13 @@ func TestMigrationHashes(t *testing.T) {
 	slices.Sort(files)
 	var wantRows []string
 	wantVersions := []string{"0"}
-	for i, f := range files {
-		wantRows = append(wantRows, fmt.Sprintf("%d|%s", i+1, fileSHA(t, f)))
-		wantVersions = append(wantVersions, fmt.Sprint(i+1))
+	for _, f := range files {
+		version, err := strconv.Atoi(filepath.Base(f)[:5])
+		if err != nil {
+			t.Fatalf("migration file %q: %v", f, err)
+		}
+		wantRows = append(wantRows, fmt.Sprintf("%d|%s", version, fileSHA(t, f)))
+		wantVersions = append(wantVersions, fmt.Sprint(version))
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -782,12 +786,10 @@ func TestNoTransactionRejected(t *testing.T) {
 func TestMigrationFileNames(t *testing.T) {
 	body := &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 1;\n")}
 	bad := map[string]fstest.MapFS{
-		"gap":         {"00002_a.sql": body},
 		"short":       {"1_a.sql": body},
 		"not digits":  {"0000a_a.sql": body},
 		"no name":     {"00001.sql": body},
 		"duplicate":   {"00001_a.sql": body, "00001_b.sql": body},
-		"second gap":  {"00001_a.sql": body, "00003_c.sql": body},
 		"empty":       {},
 		"only others": {"README.md": body},
 	}
@@ -799,6 +801,12 @@ func TestMigrationFileNames(t *testing.T) {
 	set, err := loadMigrations(fstest.MapFS{"00001_a.sql": body, "00002_b.sql": body, "notes.txt": body})
 	if err != nil || set.max() != 2 {
 		t.Fatalf("loadMigrations of a clean set = %+v, %v; want two migrations", set, err)
+	}
+	// Allocated gaps (versions owned by workspaces not yet built in this
+	// tree) load in strictly increasing order; max is the last version.
+	set, err = loadMigrations(fstest.MapFS{"00001_a.sql": body, "00026_b.sql": body, "00034_c.sql": body})
+	if err != nil || set.max() != 34 {
+		t.Fatalf("loadMigrations of a gapped set = %+v, %v; want max 34", set, err)
 	}
 }
 
@@ -1004,8 +1012,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 26 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 26", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 34 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 34", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -3981,12 +3989,12 @@ func TestIndexerKindsBreadthMigration(t *testing.T) {
 	}
 	defer closeIt(t, next)
 	kept := map[string]string{
-		`SELECT id, kind, name FROM indexer_config ORDER BY id`:             "1|newznab|News\n2|btn|BTN Source",
-		`SELECT source_id, representation, payload FROM indexer_capability`: "2|btn|{}",
-		`SELECT source_id, state FROM indexer_status`:                       "1|ok",
-		`SELECT id, source_id, state FROM indexer_search`:                   "1|1|complete",
-		`SELECT id, source_id, search_id, name FROM release_cache`:          "1|1|1|Release.One",
-		`SELECT id, kind, locator FROM release_artifact ORDER BY id`:          "1|magnet|https://peer.test/download.php?id=1",
+		`SELECT id, kind, name FROM indexer_config ORDER BY id`:                                                                                   "1|newznab|News\n2|btn|BTN Source",
+		`SELECT source_id, representation, payload FROM indexer_capability`:                                                                       "2|btn|{}",
+		`SELECT source_id, state FROM indexer_status`:                                                                                             "1|ok",
+		`SELECT id, source_id, state FROM indexer_search`:                                                                                         "1|1|complete",
+		`SELECT id, source_id, search_id, name FROM release_cache`:                                                                                "1|1|1|Release.One",
+		`SELECT id, kind, locator FROM release_artifact ORDER BY id`:                                                                              "1|magnet|https://peer.test/download.php?id=1",
 		`SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'indexer_config' AND name NOT LIKE 'sqlite_autoindex%' ORDER BY name`: "indexer_config_enabled",
 	}
 	for query, want := range kept {
@@ -4024,4 +4032,108 @@ func TestIndexerKindsBreadthMigration(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestM07Schema proves migration 00034 applies over a populated version-26
+// store across the allocated 27-33 gap: earlier rows survive, the
+// catalogue tables and their constraints land, and a plain reopen verifies
+// the gapped history. A fresh store reaches the same head directly.
+func TestM07Schema(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	old := mustOpenSet(t, path, Options{}, migrationsThrough(t, 26))
+	if err := old.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO indexer_config
+			(id, key, name, kind, base_url, api_path, secret_id, enabled, priority, config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+			VALUES (1, 'news', 'News', 'newznab', 'https://peer.test', '/api', 1, 1, 5, 1, 1, 100, 3600, 10, 3600, 10, 10)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, old)
+
+	backup := 0
+	next, err := Open(ctx, path, Options{BeforeMigrate: anyBackup(&backup)})
+	if err != nil {
+		t.Fatalf("26->34: %v", err)
+	}
+	if backup != 1 {
+		t.Fatalf("pre-migration backup calls = %d, want 1", backup)
+	}
+	if err := next.Write(ctx, func(tx *sql.Tx) error {
+		var kept string
+		if err := tx.QueryRowContext(ctx, `SELECT kind FROM indexer_config WHERE id = 1`).Scan(&kept); err != nil {
+			return err
+		}
+		if kept != "newznab" {
+			return fmt.Errorf("populated row lost across 00034: kind = %q", kept)
+		}
+		for _, table := range []string{"file_catalogue_generation", "file_observation"} {
+			var name string
+			if err := tx.QueryRowContext(ctx, `SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?`, table).Scan(&name); err != nil {
+				return fmt.Errorf("table %s missing after 00034: %w", table, err)
+			}
+		}
+		// FK: an observation cannot name a generation that does not exist.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO file_observation
+			(generation_id, raw_relative_path, path_key, size_bytes, mtime_ns, kind, classification, observed_at)
+			VALUES (99, 'x.mkv', 'x.mkv', 1, 1, 'media', 'candidate', 1)`); err == nil {
+			return errors.New("observation with a dangling generation accepted")
+		}
+		// CHECK: negative sizes are refused.
+		res, err := tx.ExecContext(ctx, `INSERT INTO file_catalogue_generation (root_path, state, created_at) VALUES ('/media', 'staging', 1)`)
+		if err != nil {
+			return err
+		}
+		genID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO file_observation
+			(generation_id, raw_relative_path, path_key, size_bytes, mtime_ns, kind, classification, observed_at)
+			VALUES (?, 'x.mkv', 'x.mkv', -1, 1, 'media', 'candidate', 1)`, genID); err == nil {
+			return errors.New("negative size accepted")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO file_observation
+			(generation_id, raw_relative_path, path_key, size_bytes, mtime_ns, kind, classification, observed_at)
+			VALUES (?, 'x.mkv', 'x.mkv', 1, 1, 'media', 'candidate', 1)`, genID); err != nil {
+			return err
+		}
+		// UNIQUE(generation,path): the replay identity is per generation.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO file_observation
+			(generation_id, raw_relative_path, path_key, size_bytes, mtime_ns, kind, classification, observed_at)
+			VALUES (?, 'x.mkv', 'x.mkv', 1, 1, 'media', 'candidate', 1)`, genID); err == nil {
+			return errors.New("duplicate generation+path accepted")
+		}
+		// Sealed generations are immutable: seal, then insert must refuse.
+		if _, err := tx.ExecContext(ctx, `UPDATE file_catalogue_generation SET state = 'complete', completed_at = 2 WHERE id = ?`, genID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO file_observation
+			(generation_id, raw_relative_path, path_key, size_bytes, mtime_ns, kind, classification, observed_at)
+			VALUES (?, 'y.mkv', 'y.mkv', 1, 1, 'media', 'candidate', 1)`, genID); err == nil || !strings.Contains(err.Error(), "sealed") {
+			return fmt.Errorf("insert into sealed generation err = %v, want trigger refusal", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plain reopen: the gapped history (26 then 34) verifies as recorded.
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatalf("reopen across the allocated gap: %v", err)
+	}
+	closeIt(t, reopened)
+
+	// A fresh store applies the full chain including 00034 directly.
+	freshPath := filepath.Join(t.TempDir(), "fresh.db")
+	fresh, err := Open(ctx, freshPath, Options{})
+	if err != nil {
+		t.Fatalf("fresh open: %v", err)
+	}
+	closeIt(t, fresh)
 }

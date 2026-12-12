@@ -86,6 +86,9 @@ export type ScopePreviewBody =
 	paths['/api/v1/series/{id}/scope/preview']['post']['requestBody']['content']['application/json'];
 export type MappingPrepareBody =
 	paths['/api/v1/series/{id}/mapping/preview']['post']['requestBody']['content']['application/json'];
+export type Catalogue = components['schemas']['Catalogue'];
+export type CatalogueGeneration = components['schemas']['Generation'];
+export type CatalogueObservation = components['schemas']['Observation'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -191,6 +194,28 @@ export async function updateProfile(name: string, patch: ProfilePatch): Promise<
 			params: { path: { name } },
 			body: patch
 		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function catalogue(signal?: AbortSignal): Promise<Catalogue> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/files/catalogue', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function scanCatalogue(rootPath: string): Promise<CatalogueGeneration> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/files/catalogue/scan', { body: { rootPath } });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
