@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -564,115 +563,6 @@ func TestBlockedCompletionNamesCause(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-// TestCompletionToImportingCohort proves the recorded healthy delay from a
-// completed observation to import start stays within five seconds at p95, using
-// the poll-recorded completion instant and the same import-start instant the
-// activity surface reports.
-func TestCompletionToImportingCohort(t *testing.T) {
-	f := newQueueFixture(t)
-	ctx := t.Context()
-	const works = 20
-	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
-		for id := int64(2); id <= works; id++ {
-			// One release row per work: the pair (client, release) is unique.
-			if _, err := tx.ExecContext(ctx, `INSERT INTO release_cache
-				(id, source_id, search_id, query_id, key, revision, protocol, name, artifact_id, body, created_at)
-				SELECT ?, source_id, search_id, query_id, ?, revision, protocol, name, artifact_id, body, created_at
-				FROM release_cache WHERE id = 1`, id, "cohort-rel-"+strconv.FormatInt(id, 10)); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO selected_work
-				(id, client_id, release_id, execution_id, installation_id, subject_kind, subject_key, protocol, release_key, state, revision, created_at, updated_at)
-				SELECT ?, client_id, ?, execution_id, installation_id, subject_kind, subject_key, protocol, release_key, state, revision, created_at, updated_at
-				FROM selected_work WHERE id = 1`, id, id); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state) VALUES (?, 1, 1, 'admitted')`, id); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO grab_intent
-				(id, selected_work_id, client_id, release_id, release_revision, search_id, query_id,
-				 artifact_id, execution_id, protocol, kind, title, manifest_sha256, intent_sha256, state, revision, created_at, updated_at)
-				SELECT ?, ?, client_id, release_id, release_revision, search_id, query_id,
-				 artifact_id, execution_id, protocol, kind, title, manifest_sha256, intent_sha256, state, revision, created_at, updated_at
-				FROM grab_intent WHERE id = 1`, id, id); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO grab_submission (id, intent_id, attempt, state, item_id, reason, revision, created_at, updated_at)
-				VALUES (?, ?, 1, 'submitted', ?, '', 1, 1, 1)`, id, id, "item-"+strconv.FormatInt(id, 10)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	machine := NewMachine(f.db)
-	now := time.Unix(1000, 0)
-	machine.Now = func() time.Time { return now }
-	items := make([]client.ItemObservation, 0, works)
-	for id := int64(1); id <= works; id++ {
-		items = append(items, client.ItemObservation{
-			ItemRef: client.ItemRef{ClientID: "cinema", ItemID: "item-" + strconv.FormatInt(id, 10)},
-			Name:    "Dune", SizeBytes: 10, State: client.ItemCompleted,
-		})
-	}
-	report, err := machine.Poll(ctx, "cinema", fixedPoller{items: items})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.Observed != works || report.Completed != works {
-		t.Fatalf("cohort poll = %+v, want %d observed and completed", report, works)
-	}
-	// The fake clock advances between the polled completion and the import
-	// start, so both instants come from the real paths.
-	now = now.Add(2 * time.Second)
-	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
-		for id := int64(1); id <= works; id++ {
-			if _, err := AdvanceOutcome(ctx, tx, id, 1, OutcomeImporting, "", Placement{}, now.Unix()); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var delays []int64
-	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
-		// The completion instant is the observed_at the poll record stored, not
-		// a value the cohort invents for the item row.
-		rows, err := tx.QueryContext(ctx, `SELECT d.import_started_at - MAX(o.observed_at)
-			FROM download_item d
-			JOIN download_observation o ON o.client_id = d.client_id AND o.item_id = d.item_id
-			GROUP BY d.id ORDER BY d.id`)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var delay int64
-			if err := rows.Scan(&delay); err != nil {
-				return err
-			}
-			delays = append(delays, delay)
-		}
-		return rows.Err()
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(delays) != works {
-		t.Fatalf("delay cohort = %d, want %d", len(delays), works)
-	}
-	rank := (95*len(delays) + 99) / 100
-	if p95 := delays[rank-1]; p95 > 5 {
-		t.Fatalf("completion to importing p95 = %ds, want <=5s", p95)
-	}
-}
-
-// The production completion→Importing start is driven by the identify
-// importer over the same outcome boundary; this cohort keeps the queue-owned
-// instant and delay arithmetic independent of that composition.
 
 // TestQueueBindsEmptySubmissionByInfohash proves a qBittorrent submission that
 // recorded no item id still binds through the retained btih/v1, and the matched

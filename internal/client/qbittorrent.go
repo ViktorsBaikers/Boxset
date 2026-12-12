@@ -59,6 +59,12 @@ func (q *QBittorrent) cookieCredential() *outbound.Credential {
 func (q *QBittorrent) login(ctx context.Context) error {
 	q.loginMu.Lock()
 	defer q.loginMu.Unlock()
+	return q.loginLocked(ctx)
+}
+
+// loginLocked is login with loginMu already held, so renew can clear a refused
+// cookie and log in without dropping the serialization between the two.
+func (q *QBittorrent) loginLocked(ctx context.Context) error {
 	q.mu.Lock()
 	cookie := q.cookie
 	q.mu.Unlock()
@@ -103,11 +109,14 @@ func (q *QBittorrent) authenticated(ctx context.Context, op outbound.Op) (outbou
 	}
 	op.Target = q.target()
 	op.Target.Credential = q.cookieCredential()
+	q.mu.Lock()
+	refused := q.cookie
+	q.mu.Unlock()
 	response, err := q.http.Do(ctx, op, nil)
 	if !authRefused(err) {
 		return response, err
 	}
-	if err := q.renew(ctx); err != nil {
+	if err := q.renew(ctx, refused); err != nil {
 		return outbound.Response{}, err
 	}
 	op.Target = q.target()
@@ -115,13 +124,19 @@ func (q *QBittorrent) authenticated(ctx context.Context, op outbound.Op) (outbou
 	return q.http.Do(ctx, op, nil)
 }
 
-// renew clears the refused session cookie and logs in once. loginMu serializes concurrent
-// renewals into one physical login.
-func (q *QBittorrent) renew(ctx context.Context) error {
+// renew drops the refused cookie only if it is still the cached one — a
+// concurrent renewal may already have installed a fresh session, which must
+// survive — then logs in once. loginMu serializes concurrent renewals into one
+// physical login.
+func (q *QBittorrent) renew(ctx context.Context, refused string) error {
+	q.loginMu.Lock()
+	defer q.loginMu.Unlock()
 	q.mu.Lock()
-	q.cookie = ""
+	if q.cookie == refused {
+		q.cookie = ""
+	}
 	q.mu.Unlock()
-	return q.login(ctx)
+	return q.loginLocked(ctx)
 }
 
 // authRefused reports an outbound auth refusal, so a cached session is replaced

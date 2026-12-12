@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -307,6 +309,86 @@ func TestQBittorrentExpiredCookie(t *testing.T) {
 	}
 	if len(seen) != 2 || seen[0] != "SID=session-1" || seen[1] != "SID=session-2" {
 		t.Fatalf("version cookies = %v, want the refused SID then the fresh one", seen)
+	}
+}
+
+func TestQBittorrentConcurrentRenewSingleLogin(t *testing.T) {
+	const consumers = 8
+	var mu sync.Mutex
+	logins, arrivals, successes := 0, 0, 0
+	allArrived := make(chan struct{})
+	freshReady := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			mu.Lock()
+			logins++
+			value := fmt.Sprintf("session-%d", logins)
+			first := logins == 1
+			mu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: value})
+			_, _ = io.WriteString(w, "Ok.")
+			if first {
+				close(freshReady)
+			}
+		case "/api/v2/app/version":
+			if r.Header.Get("Cookie") == "SID=expired" {
+				mu.Lock()
+				arrivals++
+				n := arrivals
+				if n == consumers {
+					close(allArrived)
+				}
+				mu.Unlock()
+				if n == 1 {
+					select {
+					case <-allArrived:
+					case <-time.After(5 * time.Second):
+					}
+				} else {
+					select {
+					case <-freshReady:
+					case <-time.After(5 * time.Second):
+					}
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			mu.Lock()
+			successes++
+			mu.Unlock()
+			_, _ = io.WriteString(w, "v5.0.0")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	driver := newQbitDriver(t, server, map[string][]byte{"username": []byte("admin"), "password": []byte("s3cret")})
+	driver.mu.Lock()
+	driver.cookie = "SID=expired"
+	driver.mu.Unlock()
+
+	errs := make(chan error, consumers)
+	for i := range consumers {
+		op := outbound.Op{
+			Name:   fmt.Sprintf("qbittorrent.version.consumer-%d", i),
+			Method: http.MethodGet,
+			URL:    &url.URL{Scheme: driver.cfg.OriginScheme, Host: net.JoinHostPort(driver.cfg.OriginHost, strconv.Itoa(driver.cfg.OriginPort)), Path: "/api/v2/app/version"},
+			Safe:   true,
+		}
+		go func() { _, err := driver.authenticated(context.Background(), op); errs <- err }()
+	}
+	for range consumers {
+		if err := <-errs; err != nil {
+			t.Errorf("concurrent refused consumer: %v", err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if logins != 1 || arrivals != consumers || successes != consumers {
+		t.Fatalf("logins=%d arrivals=%d successes=%d, want 1 physical login for %d concurrent refused consumers, all retried successfully",
+			logins, arrivals, successes, consumers)
 	}
 }
 
