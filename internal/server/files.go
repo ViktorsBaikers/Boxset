@@ -54,6 +54,15 @@ func (s *Server) Excludes(scope files.BinScope, candidate string) (bool, bool) {
 	return b.Files.Excludes(scope, candidate)
 }
 
+// Verify is the FilesService verification arm: one bounded complete scan.
+func (s *Server) Verify(ctx context.Context, rootPath string) (files.ScanDelta, error) {
+	b := s.backend.Load()
+	if b == nil || b.Files == nil {
+		return files.ScanDelta{}, api.NewProblem(503, "recovering")
+	}
+	return b.Files.Verify(ctx, rootPath)
+}
+
 // ScanCatalogue is the FilesService scan arm: one bounded rooted inventory
 // that only activates on a complete pass.
 func (s *Server) ScanCatalogue(ctx context.Context, rootPath string) (files.Generation, error) {

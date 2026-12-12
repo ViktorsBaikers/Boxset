@@ -191,6 +191,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/scan/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify one rooted tree with a bounded complete scan */
+        post: operations["verifyCatalogue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files/transfer/preview": {
         parameters: {
             query?: never;
@@ -2614,6 +2631,24 @@ export interface components {
         ScanCatalogueInputBody: {
             rootPath: string;
         };
+        ScanDelta: {
+            added: string[] | null;
+            changed: string[] | null;
+            coverageComplete: boolean;
+            /** Format: int64 */
+            enumerated: number;
+            generation: components["schemas"]["Generation"];
+            missing: string[] | null;
+            /** Format: int64 */
+            probeSkippedUnchanged: number;
+            /** Format: int64 */
+            probed: number;
+            state: string;
+            /** Format: int64 */
+            statted: number;
+            /** Format: int64 */
+            unchanged: number;
+        };
         ScopeApplyBody: {
             /** Format: int64 */
             expectedRevision: number;
@@ -3009,6 +3044,9 @@ export interface components {
             expectedRevision: number;
             /** @enum {string} */
             role?: "admin" | "member" | "viewer";
+        };
+        VerifyCatalogueInputBody: {
+            rootPath: string;
         };
         WorkView: {
             clientId: string;
@@ -3872,6 +3910,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PathReport"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    verifyCatalogue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VerifyCatalogueInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScanDelta"];
                 };
             };
             /** @description Bad Request */

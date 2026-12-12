@@ -20,6 +20,7 @@ type FilesService interface {
 	PreviewTransfer(ctx context.Context, in files.AdmissionInput) (files.TransferPreview, error)
 	ResolveBinScope(ctx context.Context, in files.BinScopeInput) (files.BinScope, error)
 	Excludes(scope files.BinScope, candidate string) (bool, bool)
+	Verify(ctx context.Context, rootPath string) (files.ScanDelta, error)
 }
 
 // CatalogueOutput is the active inventory view.
@@ -219,6 +220,37 @@ func (h *handlers) resolveBinScope(ctx context.Context, in *BinScopeInput) (*Bin
 	return &BinScopeOutput{Body: report}, nil
 }
 
+// VerifyCatalogueInput runs one bounded complete verification scan.
+type VerifyCatalogueInput struct {
+	Body struct {
+		RootPath string `json:"rootPath" minLength:"1" maxLength:"2048"`
+	}
+}
+
+// VerifyCatalogueOutput is the verified delta of the pass.
+type VerifyCatalogueOutput struct {
+	Body files.ScanDelta
+}
+
+func (h *handlers) verifyCatalogue(ctx context.Context, in *VerifyCatalogueInput) (*VerifyCatalogueOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryManage) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, ok := h.svc.(FilesService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	delta, err := svc.Verify(ctx, in.Body.RootPath)
+	if err != nil {
+		return nil, filesProblem(err)
+	}
+	return &VerifyCatalogueOutput{Body: delta}, nil
+}
+
 // filesOperations registers the read-only catalogue surface: read the last
 // complete inventory, or run one bounded rooted scan that only activates
 // on a complete pass.
@@ -236,6 +268,11 @@ func filesOperations(h *handlers) []operation {
 		http.StatusServiceUnavailable:  {"draining", "recovering"},
 	}
 	return []operation{
+		{
+			op:       huma.Operation{OperationID: "verifyCatalogue", Method: http.MethodPost, Path: Prefix + "/files/scan/verify", Summary: "Verify one rooted tree with a bounded complete scan", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.verifyCatalogue) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: scanErrors,
+		},
 		{
 			op:       huma.Operation{OperationID: "resolveBinScope", Method: http.MethodPost, Path: Prefix + "/files/bin/scope", Summary: "Resolve the actual bin scope for one root", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.resolveBinScope) }, class: ClassPrincipal, right: auth.RightLibraryRead,

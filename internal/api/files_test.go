@@ -45,6 +45,10 @@ func (c composedFiles) Excludes(scope files.BinScope, candidate string) (bool, b
 	return c.svc.Excludes(scope, candidate)
 }
 
+func (c composedFiles) Verify(ctx context.Context, rootPath string) (files.ScanDelta, error) {
+	return c.svc.Verify(ctx, rootPath)
+}
+
 func filesHTTPServer(t *testing.T, rights ...string) *httptest.Server {
 	t.Helper()
 	dir := t.TempDir()
@@ -172,6 +176,21 @@ func TestM07CatalogueHTTP(t *testing.T) {
 		if w.RuntimeProved {
 			t.Fatalf("reader witness %+v claims runtime proof", w)
 		}
+	}
+
+	var delta files.ScanDelta
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/files/scan/verify", map[string]any{
+		"rootPath": root,
+	}, &delta); code != http.StatusOK {
+		t.Fatalf("verify = %d %+v", code, delta)
+	}
+	if delta.State != "complete" || !delta.CoverageComplete || delta.Enumerated != 2 || delta.Statted != 2 {
+		t.Fatalf("verify delta = %+v, want complete coverage of both files", delta)
+	}
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/files/scan/verify", map[string]any{
+		"rootPath": root,
+	}, &delta); code != http.StatusOK || delta.Probed != 0 || delta.ProbeSkipped != 2 {
+		t.Fatalf("re-verify = %d %+v, want all probes skipped unchanged", code, delta)
 	}
 
 	// A principal without the manage right is refused before any scan.
