@@ -2094,6 +2094,21 @@ export interface components {
             receipt: components["schemas"]["Receipt"];
             reconciling?: boolean;
         };
+        HandoffProjection: {
+            /** Format: int64 */
+            ageSeconds: number;
+            clientId: string;
+            /** Format: int64 */
+            createdAt: number;
+            downstreamState: string;
+            /** Format: int64 */
+            id: number;
+            kind: string;
+            /** Format: int64 */
+            objectCount: number;
+            reason?: string;
+            state: string;
+        };
         HistoryEntry: {
             /** Format: int64 */
             createdAt: number;
@@ -3065,6 +3080,8 @@ export interface components {
             updatedAt: number;
         };
         QueuePage: {
+            handoffMore?: boolean;
+            handoffs?: components["schemas"]["HandoffProjection"][] | null;
             items: components["schemas"]["QueueItem"][] | null;
             more: boolean;
             review?: components["schemas"]["QueueReview"][] | null;
@@ -3094,6 +3111,8 @@ export interface components {
         };
         Receipt: {
             clientId: string;
+            /** Format: int64 */
+            handoffId?: number;
             /** Format: int64 */
             intentId: number;
             itemId?: string;
@@ -7602,10 +7621,12 @@ export interface operations {
                 libraryId?: number;
                 kind?: "movie" | "series";
                 language: string;
-                sort?: "title";
+                sort?: "monitored" | "title" | "studio" | "quality-profile" | "added" | "year" | "cinemas" | "digital" | "physical" | "release-date" | "tmdb-rating" | "imdb-rating" | "rotten-tomatoes-rating" | "trakt-rating" | "popularity" | "path" | "size" | "certification" | "original-title" | "original-language" | "tags" | "collection" | "runtime" | "minimum-availability" | "status-bar" | "release-groups";
                 direction?: "asc" | "desc";
                 /** @description Literal title or alias search. One or two codepoints after normalization use exact/prefix matching. */
                 q?: string;
+                /** @description Bounded JSON predicate document over the closed 33-property movie matrix. */
+                filter?: string;
                 cursor?: string;
             };
             header?: never;

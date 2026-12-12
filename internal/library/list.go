@@ -353,6 +353,8 @@ type browseQuery struct {
 	sort      string
 	desc      bool
 	term      string
+	filter    parsedFilter
+	spec      sortSpec
 }
 
 const qBrowseFrom = `
@@ -370,19 +372,19 @@ const qBrowseFromSearch = `
 	FROM title t
 	JOIN slot s ON s.title_id = t.id AND s.is_primary = 1
 	JOIN title_rollup r ON r.title_id = t.id AND r.slot_id = s.id
-	JOIN title_collation c ON c.title_id = t.id AND c.language = ?
+	JOIN title_collation c ON c.title_id = t.id AND c.language = ?1
 	JOIN (%s) m ON m.title_id = t.id
 	WHERE t.kind = 'movie'
-	  AND (? = 0 OR EXISTS (SELECT 1 FROM library_title lt WHERE lt.library_id = ? AND lt.title_id = t.id))
-	  AND (? = '' OR t.kind = ?)`
+	  AND (?2 = 0 OR EXISTS (SELECT 1 FROM library_title lt WHERE lt.library_id = ?2 AND lt.title_id = t.id))
+	  AND (?3 = '' OR t.kind = ?3)%s`
 
 // qBrowseSearchSource selects the matching canonical title ids for one
 // normalized term. The caller binds the short prefix range or the literal
 // phrase form.
-const qBrowseSearchSource = `SELECT title_id FROM title_search_short WHERE prefix = ?`
+const qBrowseSearchSource = `SELECT title_id FROM title_search_short WHERE prefix = ?4`
 
 const qBrowseSearchSourceLiteral = `SELECT rowid AS title_id FROM title_search_fts
-	WHERE title_search_fts MATCH ?`
+	WHERE title_search_fts MATCH ?4`
 
 const qBrowseTotal = `SELECT count(*)` + qBrowseFrom
 
@@ -391,21 +393,47 @@ const qBrowsePageSelect = `SELECT t.id, t.metadata_id, t.kind, t.name, t.name_un
 	r.spine, r.spine_full, r.spine_omitted, c.sort_key, c.desc_key, c.name_missing`
 
 // browseFromSearch returns the search-aware source and its bound values in
-// placeholder order: language, search term(s), library id twice, kind twice.
+// placeholder order: language, library id, kind, search term, filter values.
 func browseFromSearch(q browseQuery) (string, []any) {
 	var source string
-	var search []any
+	var termVal any
 	if searchtext.Short(q.term) {
 		source = qBrowseSearchSource
-		search = []any{q.term}
+		termVal = q.term
 	} else {
 		source = qBrowseSearchSourceLiteral
-		search = []any{ftsPhrase(q.term)}
+		termVal = ftsPhrase(q.term)
 	}
-	args := []any{q.language}
-	args = append(args, search...)
-	args = append(args, int64(q.libraryID), int64(q.libraryID), q.kind, q.kind)
-	return fmt.Sprintf(qBrowseFromSearch, source), args
+	args := []any{q.language, int64(q.libraryID), q.kind, termVal}
+	args = append(args, q.filter.args...)
+	return fmt.Sprintf(qBrowseFromSearch, source, q.filter.where), args
+}
+
+// sortSpecOf resolves the normalized sort; a zero browseQuery is title.
+func (q browseQuery) sortSpecOf() sortSpec {
+	if spec, ok := browseSorts[q.sort]; ok {
+		return spec
+	}
+	return browseSorts[browseSortTitle]
+}
+
+// baseArgs is the bound prefix every browse statement shares: language,
+// library, kind, then the search term when present, then filter values.
+func (q browseQuery) baseArgs() []any {
+	args := []any{q.language, int64(q.libraryID), q.kind}
+	if q.term != "" {
+		args = append(args, q.term)
+	}
+	return append(args, q.filter.args...)
+}
+
+// nextPlaceholder is the first free placeholder index after the base args.
+func (q browseQuery) nextPlaceholder() int {
+	n := 4 + len(q.filter.args)
+	if q.term != "" {
+		n++
+	}
+	return n
 }
 
 // Browse returns one language-ordered page of canonical titles from one read
@@ -473,7 +501,8 @@ func (l *Library) Browse(ctx context.Context, in BrowseQuery) (BrowsePage, error
 		}
 		var total int64
 		if q.term == "" {
-			if err := tx.QueryRowContext(ctx, qBrowseTotal, q.language, int64(q.libraryID), q.kind).Scan(&total); err != nil {
+			args := q.baseArgs()
+			if err := tx.QueryRowContext(ctx, qBrowseTotal+q.filter.where, args...).Scan(&total); err != nil {
 				return err
 			}
 		} else {
@@ -482,7 +511,7 @@ func (l *Library) Browse(ctx context.Context, in BrowseQuery) (BrowsePage, error
 				return err
 			}
 		}
-		items, keys, more, err := browseRows(ctx, tx, q, after, afterKey, in.After != nil)
+		items, keys, nulls, more, err := browseRows(ctx, tx, q, after, afterKey, in.After != nil)
 		if err != nil {
 			return err
 		}
@@ -494,13 +523,17 @@ func (l *Library) Browse(ctx context.Context, in BrowseQuery) (BrowsePage, error
 		}
 		if more && len(items) > 0 {
 			last := len(items) - 1
+			missing := b2i(items[last].NameUnavailable)
+			if q.sortSpecOf().kind != "title" {
+				missing = b2i(nulls[last])
+			}
 			page.Next = encodeBrowseCursor(browseCursor{
 				V: browseContract, Projection: browseProjectionVersion, Query: fingerprint,
 				InstallID: installID, RestoreEpoch: epoch, SchemaVersion: store.SchemaVersion,
 				CollectionRevision: revision,
 				Key:                base64.RawURLEncoding.EncodeToString(keys[last]),
 				ID:                 int64(items[last].ID),
-				Missing:            b2i(items[last].NameUnavailable),
+				Missing:            missing,
 			})
 		}
 		return nil
@@ -531,13 +564,14 @@ func (in BrowseQuery) normalize() (browseQuery, error) {
 	if q.kind != "" && q.kind != kindMovie {
 		return browseQuery{}, invalid("kind", `must be "movie" while the series projection is deferred`)
 	}
-	switch q.sort {
-	case "":
+	if q.sort == "" {
 		q.sort = browseSortTitle
-	case browseSortTitle:
-	default:
-		return browseQuery{}, invalid("sort", `must be "title"`)
 	}
+	spec, ok := browseSorts[q.sort]
+	if !ok {
+		return browseQuery{}, invalid("sort", "must be one of the 26 movie sorts")
+	}
+	q.spec = spec
 	term, err := searchtext.NormalizeQuery(in.Q)
 	if in.Q == "" {
 		term, err = "", nil
@@ -546,6 +580,15 @@ func (in BrowseQuery) normalize() (browseQuery, error) {
 		return browseQuery{}, invalid("q", "must be 1-128 bytes of searchable text")
 	}
 	q.term = term
+	filterBase := 4
+	if term != "" {
+		filterBase++
+	}
+	filter, err := parseFilter(in.Filter, filterBase)
+	if err != nil {
+		return browseQuery{}, err
+	}
+	q.filter = filter
 	language, err := resolveLanguage(in.Language)
 	if err != nil {
 		return browseQuery{}, err
@@ -555,7 +598,7 @@ func (in BrowseQuery) normalize() (browseQuery, error) {
 }
 
 func (q browseQuery) fingerprint() string {
-	b, _ := json.Marshal([]any{q.limit, int64(q.libraryID), q.kind, q.language, q.sort, q.desc, q.term, searchtext.Recipe})
+	b, _ := json.Marshal([]any{q.limit, int64(q.libraryID), q.kind, q.language, q.sort, q.desc, q.term, q.filter.canonical, searchtext.Recipe})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -581,28 +624,87 @@ func encodeBrowseCursor(c browseCursor) *BrowseCursor {
 // is the only statement the page reads execute, so a plan proof can EXPLAIN
 // the exact text instead of a hand-written lookalike.
 func browsePageSQL(q browseQuery, paging bool) string {
+	spec := q.sortSpecOf()
+	from := qBrowseFrom + q.filter.where
+	base := q.nextPlaceholder()
+	dir := "ASC"
 	if q.desc {
+		dir = "DESC"
+	}
+	if spec.kind == "title" {
+		if q.desc {
+			seek := ""
+			limit := base
+			if paging {
+				seek = fmt.Sprintf(" AND (c.desc_key < ?%d OR (c.desc_key = ?%d AND c.title_id < ?%d))", base, base, base+1)
+				limit = base + 2
+			}
+			return browseSelectCols(q) + from + seek +
+				` ORDER BY c.desc_key DESC, c.title_id DESC LIMIT ?` + fmt.Sprint(limit)
+		}
 		seek := ""
+		limit := base
 		if paging {
-			seek = " AND (c.desc_key < ?4 OR (c.desc_key = ?4 AND c.title_id < ?5))"
+			seek = fmt.Sprintf(" AND (c.name_missing > ?%d OR (c.name_missing = ?%d AND (c.sort_key > ?%d OR (c.sort_key = ?%d AND c.title_id > ?%d))))", base+2, base+2, base, base, base+1)
+			limit = base + 3
 		}
-		limit := 4
-		if paging {
-			limit = 7
-		}
-		return qBrowsePageSelect + qBrowseFrom + seek +
-			` ORDER BY c.desc_key DESC, c.title_id DESC LIMIT ?` + fmt.Sprint(limit)
+		return browseSelectCols(q) + from + seek +
+			` ORDER BY c.name_missing ASC, c.sort_key ASC, c.title_id ASC LIMIT ?` + fmt.Sprint(limit)
+	}
+	seek, limit := sortSeekSQL(spec, q.desc, dir, base, paging)
+	return browseSelectCols(q) + from + seek +
+		` LIMIT ?` + fmt.Sprint(limit)
+}
+
+// browseSelectCols adds the two scanned sort-key columns to the page select.
+func browseSelectCols(q browseQuery) string {
+	spec := q.sortSpecOf()
+	if spec.kind == "title" {
+		return qBrowsePageSelect + ", NULL AS sv1, NULL AS sv2"
+	}
+	second := "NULL"
+	if spec.expr2 != "" {
+		second = spec.expr2
+	}
+	return qBrowsePageSelect + ", " + spec.expr + " AS sv1, " + second + " AS sv2"
+}
+
+// sortSeekSQL builds the seek and order for one non-title sort. Unknown keys
+// sort last in both directions; the seek resumes strictly after the last
+// emitted (key, id) pair, including inside the unknown tail.
+func sortSeekSQL(spec sortSpec, desc bool, dir string, base int, paging bool) (string, int) {
+	cmp, idCmp := ">", ">"
+	if desc {
+		cmp, idCmp = "<", "<"
+	}
+	seekCount := 3
+	if spec.kind == "status" {
+		seekCount = 4
 	}
 	seek := ""
 	if paging {
-		seek = " AND (c.name_missing > ?6 OR (c.name_missing = ?6 AND (c.sort_key > ?4 OR (c.sort_key = ?4 AND c.title_id > ?5))))"
+		pn, pk, pid := fmt.Sprintf("?%d", base), fmt.Sprintf("?%d", base+1), fmt.Sprintf("?%d", base+seekCount-1)
+		if spec.kind == "status" {
+			pk2 := fmt.Sprintf("?%d", base+2)
+			seek = fmt.Sprintf(" AND (((%s IS NULL) AND (%s = 0 OR t.id %s %s)) OR "+
+				"(%s = 0 AND %s IS NOT NULL AND (%s %s %s OR (%s = %s AND (%s %s %s OR (%s = %s AND t.id %s %s))))))",
+				spec.expr, pn, idCmp, pid, pn, spec.expr, spec.expr, cmp, pk, spec.expr, pk, spec.expr2, cmp, pk2, spec.expr2, pk2, idCmp, pid)
+		} else {
+			seek = fmt.Sprintf(" AND (((%s IS NULL) AND (%s = 0 OR t.id %s %s)) OR "+
+				"(%s = 0 AND %s IS NOT NULL AND (%s %s %s OR (%s = %s AND t.id %s %s))))",
+				spec.expr, pn, idCmp, pid, pn, spec.expr, spec.expr, cmp, pk, spec.expr, pk, idCmp, pid)
+		}
 	}
-	limit := 4
+	order := fmt.Sprintf(" ORDER BY (%s IS NULL) ASC, %s %s", spec.expr, spec.expr, dir)
+	if spec.kind == "status" {
+		order += fmt.Sprintf(", %s %s", spec.expr2, dir)
+	}
+	order += fmt.Sprintf(", t.id %s", dir)
+	limit := base
 	if paging {
-		limit = 7
+		limit = base + seekCount
 	}
-	return qBrowsePageSelect + qBrowseFrom + seek +
-		` ORDER BY c.name_missing ASC, c.sort_key ASC, c.title_id ASC LIMIT ?` + fmt.Sprint(limit)
+	return seek + order, limit
 }
 
 func browseCursorKey(q browseQuery, ascending, descending []byte) []byte {
@@ -612,53 +714,124 @@ func browseCursorKey(q browseQuery, ascending, descending []byte) []byte {
 	return ascending
 }
 
-// browseSearchPageSQL is the one page statement for a searched browse query.
-// Placeholders are unnumbered and bound in the order the fragment reads.
-func browseSearchPageSQL(q browseQuery, after browseCursor, afterKey []byte, paging bool) (string, []any) {
-	from, args := browseFromSearch(q)
-	query := qBrowsePageSelect + from
-	if q.desc {
-		if paging {
-			query += ` AND (c.desc_key < ? OR (c.desc_key = ? AND c.title_id < ?))`
-			args = append(args, afterKey, afterKey, after.ID)
+// sortSeekArgs decodes the cursor key for one non-title sort into the bound
+// seek values in placeholder order: null flag, key(s), id.
+func sortSeekArgs(spec sortSpec, after browseCursor, afterKey []byte) ([]any, error) {
+	args := []any{int64(after.Missing)}
+	if spec.kind == "status" {
+		decoded, err := decodeSortKey(spec, string(afterKey))
+		if err != nil {
+			if after.Missing == 1 {
+				args = append(args, nil, nil, after.ID)
+				return args, nil
+			}
+			return nil, err
 		}
-		query += ` ORDER BY c.desc_key DESC, c.title_id DESC LIMIT ?`
+		pair := decoded.([]any)
+		args = append(args, pair[0], pair[1], after.ID)
+		return args, nil
+	}
+	if after.Missing == 1 {
+		args = append(args, nil, after.ID)
+		return args, nil
+	}
+	decoded, err := decodeSortKey(spec, string(afterKey))
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, decoded, after.ID)
+	return args, nil
+}
+
+// browseSearchPageSQL is the one page statement for a searched browse query.
+func browseSearchPageSQL(q browseQuery, after browseCursor, afterKey []byte, paging bool) (string, []any, error) {
+	spec := q.sortSpecOf()
+	from, args := browseFromSearch(q)
+	query := browseSelectCols(q) + from
+	base := q.nextPlaceholder()
+	if spec.kind == "title" {
+		if q.desc {
+			limitIdx := base
+			if paging {
+				query += fmt.Sprintf(` AND (c.desc_key < ?%d OR (c.desc_key = ?%d AND c.title_id < ?%d))`, base, base, base+1)
+				args = append(args, afterKey, after.ID)
+				limitIdx = base + 2
+			}
+			query += fmt.Sprintf(` ORDER BY c.desc_key DESC, c.title_id DESC LIMIT ?%d`, limitIdx)
+			args = append(args, int64(q.limit+1))
+			return query, args, nil
+		}
+		limitIdx := base
+		if paging {
+			query += fmt.Sprintf(` AND (c.name_missing > ?%d OR (c.name_missing = ?%d AND (c.sort_key > ?%d OR (c.sort_key = ?%d AND c.title_id > ?%d))))`, base+2, base+2, base, base, base+1)
+			args = append(args, afterKey, after.ID, int64(after.Missing))
+			limitIdx = base + 3
+		}
+		query += fmt.Sprintf(` ORDER BY c.name_missing ASC, c.sort_key ASC, c.title_id ASC LIMIT ?%d`, limitIdx)
 		args = append(args, int64(q.limit+1))
-		return query, args
+		return query, args, nil
 	}
-	if paging {
-		query += ` AND (c.name_missing > ? OR (c.name_missing = ? AND (c.sort_key > ? OR (c.sort_key = ? AND c.title_id > ?))))`
-		args = append(args, int64(after.Missing), int64(after.Missing), afterKey, afterKey, after.ID)
+	dir := "ASC"
+	if q.desc {
+		dir = "DESC"
 	}
-	query += ` ORDER BY c.name_missing ASC, c.sort_key ASC, c.title_id ASC LIMIT ?`
+	seek, limitIdx := sortSeekSQL(spec, q.desc, dir, base, paging)
+	query += seek + fmt.Sprintf(` LIMIT ?%d`, limitIdx)
 	args = append(args, int64(q.limit+1))
-	return query, args
+	if paging {
+		seekArgs, err := sortSeekArgs(spec, after, afterKey)
+		if err != nil {
+			return "", nil, err
+		}
+		// Seek placeholders sit before the limit placeholder; reinsert.
+		args = append(args[:len(args)-1], append(seekArgs, args[len(args)-1])...)
+	}
+	return query, args, nil
 }
 
 // browseRows reads at most limit+1 rows and stops before the payload target.
 // keys keeps one entry per emitted row, so the cursor binds the last row served.
-func browseRows(ctx context.Context, tx *sql.Tx, q browseQuery, after browseCursor, afterKey []byte, paging bool) ([]BrowseItem, [][]byte, bool, error) {
+func browseRows(ctx context.Context, tx *sql.Tx, q browseQuery, after browseCursor, afterKey []byte, paging bool) ([]BrowseItem, [][]byte, []bool, bool, error) {
 	var args []any
 	var query string
 	if q.term != "" {
-		query, args = browseSearchPageSQL(q, after, afterKey, paging)
+		var err error
+		query, args, err = browseSearchPageSQL(q, after, afterKey, paging)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
 	} else {
-		args = []any{q.language, int64(q.libraryID), q.kind}
+		args = q.baseArgs()
 		if paging {
-			args = append(args, afterKey, after.ID, int64(after.Missing))
+			switch q.sortSpecOf().kind {
+			case "title":
+				if q.desc {
+					args = append(args, afterKey, after.ID)
+				} else {
+					args = append(args, afterKey, after.ID, int64(after.Missing))
+				}
+			default:
+				seekArgs, err := sortSeekArgs(q.sortSpecOf(), after, afterKey)
+				if err != nil {
+					return nil, nil, nil, false, err
+				}
+				args = append(args, seekArgs...)
+			}
 		}
 		args = append(args, int64(q.limit+1))
 		query = browsePageSQL(q, paging)
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, nil, false, err
 	}
 	defer func() { _ = rows.Close() }()
 	items := make([]BrowseItem, 0, q.limit+1)
 	keys := make([][]byte, 0, q.limit+1)
-	bytes := 2 // the JSON array brackets
+	nulls := make([]bool, 0, q.limit+1)
+	payloadBytes := 2 // the JSON array brackets
 	more := false
+	spec := q.sortSpecOf()
 	for rows.Next() {
 		var it BrowseItem
 		var metadataID, name sql.NullString
@@ -668,10 +841,11 @@ func browseRows(ctx context.Context, tx *sql.Tx, q browseQuery, after browseCurs
 		var spine string
 		var full, omitted, nameMissing int64
 		var key, descKey []byte
+		var sv1, sv2 any
 		if err := rows.Scan(&it.ID, &metadataID, &it.Kind, &name, &reason, &it.Revision,
 			&slotID, &it.Profile, &monitored, &it.MediaState, &it.SizeBytes,
-			&spine, &full, &omitted, &key, &descKey, &nameMissing); err != nil {
-			return nil, nil, false, err
+			&spine, &full, &omitted, &key, &descKey, &nameMissing, &sv1, &sv2); err != nil {
+			return nil, nil, nil, false, err
 		}
 		if len(items) == q.limit {
 			// The sentinel row proves another page follows; it is never returned.
@@ -697,21 +871,32 @@ func browseRows(ctx context.Context, tx *sql.Tx, q browseQuery, after browseCurs
 		}
 		itemBytes, err := json.Marshal(it)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, nil, false, err
 		}
 		if len(itemBytes) > browseHardBytes {
-			return nil, nil, false, ErrPageTooLarge
+			return nil, nil, nil, false, ErrPageTooLarge
 		}
-		if len(items) > 0 && bytes+len(itemBytes)+1 > browseTargetBytes {
+		if len(items) > 0 && payloadBytes+len(itemBytes)+1 > browseTargetBytes {
 			more = true
 			break
 		}
-		bytes += len(itemBytes) + 1
+		payloadBytes += len(itemBytes) + 1
 		items = append(items, it)
-		keys = append(keys, append([]byte(nil), browseCursorKey(q, key, descKey)...))
+		if spec.kind == "title" {
+			keys = append(keys, append([]byte(nil), browseCursorKey(q, key, descKey)...))
+			nulls = append(nulls, false)
+		} else {
+			keyStr, isNull := sortValueString(sv1)
+			if spec.kind == "status" && !isNull {
+				second, _ := sortValueString(sv2)
+				keyStr += ":" + second
+			}
+			keys = append(keys, []byte(keyStr))
+			nulls = append(nulls, isNull)
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, false, err
+		return nil, nil, nil, false, err
 	}
-	return items, keys, more, nil
+	return items, keys, nulls, more, nil
 }

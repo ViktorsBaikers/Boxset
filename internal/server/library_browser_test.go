@@ -246,4 +246,114 @@ func TestLibraryBrowser(t *testing.T) {
 		}
 		t.Logf("LIBRARY-BROWSER-SEARCH passed=%d csp=production", got.Stats.Expected)
 	})
+	t.Run("controls", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := store.Open(t.Context(), dir+"/store.db", store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		setup := auth.NewSetup(db, auth.NewHasher(), dir)
+		if _, err := setup.Arm(t.Context(), "synthetic-library-controls-token"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := setup.Create(t.Context(), auth.Verifier("synthetic-library-controls-token"), "owner", "correct horse battery staple"); err != nil {
+			t.Fatal(err)
+		}
+		owner := library.New(db)
+		libraryID, err := owner.AddLibrary(t.Context(), library.LibrarySpec{
+			Name:     "Movies",
+			Defaults: library.LibraryDefaults{NamingLanguage: "en", SearchLanguage: "en", Profile: "HD-1080p"},
+			Template: []library.TemplateSlot{{Key: "movie", Primary: true}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		y1999, y2001 := 1999, 2001
+		for _, movie := range []struct {
+			tmdb      int64
+			title     string
+			year      *int
+			monitored bool
+		}{
+			{501, "America", &y2001, true},
+			{502, "Beta", &y1999, false},
+			{503, "Gamma", nil, true},
+		} {
+			if _, err := owner.AddMovie(t.Context(), library.AddMovieRequest{
+				LibraryID: libraryID, Profile: "HD-1080p", Monitored: movie.monitored,
+				Facts: metadata.MovieFacts{TMDBID: movie.tmdb, Title: movie.title, Year: movie.year},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s, err := New("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rights := &posterRightsFixture{}
+		rights.eligible.Store(true)
+		publisher, err := media.NewPublisher(db, filepath.Join(dir, "cache", "artwork"), "",
+			rights, &artworkSourceFake{data: testServerJPEG(t)}, &artworkEncoderFake{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = publisher.Close() })
+		source := indexer.New(db, outbound.New(outbound.Config{
+			Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+			Version: "test",
+		}), secret.New(db, dir), indexer.Config{})
+		s.Attach(Backend{
+			Setup: setup, DB: db, Library: owner, Artwork: publisher, Indexer: source,
+			Metadata:      metadata.NewClient(db, nil, secret.New(db, dir), metadata.Config{}),
+			SchemaVersion: store.SchemaVersion, RestoreEpoch: 1,
+			Version: "test", LocalBypass: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		})
+		s.SetState(Ready)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = s.Serve(ln) }()
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.Shutdown(ctx)
+		})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+		defer cancel()
+		report := filepath.Join(t.TempDir(), "library-controls.json")
+		cmd := browserCommand(ctx, "bun", filepath.Join("node_modules", "@playwright", "test", "cli.js"),
+			"test", "e2e/library-controls.spec.ts", "--reporter=json")
+		cmd.Dir = filepath.Join("..", "..", "web")
+		cmd.Env = append(browserEnv(), "S5_DEV_URL=http://"+ln.Addr().String()+"/",
+			"PLAYWRIGHT_JSON_OUTPUT_FILE="+report)
+		output := &browserOutput{}
+		cmd.Stdout, cmd.Stderr = output, output
+		runErr := cmd.Run()
+		reportFile, openErr := os.Open(report)
+		var raw []byte
+		readErr := openErr
+		if openErr == nil {
+			raw, readErr = io.ReadAll(io.LimitReader(reportFile, 8<<20))
+			_ = reportFile.Close()
+		}
+		if readErr != nil {
+			t.Fatalf("playwright report: %v\n%s", readErr, output.String())
+		}
+		var got struct {
+			Stats struct{ Expected, Unexpected, Skipped, Flaky int }
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("playwright report: %v", err)
+		}
+		if runErr != nil {
+			t.Fatalf("playwright: %v\n%s", runErr, output.String())
+		}
+		if got.Stats.Expected != 2 || got.Stats.Unexpected != 0 || got.Stats.Skipped != 0 || got.Stats.Flaky != 0 {
+			t.Fatalf("playwright stats %+v", got.Stats)
+		}
+		t.Logf("LIBRARY-BROWSER-CONTROLS passed=%d csp=production", got.Stats.Expected)
+	})
 }

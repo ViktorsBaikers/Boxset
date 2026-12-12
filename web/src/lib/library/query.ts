@@ -87,6 +87,35 @@ export function libraryQueryKey(scope: LibraryQueryScope, query: LibraryQuery): 
 	] as const;
 }
 
+const librarySorts = [
+	'monitored',
+	'title',
+	'studio',
+	'quality-profile',
+	'added',
+	'year',
+	'cinemas',
+	'digital',
+	'physical',
+	'release-date',
+	'tmdb-rating',
+	'imdb-rating',
+	'rotten-tomatoes-rating',
+	'trakt-rating',
+	'popularity',
+	'path',
+	'size',
+	'certification',
+	'original-title',
+	'original-language',
+	'tags',
+	'collection',
+	'runtime',
+	'minimum-availability',
+	'status-bar',
+	'release-groups'
+] as const;
+
 function libraryQueryFingerprint(query: LibraryQuery): string {
 	return JSON.stringify([
 		query.limit ?? 50,
@@ -95,7 +124,8 @@ function libraryQueryFingerprint(query: LibraryQuery): string {
 		query.language,
 		query.sort ?? 'title',
 		query.direction ?? 'asc',
-		query.q ?? ''
+		query.q ?? '',
+		query.filter ?? ''
 	]);
 }
 
@@ -205,7 +235,8 @@ function validateLibraryQuery(query: LibraryQuery): boolean {
 		(query.q ?? '') === '' &&
 		typeof query.language === 'string' &&
 		query.language.length > 0 &&
-		(query.sort === undefined || query.sort === 'title') &&
-		(query.direction === undefined || query.direction === 'asc' || query.direction === 'desc')
+		(query.sort === undefined || (librarySorts as readonly string[]).includes(query.sort)) &&
+		(query.direction === undefined || query.direction === 'asc' || query.direction === 'desc') &&
+		(query.filter === undefined || query.filter.length <= 16384)
 	);
 }

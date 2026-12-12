@@ -69,6 +69,8 @@ type BrowseQuery struct {
 	Desc      bool
 	Q         string
 	After     *BrowseCursor
+	// Filter is the bounded JSON predicate document (see filters.go).
+	Filter string
 }
 
 // BrowseItem is one canonical title of a Poster page. MetadataID or Name is

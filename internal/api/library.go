@@ -71,9 +71,10 @@ type LibraryTitlesInput struct {
 	LibraryID int64  `query:"libraryId" minimum:"0"`
 	Kind      string `query:"kind" enum:"movie,series"`
 	Language  string `query:"language" minLength:"1" maxLength:"64" required:"true"`
-	Sort      string `query:"sort" enum:"title" default:"title"`
+	Sort      string `query:"sort" enum:"monitored,title,studio,quality-profile,added,year,cinemas,digital,physical,release-date,tmdb-rating,imdb-rating,rotten-tomatoes-rating,trakt-rating,popularity,path,size,certification,original-title,original-language,tags,collection,runtime,minimum-availability,status-bar,release-groups" default:"title"`
 	Direction string `query:"direction" enum:"asc,desc" default:"asc"`
 	Q         string `query:"q" doc:"Literal title or alias search. One or two codepoints after normalization use exact/prefix matching."`
+	Filter    string `query:"filter" maxLength:"16384" doc:"Bounded JSON predicate document over the closed 33-property movie matrix."`
 	Cursor    string `query:"cursor" maxLength:"8192"`
 }
 
@@ -95,7 +96,7 @@ func (h *handlers) listLibraryTitles(ctx context.Context, in *LibraryTitlesInput
 	}
 	q := library.BrowseQuery{
 		Limit: in.Limit, LibraryID: library.LibraryID(in.LibraryID), Kind: in.Kind,
-		Language: in.Language, Sort: in.Sort, Desc: in.Direction == "desc", Q: in.Q,
+		Language: in.Language, Sort: in.Sort, Desc: in.Direction == "desc", Q: in.Q, Filter: in.Filter,
 	}
 	if in.Cursor != "" {
 		q.After = library.BrowseCursorFromToken(in.Cursor)

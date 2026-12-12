@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -242,5 +243,33 @@ func TestLibraryTitlesOpenAPI(t *testing.T) {
 		if len(doc.Components.Schemas[name]) == 0 {
 			t.Fatalf("the committed document lacks %s", name)
 		}
+	}
+}
+
+func TestLibraryControls(t *testing.T) {
+	f := &libraryBrowseFake{page: library.BrowsePage{
+		Items: []library.BrowseItem{{ID: 1, Kind: "movie", SlotID: 1, Revision: 1, Profile: "p", MediaState: "missing", Name: "A"}},
+		Total: 1, CollectionRevision: 1, ProjectionVersion: 1, QueryFingerprint: strings.Repeat("e", 64),
+		ResolvedLanguage: "en",
+	}}
+	ts := libraryServer(t, f, auth.RightLibraryRead)
+	filter := `{"predicates":[{"property":"year","operator":"gte","value":2000}]}`
+	reqURL := ts.URL + "/api/v1/library/titles?language=en&sort=quality-profile&direction=desc&filter=" + url.QueryEscape(filter)
+	var got LibraryPage
+	if code := getJSON(t, reqURL, &got); code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if f.query.Sort != "quality-profile" || !f.query.Desc || f.query.Filter != filter {
+		t.Fatalf("query = %+v", f.query)
+	}
+	// A sort outside the closed 26 is refused by the operation schema.
+	var problem Problem
+	if code := getJSON(t, ts.URL+"/api/v1/library/titles?language=en&sort=bogus", &problem); code != http.StatusUnprocessableEntity {
+		t.Fatalf("bogus sort status = %d", code)
+	}
+	// Invalid filter documents map to the stable query code.
+	f.err = library.ErrInvalidInput
+	if code := getJSON(t, ts.URL+"/api/v1/library/titles?language=en&filter=%7B%7D", &problem); code != http.StatusBadRequest || problem.Code != "query_invalid" {
+		t.Fatalf("status = %d code = %q", code, problem.Code)
 	}
 }

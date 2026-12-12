@@ -3,7 +3,7 @@
 //      must be byte-identical and equal the committed src/lib/api.gen.ts (`--write` regenerates it);
 //   2. date-time fields stay strings (no Date transform);
 //   3. every /api/ path api.ts calls is a path of the document;
-//   4. no source under src/ calls fetch( except src/lib/api.ts;
+//   4. no source under src/ calls fetch( except src/lib/api.ts and the public-shell service worker (precache/navigation only, never API routes);
 //   5. svelte-check accepts src/lib/api.contract.test.ts, the type-level contract assertions.
 // Prints CHECK-API-PASS on success; every failure prints a reason and exits 1.
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -63,7 +63,12 @@ function walk(dir: string): string[] {
 	});
 }
 for (const file of walk('src')) {
-	if (file === join('src', 'lib', 'api.ts') || !/\.(ts|js|svelte)$/.test(file)) continue;
+	if (
+		file === join('src', 'lib', 'api.ts') ||
+		file.startsWith(join('src', 'service-worker')) ||
+		!/\.(ts|js|svelte)$/.test(file)
+	)
+		continue;
 	if (/\bfetch\(/.test(readFileSync(file, 'utf8')))
 		failures.push(`${file} calls fetch( outside src/lib/api.ts`);
 }
