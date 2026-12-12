@@ -50,6 +50,7 @@ type Effects struct {
 	Indexer  *indexer.Source
 	Posters  *media.PosterCache
 	Artwork  *media.Publisher
+	Refresh  *media.RefreshService
 	Grab     *grab.Service
 	Spool    *grab.Spool
 	Clients  *client.ConfigService
@@ -326,6 +327,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Indexer:  source,
 		Posters:  posters,
 		Artwork:  artwork,
+		Refresh:  media.NewRefreshService(artwork),
 		Grab:     grabs,
 		Spool:    spool,
 		Clients:  configs,

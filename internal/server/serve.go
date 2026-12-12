@@ -347,6 +347,7 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	backend.Metadata = effects.Metadata
 	backend.Posters = effects.Posters
 	backend.Artwork = effects.Artwork
+	backend.Refresh = effects.Refresh
 	backend.Indexer = effects.Indexer
 	backend.Grab = effects.Grab
 	backend.GrabDrivers = effects.Drivers

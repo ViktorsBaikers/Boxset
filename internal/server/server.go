@@ -108,6 +108,9 @@ type Backend struct {
 	Indexer *indexer.Source
 	// Files is the read-only media catalogue owner. Nil builds it from DB on Attach.
 	Files *files.Service
+	// Refresh is the rolling artwork refresh owner. Nil builds it from
+	// Artwork on Attach.
+	Refresh *media.RefreshService
 	// Inspector is the bound complete-evidence producer consumer. Nil
 	// means no producer is wired: inspections report unsupported.
 	Inspector *files.Inspector
@@ -245,6 +248,9 @@ func (s *Server) Attach(b Backend) {
 	}
 	if b.Files == nil && b.DB != nil {
 		b.Files = files.New(b.DB, files.Config{})
+	}
+	if b.Refresh == nil && b.Artwork != nil {
+		b.Refresh = media.NewRefreshService(b.Artwork)
 	}
 	input := auth.BypassConfig{
 		Enabled:        len(b.LocalBypass) > 0,
