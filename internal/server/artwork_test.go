@@ -151,12 +151,23 @@ func TestArtworkHTTP(t *testing.T) {
 	}
 
 	backdrop := signed(http.MethodGet, "/api/v1/artwork/1/backdrop")
-	if backdrop.StatusCode != http.StatusNotFound {
-		t.Fatalf("unbuilt backdrop = %d, want the scoped refusal", backdrop.StatusCode)
+	if backdrop.StatusCode != http.StatusOK {
+		t.Fatalf("backdrop descriptor = %d, want the pending truth", backdrop.StatusCode)
 	}
-	backdropBody, err := io.ReadAll(backdrop.Body)
-	if err != nil || !strings.Contains(string(backdropBody), "source_unsupported") {
-		t.Fatalf("backdrop refusal = %s (%v), want source_unsupported", backdropBody, err)
+	var backdropBody struct {
+		Kind     string `json:"kind"`
+		State    string `json:"state"`
+		Variants []struct {
+			Width uint32 `json:"width"`
+		} `json:"variants"`
+	}
+	if err := json.NewDecoder(backdrop.Body).Decode(&backdropBody); err != nil {
+		t.Fatal(err)
+	}
+	// No stored backdrop fact exists in this schema, so the descriptor is
+	// pending with no variants — never a poster-derived fabrication.
+	if backdropBody.State != "pending" || backdropBody.Kind != "backdrop" || len(backdropBody.Variants) != 0 {
+		t.Fatalf("backdrop descriptor = %+v, want pending with no variants", backdropBody)
 	}
 	// Expiry blocks both a plain read and a conditional answer; the 304 path
 	// never runs on an unauthorized representation.

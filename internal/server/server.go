@@ -1652,13 +1652,26 @@ func (s *Server) MovieEligibility(ctx context.Context, titleIDs []int64) (map[in
 type artworkSource struct{ metadata *metadata.Client }
 
 func (a artworkSource) Artwork(ctx context.Context, kind media.Kind, source media.SourceCandidate) ([]byte, error) {
-	// AC-003 backdrop remains a scoped decision: the admitted provider client
-	// only reads the two poster tiers, so a backdrop is refused rather than
-	// fabricated from a poster or an unsupported size.
-	if kind != media.KindPoster || source.Provider != "tmdb" {
-		return nil, &media.ArtworkError{Reason: media.ReasonArtworkNotFound, Params: map[string]string{"reason": "source_unsupported"}}
+	unsupported := &media.ArtworkError{Reason: media.ReasonArtworkNotFound, Params: map[string]string{"reason": "source_unsupported"}}
+	switch {
+	case kind == media.KindPoster && source.Provider == "tmdb" && source.Path != "":
+		return a.metadata.Artwork(ctx, source.Path, 500)
+	case kind == media.KindBackdrop && source.Provider == "tmdb" && source.Path != "" && source.Width == 1280:
+		data, err := a.metadata.Artwork(ctx, source.Path, source.Width)
+		if err != nil {
+			// The admitted metadata client serves only the two poster
+			// tiers today (342/500); its tier refusal stays a typed
+			// source_unsupported, never a fabricated fetch. Other fetch
+			// failures keep their own truth.
+			if errors.Is(err, metadata.ErrArtworkSize) {
+				return nil, unsupported
+			}
+			return nil, err
+		}
+		return data, nil
+	default:
+		return nil, unsupported
 	}
-	return a.metadata.Artwork(ctx, source.Path, 500)
 }
 
 // ArtworkDescriptor reads one title's current private publication. The API
@@ -1669,13 +1682,13 @@ func (s *Server) ArtworkDescriptor(ctx context.Context, titleID int64, kind medi
 	if b == nil || b.Artwork == nil {
 		return media.Descriptor{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
 	}
-	if kind != media.KindPoster {
-		// AC-003 backdrop stays a scoped unbuilt checkpoint: the admitted
-		// provider client only reads the two poster tiers, so the real
-		// composition refuses instead of deriving a backdrop from poster_path.
+	if kind != media.KindPoster && kind != media.KindBackdrop {
 		return media.Descriptor{}, &media.ArtworkError{Reason: media.ReasonArtworkNotFound,
 			Params: map[string]string{"reason": "source_unsupported"}}
 	}
+	// Backdrop descriptors flow to the publisher: with no stored backdrop
+	// fact they answer pending (never a poster-derived fabrication), and
+	// they publish complete generations the moment the parent fact lands.
 	return b.Artwork.Descriptor(ctx, titleID, kind)
 }
 

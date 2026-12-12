@@ -254,6 +254,47 @@ func TestArtworkFinalJPEGAndBackdropSizes(t *testing.T) {
 			t.Fatalf("a backdrop was fabricated: fetch=%d encode=%d", w.source.calls.Load(), w.encoder.calls.Load())
 		}
 	})
+
+	t.Run("backdrop_publishes_from_its_own_fact", func(t *testing.T) {
+		w := newArtworkWorld(t, testJPEG(t))
+		facts, err := w.pub.readSourceFacts(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := sourceCandidate(KindBackdrop, facts); ok {
+			t.Fatal("backdrop admitted without its own stored fact")
+		}
+		facts.BackdropPath = "/backdrop.jpg"
+		candidate, ok := sourceCandidate(KindBackdrop, facts)
+		if !ok || candidate.Provider != "tmdb" || candidate.Width != 1280 || candidate.Path != "/backdrop.jpg" {
+			t.Fatalf("backdrop candidate = %+v ok %v", candidate, ok)
+		}
+		if _, ok := sourceCandidate(KindStill, facts); ok {
+			t.Fatal("still admitted without any stored fact or tier")
+		}
+		desc, err := w.pub.publish(t.Context(), 1, KindBackdrop, facts, candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if desc.State != StateFinal || desc.Kind != KindBackdrop || desc.Source == nil || desc.Source.Provider != "tmdb" {
+			t.Fatalf("backdrop descriptor = %+v", desc)
+		}
+		if len(desc.Variants) != 2 || desc.Variants[0].Width != 780 || desc.Variants[1].Width != 1280 {
+			t.Fatalf("backdrop variants = %+v, want 780+1280", desc.Variants)
+		}
+		image, err := w.pub.Serve(t.Context(), 1, KindBackdrop, desc.Variants[1].URL[len("/api/v1/artwork/1/backdrop/"):])
+		if err != nil || len(image.Bytes) == 0 {
+			t.Fatalf("backdrop serve = %d bytes err %v", len(image.Bytes), err)
+		}
+		// Boundary: descriptor re-reads stay pending until a stored
+		// backdrop fact exists — the published generation is withheld
+		// rather than served as current-source proof, while its
+		// immutable bytes above remain servable by exact URL.
+		again, err := w.pub.Descriptor(t.Context(), 1, KindBackdrop)
+		if err != nil || again.State != StatePending {
+			t.Fatalf("backdrop re-read = %+v %v, want pending (no stored fact column yet)", again, err)
+		}
+	})
 }
 
 func TestArtworkConcurrentMiss(t *testing.T) {

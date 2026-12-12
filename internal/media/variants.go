@@ -146,7 +146,7 @@ func (p *Publisher) obtain(ctx context.Context, titleID int64, kind Kind) (Descr
 	if err != nil {
 		return Descriptor{}, err
 	}
-	candidate, haveSource := sourceCandidate(kind, facts, facts.PosterPath)
+	candidate, haveSource := sourceCandidate(kind, facts)
 	current, haveCurrent, err := p.readCurrent(ctx, titleID, kind)
 	if err != nil {
 		return Descriptor{}, err
@@ -410,17 +410,31 @@ func currentMatches(current generationRow, candidate SourceCandidate, clearEpoch
 		current.ClearEpoch == clearEpoch
 }
 
-func sourceCandidate(kind Kind, facts sourceFacts, posterPath string) (SourceCandidate, bool) {
+func sourceCandidate(kind Kind, facts sourceFacts) (SourceCandidate, bool) {
 	provider, id, ok := strings.Cut(facts.MetadataID, ":")
-	if !ok || id == "" || provider != "tmdb" || kind != KindPoster {
-		// Only the admitted TMDB poster representation is implemented. TVDB,
-		// AniList and backdrop tiers are not fabricated fallbacks before their
-		// own source lands.
+	if !ok || id == "" || provider != "tmdb" {
+		return SourceCandidate{}, false
+	}
+	var storedPath string
+	switch kind {
+	case KindPoster:
+		storedPath = facts.PosterPath
+	case KindBackdrop:
+		// Admitted only from its own stored backdrop fact — never derived
+		// from the poster path. Empty today (no column), so backdrop
+		// stays pending until the parent schema lands the fact.
+		storedPath = facts.BackdropPath
+	default:
+		// Still/profile/logo have no stored facts or admitted tiers in
+		// this owner; TVDB/AniList producers likewise remain unbuilt.
+		return SourceCandidate{}, false
+	}
+	if storedPath == "" {
 		return SourceCandidate{}, false
 	}
 	return chooseSource(kind, []SourceCandidate{{
 		Provider: provider, ID: id, Revision: facts.SourceRevision,
-		Path: posterPath, Width: sourceWidth(kind),
+		Path: storedPath, Width: sourceWidth(kind),
 	}})
 }
 

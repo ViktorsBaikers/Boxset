@@ -20,9 +20,15 @@ import (
 // publisher captures it before any fetch and compares it again under the
 // activation writer.
 type sourceFacts struct {
-	TitleRevision  int64
-	MetadataID     string
-	PosterPath     string
+	TitleRevision int64
+	MetadataID    string
+	PosterPath    string
+	// BackdropPath is the stored backdrop representation. No column carries
+	// it in this schema yet, so the read leaves it empty and backdrop
+	// publication stays pending until the parent metadata schema lands
+	// the fact; the field exists so candidate selection is fact-driven
+	// the moment that column exists, never poster-derived.
+	BackdropPath   string
 	SourceRevision string
 	ClearEpoch     int64
 }
