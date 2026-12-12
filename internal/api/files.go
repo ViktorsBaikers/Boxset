@@ -21,6 +21,7 @@ type FilesService interface {
 	ResolveBinScope(ctx context.Context, in files.BinScopeInput) (files.BinScope, error)
 	Excludes(scope files.BinScope, candidate string) (bool, bool)
 	Verify(ctx context.Context, rootPath string) (files.ScanDelta, error)
+	Inspect(ctx context.Context, rootPath, relativePath string) (files.InspectionResult, error)
 }
 
 // CatalogueOutput is the active inventory view.
@@ -251,6 +252,38 @@ func (h *handlers) verifyCatalogue(ctx context.Context, in *VerifyCatalogueInput
 	return &VerifyCatalogueOutput{Body: delta}, nil
 }
 
+// InspectInput admits one rooted file for complete-evidence display.
+type InspectInput struct {
+	Body struct {
+		RootPath     string `json:"rootPath" minLength:"1" maxLength:"2048"`
+		RelativePath string `json:"relativePath" minLength:"1" maxLength:"1024"`
+	}
+}
+
+// InspectOutput is the display truth for the admitted file.
+type InspectOutput struct {
+	Body files.InspectionResult
+}
+
+func (h *handlers) inspectFile(ctx context.Context, in *InspectInput) (*InspectOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, ok := h.svc.(FilesService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	result, err := svc.Inspect(ctx, in.Body.RootPath, in.Body.RelativePath)
+	if err != nil {
+		return nil, filesProblem(err)
+	}
+	return &InspectOutput{Body: result}, nil
+}
+
 // filesOperations registers the read-only catalogue surface: read the last
 // complete inventory, or run one bounded rooted scan that only activates
 // on a complete pass.
@@ -268,6 +301,17 @@ func filesOperations(h *handlers) []operation {
 		http.StatusServiceUnavailable:  {"draining", "recovering"},
 	}
 	return []operation{
+		{
+			op:       huma.Operation{OperationID: "inspectFile", Method: http.MethodPost, Path: Prefix + "/files/inspection", Summary: "Display complete media evidence for one admitted file", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.inspectFile) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: map[int][]string{
+				http.StatusBadRequest:          {"body_invalid", "secret_in_url"},
+				http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+				http.StatusForbidden:           {"forbidden"},
+				http.StatusUnprocessableEntity: {"validation_failed"},
+				http.StatusServiceUnavailable:  {"draining", "recovering"},
+			},
+		},
 		{
 			op:       huma.Operation{OperationID: "verifyCatalogue", Method: http.MethodPost, Path: Prefix + "/files/scan/verify", Summary: "Verify one rooted tree with a bounded complete scan", Tags: []string{"files"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.verifyCatalogue) }, class: ClassPrincipal, right: auth.RightLibraryManage,

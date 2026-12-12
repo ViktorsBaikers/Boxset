@@ -49,6 +49,10 @@ func (c composedFiles) Verify(ctx context.Context, rootPath string) (files.ScanD
 	return c.svc.Verify(ctx, rootPath)
 }
 
+func (c composedFiles) Inspect(ctx context.Context, rootPath, relativePath string) (files.InspectionResult, error) {
+	return c.svc.Inspect(ctx, rootPath, relativePath)
+}
+
 func filesHTTPServer(t *testing.T, rights ...string) *httptest.Server {
 	t.Helper()
 	dir := t.TempDir()
@@ -191,6 +195,21 @@ func TestM07CatalogueHTTP(t *testing.T) {
 		"rootPath": root,
 	}, &delta); code != http.StatusOK || delta.Probed != 0 || delta.ProbeSkipped != 2 {
 		t.Fatalf("re-verify = %d %+v, want all probes skipped unchanged", code, delta)
+	}
+
+	var inspected files.InspectionResult
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/files/inspection", map[string]any{
+		"rootPath": root, "relativePath": "Movie.2024.mkv",
+	}, &inspected); code != http.StatusOK {
+		t.Fatalf("inspect = %d %+v", code, inspected)
+	}
+	// No producer is wired in this composition: the honest answer is
+	// unsupported with the rooted facts preserved, never fabricated streams.
+	if inspected.State != "unsupported" || inspected.Reason != "producer_unavailable" || len(inspected.Streams) != 0 {
+		t.Fatalf("inspection = %+v, want unsupported/producer_unavailable", inspected)
+	}
+	if inspected.SizeBytes == 0 || inspected.SHA256 == "" || !inspected.Seekable {
+		t.Fatalf("inspection facts = %+v", inspected)
 	}
 
 	// A principal without the manage right is refused before any scan.

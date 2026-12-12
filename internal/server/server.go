@@ -108,6 +108,9 @@ type Backend struct {
 	Indexer *indexer.Source
 	// Files is the read-only media catalogue owner. Nil builds it from DB on Attach.
 	Files *files.Service
+	// Inspector is the bound complete-evidence producer consumer. Nil
+	// means no producer is wired: inspections report unsupported.
+	Inspector *files.Inspector
 	// Grab is the selected-work owner; GrabDrivers builds one configured
 	// download client participant.
 	Grab        *grab.Service

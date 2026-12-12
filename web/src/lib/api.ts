@@ -94,6 +94,7 @@ export type TransferPreview = components['schemas']['TransferPreview'];
 export type BinScope = components['schemas']['BinScope'];
 export type BinScopeReport = components['schemas']['BinScopeReport'];
 export type ScanDelta = components['schemas']['ScanDelta'];
+export type InspectionResult = components['schemas']['InspectionResult'];
 export type ValidationField = keyof Credentials;
 
 // The runtime base, without a trailing slash ('' at the root).
@@ -286,6 +287,20 @@ export async function verifyCatalogue(rootPath: string): Promise<ScanDelta> {
 	let result;
 	try {
 		result = await client.POST('/api/v1/files/scan/verify', { body: { rootPath } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function inspectFile(
+	rootPath: string,
+	relativePath: string
+): Promise<InspectionResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/files/inspection', { body: { rootPath, relativePath } });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

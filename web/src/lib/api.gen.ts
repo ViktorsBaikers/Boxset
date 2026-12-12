@@ -174,6 +174,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/inspection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Display complete media evidence for one admitted file */
+        post: operations["inspectFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files/path/diagnose": {
         parameters: {
             query?: never;
@@ -1919,6 +1936,26 @@ export interface components {
             capabilities: components["schemas"]["IndexerCapability"];
             status: components["schemas"]["IndexerStatus"];
         };
+        InspectInputBody: {
+            relativePath: string;
+            rootPath: string;
+        };
+        InspectionResult: {
+            conflicts?: string[] | null;
+            /** Format: int64 */
+            mtimeNs?: number;
+            provenance?: string;
+            reason?: string;
+            relativePath: string;
+            rootPath: string;
+            seekable: boolean;
+            selected: number[] | null;
+            sha256?: string;
+            /** Format: int64 */
+            sizeBytes?: number;
+            state: string;
+            streams: components["schemas"]["StreamEvidence"][] | null;
+        };
         Job: {
             /** Format: int64 */
             attempts: number;
@@ -2957,6 +2994,24 @@ export interface components {
             timings: components["schemas"]["Timings"];
             version: string;
         };
+        StreamEvidence: {
+            /** Format: int64 */
+            bitDepth?: number;
+            /** Format: int64 */
+            bitrateBps?: number;
+            /** Format: int64 */
+            channels?: number;
+            codec?: string;
+            deniedSecondary?: boolean;
+            /** Format: double */
+            durationSeconds?: number;
+            hdr?: string;
+            /** Format: int64 */
+            index: number;
+            kind: string;
+            language?: string;
+            reference?: string;
+        };
         TVDBAccessRequest: {
             clearPin?: boolean;
             /** Format: int64 */
@@ -3832,6 +3887,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Generation"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    inspectFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InspectInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InspectionResult"];
                 };
             };
             /** @description Bad Request */

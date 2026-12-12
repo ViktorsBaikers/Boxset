@@ -5,6 +5,7 @@ import { afterEach, expect, test } from 'vitest';
 import {
 	catalogue,
 	diagnosePath,
+	inspectFile,
 	previewTransfer,
 	resolveBinScope,
 	scanCatalogue,
@@ -83,4 +84,11 @@ test('verify posts the root path to the generated verify route', async () => {
 	await verifyCatalogue('/media');
 	expect(calls[0]).toMatchObject({ method: 'POST', path: '/api/v1/files/scan/verify' });
 	expect(JSON.parse(calls[0].body)).toEqual({ rootPath: '/media' });
+});
+
+test('inspection posts root and relative path to the generated inspection route', async () => {
+	const calls = record();
+	await inspectFile('/media', 'Movie.2024.mkv');
+	expect(calls[0]).toMatchObject({ method: 'POST', path: '/api/v1/files/inspection' });
+	expect(JSON.parse(calls[0].body)).toEqual({ rootPath: '/media', relativePath: 'Movie.2024.mkv' });
 });

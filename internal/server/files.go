@@ -63,6 +63,22 @@ func (s *Server) Verify(ctx context.Context, rootPath string) (files.ScanDelta, 
 	return b.Files.Verify(ctx, rootPath)
 }
 
+// Inspect is the FilesService inspection arm: one admitted file's
+// complete evidence, through the bound producer when one is wired.
+func (s *Server) Inspect(ctx context.Context, rootPath, relativePath string) (files.InspectionResult, error) {
+	b := s.backend.Load()
+	if b == nil {
+		return files.InspectionResult{}, api.NewProblem(503, "recovering")
+	}
+	if b.Inspector != nil {
+		return b.Inspector.Inspect(ctx, rootPath, relativePath)
+	}
+	if b.Files == nil {
+		return files.InspectionResult{}, api.NewProblem(503, "recovering")
+	}
+	return b.Files.Inspect(ctx, rootPath, relativePath)
+}
+
 // ScanCatalogue is the FilesService scan arm: one bounded rooted inventory
 // that only activates on a complete pass.
 func (s *Server) ScanCatalogue(ctx context.Context, rootPath string) (files.Generation, error) {
