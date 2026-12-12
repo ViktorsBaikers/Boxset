@@ -134,6 +134,120 @@ func TestM06SourceReach(t *testing.T) {
 	}
 }
 
+// TestM06TorznabSourceReach drives the real torznab configured source through
+// the actual Server: save, torznab Test, authorized query, then a reopened
+// installation that still holds the accepted configuration, credential and
+// the SAME torrent facts. A missing seed count stays an unknown fact, never
+// zero, and no release inherits Usenet semantics.
+func TestM06TorznabSourceReach(t *testing.T) {
+	dir := t.TempDir()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("apikey") != "secret-key" {
+			http.Error(w, "wrong key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get("t") == "caps" {
+			_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><caps><server version="2.0" title="Neutral Torznab"/><limits max="100" default="50"/><searching><search available="yes" supportedParams="q"/><movie-search available="no" supportedParams="q,imdbid"/></searching><categories><category id="2000" name="Movies"/><category id="5070" name="TV/Anime"/></categories></caps>`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><title>Neutral Torznab</title><item><title>M06.Torrent.2024.1080p</title><link>https://peer.test/get/7.torrent</link><guid>m06-torrent-7</guid><enclosure url="https://peer.test/get/7.torrent" length="4294967296" type="application/x-bittorrent"/><torznab:attr name="size" value="4294967296"/><torznab:attr name="infohash" value="0123456789abcdef0123456789abcdef01234567"/><torznab:attr name="seeders" value="7"/><torznab:attr name="peers" value="7"/><torznab:attr name="category" value="5070"/><torznab:attr name="minimumratio" value="1.5"/><torznab:attr name="minimumseedtime" value="3600"/></item><item><title>M06.Torrent.Unknown.2024.720p</title><link>https://peer.test/get/8.torrent</link><guid>m06-torrent-8</guid><enclosure url="https://peer.test/get/8.torrent" length="1000" type="application/x-bittorrent"/></item></channel></rss>`)
+	}))
+	defer provider.Close()
+
+	db, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	srv.Attach(Backend{DB: db, Indexer: source, SchemaVersion: 4, Version: "test"})
+
+	input := api.IndexerInput{
+		Key: "torrents", Name: "Torrents", Kind: "torznab", BaseURL: provider.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+	}
+	saved, err := srv.SaveIndexer(t.Context(), input, 0)
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if strings.Contains(saved.Masked, "secret-key") || !strings.HasPrefix(saved.Masked, "••••") {
+		t.Fatalf("masked = %q", saved.Masked)
+	}
+	caps, status, err := srv.TestIndexer(t.Context(), saved.ID)
+	if err != nil || status.State != "ok" || caps.Protocol != "torrent" || caps.Representation != "torznab" {
+		t.Fatalf("test = %+v %+v %v", caps, status, err)
+	}
+	if len(caps.AnimeCategories) != 1 || caps.AnimeCategories[0] != 5070 {
+		t.Fatalf("anime categories = %v, want [5070] from the provider label", caps.AnimeCategories)
+	}
+	if fmt.Sprint(caps.SearchModes) != "[text]" || fmt.Sprint(caps.UnsupportedModes) != "[movie]" {
+		t.Fatalf("modes = supported %v unsupported %v, want text supported and movie explicitly unsupported", caps.SearchModes, caps.UnsupportedModes)
+	}
+	input.Key, input.ExpectedRevision, input.Enabled = saved.Key, saved.ConfigRevision, true
+	input.APIKey = ""
+	enabled, err := srv.SaveIndexer(t.Context(), input, saved.ID)
+	if err != nil || !enabled.Enabled {
+		t.Fatalf("enable = %+v %v", enabled, err)
+	}
+	result, err := srv.SearchIndexer(t.Context(), saved.ID, "reach")
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if result.State != "complete" || len(result.Releases) != 2 {
+		t.Fatalf("search = %+v", result)
+	}
+	first := result.Releases[0]
+	if first.Protocol != "torrent" || first.Torrent == nil ||
+		first.Torrent.Hash.State != indexer.FactKnown || first.Torrent.Hash.Value != "0123456789abcdef0123456789abcdef01234567" ||
+		first.Seeders.State != indexer.FactKnown || first.Seeders.Value != 7 ||
+		first.Peers.State != indexer.FactKnown || first.Peers.Value != 7 ||
+		first.Torrent.MinimumRatio.State != indexer.FactKnown || first.Torrent.MinimumRatio.Value != 1500 ||
+		first.Torrent.MinimumSeedTime.State != indexer.FactKnown || first.Torrent.MinimumSeedTime.Value != 3600 ||
+		len(first.Torrent.Categories) != 1 || first.Torrent.Categories[0] != 5070 {
+		t.Fatalf("torrent release = %+v torrent=%+v seeders=%+v peers=%+v", first, first.Torrent, first.Seeders, first.Peers)
+	}
+	if second := result.Releases[1]; second.Torrent == nil || second.Torrent.Hash.State != indexer.FactUnknown ||
+		second.Seeders.State != indexer.FactUnknown || second.Peers.State != indexer.FactUnknown {
+		t.Fatalf("unknown release = %+v torrent=%+v seeders=%+v peers=%+v", second, second.Torrent, second.Seeders, second.Peers)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	restarted, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenedSource := indexer.New(reopened, client, secret.New(reopened, dir), indexer.Config{Now: func() time.Time { return time.Unix(1000, 0) }})
+	restarted.Attach(Backend{DB: reopened, Indexer: reopenedSource, SchemaVersion: 4, Version: "test"})
+	list, err := restarted.ListIndexers(t.Context())
+	if err != nil || len(list) != 1 || list[0].Kind != "torznab" || !list[0].Enabled || strings.Contains(list[0].Masked, "secret-key") {
+		t.Fatalf("reopened list = %+v %v", list, err)
+	}
+	afterRestart, err := restarted.SearchIndexer(t.Context(), list[0].ID, "reach")
+	if err != nil || afterRestart.State != "complete" || len(afterRestart.Releases) != 2 {
+		t.Fatalf("reopened search = %+v %v", afterRestart, err)
+	}
+	reloaded := afterRestart.Releases[0]
+	if reloaded.Torrent == nil || reloaded.Torrent.Hash != first.Torrent.Hash ||
+		reloaded.Seeders != first.Seeders || reloaded.Torrent.MinimumRatio != first.Torrent.MinimumRatio ||
+		reloaded.Torrent.MinimumSeedTime != first.Torrent.MinimumSeedTime {
+		t.Fatalf("reloaded torrent facts = %+v torrent=%+v seeders=%+v, want the SAME emitted evidence", reloaded, reloaded.Torrent, reloaded.Seeders)
+	}
+}
+
 // TestM06PTPSourceReach drives the real ptp configured source through the
 // actual Server: save, ptp Test, authorized query, then a reopened
 // installation that still holds the accepted configuration, credential and
