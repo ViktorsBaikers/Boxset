@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { createQuery } from '@tanstack/svelte-query';
 	import {
@@ -88,6 +89,11 @@
 		const status = current.error instanceof ApiError ? current.error.status : 0;
 		return status === 401 || status === 403;
 	});
+	let paginationNav = $state<HTMLElement | null>(null);
+
+	function focusPagination() {
+		void tick().then(() => paginationNav?.focus());
+	}
 
 	function selectKind(nextKind: MovieWantedKind) {
 		kind = nextKind;
@@ -98,11 +104,13 @@
 	function nextPage() {
 		cursorStack = [...cursorStack, cursor];
 		cursor = next;
+		focusPagination();
 	}
 
 	function previousPage() {
 		cursor = cursorStack[cursorStack.length - 1] ?? '';
 		cursorStack = cursorStack.slice(0, -1);
+		focusPagination();
 	}
 
 	function nameUnavailableLabel(movie: Movie): string {
@@ -303,11 +311,16 @@
 		<Status>{m.wanted_loading()}</Status>
 	{:else if current.isError}
 		<Status tone="fault">{failure}</Status>
-		{#if !sessionDenied}
+		{#if sessionDenied}
+			<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a
+			>
+		{:else}
 			<Button variant="ghost" onclick={() => void current.refetch()}>{m.wanted_retry()}</Button>
 		{/if}
 	{:else if !canRead}
 		<Status tone="fault">{m.wanted_denied()}</Status>
+		<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a>
+		<Button variant="ghost" onclick={() => void current.refetch()}>{m.wanted_retry()}</Button>
 	{:else if libraries.isPending}
 		<Status>{m.wanted_loading()}</Status>
 	{:else if libraries.isError}
@@ -353,6 +366,9 @@
 									? m.library_upgrade()
 									: m.library_missing()}
 							</p>
+							{#if !movie.name}
+								<p class="text-label text-ink-muted">{nameUnavailableLabel(movie)}</p>
+							{/if}
 						</div>
 						<div class="flex flex-wrap items-center gap-2">
 							<a
@@ -485,7 +501,12 @@
 					>
 				{/if}
 			{/if}
-			<nav class="flex justify-between gap-3" aria-label={m.wanted_pagination_label()}>
+			<nav
+				bind:this={paginationNav}
+				tabindex="-1"
+				class="flex justify-between gap-3"
+				aria-label={m.wanted_pagination_label()}
+			>
 				{#if cursor}
 					<Button variant="ghost" onclick={previousPage}>{m.wanted_previous()}</Button>
 				{/if}

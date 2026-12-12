@@ -2009,6 +2009,7 @@ export interface components {
             reasons: ("source_unavailable" | "rights_unavailable" | "identity_conflict" | "metadata_stale" | "metadata_unavailable" | "media_missing")[];
             /** Format: int64 */
             revision: number;
+            searchOnAddRefused?: string;
             /** Format: int64 */
             sizeBytes: number;
             /** Format: int64 */

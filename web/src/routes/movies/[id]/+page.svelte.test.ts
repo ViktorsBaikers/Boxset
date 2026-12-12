@@ -301,7 +301,9 @@ test('the mounted detail shows the import review and selects a row', async () =>
 	const buttons = page.getByRole('button').elements();
 	const selected = buttons[1];
 	await userEvent.click(selected);
-	await expect.element(page.getByRole('button').nth(1)).toHaveAttribute('aria-pressed', 'true');
+	// No correction is loaded for this operation, so the row is not pressed:
+	// pressed state reflects a loaded correction only, never the click itself.
+	await expect.element(page.getByRole('button').nth(1)).toHaveAttribute('aria-pressed', 'false');
 });
 
 test('the mounted detail reads one accepted correction by its unique id', async () => {

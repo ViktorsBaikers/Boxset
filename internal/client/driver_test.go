@@ -683,6 +683,32 @@ func pinOf(cert *x509.Certificate) string {
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
+type plainRoundTripper struct{}
+
+func (plainRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK}, nil
+}
+
+// TestPinnedTransportFailsClosed proves a configured pin over a base that is
+// not an *http.Transport refuses instead of silently chain-verifying.
+func TestPinnedTransportFailsClosed(t *testing.T) {
+	pinned := PinnedTransport("cGlueA==")(plainRoundTripper{})
+	req := httptest.NewRequest(http.MethodGet, "https://example.invalid/", nil)
+	if _, err := pinned.RoundTrip(req); !errors.Is(err, ErrPinRequired) {
+		t.Fatalf("non-transport pin err = %v, want ErrPinRequired", err)
+	}
+	if _, err := PinnedTransport("cGlueA==")(nil).RoundTrip(req); !errors.Is(err, ErrPinRequired) {
+		t.Fatalf("nil base pin err = %v, want ErrPinRequired", err)
+	}
+	base := plainRoundTripper{}
+	if got := PinnedTransport("")(base); got != base {
+		t.Fatalf("unpinned base = %T, want the base unchanged", got)
+	}
+	if _, ok := PinnedTransport("cGlueA==")(&http.Transport{}).(*pinRoundTripper); !ok {
+		t.Fatal("pinned *http.Transport did not yield the pin transport")
+	}
+}
+
 func TestGrabStreamClient(t *testing.T) {
 	artifactBytes := []byte("d4:infod4:name9:real.mkv4:piece20:" + strings.Repeat("x", 20) + "ee")
 	server, requests, mu := newUploadServer(t, "Ok.")

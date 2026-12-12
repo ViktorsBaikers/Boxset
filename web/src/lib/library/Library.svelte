@@ -60,8 +60,8 @@
 	function mediaLabel(state: string): string {
 		if (state === 'on_disk') return m.library_on_disk();
 		if (state === 'upgrade') return m.library_upgrade();
-		if (state === 'live') return m.library_unknown();
-		if (state === 'unaired') return m.library_unknown();
+		if (state === 'live') return m.series_state_available();
+		if (state === 'unaired') return m.series_state_unaired();
 		return m.library_missing();
 	}
 </script>
@@ -95,6 +95,11 @@
 					variant="ghost"
 					aria-label={m.library_posters_retry_list()}
 					onclick={() => void list.refetch()}>{m.search_retry()}</Button
+				>
+			{/if}
+			{#if denied}
+				<a class="text-control text-ink underline" href={resolve('/sign-in')}
+					>{m.session_sign_in()}</a
 				>
 			{/if}
 		</div>

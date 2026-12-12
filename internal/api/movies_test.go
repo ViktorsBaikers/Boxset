@@ -903,3 +903,42 @@ func TestSearchOnAddRunsAutomaticSearch(t *testing.T) {
 		t.Fatalf("search calls after omitted-searchOnAdd add = %d, want still 1 (no run)", f.searchCalls)
 	}
 }
+
+// TestSearchOnAddRefusalIsVisible proves a refused automatic search still
+// commits the add (201) but carries the typed refusal code in the body.
+func TestSearchOnAddRefusalIsVisible(t *testing.T) {
+	f := &movieFake{
+		detail:      library.MovieDetail{MovieSummary: summary("The Matrix")},
+		facts:       metadata.MovieFacts{TMDBID: 603, Title: "The Matrix"},
+		eligibility: map[int64]string{7: "current"},
+		searchErr:   NewProblem(http.StatusTooManyRequests, "budget_exhausted"),
+	}
+	mux := http.NewServeMux()
+	New(mux, f)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := auth.WithActor(r.Context(), auth.Actor{})
+		ctx = auth.WithPrincipal(ctx, auth.Principal{Rights: []string{auth.RightLibraryRead, auth.RightLibraryManage}})
+		mux.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	t.Cleanup(ts.Close)
+	resp, err := http.Post(ts.URL+"/api/v1/movies", "application/json", strings.NewReader(`{"tmdbId":603,"libraryId":1,"profile":"HD-1080p","monitored":true,"searchOnAdd":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("refused search-on-add status = %d, want 201 (the add committed)", resp.StatusCode)
+	}
+	var body struct {
+		SearchOnAddRefused string `json:"searchOnAddRefused"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.SearchOnAddRefused != "budget_exhausted" {
+		t.Fatalf("searchOnAddRefused = %q, want budget_exhausted", body.SearchOnAddRefused)
+	}
+	if f.searchCalls != 1 {
+		t.Fatalf("search calls = %d, want 1", f.searchCalls)
+	}
+}

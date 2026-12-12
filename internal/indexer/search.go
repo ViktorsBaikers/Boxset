@@ -1465,26 +1465,22 @@ func (s *Source) persistReleases(ctx context.Context, row storedb.IndexerConfig,
 			} else {
 				release.Ref = ReleaseRef{SourceID: SourceID(row.ID), SearchID: searchID, QueryID: queryID, Key: key, Revision: 1}
 			}
-			body, err := json.Marshal(release)
-			if err != nil {
-				return err
-			}
 			releaseID := existing.ID
 			if !exists {
 				releaseID, err = q.InsertRelease(ctx, storedb.InsertReleaseParams{
 					SourceID: row.ID, SearchID: sql.NullInt64{Int64: int64(searchID), Valid: true},
 					QueryID: sql.NullInt64{Int64: int64(queryID), Valid: true},
 					Key:     key, Revision: 1, Protocol: release.Protocol, Name: release.Title,
-					ArtifactID: artifact, Body: string(body), CreatedAt: now,
+					ArtifactID: artifact, Body: "{}", CreatedAt: now,
 				})
 				if err != nil {
 					return err
 				}
 				release.Ref.ID = ReleaseID(releaseID)
-				body, err = json.Marshal(release)
-				if err != nil {
-					return err
-				}
+			}
+			body, err := json.Marshal(release)
+			if err != nil {
+				return err
 			}
 			if err := q.UpdateReleaseBody(ctx, storedb.UpdateReleaseBodyParams{
 				Protocol: release.Protocol, Name: release.Title, ArtifactID: artifact,

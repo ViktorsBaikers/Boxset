@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
 		ApiError,
@@ -87,7 +88,6 @@
 		gcTime: 0,
 		staleTime: 0
 	}));
-	let selectedSlot = $state<number | null>(null);
 	const reviewError = $derived.by(() => {
 		if (!review.isError) return '';
 		const status = review.error instanceof ApiError ? review.error.status : 0;
@@ -105,7 +105,14 @@
 	// A selected review row is inspection only; the accepted correction is
 	// read by its own unique id from the URL, never by "latest".
 	function selectCorrection(slotId: number) {
-		selectedSlot = slotId;
+		const accepted = review.data?.correction;
+		if (!accepted || reviewOperation <= 0) return;
+		if (!accepted.members.some((member) => member.slotId === slotId)) return;
+		const url = new URL(page.url.href);
+		url.searchParams.set('operationId', String(reviewOperation));
+		url.searchParams.set('correctionId', String(accepted.id));
+		url.searchParams.set('namespace', accepted.namespace);
+		void goto(url, { replace: true, reset: false });
 	}
 	const managementDenied = $derived(
 		!canManage || (management.error instanceof ApiError && management.error.status === 403)
@@ -246,16 +253,23 @@
 		<Status>{m.movie_detail_loading()}</Status>
 	{:else if current.isError}
 		<Status tone="fault">{m.movie_detail_error()}</Status>
-		{#if !sessionDenied}
+		{#if sessionDenied}
+			<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a
+			>
+		{:else}
 			<Button variant="ghost" onclick={() => void current.refetch()}>{m.search_retry()}</Button>
 		{/if}
 	{:else if !canRead}
 		<Status tone="fault">{m.library_denied()}</Status>
+		<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a>
 	{:else if detail.isPending}
 		<Status>{m.movie_detail_loading()}</Status>
 	{:else if detail.isError}
 		<Status tone="fault">{failure}</Status>
-		{#if !detailDenied}
+		{#if detailDenied}
+			<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a
+			>
+		{:else}
 			<Button variant="ghost" onclick={() => void detail.refetch()}>{m.search_retry()}</Button>
 		{/if}
 	{:else if detail.data}
@@ -314,7 +328,6 @@
 			{previewError}
 			{reviewError}
 			{correctionError}
-			{selectedSlot}
 			denied={managementDenied}
 			error={managementError}
 			onCorrection={selectCorrection}

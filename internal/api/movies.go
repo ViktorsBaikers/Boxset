@@ -141,11 +141,12 @@ type Library struct {
 // MovieDetail is the detail page's complete response.
 type MovieDetail struct {
 	Movie
-	Files    []MovieFile         `json:"files" nullable:"false"`
-	History  []MovieHistoryEntry `json:"history" nullable:"false"`
-	Tags     []Tag               `json:"tags" nullable:"false"`
-	Reasons  []MovieReason       `json:"reasons" nullable:"false" enum:"source_unavailable,rights_unavailable,identity_conflict,metadata_stale,metadata_unavailable,media_missing"`
-	Decision *MovieDecision      `json:"decision,omitempty"`
+	Files              []MovieFile         `json:"files" nullable:"false"`
+	History            []MovieHistoryEntry `json:"history" nullable:"false"`
+	Tags               []Tag               `json:"tags" nullable:"false"`
+	Reasons            []MovieReason       `json:"reasons" nullable:"false" enum:"source_unavailable,rights_unavailable,identity_conflict,metadata_stale,metadata_unavailable,media_missing"`
+	Decision           *MovieDecision      `json:"decision,omitempty"`
+	SearchOnAddRefused string              `json:"searchOnAddRefused,omitempty" maxLength:"64" pattern:"^[a-z_]{1,64}$"`
 }
 
 // MovieDecision is the latest persisted decision pass for one movie.
@@ -699,20 +700,34 @@ func (h *handlers) addMovie(ctx context.Context, in *AddMovieInput) (*MovieOutpu
 	}
 	// Search-on-add runs the same automatic acceptance the Wanted leg uses,
 	// with a server-generated request id. The add already committed, so a
-	// refused search never rewrites that truth; it simply starts no campaign.
+	// refused search never rewrites that truth; the refusal code rides the
+	// 201 body instead of silently starting no campaign.
+	searchOnAddRefused := ""
 	if in.Body.SearchOnAdd && in.Body.Monitored {
-		if searchSvc, ok := h.svc.(MovieSearchService); ok {
-			if actor, ok := auth.ActorFrom(ctx); ok {
-				var raw [16]byte
-				if _, err := rand.Read(raw[:]); err == nil {
-					_, _ = searchSvc.SearchMovieReleases(ctx, actor, detail.ID, SearchMovieRequest{
-						Mode: "automatic", RequestID: hex.EncodeToString(raw[:]),
-					})
+		searchSvc, svcOK := h.svc.(MovieSearchService)
+		actor, actorOK := auth.ActorFrom(ctx)
+		switch {
+		case !svcOK:
+			searchOnAddRefused = "recovering"
+		case !actorOK:
+			searchOnAddRefused = "credential_invalid"
+		default:
+			var raw [16]byte
+			if _, err := rand.Read(raw[:]); err != nil {
+				searchOnAddRefused = "search_refused"
+			} else if _, err := searchSvc.SearchMovieReleases(ctx, actor, detail.ID, SearchMovieRequest{
+				Mode: "automatic", RequestID: hex.EncodeToString(raw[:]),
+			}); err != nil {
+				searchOnAddRefused = "search_refused"
+				var problem *Problem
+				if errors.As(err, &problem) && problem.Code != "" {
+					searchOnAddRefused = problem.Code
 				}
 			}
 		}
 	}
 	body := apiMovieDetail(detail)
+	body.SearchOnAddRefused = searchOnAddRefused
 	items := []Movie{body.Movie}
 	if err := h.withholdExpired(ctx, items); err != nil {
 		return nil, err

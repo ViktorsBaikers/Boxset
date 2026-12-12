@@ -539,6 +539,7 @@
 					{fieldLabel(field)}
 					<input
 						type="password"
+						autocomplete="off"
 						class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
 						bind:value={secrets[field.field]}
 						required={field.required && !client}
@@ -553,6 +554,7 @@
 				{m.settings_clients_pin()}
 				<input
 					type="password"
+					autocomplete="off"
 					class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
 					bind:value={form.tlsPin}
 				/>

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
@@ -153,11 +154,87 @@ func TestPlace(t *testing.T) {
 	if blocked.State != "blocked" {
 		t.Fatalf("blocked state = %q", blocked.State)
 	}
+	if len(blocked.Reasons) != 1 || blocked.Reasons[0].Code != ReasonBinUnavailable {
+		t.Fatalf("blocked reasons = %+v, want one %q", blocked.Reasons, ReasonBinUnavailable)
+	}
 	if got := readFile(t, root, "Movie (2026)/movie.mkv"); got != "keep me" {
 		t.Fatalf("destination changed on refusal: %q", got)
 	}
 	if got := readFile(t, root, "incoming/replace.mkv"); got != "incoming" {
 		t.Fatalf("source changed on refusal: %q", got)
+	}
+}
+
+// TestPlaceCrossDevice proves the copy fallback publishes preserved bytes
+// when source and destination sit on different devices. Place requires one
+// shared root, so the root is "/" — the one directory spanning both device
+// sets: the source temp dir lives on /dev/shm (tmpfs) and the destination
+// temp dir on the test filesystem. A probe of "/" cannot write its probe
+// files as an unprivileged user, so the supported-hardlink observation a
+// writable spanning root would cache is seeded; the link then fails EXDEV
+// and the copy fallback must publish.
+func TestPlaceCrossDevice(t *testing.T) {
+	srcRoot, err := os.MkdirTemp("/dev/shm", "boxset-exdev-*")
+	if err != nil {
+		t.Skipf("cross-device source unavailable: cannot create temp dir in /dev/shm: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(srcRoot) })
+	dstRoot := t.TempDir()
+	devOf := func(path string) uint64 {
+		t.Helper()
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(resolved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatal("stat has no syscall identity")
+		}
+		return uint64(st.Dev)
+	}
+	if devOf(srcRoot) == devOf(dstRoot) {
+		t.Fatalf("source %s and destination %s share st_dev %d; cross-device proof needs distinct devices", srcRoot, dstRoot, devOf(srcRoot))
+	}
+	reg := NewRegistry()
+	// Register refuses "/" as not a usable directory, so the spanning root
+	// is injected through the registry maps this in-package test owns.
+	reg.paths["media"] = "/"
+	reg.revisions["media"] = 1
+	reg.observations["media"] = RootObservation{ID: "media", Revision: 1, State: "available",
+		Case: "sensitive", Normalize: "none", Hardlink: "supported", BinRename: "same_filesystem",
+		InodeStable: true, Writable: true}
+	writeFile(t, srcRoot, "incoming/movie.mkv", "cross device bytes")
+	srcRel, err := filepath.Rel("/", filepath.Join(srcRoot, "incoming/movie.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstRel, err := filepath.Rel("/", filepath.Join(dstRoot, "Movie (2026)/movie.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := NewPlacer(reg, nil).Place(t.Context(), Request{
+		OperationID: 41, WorkKind: WorkImport,
+		Selection:      &SelectionBinding{SelectionID: 1, SelectionRevision: 1, SelectedFileID: 1, AdmissionID: 1, AdmissionRevision: 1},
+		Source:         PathRef{RootID: "media", RootRevision: 1, RelativePath: filepath.ToSlash(srcRel)},
+		Destination:    PathRef{RootID: "media", RootRevision: 1, RelativePath: filepath.ToSlash(dstRel)},
+		SourceIdentity: FileIdentity{SizeBytes: 18},
+		Mode:           ModeAuto, CanMoveFiles: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.State != "published" || result.Transfer == nil || result.Transfer.Mode != "copy" {
+		t.Fatalf("cross-device result = %+v transfers %+v, want published copy fallback", result, result.Transfer)
+	}
+	if got := readFile(t, dstRoot, "Movie (2026)/movie.mkv"); got != "cross device bytes" {
+		t.Fatalf("destination bytes = %q", got)
+	}
+	if got := readFile(t, srcRoot, "incoming/movie.mkv"); got != "cross device bytes" {
+		t.Fatalf("source bytes = %q, want import source preserved", got)
 	}
 }
 

@@ -2693,12 +2693,59 @@ func (s *Server) NamingSettings(ctx context.Context, _ auth.Actor, query api.Nam
 		return api.NamingView{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
 	}
 	var cfg naming.NamingConfig
+	var slotLanguage string
+	var titleName sql.NullString
+	var year sql.NullInt64
+	var titleRevision int64
+	var quality string
+	var folder string
+	pairingValid := query.TitleID >= 0 && query.SlotID >= 0 && (query.TitleID == 0) == (query.SlotID == 0)
+	factsRequested := pairingValid && query.TitleID != 0
+	if query.RootID == "" && b.Roots != nil {
+		if root, ok := b.Roots.Default(); ok {
+			query.RootID = string(root)
+		}
+	}
+	if query.RootID == "" {
+		factsRequested = false
+	}
+	cfgFailed := false
 	if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
 		var err error
 		cfg, err = naming.ReadConfig(ctx, tx)
-		return err
+		if err != nil {
+			cfgFailed = true
+			return err
+		}
+		if !factsRequested {
+			return nil
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT naming_language FROM slot WHERE id = ? AND title_id = ?`,
+			query.SlotID, query.TitleID).Scan(&slotLanguage); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT name, year, revision FROM title WHERE id = ? AND kind = 'movie'`, query.TitleID).
+			Scan(&titleName, &year, &titleRevision); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(quality, '') FROM file WHERE slot_id = ? ORDER BY id LIMIT 1`,
+			query.SlotID).Scan(&quality); err != nil {
+			return err
+		}
+		var relative string
+		if err := tx.QueryRowContext(ctx, `SELECT relative_path FROM file WHERE slot_id = ? AND root_key = ? ORDER BY id LIMIT 1`,
+			query.SlotID, query.RootID).Scan(&relative); err == nil {
+			folder = filepath.ToSlash(filepath.Dir(relative))
+		}
+		return nil
 	}); err != nil {
-		return api.NamingView{}, api.NewProblem(http.StatusServiceUnavailable, "dependency_unavailable")
+		if cfgFailed {
+			return api.NamingView{}, api.NewProblem(http.StatusServiceUnavailable, "dependency_unavailable")
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return api.NamingView{}, api.NewProblem(http.StatusNotFound, "resource_not_found")
+		}
+		return api.NamingView{}, err
 	}
 	out := api.NamingView{Config: cfg, ReadOnly: true, Examples: []api.NamingExample{}}
 	if b.Roots == nil {
@@ -2728,32 +2775,13 @@ func (s *Server) NamingSettings(ctx context.Context, _ auth.Actor, query api.Nam
 	if query.TitleID < 0 || query.SlotID < 0 || (query.TitleID == 0) != (query.SlotID == 0) {
 		return api.NamingView{}, api.NewProblem(http.StatusBadRequest, "query_invalid")
 	}
-	var slotLanguage string
-	var titleName sql.NullString
-	var year sql.NullInt64
-	var quality string
-	var folder string
 	if query.TitleID != 0 {
-		if err := b.DB.Read(ctx, func(tx *sql.Tx) error {
-			if err := tx.QueryRowContext(ctx, `SELECT naming_language FROM slot WHERE id = ? AND title_id = ?`,
-				query.SlotID, query.TitleID).Scan(&slotLanguage); err != nil {
-				return err
-			}
-			if err := tx.QueryRowContext(ctx, `SELECT name, year FROM title WHERE id = ? AND kind = 'movie'`, query.TitleID).
-				Scan(&titleName, &year); err != nil {
-				return err
-			}
-			return tx.QueryRowContext(ctx, `SELECT COALESCE(quality, '') FROM file WHERE slot_id = ? ORDER BY id LIMIT 1`,
-				query.SlotID).Scan(&quality)
-		}); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return api.NamingView{}, api.NewProblem(http.StatusNotFound, "resource_not_found")
-			}
-			return api.NamingView{}, err
-		}
 		titleID, slotID := query.TitleID, query.SlotID
 		out.TitleID, out.SlotID, out.NamingLanguage = &titleID, &slotID, &slotLanguage
-		factsRevision := int64(1)
+		factsRevision := titleRevision
+		if factsRevision < 1 {
+			factsRevision = 1
+		}
 		out.FactsRevision = &factsRevision
 		input := naming.MovieInput{NamingLanguage: slotLanguage}
 		if titleName.Valid {
@@ -2766,7 +2794,7 @@ func (s *Server) NamingSettings(ctx context.Context, _ auth.Actor, query api.Nam
 			input.Quality = metadata.Fact[parse.Quality]{State: metadata.FactKnown,
 				Value: parse.Quality{Code: quality, Revision: parse.Revision{Version: 1}}}
 		}
-		if folder = observedFolder(ctx, b, query.SlotID, query.RootID); folder != "" {
+		if folder != "" {
 			// The contextual path is the real current association, validated
 			// folder-only; it is never joined to the rendered component.
 			if relative, err := b.Roots.ResolveMovieFolderPreview(ctx, fileplace.RootID(query.RootID), revision, folder, cfg.Revision); err == nil {
@@ -2815,18 +2843,6 @@ func (s *Server) NamingSettings(ctx context.Context, _ auth.Actor, query api.Nam
 			ConfigRevision: cfg.Revision, RootRevision: observation.Revision, Component: rendered.Component})
 	}
 	return out, nil
-}
-
-func observedFolder(ctx context.Context, b *Backend, slotID int64, rootID string) string {
-	var relative string
-	err := b.DB.Read(ctx, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `SELECT relative_path FROM file WHERE slot_id = ? AND root_key = ? ORDER BY id LIMIT 1`,
-			slotID, rootID).Scan(&relative)
-	})
-	if err != nil {
-		return ""
-	}
-	return filepath.ToSlash(filepath.Dir(relative))
 }
 
 func validExtension(ext string) bool {

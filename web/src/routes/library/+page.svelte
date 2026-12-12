@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { createQuery } from '@tanstack/svelte-query';
+	import { resolve } from '$app/paths';
 	import { ApiError, indexers as listIndexers, session } from '../../lib/api';
 	import MovieLibrary from '../../lib/movies/library.svelte';
 	import PosterLibrary from '../../lib/library/Library.svelte';
@@ -58,6 +59,10 @@
 		if (status === 403) return m.library_denied();
 		return m.library_error();
 	});
+	const sessionDenied = $derived.by(() => {
+		const status = current.error instanceof ApiError ? current.error.status : 0;
+		return status === 401 || status === 403;
+	});
 </script>
 
 <svelte:head><title>{m.library_title()} · {m.app_name()}</title></svelte:head>
@@ -67,8 +72,15 @@
 		<Status>{m.library_loading()}</Status>
 	{:else if current.isError}
 		<Status tone="fault">{failure}</Status>
+		{#if sessionDenied}
+			<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a
+			>
+		{:else}
+			<Button variant="ghost" onclick={() => void current.refetch()}>{m.search_retry()}</Button>
+		{/if}
 	{:else if !canRead}
 		<Status tone="fault">{m.library_denied()}</Status>
+		<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a>
 	{:else}
 		{#if canSearch}
 			<form

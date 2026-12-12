@@ -1649,9 +1649,14 @@ func (k ClientKind) String() string { return string(k) }
 // Standard chain verification applies when no pin is configured.
 func PinnedTransport(pinSPKI string) func(http.RoundTripper) http.RoundTripper {
 	return func(base http.RoundTripper) http.RoundTripper {
-		transport, ok := base.(*http.Transport)
-		if !ok || pinSPKI == "" {
+		if pinSPKI == "" {
 			return base
+		}
+		transport, ok := base.(*http.Transport)
+		if !ok {
+			// A configured pin that cannot be composed must fail closed,
+			// never ride the base transport's chain verification.
+			return &pinRequiredRoundTripper{}
 		}
 		transport.TLSClientConfig = &tls.Config{
 			// The confirmed pin is the trust decision for this exact LAN origin;
@@ -1670,6 +1675,14 @@ func PinnedTransport(pinSPKI string) func(http.RoundTripper) http.RoundTripper {
 		}
 		return &pinRoundTripper{base: transport}
 	}
+}
+
+// pinRequiredRoundTripper refuses every exchange when a configured pin was
+// composed over a base that cannot carry it.
+type pinRequiredRoundTripper struct{}
+
+func (*pinRequiredRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, ErrPinRequired
 }
 
 // pinRoundTripper lifts a pin refusal out of the TLS handshake into the outbound

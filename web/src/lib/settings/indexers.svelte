@@ -19,6 +19,7 @@
 		type IndexerPullPreview
 	} from '../api';
 	import Button from '../ui/Button.svelte';
+	import Status from '../ui/Status.svelte';
 
 	let { editable, refresh = 0 }: { editable: boolean; refresh?: unknown } = $props();
 
@@ -566,9 +567,9 @@
 	{#if phase === 'loading'}
 		<p role="status" class="text-body text-ink-muted">{m.settings_indexers_loading()}</p>
 	{:else if phase === 'denied'}
-		<p role="status" class="text-body text-fault">{m.settings_indexers_denied()}</p>
+		<Status tone="fault">{m.settings_indexers_denied()}</Status>
 	{:else if phase === 'error'}
-		<p role="status" class="text-body text-fault">{status || m.settings_indexers_error()}</p>
+		<Status tone="fault">{status || m.settings_indexers_error()}</Status>
 	{:else}
 		{#if status}
 			<p role="status" class="text-body text-ink-muted">{status}</p>

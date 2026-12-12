@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import type { components } from '../api.gen';
+	import Status from '../ui/Status.svelte';
 
 	type MovieManagement = components['schemas']['MovieManagement'];
 	type RenamePreview = components['schemas']['RenamePreview'];
@@ -22,7 +23,6 @@
 		correctionError = '',
 		denied = false,
 		error = '',
-		selectedSlot = null,
 		onCorrection
 	}: {
 		management?: MovieManagement;
@@ -38,12 +38,8 @@
 		correctionError?: string;
 		denied?: boolean;
 		error?: string;
-		selectedSlot?: number | null;
 		onCorrection?: (slotId: number) => void;
 	} = $props();
-
-	let selectedOrdinal = $state<number | null>(null);
-
 	const added = $derived(
 		management
 			? new Date(management.addedAt * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' })
@@ -165,7 +161,6 @@
 	}
 
 	function select(item: ImportReviewItem) {
-		selectedOrdinal = item.ordinal;
 		onCorrection?.(item.slotId);
 	}
 </script>
@@ -175,9 +170,9 @@
 	{#if pending}
 		<p role="status" class="text-body text-ink-muted">{m.review_loading()}</p>
 	{:else if denied}
-		<p role="status" class="text-body text-fault">{m.review_denied()}</p>
+		<Status tone="fault">{m.review_denied()}</Status>
 	{:else if error}
-		<p role="status" class="text-body text-fault">{error}</p>
+		<Status tone="fault">{error}</Status>
 	{:else if management}
 		<dl class="grid grid-cols-2 gap-3 text-control sm:grid-cols-3">
 			<div>
@@ -209,7 +204,7 @@
 		{#if previewPending}
 			<p role="status" class="text-body text-ink-muted">{m.review_preview_loading()}</p>
 		{:else if previewError}
-			<p role="status" class="text-body text-fault">{previewError}</p>
+			<Status tone="fault">{previewError}</Status>
 		{:else if preview}
 			{#if !preview.renameEnabled}
 				<p role="status" class="text-body text-ink-muted">{m.review_rename_disabled()}</p>
@@ -234,7 +229,7 @@
 			{#if reviewPending}
 				<p role="status" class="text-body text-ink-muted">{m.review_import_loading()}</p>
 			{:else if reviewError}
-				<p role="status" class="text-body text-fault">{reviewError}</p>
+				<Status tone="fault">{reviewError}</Status>
 			{:else if review}
 				<p role="status" class="text-data text-ink-muted">
 					{m.review_import_showing({
@@ -251,9 +246,9 @@
 								<button
 									type="button"
 									class="flex w-full flex-col gap-1 rounded-control border border-rule bg-board p-3 text-start hover:border-rule-strong"
-									aria-pressed={selectedSlot === null
-										? selectedOrdinal === item.ordinal
-										: selectedSlot === item.slotId}
+									aria-pressed={(correction ?? review?.correction)?.members.some(
+										(member) => member.slotId === item.slotId
+									) ?? false}
 									disabled={correctionPending}
 									onclick={() => select(item)}
 								>
@@ -270,7 +265,7 @@
 			{#if correctionPending}
 				<p role="status" class="text-body text-ink-muted">{m.review_correction_pending()}</p>
 			{:else if correctionError}
-				<p role="status" class="text-body text-fault">{correctionError}</p>
+				<Status tone="fault">{correctionError}</Status>
 			{:else if correction}
 				<div class="flex flex-col gap-1 rounded-control border border-rule p-3">
 					<p role="status" class="text-control text-ink">
