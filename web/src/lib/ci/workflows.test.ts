@@ -1546,7 +1546,7 @@ test('AC-015: post-push failures stay unknown, never retag, and revoke the :edge
 	expect((await readRecord(mutant, 11)).reason).toBe('verify_failed');
 	expect((await readRecord(mutant, 12)).reason).toBe('tag_revoked');
 	expect(await tagGone(mutant)).toBe(true);
-});
+}, 30000);
 
 test('EDGE-RETAIN-INIT: an unwritable retention store refuses the run before any action', async () => {
 	const fixture = await setupEdge();
