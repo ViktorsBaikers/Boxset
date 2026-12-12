@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -381,6 +382,131 @@ func TestM06PullSourceReach(t *testing.T) {
 		if item.Name == "Neutral A" && (item.APIPath != "/api/v2" || item.APILimit != 10 || item.GrabWindowSeconds != 120) {
 			t.Fatalf("reopened A = %+v", item)
 		}
+	}
+}
+
+// TestM06BTNSourceReach drives the real btn configured source through the
+// actual Server: save, btn Test, authorized text query over JSON-RPC, then a
+// reopened installation that still holds the configuration and credential
+// and emits the SAME torrent facts. The key travels in the request body
+// params only; provider Origin provenance never becomes a flag.
+func TestM06BTNSourceReach(t *testing.T) {
+	var mu sync.Mutex
+	var lastMethod, lastQuery, lastBody string
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		lastMethod, lastQuery, lastBody = r.Method, r.URL.RawQuery, string(body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if !strings.Contains(string(body), `"key":"secret-key"`) {
+			_, _ = fmt.Fprint(w, `{"id":1,"result":null,"error":{"code":-32001,"message":"Invalid API Key"}}`)
+			return
+		}
+		if strings.Contains(string(body), `"search":"reach"`) {
+			_, _ = fmt.Fprint(w, `{"id":1,"result":{"results":"1","torrents":{"100":{"GroupName":"Neutral Series","GroupID":"55","TorrentID":"100","SeriesID":"66","Series":"Neutral Show","Category":"Episode","Snatched":"0","Seeders":"7","Leechers":"3","Source":"Internal","Container":"MKV","Codec":"x264","Resolution":"1080p","Origin":"Internal","ReleaseName":"Neutral.Show.S01E01.1080p","Size":"505099926","Time":"1704153600","TvdbID":"274835","TvrageID":null,"ImdbID":"tt0000100","InfoHash":"0123456789abcdef0123456789abcdef01234567","Tags":[],"Genres":[],"DownloadURL":"https://peer.test/dl/100"}}}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"id":1,"result":{"results":"0"}}`)
+	}))
+	defer provider.Close()
+
+	dir := t.TempDir()
+	db, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := outbound.New(outbound.Config{
+		Slot:    func(context.Context) (func(), error) { return func() {}, nil },
+		Version: "test",
+	})
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := indexer.New(db, client, secret.New(db, dir), indexer.Config{Now: func() time.Time { return time.Unix(1705028645, 0) }})
+	srv.Attach(Backend{DB: db, Indexer: source, SchemaVersion: 4, Version: "test"})
+
+	input := api.IndexerInput{
+		Key: "btn", Name: "BTN Tracker", Kind: "btn", BaseURL: provider.URL, APIPath: "/api",
+		APIKey: "secret-key", APILimit: 100, APIWindowSeconds: 3600, GrabLimit: 10, GrabWindowSeconds: 3600,
+	}
+	saved, err := srv.SaveIndexer(t.Context(), input, 0)
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if strings.Contains(saved.Masked, "secret-key") || !strings.HasPrefix(saved.Masked, "••••") {
+		t.Fatalf("masked = %q", saved.Masked)
+	}
+	caps, status, err := srv.TestIndexer(t.Context(), saved.ID)
+	if err != nil || status.State != "ok" || caps.Representation != "btn" {
+		t.Fatalf("test = %+v %+v %v", caps, status, err)
+	}
+	input.Key, input.ExpectedRevision, input.Enabled = saved.Key, saved.ConfigRevision, true
+	input.APIKey = ""
+	enabled, err := srv.SaveIndexer(t.Context(), input, saved.ID)
+	if err != nil || !enabled.Enabled {
+		t.Fatalf("enable = %+v %v", enabled, err)
+	}
+	result, err := srv.SearchIndexer(t.Context(), saved.ID, "reach")
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if result.State != "complete" || len(result.Releases) != 1 {
+		t.Fatalf("search = %+v", result)
+	}
+	first := result.Releases[0]
+	if !strings.HasSuffix(first.Key, "100") || first.SizeBytes != 505099926 || first.Published != 1704153600 {
+		t.Fatalf("release = %+v", first)
+	}
+	if first.Protocol != "torrent" || first.Seeders.State != indexer.FactKnown || first.Seeders.Value != 7 ||
+		first.Peers.State != indexer.FactKnown || first.Peers.Value != 3 || len(first.IndexerFlags) != 0 {
+		t.Fatalf("counts/flags = %+v flags=%v", first, first.IndexerFlags)
+	}
+	if first.ProviderIdentities.TVDB == nil || first.ProviderIdentities.TVDB.Value != 274835 ||
+		first.ProviderIdentities.IMDB == nil || first.ProviderIdentities.IMDB.Value != "tt0000100" {
+		t.Fatalf("identities = %+v", first.ProviderIdentities)
+	}
+	if first.Torrent == nil || first.Torrent.Hash.State != indexer.FactKnown ||
+		first.Torrent.Hash.Value != "0123456789abcdef0123456789abcdef01234567" {
+		t.Fatalf("hash fact = %+v", first.Torrent)
+	}
+	mu.Lock()
+	method, query, sentBody := lastMethod, lastQuery, lastBody
+	mu.Unlock()
+	if method != "POST" || strings.Contains(query, "secret-key") || strings.Contains(query, "apikey") {
+		t.Fatalf("wire = %s query %q, want POST with no credential in the URL", method, query)
+	}
+	if !strings.Contains(sentBody, `"key":"secret-key"`) || !strings.Contains(sentBody, `"method":"getTorrents"`) || strings.Contains(sentBody, "jsonrpc") {
+		t.Fatalf("body = %s", sentBody)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := store.Open(t.Context(), filepath.Join(dir, "store.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	restarted, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenedSource := indexer.New(reopened, client, secret.New(reopened, dir), indexer.Config{Now: func() time.Time { return time.Unix(1705028645, 0) }})
+	restarted.Attach(Backend{DB: reopened, Indexer: reopenedSource, SchemaVersion: 4, Version: "test"})
+	list, err := restarted.ListIndexers(t.Context())
+	if err != nil || len(list) != 1 || list[0].Kind != "btn" || !list[0].Enabled || strings.Contains(list[0].Masked, "secret-key") {
+		t.Fatalf("reopened list = %+v %v", list, err)
+	}
+	afterRestart, err := restarted.SearchIndexer(t.Context(), list[0].ID, "reach")
+	if err != nil || afterRestart.State != "complete" || len(afterRestart.Releases) != 1 {
+		t.Fatalf("reopened search = %+v %v", afterRestart, err)
+	}
+	reloaded := afterRestart.Releases[0]
+	if reloaded.Key != first.Key || reloaded.Seeders != first.Seeders || reloaded.Peers != first.Peers ||
+		reloaded.Torrent == nil || first.Torrent == nil || reloaded.Torrent.Hash != first.Torrent.Hash {
+		t.Fatalf("reloaded release = %+v torrent=%+v, want the SAME emitted facts", reloaded, reloaded.Torrent)
 	}
 }
 
