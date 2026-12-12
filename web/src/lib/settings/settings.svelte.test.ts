@@ -409,6 +409,29 @@ test('enabling a failed indexer names the test failure', async () => {
 		.toBeVisible();
 });
 
+test('a 422 validation failure on add names the field problem', async () => {
+	const failure = new ApiError(422, 'validation_failed', [], {}, [
+		{ location: 'body.baseUrl', code: 'required', message: 'Base URL is required' }
+	]);
+	api.indexers.mockResolvedValue([]);
+	api.indexerSettings.mockResolvedValue(structuredClone(indexerSettings));
+	api.createIndexer.mockRejectedValue(failure);
+	await render(Indexers, { props: { editable: true } });
+	await userEvent.fill(page.getByRole('textbox', { name: 'Key' }), 'news');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'News');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Base URL' }), 'http://indexer.test');
+	await userEvent.fill(page.getByLabelText('API key'), 'secret-key');
+	await userEvent.click(page.getByRole('button', { name: 'Add indexer' }));
+	await expect
+		.element(
+			page.getByText(
+				'Check the indexer fields and try again. body.baseUrl: required: Base URL is required.'
+			)
+		)
+		.toBeVisible();
+	expect(document.body.textContent).not.toContain('could not be loaded');
+});
+
 test('a stale RSS save names the revision conflict', async () => {
 	api.indexers.mockResolvedValue([]);
 	api.indexerSettings.mockResolvedValue({

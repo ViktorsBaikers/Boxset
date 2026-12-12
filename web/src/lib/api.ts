@@ -133,7 +133,8 @@ export class ApiError extends Error {
 		readonly status: number,
 		readonly code: string,
 		readonly fields: readonly ValidationField[] = [],
-		readonly params: Readonly<Record<string, string | number>> = {}
+		readonly params: Readonly<Record<string, string | number>> = {},
+		readonly errors?: readonly { location?: string; code?: string; message?: string }[]
 	) {
 		super(code);
 	}
@@ -141,17 +142,28 @@ export class ApiError extends Error {
 
 function failure(response: Response, problem: Problem | undefined): ApiError {
 	const fields = new Set<ValidationField>();
-	if (Array.isArray(problem?.errors)) {
-		for (const error of problem.errors.slice(0, 32)) {
-			if (error?.location === 'body.username') fields.add('username');
-			if (error?.location === 'body.password') fields.add('password');
-		}
+	const errors = Array.isArray(problem?.errors)
+		? problem.errors.slice(0, 32).map((error) => ({
+				location: typeof error?.location === 'string' ? error.location : undefined,
+				code: typeof error?.code === 'string' ? error.code : undefined,
+				message: typeof error?.message === 'string' ? error.message : undefined
+			}))
+		: undefined;
+	for (const error of errors ?? []) {
+		if (error.location === 'body.username') fields.add('username');
+		if (error.location === 'body.password') fields.add('password');
 	}
 	const params: Record<string, string | number> = {};
 	for (const [name, value] of Object.entries(problem?.params ?? {})) {
 		if (typeof value === 'string' || typeof value === 'number') params[name] = value;
 	}
-	return new ApiError(response.status, problem?.code ?? 'unexpected_response', [...fields], params);
+	return new ApiError(
+		response.status,
+		problem?.code ?? 'unexpected_response',
+		[...fields],
+		params,
+		errors?.length ? errors : undefined
+	);
 }
 
 // Creates the first admin with the setup token. The token travels only in the Authorization

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -122,9 +123,19 @@ func TestProbe(t *testing.T) {
 				return tc.result, nil
 			}}
 			result := prober.Inspect(ctx, material)
-			if !result.Admitted || result.Reason != tc.reason || result.Fields.Codec != "" {
+			if !result.Admitted || result.Reason != tc.reason || result.Fields.Codec != "" || result.Output != "" {
 				t.Fatalf("reason %s = %+v", tc.reason, result)
 			}
+		}
+	})
+
+	t.Run("child error never surfaces in Output", func(t *testing.T) {
+		prober := Prober{Admission: readyAdmission(t), Run: func(context.Context, child.Spec) (child.Result, error) {
+			return child.Result{}, errors.New("child failed with secret-token-123")
+		}}
+		result := prober.Inspect(ctx, material)
+		if !result.Admitted || result.Reason != "probe_child_failed" || result.Output != "" {
+			t.Fatalf("child error = %+v", result)
 		}
 	})
 }

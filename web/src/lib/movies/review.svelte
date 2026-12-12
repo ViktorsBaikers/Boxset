@@ -197,7 +197,7 @@
 			<p role="status" class="text-body text-ink-muted">
 				{m.review_operation({ state: operationState(management.currentOperation.state) })}
 				{#if management.currentOperation.reason}
-					— {operationReason(management.currentOperation.reason)}
+					. {operationReason(management.currentOperation.reason)}
 				{/if}
 			</p>
 		{/if}
@@ -276,7 +276,7 @@
 							<li class="text-data text-ink-muted">
 								{correctionOutcome(member.outcome)}
 								{#if member.evidence}
-									— {member.evidence}
+									: {member.evidence}
 								{/if}
 							</li>
 						{/each}

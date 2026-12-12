@@ -147,7 +147,23 @@
 	}
 
 	function invalid(error: unknown): boolean {
-		return error instanceof ApiError && error.status === 400;
+		return (
+			error instanceof ApiError &&
+			(error.status === 400 || (error.status === 422 && error.code === 'validation_failed'))
+		);
+	}
+
+	// Surface each Problem error's location, code, and message when carried.
+	function invalidText(error: unknown, fallback: string): string {
+		const errors = (
+			error as { errors?: readonly { location?: string; code?: string; message?: string }[] }
+		)?.errors;
+		if (!Array.isArray(errors) || errors.length === 0) return fallback;
+		const detail = errors
+			.map((entry) => [entry?.location, entry?.code, entry?.message].filter(Boolean).join(': '))
+			.filter(Boolean)
+			.join('; ');
+		return detail ? `${fallback} ${detail}.` : fallback;
 	}
 
 	function testFailed(error: unknown): boolean {
@@ -312,7 +328,7 @@
 				: conflict(error)
 					? m.settings_indexers_stale()
 					: invalid(error)
-						? m.settings_indexers_invalid()
+						? invalidText(error, m.settings_indexers_invalid())
 						: m.settings_indexers_error();
 		} finally {
 			saving = false;
@@ -365,7 +381,7 @@
 				: exists(error)
 					? m.settings_indexers_exists()
 					: invalid(error)
-						? m.settings_indexers_invalid()
+						? invalidText(error, m.settings_indexers_invalid())
 						: m.settings_indexers_error();
 		} finally {
 			saving = false;
@@ -430,7 +446,7 @@
 					: conflict(error)
 						? m.settings_indexers_stale()
 						: invalid(error)
-							? m.settings_indexers_invalid()
+							? invalidText(error, m.settings_indexers_invalid())
 							: m.settings_indexers_error();
 		} finally {
 			enabling = 0;
@@ -454,7 +470,7 @@
 				: conflict(error)
 					? m.settings_indexers_stale()
 					: invalid(error)
-						? m.settings_indexers_rss_invalid()
+						? invalidText(error, m.settings_indexers_rss_invalid())
 						: m.settings_indexers_error();
 		} finally {
 			saving = false;

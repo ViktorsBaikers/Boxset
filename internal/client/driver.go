@@ -10,6 +10,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -1688,6 +1689,22 @@ func PinnedTransport(pinSPKI string) func(http.RoundTripper) http.RoundTripper {
 				sum := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
 				if base64.StdEncoding.EncodeToString(sum[:]) != pinSPKI {
 					return ErrPinMismatch
+				}
+				leaf := state.PeerCertificates[0]
+				now := time.Now()
+				if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+					return ErrPinMismatch
+				}
+				if state.ServerName != "" {
+					intermediates := x509.NewCertPool()
+					for _, cert := range state.PeerCertificates[1:] {
+						intermediates.AddCert(cert)
+					}
+					if _, err := leaf.Verify(x509.VerifyOptions{DNSName: state.ServerName, Intermediates: intermediates}); err == nil {
+						if !now.Before(leaf.NotAfter) || leaf.VerifyHostname(state.ServerName) != nil {
+							return ErrPinMismatch
+						}
+					}
 				}
 				return nil
 			},

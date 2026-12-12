@@ -312,7 +312,11 @@ test('the add flow blocks without a key, searches, and resolves a real library',
 	await renderPage();
 	await page.getByRole('button', { name: 'Add movie' }).click();
 	await expect
-		.element(page.getByText('Add a TMDB key in Settings › Metadata first.'))
+		.element(
+			page.getByText(
+				'Add a TMDB key in Settings › Metadata first. Create a free key at themoviedb.org, then paste it there.'
+			)
+		)
 		.toBeVisible();
 });
 

@@ -669,6 +669,62 @@ func selfSigned(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
+func expiredSelfSigned(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "expired.local"},
+		NotBefore:    now.Add(-2 * time.Hour),
+		NotAfter:     now.Add(-time.Hour),
+		DNSNames:     []string{"expired.local"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// TestPinnedTransportExpiredCert proves a matching SPKI pin does not rescue an
+// expired leaf, while a currently valid pinned leaf still passes.
+func TestPinnedTransportExpiredCert(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cert    tls.Certificate
+		wantErr bool
+	}{
+		{"expired pinned cert refused", expiredSelfSigned(t), true},
+		{"valid pinned cert passes", selfSigned(t), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _ := newUploadServerWithCert(t, "Ok.", &tc.cert)
+			client := newUploadClient(t, pinOf(server.Certificate()))
+			cfg := ClientConfig{ID: "pin", Kind: ClientQBittorrent, Protocol: ProtocolTorrent, OriginScheme: "https", OriginHost: "127.0.0.1", OriginPort: server.Listener.Addr().(*net.TCPAddr).Port, Settings: map[string]string{}}
+			driver, err := NewQBittorrent(cfg, client, map[string][]byte{"username": []byte("u"), "password": []byte("p")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = driver.Test(t.Context())
+			if tc.wantErr {
+				var refusal *outbound.Error
+				if !errors.As(err, &refusal) || refusal.Reason != outbound.ReasonRejected || refusal.Params["tls"] != "pin_mismatch" {
+					t.Fatalf("expired pinned test = %v, want tls pin mismatch", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("valid pinned test: %v", err)
+			}
+		})
+	}
+}
+
 func newUploadClient(t *testing.T, pin string) *outbound.Client {
 	t.Helper()
 	return outbound.New(outbound.Config{

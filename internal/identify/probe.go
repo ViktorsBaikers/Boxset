@@ -88,17 +88,17 @@ const (
 // resource.
 func (p Prober) Inspect(ctx context.Context, material string) ProbeResult {
 	if reason, ok := p.Admission.Ready(); !ok {
-		return ProbeResult{Reason: reason, Output: "admission refused"}
+		return ProbeResult{Reason: reason}
 	}
 	if reason, ok := verifyExecutable(p.Admission.Executable, p.Admission.BuildSHA256); !ok {
-		return ProbeResult{Reason: reason, Output: "admission refused"}
+		return ProbeResult{Reason: reason}
 	}
 	if material == "" || !filepath.IsAbs(material) {
-		return ProbeResult{Reason: "probe_input_not_rooted", Output: "input refused"}
+		return ProbeResult{Reason: "probe_input_not_rooted"}
 	}
 	info, err := os.Lstat(material)
 	if err != nil || !info.Mode().IsRegular() {
-		return ProbeResult{Reason: "probe_input_not_regular", Output: "input refused"}
+		return ProbeResult{Reason: "probe_input_not_regular"}
 	}
 	timeout := p.Timeout
 	if timeout <= 0 {
@@ -114,20 +114,20 @@ func (p Prober) Inspect(ctx context.Context, material string) ProbeResult {
 		Timeout: timeout,
 	})
 	if err != nil {
-		return ProbeResult{Admitted: true, Reason: "probe_child_failed", Output: err.Error()}
+		return ProbeResult{Admitted: true, Reason: "probe_child_failed"}
 	}
 	if result.TimedOut {
-		return ProbeResult{Admitted: true, Reason: "probe_timeout", Output: result.Output}
+		return ProbeResult{Admitted: true, Reason: "probe_timeout"}
 	}
 	if result.Exit != 0 {
-		return ProbeResult{Admitted: true, Reason: "probe_exit_nonzero", Output: result.Output}
+		return ProbeResult{Admitted: true, Reason: "probe_exit_nonzero"}
 	}
 	if len(result.Output) > probeOutputCap {
-		return ProbeResult{Admitted: true, Reason: "probe_output_over_cap", Output: result.Output[:probeOutputCap]}
+		return ProbeResult{Admitted: true, Reason: "probe_output_over_cap"}
 	}
 	fields, ok := parseTechnicalOutput(result.Output)
 	if !ok {
-		return ProbeResult{Admitted: true, Reason: "probe_output_invalid", Output: result.Output}
+		return ProbeResult{Admitted: true, Reason: "probe_output_invalid"}
 	}
 	return ProbeResult{Admitted: true, Fields: fields}
 }

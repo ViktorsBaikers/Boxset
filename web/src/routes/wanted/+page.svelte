@@ -20,6 +20,16 @@
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
+	// languageOf names the script's own language so a browser picks per-script
+	// fallbacks instead of synthesizing Latin glyphs for another script.
+	function languageOf(text: string): string | undefined {
+		if (!text || /^[\p{Script=Latin}\p{N}\p{P}\p{Zs}]*$/u.test(text)) return 'en';
+		if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
+		if (/\p{Script=Hangul}/u.test(text)) return 'ko';
+		if (/\p{Script=Han}/u.test(text)) return 'zh';
+		return undefined;
+	}
+
 	const current = createQuery(() => ({
 		queryKey: ['settings-session'],
 		queryFn: ({ signal }) => session(signal),
@@ -357,6 +367,7 @@
 							<a
 								class="truncate text-body text-ink hover:underline"
 								href={resolve('/movies/[id]', { id: String(movie.id) })}
+								lang={languageOf(movie.name)}
 							>
 								{movie.name || m.library_unavailable()}
 							</a>

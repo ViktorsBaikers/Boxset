@@ -141,6 +141,16 @@
 		return m.library_error();
 	}
 
+	// languageOf names the script's own language so a browser picks per-script
+	// fallbacks instead of synthesizing Latin glyphs for another script.
+	function languageOf(text: string): string | undefined {
+		if (!text || /^[\p{Script=Latin}\p{N}\p{P}\p{Zs}]*$/u.test(text)) return 'en';
+		if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
+		if (/\p{Script=Hangul}/u.test(text)) return 'ko';
+		if (/\p{Script=Han}/u.test(text)) return 'zh';
+		return undefined;
+	}
+
 	function name(movie: Movie): string {
 		if (movie.name) return movie.name;
 		return movie.nameUnavailableReason
@@ -286,6 +296,7 @@
 					<a
 						class="text-control text-ink underline decoration-rule hover:decoration-ink"
 						href={resolve('/movies/[id]', { id: String(movie.id) })}
+						lang={languageOf(name(movie))}
 					>
 						{name(movie)}{#if movie.year}
 							({movie.year}){/if}
@@ -321,18 +332,18 @@
 			{/each}
 		</ul>
 	{:else}
-		<table class="w-full border-collapse text-left">
-			<thead>
+		<table class="w-full border-collapse text-left max-sm:block">
+			<thead class="max-sm:hidden">
 				<tr class="border-b border-rule text-label text-ink-muted">
 					<th class="py-2 pe-3">{m.library_title()}</th>
 					<th class="py-2 pe-3">{m.movie_detail_state()}</th>
 					<th class="py-2">{m.movie_detail_profile()}</th>
 				</tr>
 			</thead>
-			<tbody>
+			<tbody class="max-sm:block">
 				{#each items as movie (movie.id)}
-					<tr class="border-b border-rule/60">
-						<td class="py-2 pe-3 text-control">
+					<tr class="border-b border-rule/60 max-sm:block">
+						<td class="min-w-0 py-2 pe-3 text-control max-sm:block">
 							<Artwork
 								titleId={movie.id}
 								name={name(movie)}
@@ -343,6 +354,7 @@
 							<a
 								class="text-ink underline decoration-rule hover:decoration-ink"
 								href={resolve('/movies/[id]', { id: String(movie.id) })}
+								lang={languageOf(name(movie))}
 							>
 								{name(movie)}{#if movie.year}
 									({movie.year}){/if}
@@ -377,8 +389,8 @@
 								</Button>
 							{/if}
 						</td>
-						<td class="py-2 pe-3 text-data text-ink-muted">{stateLabel(movie)}</td>
-						<td class="py-2 text-data text-ink-muted">{movie.profile}</td>
+						<td class="py-2 pe-3 text-data text-ink-muted max-sm:block">{stateLabel(movie)}</td>
+						<td class="py-2 text-data text-ink-muted max-sm:block">{movie.profile}</td>
 					</tr>
 				{/each}
 			</tbody>

@@ -78,6 +78,16 @@
 		handed_off: m.activity_queue_state_handed_off()
 	};
 
+	// languageOf names the script's own language so a browser picks per-script
+	// fallbacks instead of synthesizing Latin glyphs for another script.
+	function languageOf(text: string): string | undefined {
+		if (!text || /^[\p{Script=Latin}\p{N}\p{P}\p{Zs}]*$/u.test(text)) return 'en';
+		if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
+		if (/\p{Script=Hangul}/u.test(text)) return 'ko';
+		if (/\p{Script=Han}/u.test(text)) return 'zh';
+		return undefined;
+	}
+
 	function delay(row: QueueRow): string {
 		if (!row.completedAt || !row.importStartedAt) return '';
 		return m.activity_delay({
@@ -134,7 +144,9 @@
 			{#each rows as row (row.id)}
 				<li class="rounded-control border border-rule bg-board p-3">
 					<div class="flex flex-wrap items-baseline justify-between gap-2">
-						<p class="text-control text-ink">{row.name || row.itemId}</p>
+						<p class="text-control text-ink" lang={languageOf(row.name || row.itemId)}>
+							{row.name || row.itemId}
+						</p>
 						<p class="text-data text-ink-muted">{labels[row.state] ?? row.state}</p>
 					</div>
 					<p class="text-data text-ink-muted">

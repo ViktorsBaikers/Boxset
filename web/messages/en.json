@@ -343,7 +343,7 @@
 	"add_movie_searching": "Searching…",
 	"add_movie_no_results": "No movie matched that search.",
 	"add_movie_search_error": "The search failed. Try again.",
-	"add_movie_key_missing": "Add a TMDB key in Settings › Metadata first.",
+	"add_movie_key_missing": "Add a TMDB key in Settings › Metadata first. Create a free key at themoviedb.org, then paste it there.",
 	"add_movie_profile": "Quality profile",
 	"add_movie_library": "Library",
 	"add_movie_library_missing": "Choose a library before adding.",

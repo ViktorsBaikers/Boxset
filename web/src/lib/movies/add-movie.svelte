@@ -32,6 +32,16 @@
 		void load();
 	});
 
+	// languageOf names the script's own language so a browser picks per-script
+	// fallbacks instead of synthesizing Latin glyphs for another script.
+	function languageOf(text: string): string | undefined {
+		if (!text || /^[\p{Script=Latin}\p{N}\p{P}\p{Zs}]*$/u.test(text)) return 'en';
+		if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
+		if (/\p{Script=Hangul}/u.test(text)) return 'ko';
+		if (/\p{Script=Han}/u.test(text)) return 'zh';
+		return undefined;
+	}
+
 	async function load() {
 		try {
 			const key = await metadataStatus();
@@ -143,7 +153,7 @@
 			<ul class="mt-4 flex flex-col gap-2">
 				{#each results as result (result.tmdbId)}
 					<li class="flex flex-wrap items-center gap-3 rounded-control border border-rule p-3">
-						<span class="min-w-0 flex-1 text-control text-ink">
+						<span class="min-w-0 flex-1 text-control text-ink" lang={languageOf(result.title)}>
 							{result.title}{#if result.year}
 								({result.year}){/if}
 						</span>
