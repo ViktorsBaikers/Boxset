@@ -23,6 +23,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/identify"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
+"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/media"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
@@ -61,8 +62,9 @@ type Effects struct {
 	Placer   *fileplace.Placer
 	Identify *identify.Importer
 	Log      *slog.Logger
-	Decision *decision.Engine
 	Files    *files.Service
+	Interop  *interop.Service
+	Decision *decision.Engine
 }
 
 // NewEffects builds the composition around an open store and the installation's
@@ -173,6 +175,14 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		return nil, err
 	}
 	secrets := secret.New(db, cfg.DataDir)
+	interopSvc := &interop.Service{
+		DB: db, Secrets: secrets, HTTP: httpClient,
+		Forbidden: cfg.Outbound.ForbiddenHosts,
+		Authorize: func(ctx context.Context, tx *sql.Tx, right string) error {
+			return recheck(right)(ctx, tx)
+		},
+		Now: now,
+	}
 	source = indexer.New(db, httpClient, secrets, indexer.Config{
 		Now: cfg.Now, Log: log, Authorize: recheck(auth.RightProvidersManage),
 	})
@@ -339,6 +349,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Identify: importer,
 		Log:      log,
 		Files:    files.New(db, files.Config{}),
+		Interop:  interopSvc,
 		Decision: engine,
 	}, nil
 }

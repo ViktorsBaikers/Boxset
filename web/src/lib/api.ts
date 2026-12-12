@@ -15,6 +15,11 @@ export type Connection = components['schemas']['Connection'];
 export type ConnectionCreate = components['schemas']['ConnectionCreate'];
 export type ConnectionPatch = components['schemas']['ConnectionPatch'];
 export type ConnectionTest = components['schemas']['ConnectionTest'];
+export type InteropConnectionCreate = components['schemas']['InteropConnectionCreate'];
+export type InteropConnectionMeta = components['schemas']['ConnectionMeta'];
+export type InteropConnectionPage = components['schemas']['ConnectionPage'];
+export type InteropSelectionInput = components['schemas']['SelectionInput'];
+export type InteropImportReport = components['schemas']['ImportReport'];
 export type Movie = components['schemas']['Movie'];
 export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
@@ -275,6 +280,41 @@ export async function testConnection(id: number): Promise<ConnectionTest> {
 		result = await client.POST('/api/v1/connections/{id}/test', {
 			params: { path: { id } }
 		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function interopConnections(signal?: AbortSignal): Promise<InteropConnectionPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/interop/connections', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function connectInterop(
+	input: InteropConnectionCreate
+): Promise<InteropConnectionMeta> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/connections', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function previewInterop(input: InteropSelectionInput): Promise<InteropImportReport> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/imports/preview', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
@@ -1135,6 +1175,7 @@ export type EventsFrame =
 	| { id: string; event: 'movie'; data: components['schemas']['EventMovie'] }
 	| { id: string; event: 'indexers'; data: components['schemas']['EventIndexers'] }
 	| { id: string; event: 'connections'; data: components['schemas']['EventConnections'] }
+	| { id: string; event: 'interop'; data: components['schemas']['EventInterop'] }
 	| { id: string; event: 'system'; data: components['schemas']['EventSystem'] };
 
 // The identity a tab confirms its shared stream with: exactly the values its own
@@ -1244,6 +1285,16 @@ function frame(event: string, value: unknown): EventsFrame | undefined {
 			if (typeof connections?.connectionId !== 'number' || typeof connections.change !== 'string')
 				return undefined;
 			return { id: '', event: 'connections', data: connections };
+		}
+		case 'interop': {
+			const interop = value as components['schemas']['EventInterop'] | undefined;
+			if (
+				typeof interop?.instanceId !== 'string' ||
+				typeof interop.resourceRevision !== 'string' ||
+				typeof interop.collectionRevision !== 'string'
+			)
+				return undefined;
+			return { id: '', event: 'interop', data: interop };
 		}
 	}
 	return undefined;

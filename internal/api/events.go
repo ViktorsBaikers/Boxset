@@ -51,6 +51,16 @@ type EventIndexers struct {
 	Change    string `json:"change" enum:"created,updated,deleted,settings"`
 }
 
+// EventInterop is one committed interop change: a revision hint only. It
+// carries no URL, path, credential or private body, and can never complete
+// an operation or create a source snapshot.
+type EventInterop struct {
+	OperationID        *string `json:"operationId"`
+	InstanceID         string  `json:"instanceId"`
+	ResourceRevision   string  `json:"resourceRevision"`
+	CollectionRevision string  `json:"collectionRevision"`
+}
+
 // EventsInput carries the client's cursor, the last frame it received. The value
 // is unbounded here: the server's own header bound already limits it, and a cursor
 // the hub cannot parse is the recorded resync{invalid_id} of the stream contract,

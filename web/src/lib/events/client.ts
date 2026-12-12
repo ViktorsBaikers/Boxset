@@ -27,6 +27,7 @@ const affected: Record<EventsFrame['event'], readonly string[]> = {
 	movie: ['library', 'series'],
 	indexers: ['settings-indexers'],
 	connections: ['settings-connections'],
+	interop: ['settings-connections'],
 	system: ['access']
 };
 const protectedKeys = new Set(['access', 'library', 'series']);

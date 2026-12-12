@@ -1,0 +1,14 @@
+{
+  "status": {"appName": "fixture", "version": "5.10.0"},
+  "series": [
+    {"id": 11, "title": "Alpha Series", "year": 2024, "monitored": true, "profileId": 1, "tags": [1], "seriesType": "standard", "overview": "DESCRIPTIVE-SENTINEL-overview", "poster": "DESCRIPTIVE-SENTINEL-poster"},
+    {"id": 12, "title": "Beta Series", "year": 2023, "monitored": false, "profileId": 99, "tags": [7]}
+  ],
+  "movie": [
+    {"id": 21, "title": "Gamma Movie", "year": 2025, "monitored": true, "qualityProfileId": 1, "tags": [1], "overview": "DESCRIPTIVE-SENTINEL-overview", "movieFile": {"relativePath": "Gamma/Gamma.mkv"}},
+    {"id": 21, "title": "Gamma Movie Duplicate", "year": 2025, "monitored": true, "qualityProfileId": 1, "tags": []}
+  ],
+  "qualityprofile": [{"id": 1, "name": "HD"}],
+  "tag": [{"id": 1, "label": "fav"}],
+  "episodefile": [{"id": 31, "seriesId": 11}]
+}

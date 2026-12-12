@@ -33,6 +33,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
@@ -339,6 +340,15 @@ func (s *eventService) Status(context.Context) (api.Status, error) {
 }
 func (s *eventService) ListJobs(context.Context, jobs.Query) (jobs.Page, error) {
 	return jobs.Page{}, errors.New("unused")
+}
+func (s *eventService) InteropConnect(context.Context, auth.Actor, interop.InteropConnectionCreate) (interop.ConnectionMeta, error) {
+	return interop.ConnectionMeta{}, errors.New("unused")
+}
+func (s *eventService) InteropConnections(context.Context, auth.Actor, interop.PageQuery) (interop.ConnectionPage, error) {
+	return interop.ConnectionPage{}, errors.New("unused")
+}
+func (s *eventService) InteropPreview(context.Context, auth.Actor, interop.SelectionInput) (interop.ImportReport, error) {
+	return interop.ImportReport{}, errors.New("unused")
 }
 
 // frame is one decoded server-sent frame.

@@ -20,6 +20,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/ingest"
+	"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 )
 
@@ -73,6 +74,9 @@ type Service interface {
 	Events() *events.Hub
 	// Installation is the ready-time installation identity the session reports.
 	Installation(ctx context.Context) (string, error)
+	InteropConnect(ctx context.Context, actor auth.Actor, in interop.InteropConnectionCreate) (interop.ConnectionMeta, error)
+	InteropConnections(ctx context.Context, actor auth.Actor, q interop.PageQuery) (interop.ConnectionPage, error)
+	InteropPreview(ctx context.Context, actor auth.Actor, in interop.SelectionInput) (interop.ImportReport, error)
 }
 
 // ProfileService is the settings-profile capability. The composition supplies it
@@ -131,7 +135,7 @@ func New(mux *http.ServeMux, svc Service) (huma.API, []Route) {
 func registerEvents(a huma.API) {
 	registry := a.OpenAPI().Components.Schemas
 	refs := make([]*huma.Schema, 0, 6)
-	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}, EventIndexers{}, EventConnections{}} {
+	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}, EventIndexers{}, EventConnections{}, EventInterop{}} {
 		refs = append(refs, registry.Schema(reflect.TypeOf(payload), true, ""))
 	}
 	op := a.OpenAPI().Paths[Prefix+"/events"].Get
@@ -221,6 +225,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, activityOperations(h)...)
 	ops = append(ops, filesOperations(h)...)
 	ops = append(ops, connectionsOperations(h)...)
+	ops = append(ops, interopSourceOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
 	return ops
 }

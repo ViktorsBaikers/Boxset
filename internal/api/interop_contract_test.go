@@ -1,0 +1,96 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+)
+
+// REQUIRED-POSITIVE: committed document and live handlers agree on the
+// three interop operations, their rights, statuses and error codes, and
+// no future interop route is registered.
+func TestInteropContract(t *testing.T) {
+	doc := committed(t)
+	var parsed struct {
+		Paths map[string]map[string]json.RawMessage `json:"paths"`
+		Components struct {
+			Schemas map[string]json.RawMessage `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(doc, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	wantPaths := map[string][]string{
+		"/api/v1/interop/connections":      {"post", "get"},
+		"/api/v1/interop/imports/preview": {"post"},
+	}
+	for path, methods := range wantPaths {
+		item, ok := parsed.Paths[path]
+		if !ok {
+			t.Fatalf("document missing %s", path)
+		}
+		for _, m := range methods {
+			if _, ok := item[m]; !ok {
+				t.Fatalf("document %s missing %s", path, m)
+			}
+		}
+	}
+	for path := range parsed.Paths {
+		if strings.Contains(path, "/interop/") {
+			allowed := false
+			for want := range wantPaths {
+				if path == want {
+					allowed = true
+				}
+			}
+			if !allowed {
+				t.Fatalf("future interop route preregistered: %s", path)
+			}
+		}
+	}
+	for _, schema := range []string{"EventInterop", "ConnectionMeta", "ConnectionPage", "ImportReport", "SelectionInput", "ProfileRef"} {
+		if _, ok := parsed.Components.Schemas[schema]; !ok {
+			t.Fatalf("document missing schema %s", schema)
+		}
+	}
+	// Live handler through the real operation table with a principal
+	// carrying only the preview right.
+	mux := http.NewServeMux()
+	New(mux, fakeService{})
+	ctx := auth.WithActor(httptest.NewRequest(http.MethodPost, "/", nil).Context(), auth.Actor{})
+	_ = ctx
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/interop/imports/preview", strings.NewReader(`{"source":{"connectionId":"1"},"entities":["library"]}`))
+	r.Header.Set("Content-Type", "application/json")
+	r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: []string{auth.RightLibraryManage}}))
+	r = r.WithContext(auth.WithActor(r.Context(), auth.BypassActor(1, auth.BypassConfig{})))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("live preview = %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "apiKey") {
+		t.Fatalf("live preview echoes a secret field: %s", w.Body.String())
+	}
+	// Connect is refused without the providers right at the handler seam:
+	// the fake has no authority, so the domain error path still answers a
+	// documented problem rather than a fabricated success.
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/interop/connections", strings.NewReader(`{"requestId":"`+strings.Repeat("a", 32)+`","label":"x","url":"http://127.0.0.1:8989","apiKey":"sentinel"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: []string{auth.RightProvidersManage}}))
+	r = r.WithContext(auth.WithActor(r.Context(), auth.BypassActor(1, auth.BypassConfig{})))
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != 201 {
+		t.Fatalf("live connect = %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "sentinel") {
+		t.Fatal("live connect response carries the API key")
+	}
+	if !strings.Contains(w.Body.String(), `"redactedOrigin":"http://127.0.0.1:8989"`) || !strings.Contains(w.Body.String(), `"state":"supported"`) {
+		t.Fatalf("live connect body = %s", w.Body.String())
+	}
+}

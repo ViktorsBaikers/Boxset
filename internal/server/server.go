@@ -39,6 +39,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/identify"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
+	"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/media"
@@ -135,6 +136,7 @@ type Backend struct {
 	// Connections is the destination registry the connections operations
 	// call. Nil builds it from DB and Secrets on Attach.
 	Connections *connections.Service
+	Interop     *interop.Service
 	// Outbound is the shared outbound client the update checker spends.
 	// Nil means honest unavailable, never a direct fetch.
 	Outbound *outbound.Client
@@ -297,6 +299,7 @@ func (s *Server) Attach(b Backend) {
 		}
 	}
 	b.Connections = defaultConnections(b, s.connectionsAuthorize())
+	b.Interop = defaultInterop(b, s.connectionsAuthorize())
 	s.backend.Store(&b)
 }
 

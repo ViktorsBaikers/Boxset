@@ -43,6 +43,7 @@ const (
 	NameMovie       = "movie"
 	NameIndexers    = "indexers"
 	NameConnections = "connections"
+	NameInterop     = "interop"
 )
 
 // The refusal reasons the operation maps to a status.
@@ -417,6 +418,8 @@ func rightFor(name string) (string, bool) {
 		return auth.RightProvidersManage, true
 	case NameConnections:
 		return auth.RightConnectionsRead, true
+	case NameInterop:
+		return auth.RightProvidersManage, true
 	case NameSystem:
 		return "", true
 	}

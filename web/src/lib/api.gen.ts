@@ -502,6 +502,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/interop/connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List interop connections */
+        get: operations["listInteropConnections"];
+        put?: never;
+        /** Connect a source */
+        post: operations["createInteropConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/interop/imports/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview a source import */
+        post: operations["previewInteropImport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/libraries": {
         parameters: {
             query?: never;
@@ -1631,6 +1666,13 @@ export interface components {
             /** Format: int32 */
             width: number;
         };
+        Attestation: {
+            at: string;
+            id: string;
+            revision: string;
+            scopeDigest: string;
+            statement: string;
+        };
         BinExclusion: {
             candidate: string;
             excluded: boolean;
@@ -1881,12 +1923,27 @@ export interface components {
             secret?: string;
             url: string;
         };
+        ConnectionMeta: {
+            credentialConfigured: boolean;
+            id: string;
+            label: string;
+            profile?: components["schemas"]["ProfileRef"];
+            reason?: string;
+            redactedOrigin: string;
+            revision: string;
+            state: string;
+        };
         ConnectionOrigin: {
             host: string;
             /** Format: int64 */
             port: number;
             /** @enum {string} */
             scheme: "http" | "https";
+        };
+        ConnectionPage: {
+            items: components["schemas"]["ConnectionMeta"][] | null;
+            nextCursor?: string;
+            revision: string;
         };
         ConnectionPatch: {
             enabled?: boolean;
@@ -2021,6 +2078,12 @@ export interface components {
             change: "created" | "updated" | "deleted" | "settings";
             /** Format: int64 */
             indexerId: number;
+        };
+        EventInterop: {
+            collectionRevision: string;
+            instanceId: string;
+            operationId: string | null;
+            resourceRevision: string;
         };
         EventJob: {
             job: components["schemas"]["Job"];
@@ -2257,6 +2320,21 @@ export interface components {
             /** Format: int64 */
             slotId: number;
         };
+        ImportCounts: {
+            conflict: string;
+            missingPaths: string;
+            preserve: string;
+            selected: string;
+            skip: string;
+            unmappedProfiles: string;
+            unsupported: string;
+        };
+        ImportIssue: {
+            fieldId?: string;
+            kind: string;
+            reason: components["schemas"]["Reason"];
+            sourceKey: components["schemas"]["SourceKey"];
+        };
         ImportQuery: {
             /** @enum {string} */
             action: "preview" | "apply";
@@ -2273,6 +2351,27 @@ export interface components {
             selectionId?: number;
             /** Format: int64 */
             selectionRevision?: number;
+        };
+        ImportReport: {
+            attestation?: components["schemas"]["Attestation"];
+            checked: components["schemas"]["ScopeCount"][] | null;
+            completeness: string;
+            counts: components["schemas"]["ImportCounts"];
+            excluded: components["schemas"]["ScopeCount"][] | null;
+            expiresAt: string;
+            /** Format: int64 */
+            historyMonths: number;
+            id: string;
+            issues: components["schemas"]["ImportIssue"][] | null;
+            observedAt: string;
+            phase: string;
+            profile: components["schemas"]["ProfileRef"];
+            revision: string;
+            source: components["schemas"]["InstanceRef"];
+            sourceDigest: string;
+            targetRevision: string;
+            trial?: components["schemas"]["TrialInput"];
+            unknown: components["schemas"]["ScopeCount"][] | null;
         };
         ImportResult: {
             operation?: components["schemas"]["Operation"];
@@ -2552,6 +2651,21 @@ export interface components {
             sizeBytes?: number;
             state: string;
             streams: components["schemas"]["StreamEvidence"][] | null;
+        };
+        InstanceRef: {
+            family: string;
+            id: string;
+            incarnationState: string;
+            revision: string;
+            sourceIncarnation?: string;
+        };
+        InteropConnectionCreate: {
+            apiKey: string;
+            /** Format: int64 */
+            expectedRevision?: number;
+            label: string;
+            requestId: string;
+            url: string;
         };
         Job: {
             /** Format: int64 */
@@ -3133,6 +3247,16 @@ export interface components {
             customFormatScore: number;
             quality: string;
         };
+        ProfileRef: {
+            apiRepresentation: string;
+            appBuild: string;
+            /** Format: int64 */
+            appMajor: number;
+            family: string;
+            id: string;
+            revision: string;
+            translationDigest: string;
+        };
         Provenance: {
             inputSha256?: string;
             /** Format: int64 */
@@ -3217,6 +3341,9 @@ export interface components {
             reader: string;
             runtimeProved: boolean;
             version: string;
+        };
+        Reason: {
+            code: string;
         };
         Receipt: {
             clientId: string;
@@ -3392,6 +3519,10 @@ export interface components {
             previewId: number;
             requestId: string;
         };
+        ScopeCount: {
+            count: string;
+            entity: string;
+        };
         ScopePreview: {
             /** Format: int64 */
             baseCoverageRevision: number;
@@ -3478,6 +3609,19 @@ export interface components {
             searchId: number;
             /** Format: int64 */
             total: number;
+        };
+        SecretChoice: {
+            choice: string;
+            key: string;
+        };
+        SelectionInput: {
+            entities: string[] | null;
+            /** Format: int64 */
+            historyMonths?: number;
+            includeHistory?: boolean;
+            secretChoices?: components["schemas"]["SecretChoice"][] | null;
+            source: components["schemas"]["SourceInput"];
+            trial?: components["schemas"]["TrialInput"];
         };
         SelectionRef: {
             /** Format: int64 */
@@ -3766,6 +3910,19 @@ export interface components {
             state: string;
             tier?: string;
         };
+        SourceInput: {
+            connectionId?: string;
+            /** Format: int64 */
+            expectedConfigRevision?: number;
+            expectedDigest?: string;
+            inputId?: string;
+            profileId?: string;
+        };
+        SourceKey: {
+            entity: string;
+            instanceId?: string;
+            sourceId: string;
+        };
         SourceProfileBinding: {
             indexerId: string;
             profile: string;
@@ -3888,6 +4045,12 @@ export interface components {
             sizeBytes: number;
             sufficient: boolean;
             sufficientKnown: boolean;
+        };
+        TrialInput: {
+            episodeSourceIds?: string[] | null;
+            fileSourceIds?: string[] | null;
+            slotId?: string;
+            titleSourceId: string;
         };
         UpdateCheck: {
             /** @enum {string} */
@@ -5376,7 +5539,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "text/event-stream": components["schemas"]["EventHello"] | components["schemas"]["EventResync"] | components["schemas"]["EventJob"] | components["schemas"]["EventUsers"] | components["schemas"]["EventSystem"] | components["schemas"]["EventMovie"] | components["schemas"]["EventIndexers"] | components["schemas"]["EventConnections"];
+                    "text/event-stream": components["schemas"]["EventHello"] | components["schemas"]["EventResync"] | components["schemas"]["EventJob"] | components["schemas"]["EventUsers"] | components["schemas"]["EventSystem"] | components["schemas"]["EventMovie"] | components["schemas"]["EventIndexers"] | components["schemas"]["EventConnections"] | components["schemas"]["EventInterop"];
                 };
             };
             /** @description Unauthorized */
@@ -7088,6 +7251,347 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listInteropConnections: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createInteropConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InteropConnectionCreate"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionMeta"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    previewInteropImport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SelectionInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportReport"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };
