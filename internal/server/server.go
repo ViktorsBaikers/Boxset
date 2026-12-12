@@ -1663,18 +1663,7 @@ func (a artworkSource) Artwork(ctx context.Context, kind media.Kind, source medi
 	case kind == media.KindPoster && source.Provider == "tmdb" && source.Path != "":
 		return a.metadata.Artwork(ctx, source.Path, 500)
 	case kind == media.KindBackdrop && source.Provider == "tmdb" && source.Path != "" && source.Width == 1280:
-		data, err := a.metadata.Artwork(ctx, source.Path, source.Width)
-		if err != nil {
-			// The admitted metadata client serves only the two poster
-			// tiers today (342/500); its tier refusal stays a typed
-			// source_unsupported, never a fabricated fetch. Other fetch
-			// failures keep their own truth.
-			if errors.Is(err, metadata.ErrArtworkSize) {
-				return nil, unsupported
-			}
-			return nil, err
-		}
-		return data, nil
+		return a.metadata.ArtworkBackdrop(ctx, source.Path)
 	default:
 		return nil, unsupported
 	}
@@ -1693,8 +1682,8 @@ func (s *Server) ArtworkDescriptor(ctx context.Context, titleID int64, kind medi
 			Params: map[string]string{"reason": "source_unsupported"}}
 	}
 	// Backdrop descriptors flow to the publisher: with no stored backdrop
-	// fact they answer pending (never a poster-derived fabrication), and
-	// they publish complete generations the moment the parent fact lands.
+	// fact they answer pending (never a poster-derived fabrication); with
+	// one they publish complete generations from that fact.
 	return b.Artwork.Descriptor(ctx, titleID, kind)
 }
 

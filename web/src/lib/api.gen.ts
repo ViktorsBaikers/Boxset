@@ -1286,12 +1286,15 @@ export interface components {
         };
         ArtworkDescriptor: {
             clearEpoch: string;
+            fill?: number[] | null;
+            ink?: number[] | null;
             /** @enum {string} */
             kind: "poster" | "backdrop" | "still" | "profile" | "logo";
             revision: string;
             source?: components["schemas"]["ArtworkSource"];
             /** @enum {string} */
             state: "final" | "temporary" | "generated" | "pending" | "failed" | "uncertain";
+            thumbhash?: string;
             titleId: string;
             variants: components["schemas"]["ArtworkVariant"][];
         };

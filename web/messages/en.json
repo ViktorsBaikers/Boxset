@@ -118,6 +118,7 @@
 	"artwork_cache_final": "Final artwork",
 	"artwork_cache_temporary": "Temporary artwork",
 	"artwork_cache_cap_label": "Final cache cap (bytes)",
+	"artwork_cache_cap_invalid": "Enter a cap of at least 1 byte.",
 	"artwork_cache_save_cap": "Save cap",
 	"artwork_cache_saved": "Cap saved.",
 	"artwork_cache_clear": "Clear cache",

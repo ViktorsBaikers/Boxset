@@ -195,6 +195,12 @@ func TestRefresh(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := f.db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), `UPDATE title SET backdrop_path = '/b.jpg' WHERE id = ?`, id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 		f.clock.at = time.Unix(result.ExpiresAt-1, 0)
 		if obs, err := client.ObserveMovie(t.Context(), id); err != nil || !obs.Eligible {
 			t.Fatalf("one tick before expiry eligible=%v err=%v", obs.Eligible, err)
@@ -210,16 +216,16 @@ func TestRefresh(t *testing.T) {
 		if f.calls.Load() != before {
 			t.Fatal("expired refresh reached the provider")
 		}
-		var state, poster, overview string
+		var state, poster, backdrop, overview string
 		var year sql.NullInt64
 		if err := f.db.Read(t.Context(), func(tx *sql.Tx) error {
-			return tx.QueryRowContext(t.Context(), `SELECT metadata_state, poster_path, overview, year FROM title WHERE id = ?`, id).
-				Scan(&state, &poster, &overview, &year)
+			return tx.QueryRowContext(t.Context(), `SELECT metadata_state, poster_path, backdrop_path, overview, year FROM title WHERE id = ?`, id).
+				Scan(&state, &poster, &backdrop, &overview, &year)
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if state != "unavailable" || poster != "" || overview != "" || year.Valid {
-			t.Fatalf("expired projection state=%q poster=%q overview=%q year=%v", state, poster, overview, year)
+		if state != "unavailable" || poster != "" || backdrop != "" || overview != "" || year.Valid {
+			t.Fatalf("expired projection state=%q poster=%q backdrop=%q overview=%q year=%v", state, poster, backdrop, overview, year)
 		}
 		restarted := NewClient(f.db, nil, secret.New(f.db, filepath.Dir(f.path)), Config{EnvKey: testKey, Now: f.clock.Now})
 		if obs, err := restarted.ObserveMovie(t.Context(), id); err != nil || obs.Eligible {

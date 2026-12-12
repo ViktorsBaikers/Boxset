@@ -23,11 +23,8 @@ type sourceFacts struct {
 	TitleRevision int64
 	MetadataID    string
 	PosterPath    string
-	// BackdropPath is the stored backdrop representation. No column carries
-	// it in this schema yet, so the read leaves it empty and backdrop
-	// publication stays pending until the parent metadata schema lands
-	// the fact; the field exists so candidate selection is fact-driven
-	// the moment that column exists, never poster-derived.
+	// BackdropPath is the stored backdrop representation (title.backdrop_path,
+	// migration 00035); empty means the provider stated none.
 	BackdropPath   string
 	SourceRevision string
 	ClearEpoch     int64
@@ -103,13 +100,13 @@ func (p *Publisher) readSourceFacts(ctx context.Context, titleID int64) (sourceF
 }
 
 func readSourceFactsTx(ctx context.Context, tx *sql.Tx, titleID int64, facts *sourceFacts) error {
-	err := tx.QueryRowContext(ctx, `SELECT t.revision, COALESCE(t.metadata_id, ''), t.poster_path,
+	err := tx.QueryRowContext(ctx, `SELECT t.revision, COALESCE(t.metadata_id, ''), t.poster_path, t.backdrop_path,
 			COALESCE((SELECT source_revision FROM metadata_movie_observation
 				WHERE title_id = t.id ORDER BY id DESC LIMIT 1), ''),
 			e.epoch
 		FROM title t, artwork_clear_epoch e
 		WHERE t.id = ? AND t.kind = 'movie' AND e.id = 1`, titleID).
-		Scan(&facts.TitleRevision, &facts.MetadataID, &facts.PosterPath, &facts.SourceRevision, &facts.ClearEpoch)
+		Scan(&facts.TitleRevision, &facts.MetadataID, &facts.PosterPath, &facts.BackdropPath, &facts.SourceRevision, &facts.ClearEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &ArtworkError{Reason: ReasonArtworkNotFound}
 	}

@@ -30,6 +30,7 @@ func TestArtworkDescriptor(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	f := &artworkFake{descriptor: media.Descriptor{
 		TitleID: 7, Kind: media.KindPoster, Revision: 3, ClearEpoch: 2, State: media.StateFinal,
+		ThumbHash: "FfYC9Kh4eWePh4h3iIiPiPiIeA==", Fill: [3]uint8{200, 40, 90}, Ink: [3]uint8{236, 230, 218},
 		Source: &media.DescriptorSource{Provider: "tmdb", ProviderID: "tmdb:603", SourceRevision: "rev-1",
 			AttributionText: "The Movie Database (TMDB)", AttributionLinkID: "tmdb"},
 		Variants: []media.DescriptorVariant{
@@ -63,6 +64,9 @@ func TestArtworkDescriptor(t *testing.T) {
 	if len(got.Variants) != 2 || got.Variants[0].URL != "/api/v1/artwork/7/poster/1-200.avif" ||
 		got.Variants[1].Width != 400 || got.Variants[0].Codec != "avif" || got.Variants[0].ContentSHA256 != digest {
 		t.Fatalf("variants = %+v", got.Variants)
+	}
+	if got.Thumbhash != "FfYC9Kh4eWePh4h3iIiPiPiIeA==" || len(got.Fill) != 3 || got.Fill[0] != 200 || got.Fill[2] != 90 || len(got.Ink) != 3 || got.Ink[0] != 236 {
+		t.Fatalf("evidence = thumbhash %q fill %v ink %v", got.Thumbhash, got.Fill, got.Ink)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"image"
 	"io"
 	"io/fs"
 	"os"
@@ -49,6 +50,44 @@ type Publisher struct {
 
 	mu      sync.Mutex
 	flights map[string]*descriptorFlight
+
+	evidenceMu sync.Mutex
+	evidence   map[string]evidenceEntry
+}
+
+type evidenceEntry struct {
+	generation int64
+	digest     string
+	ev         DescriptorEvidence
+}
+
+func (p *Publisher) storeEvidence(titleID int64, kind Kind, generation int64, digest string, img image.Image) {
+	if img == nil {
+		return
+	}
+	ev := EvidenceForImage(img)
+	p.evidenceMu.Lock()
+	if p.evidence == nil {
+		p.evidence = make(map[string]evidenceEntry)
+	}
+	p.evidence[strconv.FormatInt(titleID, 10)+":"+KindName(kind)] = evidenceEntry{generation: generation, digest: digest, ev: ev}
+	p.evidenceMu.Unlock()
+}
+
+func (p *Publisher) evidenceFor(titleID int64, kind Kind, generation int64, digest string) (DescriptorEvidence, bool) {
+	p.evidenceMu.Lock()
+	defer p.evidenceMu.Unlock()
+	entry, ok := p.evidence[strconv.FormatInt(titleID, 10)+":"+KindName(kind)]
+	if !ok {
+		return DescriptorEvidence{}, false
+	}
+	if generation != 0 && entry.generation == generation {
+		return entry.ev, true
+	}
+	if digest != "" && entry.digest == digest {
+		return entry.ev, true
+	}
+	return DescriptorEvidence{}, false
 }
 
 type descriptorFlight struct {
@@ -161,7 +200,7 @@ func (p *Publisher) obtain(ctx context.Context, titleID int64, kind Kind) (Descr
 		return Descriptor{TitleID: titleID, Kind: kind, Revision: max(1, facts.TitleRevision),
 			ClearEpoch: facts.ClearEpoch, State: StatePending, Variants: nil}, nil
 	}
-	usable, err := p.verify(current)
+	usable, err := p.verifyRepresentative(current, kind)
 	if err != nil {
 		return Descriptor{}, err
 	}
@@ -242,6 +281,7 @@ func (p *Publisher) publish(ctx context.Context, titleID int64, kind Kind, facts
 	}
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
+	p.storeEvidence(titleID, kind, 0, digest, decoded)
 	relative := path.Join("temporary", strconv.FormatInt(titleID, 10), KindName(kind), digest+".jpg")
 	if err := p.writeImmutable(relative, data, digest); err != nil {
 		return Descriptor{}, err
@@ -349,6 +389,9 @@ func (p *Publisher) activateBatch(ctx context.Context, titleID int64, kind Kind,
 		return Descriptor{}, &ArtworkError{Reason: ReasonArtworkStale}
 	}
 	current.Revision = revision
+	if img, _, derr := ingest.Image(bytes.NewReader(data)); derr == nil {
+		p.storeEvidence(titleID, kind, generation, "", img)
+	}
 	return p.currentDescriptor(current, titleID, kind), nil
 }
 
@@ -392,6 +435,32 @@ func (p *Publisher) verify(current generationRow) (bool, error) {
 	return true, nil
 }
 
+// verifyRepresentative is the descriptor hot-path proof: index rows must
+// be complete for the kind and the representative (first) variant file
+// must hash-verify. Other variants are hash-verified on their own Serve;
+// the publish-failure fallback keeps the full verify above.
+func (p *Publisher) verifyRepresentative(current generationRow, kind Kind) (bool, error) {
+	widths := kind.widths()
+	if len(current.Variants) != len(widths) || len(widths) == 0 {
+		return false, nil
+	}
+	for i, variant := range current.Variants {
+		if variant.Ordinal != i || variant.Width != widths[i] || variant.Height < 1 ||
+			variant.ContentSHA256 == "" || variant.RelativePath == "" || variant.ByteSize < 1 {
+			return false, nil
+		}
+	}
+	first := current.Variants[0]
+	if _, err := p.readOwnedFile(first.RelativePath, first.ContentSHA256); err != nil {
+		var refusal *ArtworkError
+		if errors.As(err, &refusal) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // currentMatches reports whether the stored generation still names the current
 // source representation and clear fence.
 func temporaryMatches(temporary temporaryRow, candidate SourceCandidate, clearEpoch int64) bool {
@@ -421,8 +490,7 @@ func sourceCandidate(kind Kind, facts sourceFacts) (SourceCandidate, bool) {
 		storedPath = facts.PosterPath
 	case KindBackdrop:
 		// Admitted only from its own stored backdrop fact — never derived
-		// from the poster path. Empty today (no column), so backdrop
-		// stays pending until the parent schema lands the fact.
+		// from the poster path. Empty stays pending.
 		storedPath = facts.BackdropPath
 	default:
 		// Still/profile/logo have no stored facts or admitted tiers in
@@ -454,12 +522,15 @@ func (p *Publisher) currentDescriptor(current generationRow, titleID int64, kind
 			URL: p.variantURL(titleID, kind, publishedVariantName(current.ClearEpoch, variant.ContentSHA256, variant.Width, variant.Codec)),
 		})
 	}
+	if ev, ok := p.evidenceFor(titleID, kind, current.Generation, ""); ok {
+		desc.ThumbHash, desc.Fill, desc.Ink = ev.ThumbHash, ev.Fill, ev.Ink
+	}
 	return desc
 }
 
 func (p *Publisher) temporaryDescriptor(row temporaryRow, clearEpoch int64, source *DescriptorSource) Descriptor {
 	name := "temp-" + row.ContentSHA256 + ".jpg"
-	return Descriptor{
+	desc := Descriptor{
 		TitleID: row.TitleID, Kind: row.Kind, Revision: max(1, row.Revision),
 		ClearEpoch: max(1, clearEpoch), State: StateTemporary, Source: source,
 		Variants: []DescriptorVariant{{
@@ -468,6 +539,10 @@ func (p *Publisher) temporaryDescriptor(row temporaryRow, clearEpoch int64, sour
 			URL: p.variantURL(row.TitleID, row.Kind, name),
 		}},
 	}
+	if ev, ok := p.evidenceFor(row.TitleID, row.Kind, 0, row.ContentSHA256); ok {
+		desc.ThumbHash, desc.Fill, desc.Ink = ev.ThumbHash, ev.Fill, ev.Ink
+	}
+	return desc
 }
 
 func (p *Publisher) variantURL(titleID int64, kind Kind, name string) string {

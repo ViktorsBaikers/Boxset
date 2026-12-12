@@ -227,6 +227,13 @@ func TestArtworkCacheClearPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(variantPath, 0o755) })
+	// Root ignores the read-only bit; probe instead of flaking (euid==0 case).
+	if probe, perr := os.CreateTemp(variantPath, "probe-*"); perr == nil {
+		_ = probe.Close()
+		_ = os.Remove(probe.Name())
+		_ = os.Chmod(variantPath, 0o755)
+		t.Skip("chmod fault ineffective for this user (root): removals would succeed")
+	}
 	_ = name
 
 	svc := NewCacheService(w.pub)
@@ -252,5 +259,104 @@ func TestArtworkCacheClearPartial(t *testing.T) {
 	res, err = svc.Clear(ctx)
 	if err != nil || !res.Complete {
 		t.Fatalf("retry clear = %+v %v, want complete", res, err)
+	}
+}
+
+// TestArtworkCacheIndexReadFailure proves an injected index-read failure is
+// a truthful partial at both sites: bounded token, rows and files retained.
+func TestArtworkCacheIndexReadFailure(t *testing.T) {
+	w := newArtworkWorld(t, testJPEG(t))
+	ctx := t.Context()
+	publishPoster(t, w, 1)
+	svc := NewCacheService(w.pub)
+	if _, err := svc.SaveCap(CacheCap{FinalBytes: 1, TemporaryBytes: DefaultTemporaryCacheCapBytes}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.DemoteUnmembered(ctx); err != nil {
+		t.Fatal(err)
+	}
+	svc.indexReadFault = func() error { return errors.New("injected read failure at /secret/path") }
+	evicted, err := svc.EvictLRU(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evicted.Complete || evicted.FilesFailed == 0 || evicted.FirstError != "read_failed" || evicted.EvictedGenerations != 0 {
+		t.Fatalf("evict on read failure = %+v, want partial read_failed with nothing evicted", evicted)
+	}
+	cleared, err := svc.Clear(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared.Complete || cleared.FilesFailed == 0 || cleared.FirstError != "read_failed" {
+		t.Fatalf("clear on read failure = %+v, want partial read_failed", cleared)
+	}
+	var gens int
+	if err := w.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM artwork_generation`).Scan(&gens)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gens != 1 {
+		t.Fatalf("read-failure partial deleted generation rows: %d", gens)
+	}
+	svc.indexReadFault = nil
+	res, err := svc.Clear(ctx)
+	if err != nil || !res.Complete || res.FirstError != "" {
+		t.Fatalf("retry clear after fault = %+v %v, want complete", res, err)
+	}
+}
+
+// TestArtworkDescriptorVerifyScope proves the warm descriptor hash-verifies
+// only the representative variant: corruption in another variant neither
+// republishes nor passes its own Serve, while the representative serves.
+func TestArtworkDescriptorVerifyScope(t *testing.T) {
+	w := newArtworkWorld(t, testJPEG(t))
+	ctx := t.Context()
+	first := publishPoster(t, w, 1)
+	if first.ThumbHash == "" || first.Fill == ([3]uint8{}) || first.Ink == ([3]uint8{}) {
+		t.Fatalf("published descriptor evidence missing: %+v", first)
+	}
+	relative := variantRelativePath(t, w, first.Variants[1].ContentSHA256, 400)
+	absolute := filepath.Join(w.dir, "cache", "artwork", relative)
+	if err := os.WriteFile(absolute, []byte("tampered-other-variant"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := w.encoder.calls.Load()
+	warm, err := w.pub.Descriptor(ctx, 1, KindPoster)
+	if err != nil || warm.State != StateFinal || warm.Variants[1].URL != first.Variants[1].URL {
+		t.Fatalf("warm descriptor = %+v %v, want unchanged final", warm, err)
+	}
+	if w.encoder.calls.Load() != calls {
+		t.Fatal("warm descriptor re-encoded over a non-representative variant")
+	}
+	if _, err := w.pub.Serve(ctx, 1, KindPoster, first.Variants[1].URL[len("/api/v1/artwork/1/poster/"):]); err == nil {
+		t.Fatal("tampered non-representative variant served on its own Serve")
+	}
+	if _, err := w.pub.Serve(ctx, 1, KindPoster, first.Variants[0].URL[len("/api/v1/artwork/1/poster/"):]); err != nil {
+		t.Fatalf("representative variant stopped serving: %v", err)
+	}
+}
+
+// TestArtworkBackdropStoredFact proves backdrop publication reads the stored
+// title.backdrop_path fact (migration 00035) end to end, with evidence.
+func TestArtworkBackdropStoredFact(t *testing.T) {
+	w := newArtworkWorld(t, testJPEG(t))
+	ctx := t.Context()
+	if err := w.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE title SET backdrop_path = '/backdrop.jpg' WHERE id = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	desc, err := w.pub.Descriptor(ctx, 1, KindBackdrop)
+	if err != nil || desc.State != StateFinal || len(desc.Variants) != 2 ||
+		desc.Variants[0].Width != 780 || desc.Variants[1].Width != 1280 {
+		t.Fatalf("backdrop from stored fact = %+v %v", desc, err)
+	}
+	if desc.ThumbHash == "" {
+		t.Fatalf("backdrop evidence missing: %+v", desc)
+	}
+	if w.source.calls.Load() != 1 {
+		t.Fatalf("backdrop fetches = %d, want 1", w.source.calls.Load())
 	}
 }

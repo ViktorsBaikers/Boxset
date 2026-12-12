@@ -437,12 +437,13 @@ func (c *Client) GetMovie(ctx context.Context, id int64) (MovieFacts, error) {
 		return MovieFacts{}, err
 	}
 	var out struct {
-		ID          int64  `json:"id"`
-		Title       string `json:"title"`
-		Overview    string `json:"overview"`
-		PosterPath  string `json:"poster_path"`
-		ReleaseDate string `json:"release_date"`
-		Runtime     int    `json:"runtime"`
+		ID           int64  `json:"id"`
+		Title        string `json:"title"`
+		Overview     string `json:"overview"`
+		PosterPath   string `json:"poster_path"`
+		BackdropPath string `json:"backdrop_path"`
+		ReleaseDate  string `json:"release_date"`
+		Runtime      int    `json:"runtime"`
 	}
 	if err := c.get(ctx, key, "/movie/"+strconv.FormatInt(id, 10), nil, &out); err != nil {
 		return MovieFacts{}, err
@@ -452,7 +453,7 @@ func (c *Client) GetMovie(ctx context.Context, id int64) (MovieFacts, error) {
 	}
 	return MovieFacts{
 		TMDBID: out.ID, Title: out.Title, Year: releaseYear(out.ReleaseDate),
-		Overview: out.Overview, PosterPath: out.PosterPath, RuntimeMinutes: out.Runtime,
+		Overview: out.Overview, PosterPath: out.PosterPath, BackdropPath: out.BackdropPath, RuntimeMinutes: out.Runtime,
 	}, nil
 }
 
@@ -478,13 +479,23 @@ func (c *Client) Artwork(ctx context.Context, posterPath string, size int) ([]by
 	if size != 342 && size != 500 {
 		return nil, ErrArtworkSize
 	}
-	if !validPosterPath(posterPath) {
+	return c.fetchArtwork(ctx, posterPath, size)
+}
+
+// ArtworkBackdrop reads the one admitted backdrop tier (w1280). Poster tiers
+// stay with Artwork; the original size is never requested.
+func (c *Client) ArtworkBackdrop(ctx context.Context, backdropPath string) ([]byte, error) {
+	return c.fetchArtwork(ctx, backdropPath, 1280)
+}
+
+func (c *Client) fetchArtwork(ctx context.Context, artworkPath string, size int) ([]byte, error) {
+	if !validPosterPath(artworkPath) {
 		return nil, fmt.Errorf("%w: poster path", ErrProvider)
 	}
 	if c.transport == nil {
 		return nil, fmt.Errorf("%w: no outbound transport", ErrProvider)
 	}
-	u, err := url.Parse(c.imageBase + "w" + strconv.Itoa(size) + posterPath)
+	u, err := url.Parse(c.imageBase + "w" + strconv.Itoa(size) + artworkPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrProvider, err)
 	}

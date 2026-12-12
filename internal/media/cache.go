@@ -89,6 +89,26 @@ type EvictResult struct {
 type CacheService struct {
 	pub *Publisher
 	mu  sync.Mutex
+
+	// indexReadFault is a test seam: when set, index reads fail with its
+	// error and the caller reports a bounded read_failed token instead.
+	indexReadFault func() error
+}
+
+// cacheErrorToken maps a raw OS/SQL failure to its stable result token;
+// raw error strings never reach an API result body.
+func cacheErrorToken(err error) string {
+	if err == nil {
+		return ""
+	}
+	return "db_failed"
+}
+
+func (s *CacheService) injectedReadErr() error {
+	if s.indexReadFault != nil {
+		return s.indexReadFault()
+	}
+	return nil
 }
 
 // NewCacheService binds the controls to one publisher.
@@ -301,7 +321,7 @@ func (s *CacheService) EvictLRU(ctx context.Context) (EvictResult, error) {
 		}); err != nil {
 			result.Complete = false
 			if result.FirstError == "" {
-				result.FirstError = err.Error()
+				result.FirstError = cacheErrorToken(err)
 			}
 			continue
 		}
@@ -319,8 +339,11 @@ func (s *CacheService) EvictLRU(ctx context.Context) (EvictResult, error) {
 // removeGenerationFiles removes exactly the variant files the index
 // records for one generation. It returns (removed, failed, firstErr).
 func (s *CacheService) removeGenerationFiles(generationID int64) (int, int, string) {
+	if err := s.injectedReadErr(); err != nil {
+		return 0, 1, "read_failed"
+	}
 	var paths []string
-	_ = s.pub.db.Read(context.Background(), func(tx *sql.Tx) error {
+	readErr := s.pub.db.Read(context.Background(), func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(context.Background(), `SELECT relative_path FROM artwork_variant WHERE generation_id = ? ORDER BY ordinal`, generationID)
 		if err != nil {
 			return err
@@ -335,12 +358,15 @@ func (s *CacheService) removeGenerationFiles(generationID int64) (int, int, stri
 		}
 		return rows.Err()
 	})
+	if readErr != nil {
+		return 0, 1, "read_failed"
+	}
 	removed, failed, firstErr := 0, 0, ""
 	for _, p := range paths {
 		if err := s.pub.root.Remove(path.Clean(p)); err != nil {
 			failed++
 			if firstErr == "" {
-				firstErr = err.Error()
+				firstErr = "remove_failed"
 			}
 			continue
 		}
@@ -377,36 +403,45 @@ func (s *CacheService) Clear(ctx context.Context) (ClearResult, error) {
 	}
 	var gens []genRow
 	var tempPaths []string
-	_ = s.pub.db.Read(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id FROM artwork_generation ORDER BY id`)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var g genRow
-			if err := rows.Scan(&g.id); err != nil {
+	enumErr := s.injectedReadErr()
+	if enumErr == nil {
+		enumErr = s.pub.db.Read(ctx, func(tx *sql.Tx) error {
+			rows, err := tx.QueryContext(ctx, `SELECT id FROM artwork_generation ORDER BY id`)
+			if err != nil {
 				return err
 			}
-			gens = append(gens, g)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		trows, err := tx.QueryContext(ctx, `SELECT relative_path FROM artwork_temporary ORDER BY title_id, kind, content_sha256`)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = trows.Close() }()
-		for trows.Next() {
-			var p string
-			if err := trows.Scan(&p); err != nil {
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var g genRow
+				if err := rows.Scan(&g.id); err != nil {
+					return err
+				}
+				gens = append(gens, g)
+			}
+			if err := rows.Err(); err != nil {
 				return err
 			}
-			tempPaths = append(tempPaths, p)
-		}
-		return trows.Err()
-	})
+			trows, err := tx.QueryContext(ctx, `SELECT relative_path FROM artwork_temporary ORDER BY title_id, kind, content_sha256`)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = trows.Close() }()
+			for trows.Next() {
+				var p string
+				if err := trows.Scan(&p); err != nil {
+					return err
+				}
+				tempPaths = append(tempPaths, p)
+			}
+			return trows.Err()
+		})
+	}
+	if enumErr != nil {
+		result.FilesFailed++
+		result.FirstError = "read_failed"
+		result.Complete = false
+		return result, nil
+	}
 
 	for _, g := range gens {
 		removed, failedPaths, firstErr := s.removeGenerationFiles(g.id)
@@ -421,7 +456,7 @@ func (s *CacheService) Clear(ctx context.Context) (ClearResult, error) {
 		if err := s.pub.root.Remove(path.Clean(p)); err != nil {
 			result.FilesFailed++
 			if result.FirstError == "" {
-				result.FirstError = err.Error()
+				result.FirstError = "remove_failed"
 			}
 			continue
 		}
@@ -450,7 +485,7 @@ func (s *CacheService) Clear(ctx context.Context) (ClearResult, error) {
 	if err != nil {
 		result.Complete = false
 		if result.FirstError == "" {
-			result.FirstError = err.Error()
+			result.FirstError = cacheErrorToken(err)
 		}
 		return result, nil
 	}

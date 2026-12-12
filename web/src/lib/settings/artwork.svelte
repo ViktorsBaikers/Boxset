@@ -9,6 +9,7 @@
 		type ArtworkCacheInventory
 	} from '../api';
 	import Button from '../ui/Button.svelte';
+	import Status from '../ui/Status.svelte';
 
 	let { editable }: { editable: boolean } = $props();
 	let inv = $state<ArtworkCacheInventory | null>(null);
@@ -17,6 +18,17 @@
 	let partial = $state(false);
 	let capBytes = $state(0);
 	let busy = $state(false);
+	let fault = $state(false);
+	const capInvalid = $derived.by(() => {
+		const v: unknown = capBytes;
+		return (
+			typeof v !== 'number' ||
+			!Number.isFinite(v) ||
+			!Number.isInteger(v) ||
+			v < 1 ||
+			v > 64 * 1024 * 1024 * 1024
+		);
+	});
 
 	$effect(() => {
 		void load();
@@ -30,7 +42,7 @@
 	}
 
 	async function load() {
-		phase = 'loading';
+		if (inv === null) phase = 'loading';
 		status = '';
 		try {
 			inv = await artworkCache();
@@ -43,9 +55,11 @@
 	}
 
 	async function saveCap() {
+		if (capInvalid) return;
 		busy = true;
 		status = '';
 		partial = false;
+		fault = false;
 		try {
 			await saveArtworkCacheCap({
 				finalBytes: capBytes,
@@ -55,6 +69,7 @@
 			status = m.artwork_cache_saved();
 		} catch (error) {
 			status = message(error);
+			fault = true;
 		} finally {
 			busy = false;
 		}
@@ -64,13 +79,16 @@
 		busy = true;
 		status = '';
 		partial = false;
+		fault = false;
 		try {
 			const result = await clearArtworkCache();
 			partial = !result.complete;
+			fault = partial;
 			await load();
 			status = partial ? m.artwork_cache_partial() : m.artwork_cache_cleared();
 		} catch (error) {
 			status = message(error);
+			fault = true;
 		} finally {
 			busy = false;
 		}
@@ -80,33 +98,34 @@
 		busy = true;
 		status = '';
 		partial = false;
+		fault = false;
 		try {
 			const result = await evictArtworkCache();
 			partial = !result.complete;
+			fault = partial;
 			await load();
 			status = partial ? m.artwork_cache_partial() : m.artwork_cache_evicted();
 		} catch (error) {
 			status = message(error);
+			fault = true;
 		} finally {
 			busy = false;
 		}
 	}
 </script>
 
-<section class="flex flex-col gap-4">
+<section class="flex flex-col gap-4" aria-busy={busy || phase === 'loading'}>
 	<h2 class="text-title text-ink">{m.artwork_cache_title()}</h2>
 	<p class="text-body text-ink-muted">{m.artwork_cache_intro()}</p>
 
 	{#if phase === 'loading'}
 		<p role="status" class="text-body text-ink-muted">{m.artwork_cache_loading()}</p>
 	{:else if phase === 'error'}
-		<p role="status" class="text-body text-fault">{status}</p>
+		<Status tone="fault">{status}</Status>
 		<Button type="button" onclick={() => void load()}>{m.offline_retry()}</Button>
 	{:else if inv}
 		{#if status}
-			<p role="status" class={partial ? 'text-body text-fault' : 'text-body text-ink-muted'}>
-				{status}
-			</p>
+			<Status tone={fault ? 'fault' : 'done'}>{status}</Status>
 		{/if}
 		<dl class="flex flex-col gap-2">
 			<div class="flex flex-wrap gap-2">
@@ -140,9 +159,15 @@
 					class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
 					bind:value={capBytes}
 					disabled={!editable || busy}
+					aria-invalid={capInvalid}
 				/>
+				{#if capInvalid}
+					<span role="alert" class="text-fault">{m.artwork_cache_cap_invalid()}</span>
+				{/if}
 			</label>
-			<Button type="submit" disabled={!editable || busy}>{m.artwork_cache_save_cap()}</Button>
+			<Button type="submit" disabled={!editable || busy || capInvalid}
+				>{m.artwork_cache_save_cap()}</Button
+			>
 		</form>
 
 		<div class="flex flex-wrap gap-3">

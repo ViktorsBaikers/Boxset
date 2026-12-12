@@ -141,6 +141,9 @@ type ArtworkDescriptor struct {
 	State      string           `json:"state" enum:"final,temporary,generated,pending,failed,uncertain"`
 	Source     *ArtworkSource   `json:"source,omitempty"`
 	Variants   []ArtworkVariant `json:"variants" nullable:"false"`
+	Thumbhash  string           `json:"thumbhash,omitempty" maxLength:"512"`
+	Fill       []uint32         `json:"fill,omitempty"`
+	Ink        []uint32         `json:"ink,omitempty"`
 }
 
 type ArtworkInput struct {
@@ -190,6 +193,11 @@ func apiArtworkDescriptor(d media.Descriptor) ArtworkDescriptor {
 			SourceRevision: d.Source.SourceRevision, AttributionText: d.Source.AttributionText,
 			AttributionLinkID: d.Source.AttributionLinkID,
 		}
+	}
+	if d.ThumbHash != "" {
+		out.Thumbhash = d.ThumbHash
+		out.Fill = []uint32{uint32(d.Fill[0]), uint32(d.Fill[1]), uint32(d.Fill[2])}
+		out.Ink = []uint32{uint32(d.Ink[0]), uint32(d.Ink[1]), uint32(d.Ink[2])}
 	}
 	for _, variant := range d.Variants {
 		out.Variants = append(out.Variants, ArtworkVariant{

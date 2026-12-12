@@ -378,7 +378,7 @@ func (c *Client) expire(ctx context.Context, titleID, observationID, revision in
 			return nil
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE title
-			SET metadata_state = 'unavailable', poster_path = '', overview = '', year = NULL,
+			SET metadata_state = 'unavailable', poster_path = '', backdrop_path = '', overview = '', year = NULL,
 				revision = revision + 1
 			WHERE id = ? AND kind = 'movie' AND revision = ?`, titleID, revision)
 		if err != nil {

@@ -169,18 +169,18 @@ func TestCorruptStoredKeyNeverFallsBack(t *testing.T) {
 }
 
 func TestMovieFacts(t *testing.T) {
-	c, _ := testClient(t, http.StatusOK, `{"id":603,"title":"The Matrix","overview":"A hacker.","poster_path":"/p.jpg","release_date":"1999-03-30","runtime":136}`, testKey)
+	c, _ := testClient(t, http.StatusOK, `{"id":603,"title":"The Matrix","overview":"A hacker.","poster_path":"/p.jpg","backdrop_path":"/b.jpg","release_date":"1999-03-30","runtime":136}`, testKey)
 	facts, err := c.GetMovie(t.Context(), 603)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if facts.TMDBID != 603 || facts.Title != "The Matrix" || facts.Year == nil || *facts.Year != 1999 || facts.RuntimeMinutes != 136 {
+	if facts.TMDBID != 603 || facts.Title != "The Matrix" || facts.Year == nil || *facts.Year != 1999 || facts.RuntimeMinutes != 136 || facts.BackdropPath != "/b.jpg" {
 		t.Fatalf("facts = %+v", facts)
 	}
 }
 
 func TestMovieDescription(t *testing.T) {
-	c, db := testClient(t, http.StatusOK, `{"id":603,"title":"The Matrix","overview":"A hacker.","poster_path":"/p.jpg","release_date":"1999-03-30"}`, testKey)
+	c, db := testClient(t, http.StatusOK, `{"id":603,"title":"The Matrix","overview":"A hacker.","poster_path":"/p.jpg","backdrop_path":"/b.jpg","release_date":"1999-03-30"}`, testKey)
 	var titleID int64
 	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(t.Context(), `INSERT INTO title (metadata_id, kind, name) VALUES ('tmdb:603','movie','The Matrix')`)
@@ -211,6 +211,9 @@ func TestMovieDescription(t *testing.T) {
 	}
 	if read.Title != "The Matrix" || read.Year == nil || *read.Year != 1999 || read.Overview != "A hacker." {
 		t.Fatalf("read facts = %+v", read)
+	}
+	if read.BackdropPath != "/b.jpg" {
+		t.Fatalf("stored backdrop fact = %q, want /b.jpg", read.BackdropPath)
 	}
 }
 
@@ -285,5 +288,27 @@ func TestSaveKeyRechecksAuthority(t *testing.T) {
 		return tx.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM secret`).Scan(&rows)
 	}); err != nil || rows != 0 {
 		t.Fatalf("secret rows after a refused check = %d, %v", rows, err)
+	}
+}
+
+func TestArtworkBackdropTier(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		_, _ = w.Write([]byte("jpeg"))
+	}))
+	t.Cleanup(srv.Close)
+	client := NewClient(nil, testTransport(t, nil), nil, Config{EnvKey: testKey, ImageBaseURL: srv.URL})
+	if _, err := client.ArtworkBackdrop(t.Context(), "/backdrop.jpg"); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 1 || paths[0] != "/w1280/backdrop.jpg" {
+		t.Fatalf("backdrop paths = %v, want /w1280/backdrop.jpg", paths)
+	}
+	if _, err := client.Artwork(t.Context(), "/poster.jpg", 1280); !errors.Is(err, ErrArtworkSize) {
+		t.Fatalf("poster tier 1280 = %v, want ErrArtworkSize (poster tiers stay 342/500)", err)
+	}
+	if _, err := client.ArtworkBackdrop(t.Context(), "/original/backdrop.jpg"); err == nil {
+		t.Fatal("sized backdrop path admitted")
 	}
 }

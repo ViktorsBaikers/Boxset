@@ -38,11 +38,6 @@
 
 	// The precomputed pair is applied whole or not at all; a caller can never
 	// repaint one half from its own derivation.
-	const paletteStyle = $derived.by(() => {
-		if (!palette || !validColour(palette.fill) || !validColour(palette.ink)) return '';
-		return `--artwork-fill: rgb(${palette.fill.join(' ')}); --artwork-ink: rgb(${palette.ink.join(' ')})`;
-	});
-
 	const contextClient = (() => {
 		try {
 			return useQueryClient();
@@ -68,6 +63,24 @@
 	);
 
 	const descriptor = $derived(query.isError ? undefined : query.data);
+	// Explicit props win; otherwise the descriptor's published evidence is
+	// the same whole pair, applied through the same custom properties.
+	const effectivePalette = $derived.by(() => {
+		if (palette) return palette;
+		if (descriptor?.fill?.length === 3 && descriptor?.ink?.length === 3) {
+			return { fill: descriptor.fill as Colour, ink: descriptor.ink as Colour };
+		}
+		return undefined;
+	});
+	const paletteStyle = $derived.by(() => {
+		if (
+			!effectivePalette ||
+			!validColour(effectivePalette.fill) ||
+			!validColour(effectivePalette.ink)
+		)
+			return '';
+		return `--artwork-fill: rgb(${effectivePalette.fill.join(' ')}); --artwork-ink: rgb(${effectivePalette.ink.join(' ')})`;
+	});
 	const finalVariants = $derived<ArtworkVariant[]>(
 		descriptor?.state === 'final' ? descriptor.variants : []
 	);
@@ -82,8 +95,9 @@
 	const temporary = $derived(
 		descriptor?.state === 'temporary' ? descriptor.variants[0] : undefined
 	);
+	const effectiveThumbhash = $derived(thumbhash ?? descriptor?.thumbhash);
 	const thumb = $derived<ThumbHashImage | null>(
-		thumbhash ? decodeThumbHashBase64(thumbhash) : null
+		effectiveThumbhash ? decodeThumbHashBase64(effectiveThumbhash) : null
 	);
 	const initials = $derived(
 		name
@@ -146,6 +160,9 @@
 				return m.artwork_failed();
 		}
 	});
+	const showStatusWord = $derived(
+		statusWord !== '' && !(variant === 'grid' && !descriptor && !query.isError && !imageFailed)
+	);
 
 	let canvas = $state<HTMLCanvasElement>();
 
@@ -231,13 +248,13 @@
 			{/if}
 		{/key}
 	</div>
-	{#if statusWord || attribution}
+	{#if showStatusWord || attribution}
 		<figcaption
 			class={variant === 'thumb'
 				? 'min-h-4 min-w-0 text-data text-ink-muted'
 				: 'mt-1 min-h-4 text-data text-ink-muted'}
 		>
-			{#if statusWord}<span class="block">{statusWord}</span>{/if}
+			{#if showStatusWord}<span class="block">{statusWord}</span>{/if}
 			{#if attribution}<span class="block">{m.artwork_attribution({ source: attribution })}</span
 				>{/if}
 		</figcaption>

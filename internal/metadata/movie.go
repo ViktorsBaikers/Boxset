@@ -21,6 +21,7 @@ type MovieFacts struct {
 	Year           *int
 	Overview       string
 	PosterPath     string
+	BackdropPath   string
 	RuntimeMinutes int
 }
 
@@ -87,8 +88,8 @@ func applyMovieFactsAt(ctx context.Context, tx *sql.Tx, titleID int64, facts Mov
 		year = sql.NullInt64{Int64: int64(*facts.Year), Valid: true}
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE title
-		SET name = ?, year = ?, overview = ?, poster_path = ?, metadata_state = 'known', revision = revision + 1
-		WHERE id = ? AND kind = 'movie'`, facts.Title, year, facts.Overview, facts.PosterPath, titleID)
+		SET name = ?, year = ?, overview = ?, poster_path = ?, backdrop_path = ?, metadata_state = 'known', revision = revision + 1
+		WHERE id = ? AND kind = 'movie'`, facts.Title, year, facts.Overview, facts.PosterPath, facts.BackdropPath, titleID)
 	if err != nil {
 		return err
 	}
@@ -180,17 +181,17 @@ func advanceSourceClock(ctx context.Context, tx *sql.Tx, at int64) error {
 func ReadMovieFacts(ctx context.Context, tx *sql.Tx, titleID int64) (MovieFacts, error) {
 	var metadataID, title sql.NullString
 	var year sql.NullInt64
-	var overview, poster string
-	err := tx.QueryRowContext(ctx, `SELECT metadata_id, name, year, overview, poster_path
+	var overview, poster, backdrop string
+	err := tx.QueryRowContext(ctx, `SELECT metadata_id, name, year, overview, poster_path, backdrop_path
 		FROM title WHERE id = ? AND kind = 'movie'`, titleID).
-		Scan(&metadataID, &title, &year, &overview, &poster)
+		Scan(&metadataID, &title, &year, &overview, &poster, &backdrop)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return MovieFacts{}, fmt.Errorf("%w: title %d", ErrNotFound, titleID)
 		}
 		return MovieFacts{}, err
 	}
-	facts := MovieFacts{Title: title.String, Overview: overview, PosterPath: poster}
+	facts := MovieFacts{Title: title.String, Overview: overview, PosterPath: poster, BackdropPath: backdrop}
 	if metadataID.Valid {
 		if id, ok := ParseTMDBID(metadataID.String); ok {
 			facts.TMDBID = id

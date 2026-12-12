@@ -53,7 +53,11 @@ func (f *artworkEncoderFake) Encode(_ context.Context, source io.Reader, kind me
 		return media.Batch{}, f.err
 	}
 	batch := media.Batch{AttemptID: attempt, Kind: kind, SourceSHA256: sha256.Sum256(data)}
-	for _, width := range []uint32{200, 400} {
+	widths := []uint32{200, 400}
+	if kind == media.KindBackdrop {
+		widths = []uint32{780, 1280}
+	}
+	for _, width := range widths {
 		bytes := []byte{byte(width >> 8), byte(width)}
 		bytes = append(bytes, data...)
 		sum := sha256.Sum256(bytes)
@@ -104,11 +108,14 @@ func TestArtworkHTTP(t *testing.T) {
 		t.Fatalf("descriptor = %d", descriptor.StatusCode)
 	}
 	var body struct {
-		TitleID  string `json:"titleId"`
-		Kind     string `json:"kind"`
-		State    string `json:"state"`
-		Revision string `json:"revision"`
-		Variants []struct {
+		TitleID   string   `json:"titleId"`
+		Kind      string   `json:"kind"`
+		State     string   `json:"state"`
+		Revision  string   `json:"revision"`
+		Thumbhash string   `json:"thumbhash"`
+		Fill      []uint32 `json:"fill"`
+		Ink       []uint32 `json:"ink"`
+		Variants  []struct {
 			Width         uint32 `json:"width"`
 			Codec         string `json:"codec"`
 			ContentSHA256 string `json:"contentSha256"`
@@ -121,6 +128,9 @@ func TestArtworkHTTP(t *testing.T) {
 	if body.State != "final" || body.TitleID != "1" || body.Kind != "poster" || len(body.Variants) != 2 ||
 		body.Variants[0].Codec != "avif" || body.Variants[0].Width != 200 || body.Variants[1].Width != 400 {
 		t.Fatalf("descriptor = %+v", body)
+	}
+	if body.Thumbhash == "" || len(body.Fill) != 3 || len(body.Ink) != 3 {
+		t.Fatalf("descriptor evidence = thumbhash %q fill %v ink %v", body.Thumbhash, body.Fill, body.Ink)
 	}
 	if source.calls.Load() != 1 || encoder.calls.Load() != 1 {
 		t.Fatalf("descriptor fetch=%d encode=%d, want one", source.calls.Load(), encoder.calls.Load())

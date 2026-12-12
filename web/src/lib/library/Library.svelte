@@ -64,6 +64,17 @@
 		if (state === 'unaired') return m.series_state_unaired();
 		return m.library_missing();
 	}
+
+	type Colour = [number, number, number];
+	// List rows may carry published evidence; absent fields fall back to the
+	// descriptor evidence inside Artwork, never a caller derivation.
+	function evidence(row: object) {
+		const r = row as { thumbhash?: string; fill?: Colour; ink?: Colour };
+		return {
+			thumbhash: r.thumbhash,
+			palette: r.fill && r.ink ? { fill: r.fill, ink: r.ink } : undefined
+		};
+	}
 </script>
 
 <section class="flex flex-col gap-4" aria-labelledby="library-posters-heading">
@@ -109,7 +120,12 @@
 		<ul class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
 			{#each items as row (row.id)}
 				<li class="flex flex-col gap-2 rounded-cover border border-rule bg-board p-3">
-					<Artwork titleId={row.id} name={name(row)} />
+					<Artwork
+						titleId={row.id}
+						name={name(row)}
+						thumbhash={evidence(row).thumbhash}
+						palette={evidence(row).palette}
+					/>
 					<a
 						class="text-control text-ink underline decoration-rule hover:decoration-ink"
 						href={resolve('/movies/[id]', { id: String(row.id) })}

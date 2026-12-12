@@ -270,6 +270,9 @@ func TestArtworkThumbHashEncode(t *testing.T) {
 		}
 	}
 	ev2 := EvidenceForImage(grad)
+	if ev2.ThumbHash != "FfYC9Kh4eWePh4h3iIiPiPiIeA==" {
+		t.Fatalf("gradient thumbhash = %q, want frozen TS literal FfYC9Kh4eWePh4h3iIiPiPiIeA==", ev2.ThumbHash)
+	}
 	raw2, err := base64.StdEncoding.DecodeString(ev2.ThumbHash)
 	if err != nil {
 		t.Fatal(err)

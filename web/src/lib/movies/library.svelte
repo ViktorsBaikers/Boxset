@@ -148,6 +148,16 @@
 			: m.movie_name_unavailable();
 	}
 
+	type Colour = [number, number, number];
+	// List rows may carry published evidence; absent fields fall back to the
+	// descriptor evidence inside Artwork, never a caller derivation.
+	function evidence(movie: Movie & { thumbhash?: string; fill?: Colour; ink?: Colour }) {
+		return {
+			thumbhash: movie.thumbhash,
+			palette: movie.fill && movie.ink ? { fill: movie.fill, ink: movie.ink } : undefined
+		};
+	}
+
 	function reasonLabel(reason: string): string {
 		switch (reason) {
 			case 'rights_unavailable':
@@ -267,7 +277,12 @@
 		<ul class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
 			{#each items as movie (movie.id)}
 				<li class="rounded-cover border border-rule bg-board p-3">
-					<Artwork titleId={movie.id} name={name(movie)} />
+					<Artwork
+						titleId={movie.id}
+						name={name(movie)}
+						thumbhash={evidence(movie).thumbhash}
+						palette={evidence(movie).palette}
+					/>
 					<a
 						class="text-control text-ink underline decoration-rule hover:decoration-ink"
 						href={resolve('/movies/[id]', { id: String(movie.id) })}
@@ -318,7 +333,13 @@
 				{#each items as movie (movie.id)}
 					<tr class="border-b border-rule/60">
 						<td class="py-2 pe-3 text-control">
-							<Artwork titleId={movie.id} name={name(movie)} variant="thumb" />
+							<Artwork
+								titleId={movie.id}
+								name={name(movie)}
+								variant="thumb"
+								thumbhash={evidence(movie).thumbhash}
+								palette={evidence(movie).palette}
+							/>
 							<a
 								class="text-ink underline decoration-rule hover:decoration-ink"
 								href={resolve('/movies/[id]', { id: String(movie.id) })}

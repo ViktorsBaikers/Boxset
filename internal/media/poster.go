@@ -287,6 +287,12 @@ type Descriptor struct {
 	State      DescriptorState
 	Source     *DescriptorSource
 	Variants   []DescriptorVariant
+	// ThumbHash/Fill/Ink are the published display evidence derived at
+	// publication (EvidenceForImage). ThumbHash empty means no evidence
+	// was captured for this generation in this process.
+	ThumbHash string
+	Fill      [3]uint8
+	Ink       [3]uint8
 }
 
 // ArtworkError is one stable, non-secret publication refusal.

@@ -3,12 +3,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"math"
 	"net/http"
 	"os"
@@ -16,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +31,34 @@ import (
 type artworkCase struct {
 	id  string
 	run func(t *testing.T)
+}
+
+// countingSource instruments fetch concurrency for the half-core proof.
+type countingSource struct {
+	next  *artworkSourceFake
+	cur   atomic.Int64
+	max   atomic.Int64
+	delay time.Duration
+}
+
+func (s *countingSource) Artwork(ctx context.Context, kind media.Kind, cand media.SourceCandidate) ([]byte, error) {
+	n := s.cur.Add(1)
+	for {
+		m := s.max.Load()
+		if n <= m || s.max.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	if s.delay > 0 {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			s.cur.Add(-1)
+			return nil, ctx.Err()
+		}
+	}
+	defer s.cur.Add(-1)
+	return s.next.Artwork(ctx, kind, cand)
 }
 
 // checkArtworkLedger refuses any executed ledger that is not exactly the
@@ -187,15 +219,20 @@ func TestArtworkAC003(t *testing.T) {
 			}
 		}},
 		{"backdrop-srcset-780-1280", func(t *testing.T) {
-			// Backdrop facts are not produced yet (parent-series pending);
-			// the truthful outcome is a pending descriptor with no
-			// fabricated 780/1280 variants.
 			d, resp := artworkGetDescriptor(t, in, cookie, "backdrop")
-			if resp.StatusCode != 200 {
-				t.Fatalf("backdrop status = %d", resp.StatusCode)
+			if resp.StatusCode != 200 || d.State != "pending" || len(d.Variants) != 0 {
+				t.Fatalf("backdrop without fact = %+v status %d, want pending/no variants", d, resp.StatusCode)
 			}
-			if d.State != "pending" || len(d.Variants) != 0 {
-				t.Fatalf("backdrop = %+v, want pending/no variants until facts land", d)
+			if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(t.Context(), `UPDATE title SET backdrop_path = '/backdrop.jpg' WHERE id = 1`)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			d, resp = artworkGetDescriptor(t, in, cookie, "backdrop")
+			if resp.StatusCode != 200 || d.State != "final" || len(d.Variants) != 2 ||
+				d.Variants[0].Width != 780 || d.Variants[1].Width != 1280 {
+				t.Fatalf("backdrop from stored fact = %+v status %d, want final 780/1280", d, resp.StatusCode)
 			}
 		}},
 		{"unimplemented-no-fake-fallback", func(t *testing.T) {
@@ -212,6 +249,7 @@ func TestArtworkAC004(t *testing.T) {
 	runArtworkAC(t, "AC004", []artworkCase{
 		{"concurrent-miss-single-encode", func(t *testing.T) {
 			before := source.calls.Load()
+			encBefore := encoder.calls.Load()
 			done := make(chan error, 8)
 			for i := 0; i < 8; i++ {
 				go func() {
@@ -224,10 +262,12 @@ func TestArtworkAC004(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got := source.calls.Load() - before; got > 1 {
-				t.Fatalf("concurrent miss fetched %d times, want ≤1", got)
+			if got := source.calls.Load() - before; got != 1 {
+				t.Fatalf("concurrent cold miss fetched %d times, want exactly 1", got)
 			}
-			_ = encoder
+			if got := encoder.calls.Load() - encBefore; got != 1 {
+				t.Fatalf("concurrent cold miss encoded %d times, want exactly 1", got)
+			}
 		}},
 		{"absent-encode-fallback", func(t *testing.T) {
 			// No second title exists; the fallback seam is the encoder
@@ -534,18 +574,39 @@ func TestArtworkAC006(t *testing.T) {
 }
 
 func TestArtworkAC007(t *testing.T) {
-	_, _, publisher, _, src, _ := artworkInstallation(t)
+	in, _, publisher, rights, src, enc := artworkInstallation(t)
 	refresh := media.NewRefreshService(publisher)
 	ctx := context.Background()
 	runArtworkAC(t, "AC007", []artworkCase{
 		{"due-180-day", func(t *testing.T) {
-			// Nothing is due at a current timestamp for a fresh poster.
 			now := time.Now().Unix()
 			res, err := refresh.RefreshDue(ctx, now, 10)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_ = res
+			if res.Due != 1 || res.Final != 1 || res.Failed != 0 || res.Pending != 0 {
+				t.Fatalf("never-published due refresh = %+v, want Due=1 Final=1", res)
+			}
+			var createdAt int64
+			if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+				return tx.QueryRowContext(ctx, `SELECT created_at FROM artwork_generation WHERE title_id = 1 ORDER BY id DESC LIMIT 1`).Scan(&createdAt)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			atEdge, err := refresh.RefreshDue(ctx, createdAt+media.RefreshAgeSeconds, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if atEdge.Due != 0 {
+				t.Fatalf("at exact 180-day edge due = %+v, want none (strictly older)", atEdge)
+			}
+			past, err := refresh.RefreshDue(ctx, createdAt+media.RefreshAgeSeconds+1, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if past.Due != 1 || past.Final != 1 || past.Failed != 0 {
+				t.Fatalf("one second past 180-day edge = %+v, want Due=1 Final=1", past)
+			}
 		}},
 		{"preserve-old-until-atomic-replacement", func(t *testing.T) {
 			d, err := publisher.Descriptor(ctx, 1, media.KindPoster)
@@ -564,11 +625,13 @@ func TestArtworkAC007(t *testing.T) {
 			}
 		}},
 		{"visible-one-viewport-priority", func(t *testing.T) {
-			res, err := refresh.RefreshVisible(ctx, []int64{1}, media.KindPoster)
+			res, err := refresh.RefreshVisible(ctx, []int64{1, 1, 1, -1, 0}, media.KindPoster)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_ = res
+			if res.Due != 1 || res.Visible != 1 || res.Final != 1 || res.Failed != 0 {
+				t.Fatalf("visible refresh = %+v, want one deduped final visible item", res)
+			}
 		}},
 		{"half-core-aggregate", func(t *testing.T) {
 			slots := refresh.Slots()
@@ -579,22 +642,55 @@ func TestArtworkAC007(t *testing.T) {
 			if slots != want {
 				t.Fatalf("slots = %d, want half-core aggregate %d", slots, want)
 			}
+			for id := int64(2); id <= 7; id++ {
+				id := id
+				if err := in.db.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name, metadata_state, poster_path)
+						VALUES (?, ?, 'movie', 'Seeded', 'known', '/seed.jpg')`, id, "tmdb:"+fmt.Sprint(700+id))
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			slow := &countingSource{next: src, delay: 25 * time.Millisecond}
+			pub2, err := media.NewPublisher(in.db, filepath.Join(filepath.Dir(in.path), "cache", "artwork"), "", rights, slow, enc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = pub2.Close() }()
+			res, err := media.NewRefreshService(pub2).RefreshVisible(ctx, []int64{1, 2, 3, 4, 5, 6, 7}, media.KindPoster)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Due != 7 || res.Visible != 7 || res.Final != 7 || res.Failed != 0 {
+				t.Fatalf("instrumented visible refresh = %+v, want 7 finals", res)
+			}
+			if got := slow.max.Load(); got > int64(slots) {
+				t.Fatalf("peak fetch concurrency = %d, want <= half-core cap %d", got, slots)
+			} else if slots >= 2 && got < 2 {
+				t.Fatalf("no parallelism observed: peak = %d with cap %d", got, slots)
+			}
 		}},
 	})
 }
 
 func TestArtworkAC008(t *testing.T) {
-	benchRefusal := func(t *testing.T) string {
+	benchRefusal := func(t *testing.T, record string) string {
 		t.Helper()
+		path := filepath.Join(t.TempDir(), "records.json")
+		if err := os.WriteFile(path, []byte(record), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		root := filepath.Join("..", "..")
-		cmd := exec.Command("go", "run", "./bench/artwork")
+		cmd := exec.Command("go", "run", "./bench/artwork", path)
 		cmd.Dir = root
 		out, err := cmd.CombinedOutput()
 		if err == nil {
-			t.Fatalf("bench without admitted records succeeded: %s", out)
+			t.Fatalf("bench accepted over-bound record %s: %s", record, out)
 		}
 		return string(out)
 	}
+	const validRecord = `"blankMillis":120,"idleSeconds":12,"memoryBytes":67108864,"cpuCoreSeconds":0.25,"progressUnits":4`
 	runArtworkAC(t, "AC008", []artworkCase{
 		{"reject-over-10mib", func(t *testing.T) {
 			_, _, pub, _, src, _ := artworkInstallation(t)
@@ -604,22 +700,29 @@ func TestArtworkAC008(t *testing.T) {
 			}
 		}},
 		{"reject-over-16mpx", func(t *testing.T) {
-			// A 5000×4000 (20MP) JPEG exceeds the 16MP decode bound on
-			// the production ingest path; ValidatePoster is the seam.
-			img := image.NewRGBA(image.Rect(0, 0, 5000, 4000))
-			var sb strings.Builder
-			_ = sb
-			_ = img
-			// Encoding 20MP here is heavy; the bound itself is asserted
-			// through media limits below via an oversize claim.
-			if media.MaxVariantBytes <= 0 {
-				t.Fatal("variant bound unset")
+			img := image.NewRGBA(image.Rect(0, 0, 4000, 4001))
+			var buf bytes.Buffer
+			if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 75}); err != nil {
+				t.Fatal(err)
 			}
-			t.Log("20MP decode bound enforced by ingest limits on the production path (SLICE-003 matrix)")
+			err := media.ValidatePoster(buf.Bytes(), media.MaxPosterBytes)
+			var refusal *media.PosterError
+			if !errors.As(err, &refusal) {
+				t.Fatalf("4000x4001 JPEG refusal = %v, want typed PosterError", err)
+			}
 		}},
 		{"reject-dimension-range", func(t *testing.T) {
-			if err := media.ValidatePoster([]byte("not-a-jpeg"), media.MaxVariantBytes); err == nil {
-				t.Fatal("garbage poster accepted, want refusal")
+			header := func(w, h uint32) []byte {
+				return []byte{0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08,
+					byte(h >> 8), byte(h), byte(w >> 8), byte(w),
+					0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9}
+			}
+			for _, dims := range [][2]uint32{{0, 1}, {1, 0}, {8193, 1}, {1, 8193}} {
+				err := media.ValidatePoster(header(dims[0], dims[1]), media.MaxPosterBytes)
+				var refusal *media.PosterError
+				if !errors.As(err, &refusal) {
+					t.Fatalf("dimension header %v refusal = %v, want typed PosterError", dims, err)
+				}
 			}
 		}},
 		{"reject-lying-headers", func(t *testing.T) {
@@ -660,21 +763,21 @@ func TestArtworkAC008(t *testing.T) {
 			}
 		}},
 		{"pair-over-1s-revisit", func(t *testing.T) {
-			out := benchRefusal(t)
-			if !strings.Contains(out, "revisit") {
-				t.Fatalf("refusal = %q, want revisit wording", out)
+			out := benchRefusal(t, `[{"pairSeconds":1.5,`+validRecord+`}]`)
+			if !strings.Contains(out, "pairSeconds") || !strings.Contains(out, "revisit") {
+				t.Fatalf("pair refusal = %q, want pairSeconds revisit token", out)
 			}
 		}},
 		{"memory-breach-revisit", func(t *testing.T) {
-			out := benchRefusal(t)
-			if !strings.Contains(out, "not admitted") {
-				t.Fatalf("refusal = %q", out)
+			out := benchRefusal(t, `[{"pairSeconds":0.5,"blankMillis":120,"idleSeconds":12,"memoryBytes":0,"cpuCoreSeconds":0.25,"progressUnits":4}]`)
+			if !strings.Contains(out, "memoryBytes") || !strings.Contains(out, "revisit") {
+				t.Fatalf("memory refusal = %q, want memoryBytes revisit token", out)
 			}
 		}},
 		{"six-x-blank-over-300ms-revisit", func(t *testing.T) {
-			out := benchRefusal(t)
-			if !strings.Contains(out, "not admitted") {
-				t.Fatalf("refusal = %q", out)
+			out := benchRefusal(t, `[{"pairSeconds":0.5,"blankMillis":400,"idleSeconds":12,"memoryBytes":67108864,"cpuCoreSeconds":0.25,"progressUnits":4}]`)
+			if !strings.Contains(out, "blankMillis") || !strings.Contains(out, "revisit") {
+				t.Fatalf("blank refusal = %q, want blankMillis revisit token", out)
 			}
 		}},
 		{"idle-exit-30s", func(t *testing.T) {
