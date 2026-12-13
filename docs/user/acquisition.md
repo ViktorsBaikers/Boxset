@@ -122,10 +122,12 @@ owner capture. Series and special searches refuse instead of returning an
 empty result.
 
 Only the admitted flag words — golden, approved, freeleech and scene —
-are kept as release flags. An unknown flag word is never treated as a
-known flag, and no numeric flag policy is invented. A result row without
-a size is skipped rather than read as a zero-size release, and a missing
-seeder count stays unknown. Zero matches in a successful body is a
+are kept as release flags. A configured required-flag list is bounded to
+32 of those words and an unknown word refuses instead of being read as a
+known flag. An unknown flag word is never treated as a known flag, and
+no numeric flag policy is invented. A result row without a size is
+skipped rather than read as a zero-size release, and a missing seeder
+count stays unknown. Zero matches in a successful body is a
 completed empty result. Downloading through this source refuses typed
 until its download credential placement is verified.
 
