@@ -37,7 +37,7 @@ type QBittorrent struct {
 // NewQBittorrent builds the driver from one loaded configuration and its
 // resolved credential values.
 func NewQBittorrent(cfg ClientConfig, httpClient *outbound.Client, creds map[string][]byte) (*QBittorrent, error) {
-	if cfg.Kind != ClientQBittorrent || httpClient == nil || len(creds["username"]) == 0 || len(creds["password"]) == 0 {
+	if cfg.Kind != ClientQBittorrent || cfg.Implementation == DecypharrQBitImplementation || httpClient == nil || len(creds["username"]) == 0 || len(creds["password"]) == 0 {
 		return nil, ErrConfigField
 	}
 	return &QBittorrent{cfg: cfg, http: httpClient, creds: creds}, nil
