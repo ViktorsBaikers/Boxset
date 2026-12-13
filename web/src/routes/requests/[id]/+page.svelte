@@ -2,13 +2,25 @@
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { ApiError, cancelRequest, decideRequest, getRequest, session } from '../../../lib/api';
+	import {
+		ApiError,
+		cancelRequest,
+		decideRequest,
+		getRequest,
+		listSymptoms,
+		reopenSymptom,
+		reportSymptom,
+		resolveSymptom,
+		session,
+		type Symptom
+	} from '../../../lib/api';
 	import { libraryScope } from '../../../lib/session';
 	import { canPaintRequests, requestsQueryKey } from '../../../lib/requests/cache';
 	import RequestReview from '../../../lib/requests/RequestReview.svelte';
 	import CancelReview from '../../../lib/requests/CancelReview.svelte';
 	import RequestStatus from '../../../lib/requests/RequestStatus.svelte';
 	import StandingScope from '../../../lib/requests/StandingScope.svelte';
+	import SymptomReview from '../../../lib/requests/SymptomReview.svelte';
 	import Button from '../../../lib/ui/Button.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
@@ -78,6 +90,67 @@
 		}
 	}));
 
+	const symptomsKey = $derived(['request-symptoms', id]);
+	const symptoms = createQuery(() => ({
+		queryKey: symptomsKey,
+		queryFn: ({ signal }) => listSymptoms(signal),
+		enabled: canRead && validId && paint,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const ownSymptoms = $derived((symptoms.data ?? []).filter((s) => s.requestId === id));
+	let reportKey = $state(crypto.randomUUID());
+	let transitionKey = $state(crypto.randomUUID());
+	const reportSym = createMutation(() => ({
+		mutationFn: (symptomNote: string) =>
+			reportSymptom({
+				clientRequestId: reportKey,
+				titleId: detail.data?.titleId ?? 0,
+				requestId: id,
+				note: symptomNote
+			}),
+		onSuccess: async () => {
+			reportKey = crypto.randomUUID();
+			await queryClient.invalidateQueries({ queryKey: symptomsKey });
+		}
+	}));
+	const resolveSym = createMutation(() => ({
+		mutationFn: (symptom: Symptom) =>
+			resolveSymptom(symptom.id, {
+				expectedRevision: symptom.revision,
+				clientRequestId: transitionKey
+			}),
+		onSuccess: async () => {
+			transitionKey = crypto.randomUUID();
+			await queryClient.invalidateQueries({ queryKey: symptomsKey });
+		},
+		onError: async (error: unknown) => {
+			if (error instanceof ApiError && error.status === 409) {
+				transitionKey = crypto.randomUUID();
+				await queryClient.invalidateQueries({ queryKey: symptomsKey });
+			}
+		}
+	}));
+	const reopenSym = createMutation(() => ({
+		mutationFn: (symptom: Symptom) =>
+			reopenSymptom(symptom.id, {
+				expectedRevision: symptom.revision,
+				clientRequestId: transitionKey
+			}),
+		onSuccess: async () => {
+			transitionKey = crypto.randomUUID();
+			await queryClient.invalidateQueries({ queryKey: symptomsKey });
+		},
+		onError: async (error: unknown) => {
+			if (error instanceof ApiError && error.status === 409) {
+				transitionKey = crypto.randomUUID();
+				await queryClient.invalidateQueries({ queryKey: symptomsKey });
+			}
+		}
+	}));
+
 	function submit(word: 'approved' | 'denied') {
 		if (word === 'denied' && note.trim() === '') {
 			noteError = m.request_decision_note_required();
@@ -107,6 +180,14 @@
 			<RequestReview request={detail.data} />
 			<RequestStatus request={detail.data} />
 			<StandingScope request={detail.data} />
+			<SymptomReview
+				symptoms={ownSymptoms}
+				pending={reportSym.isPending || resolveSym.isPending || reopenSym.isPending}
+				failed={reportSym.isError || resolveSym.isError || reopenSym.isError}
+				onreport={(symptomNote) => reportSym.mutate(symptomNote)}
+				onresolve={(symptom) => resolveSym.mutate(symptom)}
+				onreopen={(symptom) => reopenSym.mutate(symptom)}
+			/>
 			{#if detail.data.status !== 'cancelled'}
 				<CancelReview
 					pending={cancel.isPending}

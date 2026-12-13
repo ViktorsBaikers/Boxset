@@ -740,6 +740,27 @@ var expected = map[string]struct {
 	"POST /api/v1/requests/{id}/cancel": {ClassPrincipal, auth.RightRequestsWriteOwn, "200", map[string][]string{
 		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "409": {"request_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"POST /api/v1/request-symptoms": {ClassPrincipal, auth.RightRequestsWriteOwn, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"symptom_not_found"}, "409": {"symptom_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/request-symptoms": {ClassPrincipal, auth.RightRequestsReadOwn, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/request-symptoms/{id}": {ClassPrincipal, auth.RightRequestsReadOwn, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"symptom_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/request-symptoms/{id}/history": {ClassPrincipal, auth.RightRequestsReadOwn, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"symptom_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/request-symptoms/{id}/identify": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"symptom_not_found"}, "409": {"symptom_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/request-symptoms/{id}/resolve": {ClassPrincipal, auth.RightRequestsWriteOwn, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"symptom_not_found"}, "409": {"symptom_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/request-symptoms/{id}/reopen": {ClassPrincipal, auth.RightRequestsWriteOwn, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"symptom_not_found"}, "409": {"symptom_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"POST /api/v1/requests/{id}/decision": {ClassPrincipal, auth.RightRequestsApprove, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "409": {"request_decision_conflict", "request_limit_policy_missing", "request_limit_exceeded"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},

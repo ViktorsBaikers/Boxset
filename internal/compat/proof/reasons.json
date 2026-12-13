@@ -8,6 +8,9 @@
     {"code": "compat_key_invalid", "boundary": "explicit compatibility credential failed format, hash, revocation or current-user verification; no cookie fallback"},
     {"code": "compat_credential_conflict", "boundary": "more than one explicit transport, malformed explicit credential, Basic auth, or access_token outside SignalR scope"},
     {"code": "compat_explicit_key_required", "boundary": "effectful compatibility operation presented cookie-only authority"},
-    {"code": "compat_forbidden", "boundary": "current role and key scope intersection lacks the resolved route required right"}
+    {"code": "compat_forbidden", "boundary": "current role and key scope intersection lacks the resolved route required right"},
+    {"code": "compat_persona_invalid", "boundary": "persona key is not 1-32 bytes of [a-z0-9-] after case folding"},
+    {"code": "compat_persona_unknown", "boundary": "no immutable persona row maps the folded persona key to a slot key"},
+    {"code": "compat_persona_slot_missing", "boundary": "the persona's slot key has no slot on the named title; refusal creates nothing"}
   ]
 }

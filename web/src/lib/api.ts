@@ -366,6 +366,64 @@ export async function cancelRequest(id: number): Promise<Request> {
 	throw failure(result.response, result.error);
 }
 
+export type Symptom = components['schemas']['Symptom'];
+export type SymptomBody = components['schemas']['SymptomBody'];
+export type SymptomTransitionBody = components['schemas']['SymptomTransitionBody'];
+
+export async function reportSymptom(input: SymptomBody): Promise<Symptom> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/request-symptoms', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function listSymptoms(signal?: AbortSignal): Promise<Symptom[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/request-symptoms', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data.items;
+	throw failure(result.response, result.error);
+}
+
+async function symptomTransition(
+	id: number,
+	action: 'resolve' | 'reopen',
+	input: SymptomTransitionBody
+): Promise<Symptom> {
+	let result;
+	try {
+		result =
+			action === 'resolve'
+				? await client.POST('/api/v1/request-symptoms/{id}/resolve', {
+						params: { path: { id } },
+						body: input
+					})
+				: await client.POST('/api/v1/request-symptoms/{id}/reopen', {
+						params: { path: { id } },
+						body: input
+					});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function resolveSymptom(id: number, input: SymptomTransitionBody): Promise<Symptom> {
+	return symptomTransition(id, 'resolve', input);
+}
+
+export async function reopenSymptom(id: number, input: SymptomTransitionBody): Promise<Symptom> {
+	return symptomTransition(id, 'reopen', input);
+}
+
 export type RequestLimitPolicy = components['schemas']['RequestLimitPolicy'];
 export type ConfigureRequestPolicyBody = components['schemas']['ConfigureRequestPolicyBody'];
 

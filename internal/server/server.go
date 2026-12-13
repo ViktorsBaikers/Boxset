@@ -535,6 +535,69 @@ func (s *Server) CancelRequest(ctx context.Context, actor auth.Actor, id int64) 
 	return svc.Cancel(ctx, actor, id)
 }
 
+// ReportSymptom is the report-symptom operation's service delegate.
+func (s *Server) ReportSymptom(ctx context.Context, actor auth.Actor, in requests.ReportSymptomInput) (requests.Symptom, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Symptom{}, err
+	}
+	return svc.ReportSymptom(ctx, actor, in)
+}
+
+// GetSymptom is the get-symptom operation's service delegate.
+func (s *Server) GetSymptom(ctx context.Context, actor auth.Actor, id int64) (requests.Symptom, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Symptom{}, err
+	}
+	return svc.GetSymptom(ctx, actor, id)
+}
+
+// ListSymptoms is the list-symptoms operation's service delegate.
+func (s *Server) ListSymptoms(ctx context.Context, actor auth.Actor, limit int64) ([]requests.Symptom, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return nil, err
+	}
+	return svc.ListSymptoms(ctx, actor, limit)
+}
+
+// SymptomHistory is the symptom-history operation's service delegate.
+func (s *Server) SymptomHistory(ctx context.Context, actor auth.Actor, id int64) ([]requests.SymptomHistoryEntry, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return nil, err
+	}
+	return svc.SymptomHistory(ctx, actor, id)
+}
+
+// IdentifySymptom is the identify-symptom operation's delegate.
+func (s *Server) IdentifySymptom(ctx context.Context, actor auth.Actor, in requests.SymptomTransitionInput) (requests.Symptom, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Symptom{}, err
+	}
+	return svc.IdentifySymptom(ctx, actor, in)
+}
+
+// ResolveSymptom is the resolve-symptom operation's delegate.
+func (s *Server) ResolveSymptom(ctx context.Context, actor auth.Actor, in requests.SymptomTransitionInput) (requests.Symptom, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Symptom{}, err
+	}
+	return svc.ResolveSymptom(ctx, actor, in)
+}
+
+// ReopenSymptom is the reopen-symptom operation's delegate.
+func (s *Server) ReopenSymptom(ctx context.Context, actor auth.Actor, in requests.SymptomTransitionInput) (requests.Symptom, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Symptom{}, err
+	}
+	return svc.ReopenSymptom(ctx, actor, in)
+}
+
 // DecideRequest is the manual-decision operation's service delegate.
 func (s *Server) DecideRequest(ctx context.Context, actor auth.Actor, in requests.DecideInput) (requests.Detail, error) {
 	svc, err := s.requests()

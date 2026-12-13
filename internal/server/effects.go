@@ -156,7 +156,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 			}
 			_, err := startImport(ctx, clientID)
 			return err
-		}), queue.ResearchHandler(machine), metadataRefreshHandler(func() movieRefreshClient {
+		}), queue.ResearchHandler(machine), queue.CleanupHandler(machine, func() queue.CleanupDriverSource { return configuredDrivers }), metadataRefreshHandler(func() movieRefreshClient {
 			if provider == nil {
 				return nil
 			}

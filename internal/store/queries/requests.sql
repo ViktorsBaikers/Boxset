@@ -109,3 +109,41 @@ VALUES (?, ?, ?) ON CONFLICT(request_id, episode_id) DO NOTHING;
 
 -- name: CountRequestExpansionTargets :one
 SELECT count(*) FROM request_expansion_target WHERE request_id = ?;
+
+-- name: InsertRequestSymptom :one
+INSERT INTO request_symptom (id, revision, title_id, slot_id, request_id, reporter_id, status, identified_file_id, note, client_request_id, request_digest, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *;
+
+-- name: GetRequestSymptom :one
+SELECT * FROM request_symptom WHERE id = ?;
+
+-- name: GetRequestSymptomByClient :one
+SELECT * FROM request_symptom WHERE reporter_id = ? AND client_request_id = ?;
+
+-- name: ListRequestSymptomsForUser :many
+SELECT * FROM request_symptom WHERE reporter_id = ? ORDER BY id DESC LIMIT ?;
+
+-- name: ListRequestSymptoms :many
+SELECT * FROM request_symptom ORDER BY id DESC LIMIT ?;
+
+-- name: IdentifyRequestSymptom :one
+UPDATE request_symptom SET identified_file_id = ?, revision = revision + 1, updated_at = ?
+WHERE id = ? AND revision = ? AND status = 'unresolved' RETURNING *;
+
+-- name: ResolveRequestSymptom :one
+UPDATE request_symptom SET status = 'resolved', revision = revision + 1, updated_at = ?
+WHERE id = ? AND revision = ? AND status = 'unresolved' RETURNING *;
+
+-- name: ReopenRequestSymptom :one
+UPDATE request_symptom SET status = 'unresolved', revision = revision + 1, updated_at = ?
+WHERE id = ? AND revision = ? AND status = 'resolved' RETURNING *;
+
+-- name: InsertRequestSymptomHistory :one
+INSERT INTO request_symptom_history (id, revision, symptom_id, actor_id, action, from_status, to_status, identified_file_id, note, client_request_id, request_digest, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *;
+
+-- name: ListRequestSymptomHistory :many
+SELECT * FROM request_symptom_history WHERE symptom_id = ? ORDER BY id;
+
+-- name: GetRequestSymptomHistoryByClient :one
+SELECT * FROM request_symptom_history WHERE actor_id = ? AND client_request_id = ?;
