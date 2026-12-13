@@ -19,13 +19,23 @@
 	const statusLine = $derived(
 		request.status === 'awaiting_approval'
 			? m.request_status_awaiting()
-			: m.request_status_requested()
+			: request.status === 'approved'
+				? m.request_status_approved()
+				: request.status === 'denied'
+					? m.request_status_denied()
+					: m.request_status_requested()
 	);
+	const decided = $derived(request.decision === 'approved' || request.decision === 'denied');
 </script>
 
 <span class="flex flex-col gap-1">
 	<span class="text-body text-ink">{scopeLine}</span>
 	<span class="text-data text-ink-muted">
-		{statusLine} · {m.request_reason_awaiting()}
+		{#if decided}
+			{statusLine}{#if request.decisionNote}
+				· {request.decisionNote}{/if}
+		{:else}
+			{statusLine} · {m.request_reason_awaiting()}
+		{/if}
 	</span>
 </span>

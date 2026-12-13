@@ -103,6 +103,12 @@ type MembershipSyncService interface {
 	InteropExecuteMembershipSync(ctx context.Context, actor auth.Actor, in interop.MembershipExecuteInput) (interop.MembershipOperation, error)
 }
 
+// TagsSyncService is the tag reconcile capability.
+type TagsSyncService interface {
+	InteropPreviewTagsSync(ctx context.Context, actor auth.Actor, in interop.TagsPreviewInput) (interop.TagsPreview, error)
+	InteropExecuteTagsSync(ctx context.Context, actor auth.Actor, in interop.TagsExecuteInput) (interop.TagsOperation, error)
+}
+
 // operation is the documented contract of one operation: its guard class and
 // right, the error codes each status may carry, whether its response outlives the
 // request read and its typed registration.
@@ -244,8 +250,10 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, interopSourceOperations(h)...)
 	ops = append(ops, interopManagerOperations(h)...)
 	ops = append(ops, interopSyncMembershipOperations(h)...)
+	ops = append(ops, interopSyncTagsOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
 	ops = append(ops, requestOperations(h)...)
+	ops = append(ops, approvalOperations(h)...)
 	ops = append(ops, everydayOperations(h)...)
 	return ops
 }

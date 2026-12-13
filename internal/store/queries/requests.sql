@@ -22,3 +22,30 @@ VALUES (?, ?, ?, ?, ?) RETURNING *;
 
 -- name: ListRequestLinks :many
 SELECT * FROM request_need_link WHERE request_id = ? ORDER BY created_at, need_id;
+
+-- name: DecideHouseholdRequest :one
+UPDATE household_request SET status = ?, reason_code = ?, revision = revision + 1, updated_at = ?
+WHERE id = ? AND revision = ? RETURNING *;
+
+-- name: InsertRequestDecision :one
+INSERT INTO request_decision (id, revision, request_id, decider_id, decision, note, client_request_id, request_digest, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *;
+
+-- name: GetRequestDecision :one
+SELECT * FROM request_decision WHERE request_id = ?;
+
+-- name: GetRequestDecisionByClient :one
+SELECT * FROM request_decision WHERE decider_id = ? AND client_request_id = ?;
+
+-- name: GetRequestLimitPolicy :one
+SELECT * FROM request_policy WHERE id = 1;
+
+-- name: CountRequestLimitAdmissions :one
+SELECT count(*) FROM limit_charge WHERE user_id = ? AND created_at > ?;
+
+-- name: GetRequestLimitCharge :one
+SELECT * FROM limit_charge WHERE request_id = ?;
+
+-- name: RecordRequestLimitCharge :one
+INSERT INTO limit_charge (id, revision, user_id, request_id, created_at)
+VALUES (?, ?, ?, ?, ?) RETURNING *;

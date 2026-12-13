@@ -19,6 +19,7 @@ type RequestService interface {
 	JoinRequest(context.Context, auth.Actor, requests.CreateInput) (requests.Detail, error)
 	GetRequest(context.Context, auth.Actor, int64) (requests.Detail, error)
 	ListRequests(context.Context, auth.Actor, int64) ([]requests.Detail, error)
+	DecideRequest(context.Context, auth.Actor, requests.DecideInput) (requests.Detail, error)
 }
 
 func requestOperations(h *handlers) []operation {
@@ -85,7 +86,7 @@ type Request struct {
 	Revision         int64  `json:"revision"`
 	TitleID          int64  `json:"titleId"`
 	SlotID           int64  `json:"slotId"`
-	Status           string `json:"status" enum:"requested,awaiting_approval"`
+	Status           string `json:"status" enum:"requested,awaiting_approval,approved,denied"`
 	Reason           string `json:"reason"`
 	ScopeText        string `json:"scopeText"`
 	Season           *int   `json:"season,omitempty"`
@@ -95,6 +96,8 @@ type Request struct {
 	SubtitleLanguage string `json:"subtitleLanguage,omitempty"`
 	NeedID           int64  `json:"needId,omitempty"`
 	Linked           string `json:"linked,omitempty" enum:"created,joined"`
+	Decision         string `json:"decision,omitempty" enum:"approved,denied"`
+	DecisionNote     string `json:"decisionNote,omitempty"`
 	CreatedAt        int64  `json:"createdAt"`
 }
 
@@ -109,6 +112,7 @@ func requestOf(d requests.Detail) Request {
 		Season: d.Scope.Season, Episode: d.Scope.Episode, Edition: d.Scope.Edition,
 		AudioLanguage: d.Scope.AudioLanguage, SubtitleLanguage: d.Scope.SubtitleLanguage,
 		NeedID: d.NeedID, Linked: d.Linked, CreatedAt: d.CreatedAt.Unix(),
+		Decision: d.Decision, DecisionNote: d.DecisionNote,
 	}
 }
 
@@ -144,6 +148,14 @@ func requestProblem(err error) error {
 		return NewProblem(422, "validation_failed")
 	case errors.Is(err, requests.ErrAlreadyExists):
 		return NewProblem(409, "request_already_exists")
+	case errors.Is(err, requests.ErrDecisionInvalid):
+		return NewProblem(422, "validation_failed")
+	case errors.Is(err, requests.ErrDecisionConflict):
+		return NewProblem(409, "request_decision_conflict")
+	case errors.Is(err, requests.ErrLimitPolicyMissing):
+		return NewProblem(409, "request_limit_policy_missing")
+	case errors.Is(err, requests.ErrLimitExceeded):
+		return NewProblem(409, "request_limit_exceeded")
 	case errors.Is(err, library.ErrIdentityConflict):
 		return NewProblem(409, "identity_conflict")
 	case errors.Is(err, auth.ErrForbidden):

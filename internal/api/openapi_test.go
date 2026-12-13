@@ -643,6 +643,12 @@ var expected = map[string]struct {
 	"POST /api/v1/interop/sync/membership": {ClassPrincipal, auth.RightLibraryManage, "202", map[string][]string{
 		"400": {"body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"preview_stale", "revision_conflict"}, "413": {"body_too_large"}, "422": {"source_unsupported", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "recovering"},
 	}},
+	"POST /api/v1/interop/sync/tags/preview": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"preview_stale", "revision_conflict"}, "413": {"body_too_large"}, "422": {"source_unsupported", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "recovering"},
+	}},
+	"POST /api/v1/interop/sync/tags": {ClassPrincipal, auth.RightLibraryManage, "202", map[string][]string{
+		"400": {"body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"preview_stale", "revision_conflict"}, "413": {"body_too_large"}, "422": {"source_unsupported", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "recovering"},
+	}},
 	"GET /api/v1/system/updates": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
@@ -675,6 +681,9 @@ var expected = map[string]struct {
 	}},
 	"GET /api/v1/requests/{id}": {ClassPrincipal, auth.RightRequestsReadOwn, "200", map[string][]string{
 		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/requests/{id}/decision": {ClassPrincipal, auth.RightRequestsApprove, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "409": {"request_decision_conflict", "request_limit_policy_missing", "request_limit_exceeded"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 }
 

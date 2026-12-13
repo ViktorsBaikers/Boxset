@@ -2,12 +2,16 @@ package requests
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
-	"github.com/ViktorsBaikers/Boxset/internal/auth"
-	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
+	"fmt"
 	"strings"
 	"unicode"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
 // Manual decision words an Admin may record against one request.
@@ -23,18 +27,13 @@ var (
 	// or a missing/oversized client request key.
 	ErrDecisionInvalid = errors.New("request_decision_invalid")
 	// ErrDecisionConflict refuses a decision whose expected
-	// revision no longer matches the stored request: the request
-	// changed after the reviewer read it.
+	// revision no longer matches the stored request, a client key
+	// replayed with a different payload, or a second decision on
+	// an already-decided request.
 	ErrDecisionConflict = errors.New("request_decision_conflict")
-	// ErrDecisionUnavailable refuses to commit a decision because
-	// the reduced 00043 schema cannot record one honestly: its
-	// status check admits no terminal approved/denied state, its
-	// reason_code holds at most 64 bytes, its operation codes admit
-	// no decision replay record, and it has no decider or
-	// private-note column. Encoding a decision into those columns
-	// would fake the committed state, so the request is left
-	// exactly as accepted until a forward migration adds the
-	// durable decision record.
+	// ErrDecisionUnavailable refuses an approval with no logical
+	// delivery intent on record: the handoff created at acceptance
+	// is the one approval path, and it must exist before commit.
 	ErrDecisionUnavailable = errors.New("request_decision_unavailable")
 )
 
@@ -75,21 +74,49 @@ func (in DecideInput) validate() error {
 	return nil
 }
 
-// DecideRequest rechecks the caller against current authority
-// with the approve right inside the writer transaction (so the
-// recheck runs after the writer wait, never on a stale actor),
-// refuses a stale revision, and then refuses to commit: see
-// ErrDecisionUnavailable. It writes nothing on every refusal, so
-// a repeated call converges on the same outcome with no second
-// decision, charge, event or intent.
+func decisionDigest(in DecideInput) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%d\x00%d\x00%s\x00%s", in.ID, in.ExpectedRevision, in.Decision, in.Note)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// DecideRequest rechecks the caller against current authority with
+// the approve right inside the writer transaction (so the recheck
+// runs after the writer wait, never on a stale actor), refuses a
+// stale revision, and commits one immutable decision row plus the
+// terminal status CAS in the same transaction. An approval first
+// evaluates and charges the limit and requires the logical delivery
+// intent created at acceptance; a denial acquires and charges
+// nothing. A repeated call with the same client key and payload
+// returns the recorded decision with no second charge or row.
 func (s *Service) DecideRequest(ctx context.Context, actor auth.Actor, in DecideInput) (Detail, error) {
 	if err := in.validate(); err != nil {
 		return Detail{}, err
 	}
+	digest := decisionDigest(in)
 	var out Detail
 	err := s.db.Write(ctx, func(tx *sql.Tx) error {
 		q := storedb.New(tx)
-		if _, _, err := userIDOf(ctx, actor, q, auth.RightRequestsApprove, s.now().UTC(), s.current); err != nil {
+		now := s.now().UTC()
+		deciderID, _, err := userIDOf(ctx, actor, q, auth.RightRequestsApprove, now, s.current)
+		if err != nil {
+			return err
+		}
+		prior, err := q.GetRequestDecisionByClient(ctx, storedb.GetRequestDecisionByClientParams{
+			DeciderID: deciderID, ClientRequestID: in.ClientRequestID,
+		})
+		if err == nil {
+			if prior.RequestDigest != digest || prior.RequestID != in.ID {
+				return ErrDecisionConflict
+			}
+			r, err := q.GetHouseholdRequest(ctx, in.ID)
+			if err != nil {
+				return err
+			}
+			out = withDecision(ctx, q, detailOf(r, 0, ""))
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		r, err := q.GetHouseholdRequest(ctx, in.ID)
@@ -99,11 +126,54 @@ func (s *Service) DecideRequest(ctx context.Context, actor auth.Actor, in Decide
 			}
 			return err
 		}
+		if _, err := q.GetRequestDecision(ctx, in.ID); err == nil {
+			return ErrDecisionConflict
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		if r.Revision != in.ExpectedRevision {
 			return ErrDecisionConflict
 		}
-		out = detailOf(r, 0, "")
-		return ErrDecisionUnavailable
+		if in.Decision == DecisionApproved {
+			if err := EvaluateLimit(ctx, tx, in.ID); err != nil {
+				return err
+			}
+			var intents int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM delivery_intent WHERE request_id = ?`, in.ID).Scan(&intents); err != nil {
+				return err
+			}
+			if intents == 0 {
+				return ErrDecisionUnavailable
+			}
+			if err := ChargeLimit(ctx, tx, in.ID); err != nil {
+				return err
+			}
+		}
+		updated, err := q.DecideHouseholdRequest(ctx, storedb.DecideHouseholdRequestParams{
+			Status: in.Decision, ReasonCode: in.Decision, UpdatedAt: now.Unix(),
+			ID: in.ID, ExpectedRevision: in.ExpectedRevision,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDecisionConflict
+		}
+		if err != nil {
+			return err
+		}
+		var decisionID int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0)+1 FROM request_decision`).Scan(&decisionID); err != nil {
+			return err
+		}
+		if _, err := q.InsertRequestDecision(ctx, storedb.InsertRequestDecisionParams{
+			ID: decisionID, Revision: 1, RequestID: in.ID, DeciderID: deciderID,
+			Decision: in.Decision, Note: in.Note, ClientRequestID: in.ClientRequestID,
+			RequestDigest: digest, CreatedAt: now.Unix(),
+		}); err != nil {
+			return err
+		}
+		out = detailOf(updated, 0, "")
+		out.Decision = in.Decision
+		out.DecisionNote = in.Note
+		return nil
 	})
 	if err != nil {
 		return Detail{}, err

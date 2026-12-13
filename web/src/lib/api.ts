@@ -30,6 +30,11 @@ export type InteropMembershipPreview = components['schemas']['MembershipPreview'
 export type InteropMembershipExecuteInput = components['schemas']['MembershipExecuteInput'];
 export type InteropMembershipOperation = components['schemas']['MembershipOperation'];
 export type InteropMembershipDecision = components['schemas']['MembershipDecision'];
+export type InteropTagsPreviewInput = components['schemas']['TagsPreviewInput'];
+export type InteropTagsPreview = components['schemas']['TagsPreview'];
+export type InteropTagsExecuteInput = components['schemas']['TagsExecuteInput'];
+export type InteropTagsOperation = components['schemas']['TagsOperation'];
+export type InteropTagsDecision = components['schemas']['TagsDecision'];
 export type Movie = components['schemas']['Movie'];
 export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
@@ -292,6 +297,22 @@ export async function getRequest(id: number, signal?: AbortSignal): Promise<Requ
 	throw failure(result.response, result.error);
 }
 
+export type DecisionBody = components['schemas']['DecisionBody'];
+
+export async function decideRequest(id: number, input: DecisionBody): Promise<Request> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/requests/{id}/decision', {
+			params: { path: { id } },
+			body: input
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export async function logout(): Promise<void> {
 	let result;
 	try {
@@ -453,6 +474,32 @@ export async function executeInteropMembership(
 	let result;
 	try {
 		result = await client.POST('/api/v1/interop/sync/membership', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function previewInteropTags(
+	input: InteropTagsPreviewInput
+): Promise<InteropTagsPreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/tags/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function executeInteropTags(
+	input: InteropTagsExecuteInput
+): Promise<InteropTagsOperation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/tags', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

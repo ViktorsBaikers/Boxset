@@ -197,6 +197,63 @@ func (s *Server) InteropExecuteMembershipSync(ctx context.Context, actor auth.Ac
 	return op, nil
 }
 
+// tagsLocalWriter applies tag pulls through the canonical Library movie
+// tag writer. Library has no series tag writer, so series titles refuse
+// in TagMovie instead of being guessed; the canonical tag row is never
+// deleted here, only the title attachment.
+type tagsLocalWriter struct{ lib *library.Library }
+
+func (w *tagsLocalWriter) ApplyLocalTag(ctx context.Context, tw interop.TagLocalWrite) error {
+	if w == nil || w.lib == nil || tw.TagName == "" {
+		return interop.ErrUnavailable
+	}
+	if tw.Present {
+		_, err := w.lib.TagMovie(ctx, tw.TitleID, tw.TagName)
+		return err
+	}
+	return w.lib.UntagMovie(ctx, tw.TitleID, tw.TagName)
+}
+
+// tagsCtx binds the canonical local tag writer for one call. No remote
+// tag sender exists in the tree yet, so the remote seam stays unbound:
+// push stops truthfully, sends nothing and spends nothing.
+func (s *Server) tagsCtx(ctx context.Context) context.Context {
+	b := s.backend.Load()
+	if b == nil {
+		return ctx
+	}
+	var local interop.TagLocalWriter
+	if b.Library != nil {
+		local = &tagsLocalWriter{lib: b.Library}
+	}
+	return interop.WithTagsWriters(ctx, local, nil)
+}
+
+// InteropPreviewTagsSync seals a tag preview; it writes no canonical row
+// and sends nothing.
+func (s *Server) InteropPreviewTagsSync(ctx context.Context, actor auth.Actor, in interop.TagsPreviewInput) (interop.TagsPreview, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.TagsPreview{}, err
+	}
+	return svc.InteropPreviewTagsSync(s.tagsCtx(ctx), actor, in)
+}
+
+// InteropExecuteTagsSync executes a sealed tag preview and publishes the
+// committed revision hint after the durable outcomes.
+func (s *Server) InteropExecuteTagsSync(ctx context.Context, actor auth.Actor, in interop.TagsExecuteInput) (interop.TagsOperation, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.TagsOperation{}, err
+	}
+	op, err := svc.InteropExecuteTagsSync(s.tagsCtx(ctx), actor, in)
+	if err != nil {
+		return interop.TagsOperation{}, err
+	}
+	s.publishInterop(op.ID, "", op.Revision)
+	return op, nil
+}
+
 // publishInterop announces one committed interop change on the installation
 // hub. The payload carries revisions only.
 func (s *Server) publishInterop(operationID, instanceID, revision string) {

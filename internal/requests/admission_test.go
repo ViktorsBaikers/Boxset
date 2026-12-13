@@ -4,17 +4,16 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 )
 
-// TestRequestLimitTransaction proves the reachable limit semantics
-// on the reduced 00043 schema: there is no request_policy or
-// limit-charge store, so every policy is missing/unknown — never
-// explicitly disabled — and evaluation and charging refuse inside
-// the caller's own transaction without recording a charge or
-// disturbing the caller's writes. A real counted unit/window and
-// charge need the forward migration that creates those tables;
-// assuming a disabled or unlimited policy here would fabricate
-// quota semantics.
+// TestRequestLimitTransaction proves the limit semantics inside the
+// caller's own transaction: a missing policy refuses (never treated
+// as disabled) and rolls back with the caller; an explicitly
+// disabled policy admits and charges nothing; an enabled policy of
+// one admission charges once, replays converge, and the next
+// admission for the same requester exceeds.
 func TestRequestLimitTransaction(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
@@ -22,8 +21,6 @@ func TestRequestLimitTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Refusal inside a caller transaction that still commits: the
-	// caller's own write survives, no charge row can exist.
 	err = f.db.Write(ctx, func(tx *sql.Tx) error {
 		if err := EvaluateLimit(ctx, tx, created.ID); !errors.Is(err, ErrLimitPolicyMissing) {
 			return err
@@ -37,8 +34,6 @@ func TestRequestLimitTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Refusal propagated out of the transaction rolls the caller
-	// transaction back; the accepted request is untouched.
 	err = f.db.Write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE household_request SET revision = revision + 1 WHERE id = ?`, created.ID); err != nil {
 			return err
@@ -46,7 +41,7 @@ func TestRequestLimitTransaction(t *testing.T) {
 		return ChargeLimit(ctx, tx, created.ID)
 	})
 	if !errors.Is(err, ErrLimitPolicyMissing) {
-		t.Fatalf("charge = %v, want ErrLimitPolicyMissing", err)
+		t.Fatalf("charge without policy = %v, want ErrLimitPolicyMissing", err)
 	}
 	var rev int64
 	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
@@ -56,5 +51,64 @@ func TestRequestLimitTransaction(t *testing.T) {
 	}
 	if rev != created.Revision {
 		t.Fatalf("revision = %d after rolled-back charge, want %d", rev, created.Revision)
+	}
+
+	chargeCount := func(requestID int64) int {
+		var n int
+		if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT count(*) FROM limit_charge WHERE request_id = ?`, requestID).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Explicitly disabled: admit, charge nothing.
+	setPolicy(t, ctx, f, 0, 0)
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+		if err := EvaluateLimit(ctx, tx, created.ID); err != nil {
+			return err
+		}
+		return ChargeLimit(ctx, tx, created.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := chargeCount(created.ID); n != 0 {
+		t.Fatalf("disabled-policy charges = %d, want 0", n)
+	}
+
+	// Enabled with one admission: charge once; replay converges.
+	setPolicy(t, ctx, f, 1, 1)
+	for i := range 2 {
+		if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+			return ChargeLimit(ctx, tx, created.ID)
+		}); err != nil {
+			t.Fatalf("charge %d = %v", i, err)
+		}
+	}
+	if n := chargeCount(created.ID); n != 1 {
+		t.Fatalf("enabled-policy charges = %d, want 1", n)
+	}
+
+	// The same requester's next request exceeds the window maximum.
+	other, err := f.svc.Create(ctx, f.alice, CreateInput{
+		RequestID: "alice-limit-2", ScopeText: "movie",
+		Selection: library.RequestSelection{MetadataID: "tmdb:604", Kind: "movie", Name: "The Other Matrix", SlotKey: "default"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+		return EvaluateLimit(ctx, tx, other.ID)
+	}); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("evaluate over limit = %v, want ErrLimitExceeded", err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+		return ChargeLimit(ctx, tx, other.ID)
+	}); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("charge over limit = %v, want ErrLimitExceeded", err)
+	}
+	if n := chargeCount(other.ID); n != 0 {
+		t.Fatalf("over-limit charges = %d, want 0", n)
 	}
 }

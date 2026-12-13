@@ -28,7 +28,7 @@ func TestInteropMigrationApplyReopen(t *testing.T) {
 	}
 	hashes := storedHashes(t, path)
 	last := hashes[len(hashes)-1]
-	if want := "43|" + fileSHA(t, "migrations/00043_household.sql"); last != want {
+	if want := "44|" + fileSHA(t, "migrations/00044_request_decision.sql"); last != want {
 		t.Fatalf("last stored hash = %q, want %q (all: %v)", last, want, hashes)
 	}
 	if got := gooseVersions(t, path); !strings.Contains(got, ",40") && !strings.HasPrefix(got, "40,") && got != "40" {
@@ -58,7 +58,7 @@ func TestInteropMigrationPreservation(t *testing.T) {
 	}
 	prior := fstest.MapFS{}
 	for _, name := range all {
-		if name == "00040_interop.sql" || name == "00041_handoff_fk_fixup.sql" || name == "00042_everyday.sql" || name == "00043_household.sql" {
+		if name == "00040_interop.sql" || name == "00041_handoff_fk_fixup.sql" || name == "00042_everyday.sql" || name == "00043_household.sql" || name == "00044_request_decision.sql" {
 			continue
 		}
 		body, err := fs.ReadFile(src, name)
@@ -82,8 +82,8 @@ func TestInteropMigrationPreservation(t *testing.T) {
 		pending = append(pending, p)
 		return nil
 	}}, mustSub(t)))
-	if len(pending) != 1 || pending[0].To != 43 {
-		t.Fatalf("preservation pending = %+v, want one apply to 43", pending)
+	if len(pending) != 1 || pending[0].To != 44 {
+		t.Fatalf("preservation pending = %+v, want one apply to 44", pending)
 	}
 	after := rawRows(t, path, `SELECT id, metadata_id, kind, name FROM title ORDER BY id`)
 	if !slices.Equal(before, after) {

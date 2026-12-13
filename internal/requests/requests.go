@@ -33,6 +33,8 @@ const (
 	ReasonAwaitingAdmin    = "awaiting_admin_review"
 	LinkedCreated          = "created"
 	LinkedJoined           = "joined"
+	StatusApproved         = "approved"
+	StatusDenied           = "denied"
 )
 
 var (
@@ -66,19 +68,21 @@ type CreateInput struct {
 
 // Detail is one request as its linked member reads it.
 type Detail struct {
-	ID        int64
-	Revision  int64
-	TitleID   int64
-	SlotID    int64
-	Status    string
-	Reason    string
-	ScopeText string
-	Scope     Scope
-	NeedID    int64
-	Linked    string
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	Standing  Standing
+	ID           int64
+	Revision     int64
+	TitleID      int64
+	SlotID       int64
+	Status       string
+	Reason       string
+	ScopeText    string
+	Scope        Scope
+	NeedID       int64
+	Linked       string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	Standing     Standing
+	Decision     string
+	DecisionNote string
 }
 
 func acceptDigest(userID int64, op string, in CreateInput, effective string) string {
@@ -96,6 +100,22 @@ func detailOf(r storedb.HouseholdRequest, needID int64, linked string) Detail {
 		NeedID: needID, Linked: linked, CreatedAt: time.Unix(r.CreatedAt, 0).UTC(),
 		UpdatedAt: time.Unix(r.UpdatedAt, 0).UTC(),
 	}
+	d.Standing = standingOf(d)
+	if r.Status == StatusApproved || r.Status == StatusDenied {
+		d.Decision = r.Status
+	}
+	return d
+}
+
+// withDecision overlays the immutable decision row, when one
+// exists, onto a detail derived from the request row alone.
+func withDecision(ctx context.Context, q *storedb.Queries, d Detail) Detail {
+	dec, err := q.GetRequestDecision(ctx, d.ID)
+	if err != nil {
+		return d
+	}
+	d.Decision = dec.Decision
+	d.DecisionNote = dec.Note
 	d.Standing = standingOf(d)
 	return d
 }
@@ -127,7 +147,7 @@ func loadOwnDetail(ctx context.Context, q *storedb.Queries, requestID, userID in
 		}
 		return Detail{}, err
 	}
-	return detailOf(r, link.NeedID, link.Linked), nil
+	return withDecision(ctx, q, detailOf(r, link.NeedID, link.Linked)), nil
 }
 
 func (s *Service) accept(ctx context.Context, actor auth.Actor, in CreateInput, op string) (Detail, error) {
@@ -288,7 +308,7 @@ func (s *Service) Get(ctx context.Context, actor auth.Actor, id int64) (Detail, 
 		}
 		link, err := q.GetRequestLinkForUser(ctx, storedb.GetRequestLinkForUserParams{RequestID: id, UserID: userID})
 		if err == nil {
-			result = detailOf(r, link.NeedID, link.Linked)
+			result = withDecision(ctx, q, detailOf(r, link.NeedID, link.Linked))
 			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -301,7 +321,7 @@ func (s *Service) Get(ctx context.Context, actor auth.Actor, id int64) (Detail, 
 		if role != "admin" {
 			return ErrRequestNotFound
 		}
-		result = detailOf(r, 0, "")
+		result = withDecision(ctx, q, detailOf(r, 0, ""))
 		return nil
 	})
 	if err != nil {
@@ -331,7 +351,7 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, limit int64) ([]De
 			if err != nil {
 				return err
 			}
-			out = append(out, detailOf(r, link.NeedID, link.Linked))
+			out = append(out, withDecision(ctx, q, detailOf(r, link.NeedID, link.Linked)))
 		}
 		return nil
 	})

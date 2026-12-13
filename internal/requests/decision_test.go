@@ -10,26 +10,31 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 )
 
-// decisionCounts snapshots the durable rows a decision must never
-// duplicate or fabricate on the current schema.
-func decisionCounts(t *testing.T, ctx context.Context, f fixture, requestID int64) (revision int64, status, reason string, links, intents, ops int) {
+func decisionRowCount(t *testing.T, ctx context.Context, f fixture, requestID int64) (decisions, charges int) {
 	t.Helper()
 	err := f.db.Read(ctx, func(tx *sql.Tx) error {
-		if err := tx.QueryRow(`SELECT revision, status, reason_code FROM household_request WHERE id = ?`, requestID).Scan(&revision, &status, &reason); err != nil {
+		if err := tx.QueryRow(`SELECT count(*) FROM request_decision WHERE request_id = ?`, requestID).Scan(&decisions); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(`SELECT count(*) FROM request_need_link WHERE request_id = ?`, requestID).Scan(&links); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(`SELECT count(*) FROM delivery_intent WHERE request_id = ?`, requestID).Scan(&intents); err != nil {
-			return err
-		}
-		return tx.QueryRow(`SELECT count(*) FROM household_operation WHERE resource_id = ? AND resource_namespace = 'household_request'`, requestID).Scan(&ops)
+		return tx.QueryRow(`SELECT count(*) FROM limit_charge WHERE request_id = ?`, requestID).Scan(&charges)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return revision, status, reason, links, intents, ops
+	return decisions, charges
+}
+
+func setPolicy(t *testing.T, ctx context.Context, f fixture, enabled, maxAdmissions int64) {
+	t.Helper()
+	err := f.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO request_policy (id, revision, enabled, max_admissions, window_seconds)
+			VALUES (1, 1, ?, ?, 3600) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, max_admissions = excluded.max_admissions, revision = revision + 1`,
+			enabled, maxAdmissions)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func decideInput(id, revision int64) DecideInput {
@@ -39,15 +44,11 @@ func decideInput(id, revision int64) DecideInput {
 	}
 }
 
-// TestHouseholdManualDecision proves the reachable half of 008 on the
-// reduced 00043 schema: a current Admin's approve/deny input is fully
-// validated and rechecked inside the writer transaction, a stale
-// revision refuses, and members/viewers gain nothing — while the
-// commit itself refuses without writing, because the schema stores
-// no terminal status, decider, private-note column or decision
-// operation code. Approval/denial semantics stay blocked until a
-// forward migration adds that durable record; nothing here encodes
-// a decision into reason_code or scope_text.
+// TestHouseholdManualDecision proves a current Admin commits one
+// immutable approval or denial (mandatory private reason on denial),
+// a stale revision or second decision refuses, and members/viewers
+// gain nothing. Approval under an explicitly disabled policy admits
+// and charges nothing.
 func TestHouseholdManualDecision(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
@@ -55,9 +56,6 @@ func TestHouseholdManualDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rev0, status0, reason0, links0, intents0, ops0 := decisionCounts(t, ctx, f, created.ID)
-
-	// Denial reason is mandatory, plain text, at most 500 bytes.
 	for name, in := range map[string]DecideInput{
 		"deny_no_note":      {ID: created.ID, ExpectedRevision: created.Revision, Decision: DecisionDenied, ClientRequestID: "d1"},
 		"deny_blank_note":   {ID: created.ID, ExpectedRevision: created.Revision, Decision: DecisionDenied, Note: "   ", ClientRequestID: "d2"},
@@ -73,62 +71,98 @@ func TestHouseholdManualDecision(t *testing.T) {
 			t.Fatalf("%s: %v, want ErrDecisionInvalid", name, err)
 		}
 	}
-
-	// Member and Viewer cannot approve: the approve right is
-	// rechecked against current authority, not the caller's claim.
 	for name, actor := range map[string]auth.Actor{"member": f.alice, "viewer": f.viewer} {
 		if _, err := f.svc.DecideRequest(ctx, actor, decideInput(created.ID, created.Revision)); !errors.Is(err, auth.ErrForbidden) {
 			t.Fatalf("%s decide = %v, want ErrForbidden", name, err)
 		}
 	}
-
-	// Stale revision refuses before any decision is considered.
 	if _, err := f.svc.DecideRequest(ctx, f.admin, decideInput(created.ID, created.Revision+1)); !errors.Is(err, ErrDecisionConflict) {
 		t.Fatalf("stale decide = %v, want ErrDecisionConflict", err)
 	}
-	// Unknown request stays opaque to everyone.
 	if _, err := f.svc.DecideRequest(ctx, f.admin, decideInput(999999, 1)); !errors.Is(err, ErrRequestNotFound) {
 		t.Fatalf("missing decide = %v, want ErrRequestNotFound", err)
 	}
-
-	// Valid approve and deny both refuse to commit on this schema,
-	// and write nothing: no flipped status, no encoded reason, no
-	// second intent, link or operation.
-	if _, err := f.svc.DecideRequest(ctx, f.admin, decideInput(created.ID, created.Revision)); !errors.Is(err, ErrDecisionUnavailable) {
-		t.Fatalf("approve = %v, want ErrDecisionUnavailable", err)
+	// No policy row yet: approval refuses (unknown, not disabled).
+	if _, err := f.svc.DecideRequest(ctx, f.admin, decideInput(created.ID, created.Revision)); !errors.Is(err, ErrLimitPolicyMissing) {
+		t.Fatalf("approve without policy = %v, want ErrLimitPolicyMissing", err)
 	}
-	deny := decideInput(created.ID, created.Revision)
-	deny.Decision, deny.Note, deny.ClientRequestID = DecisionDenied, "Not available yet", "admin-decision-2"
-	if _, err := f.svc.DecideRequest(ctx, f.admin, deny); !errors.Is(err, ErrDecisionUnavailable) {
-		t.Fatalf("deny = %v, want ErrDecisionUnavailable", err)
+	setPolicy(t, ctx, f, 0, 0)
+	approved, err := f.svc.DecideRequest(ctx, f.admin, decideInput(created.ID, created.Revision))
+	if err != nil {
+		t.Fatal(err)
 	}
-	rev, status, reason, links, intents, ops := decisionCounts(t, ctx, f, created.ID)
-	if rev != rev0 || status != status0 || reason != reason0 || links != links0 || intents != intents0 || ops != ops0 {
-		t.Fatalf("row changed across refused decisions: rev %d->%d status %q->%q reason %q->%q links/intents/ops %d/%d/%d -> %d/%d/%d",
-			rev0, rev, status0, status, reason0, reason, links0, intents0, ops0, links, intents, ops)
+	if approved.Status != StatusApproved || approved.Decision != DecisionApproved || approved.Revision != created.Revision+1 {
+		t.Fatalf("approved = %+v", approved)
+	}
+	if decisions, charges := decisionRowCount(t, ctx, f, created.ID); decisions != 1 || charges != 0 {
+		t.Fatalf("decisions/charges = %d/%d, want 1/0 under disabled policy", decisions, charges)
+	}
+	// A second, different decision on the decided request refuses.
+	second := decideInput(created.ID, approved.Revision)
+	second.ClientRequestID = "admin-decision-2"
+	if _, err := f.svc.DecideRequest(ctx, f.admin, second); !errors.Is(err, ErrDecisionConflict) {
+		t.Fatalf("second decide = %v, want ErrDecisionConflict", err)
+	}
+	// The decided slot is free: the same selection can be requested
+	// again and denied with its mandatory reason visible to Alice.
+	again, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-decide-2", Selection: selection(), ScopeText: "movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deny := decideInput(again.ID, again.Revision)
+	deny.Decision, deny.Note, deny.ClientRequestID = DecisionDenied, "Not available yet", "admin-decision-3"
+	denied, err := f.svc.DecideRequest(ctx, f.admin, deny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if denied.Status != StatusDenied || denied.DecisionNote != "Not available yet" {
+		t.Fatalf("denied = %+v", denied)
+	}
+	readBack, err := f.svc.Get(ctx, f.alice, again.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readBack.Decision != DecisionDenied || readBack.DecisionNote != "Not available yet" {
+		t.Fatalf("requester read-back = %+v", readBack)
+	}
+	if decisions, charges := decisionRowCount(t, ctx, f, again.ID); decisions != 1 || charges != 0 {
+		t.Fatalf("deny decisions/charges = %d/%d, want 1/0", decisions, charges)
 	}
 }
 
 // TestHouseholdDecisionReplay proves a repeated or lost-response
-// decision converges on the current schema: the identical call
-// returns the identical refusal and creates no second charge,
-// event, intent or need.
+// decision converges on the recorded outcome: same client key and
+// payload returns the same decision with no second decision row or
+// charge, while the same key with a changed payload conflicts.
 func TestHouseholdDecisionReplay(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
+	setPolicy(t, ctx, f, 1, 10)
 	created, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-decide-replay", Selection: selection(), ScopeText: "movie"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, links0, intents0, ops0 := decisionCounts(t, ctx, f, created.ID)
 	in := decideInput(created.ID, created.Revision)
-	for i := range 2 {
-		if _, err := f.svc.DecideRequest(ctx, f.admin, in); !errors.Is(err, ErrDecisionUnavailable) {
-			t.Fatalf("call %d = %v, want ErrDecisionUnavailable", i, err)
-		}
+	first, err := f.svc.DecideRequest(ctx, f.admin, in)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, _, _, links, intents, ops := decisionCounts(t, ctx, f, created.ID)
-	if links != links0 || intents != intents0 || ops != ops0 {
-		t.Fatalf("counts changed across replay: links/intents/ops %d/%d/%d -> %d/%d/%d", links0, intents0, ops0, links, intents, ops)
+	replay, err := f.svc.DecideRequest(ctx, f.admin, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replay.ID != first.ID || replay.Revision != first.Revision || replay.Decision != first.Decision {
+		t.Fatalf("replay = %+v, want %+v", replay, first)
+	}
+	if decisions, charges := decisionRowCount(t, ctx, f, created.ID); decisions != 1 || charges != 1 {
+		t.Fatalf("decisions/charges after replay = %d/%d, want 1/1", decisions, charges)
+	}
+	changed := in
+	changed.Note = "different note"
+	if _, err := f.svc.DecideRequest(ctx, f.admin, changed); !errors.Is(err, ErrDecisionConflict) {
+		t.Fatalf("changed-payload replay = %v, want ErrDecisionConflict", err)
+	}
+	if decisions, charges := decisionRowCount(t, ctx, f, created.ID); decisions != 1 || charges != 1 {
+		t.Fatalf("decisions/charges after conflict = %d/%d, want 1/1", decisions, charges)
 	}
 }

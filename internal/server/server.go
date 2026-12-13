@@ -506,6 +506,15 @@ func (s *Server) ListRequests(ctx context.Context, actor auth.Actor, limit int64
 	return svc.List(ctx, actor, limit)
 }
 
+// DecideRequest is the manual-decision operation's service delegate.
+func (s *Server) DecideRequest(ctx context.Context, actor auth.Actor, in requests.DecideInput) (requests.Detail, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Detail{}, err
+	}
+	return svc.DecideRequest(ctx, actor, in)
+}
+
 // ping is public: 200 "ok" with the lifecycle enum, never cached, in every state.
 func (s *Server) ping(w http.ResponseWriter, _ *http.Request) {
 	h := w.Header()
