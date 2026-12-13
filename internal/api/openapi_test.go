@@ -734,13 +734,13 @@ var expected = map[string]struct {
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"account_create_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"POST /api/v1/requests": {ClassPrincipal, auth.RightRequestsWriteOwn, "201", map[string][]string{
-		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"request_conflict", "request_already_exists"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "409": {"request_conflict", "request_already_exists"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"POST /api/v1/requests/join": {ClassPrincipal, auth.RightRequestsWriteOwn, "201", map[string][]string{
-		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_no_candidate"}, "409": {"request_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found", "request_no_candidate"}, "409": {"request_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"GET /api/v1/requests": {ClassPrincipal, auth.RightRequestsReadOwn, "200", map[string][]string{
-		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"GET /api/v1/requests/{id}": {ClassPrincipal, auth.RightRequestsReadOwn, "200", map[string][]string{
 		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
@@ -789,6 +789,15 @@ var expected = map[string]struct {
 	}},
 	"POST /api/v1/system/household-recovery/choice": {ClassPrincipal, auth.RightSystemRecover, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"recovery_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/system/household-module": {ClassPrincipal, "", "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/system/household-module/stop": {ClassPrincipal, auth.RightSystemRecover, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/system/household-module/enable": {ClassPrincipal, auth.RightSystemRecover, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 }
 

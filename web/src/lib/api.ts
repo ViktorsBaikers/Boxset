@@ -444,6 +444,41 @@ export async function chooseHouseholdRecovery(input: RecoveryChoiceBody): Promis
 	if (result.data) return result.data;
 	throw failure(result.response, result.error);
 }
+
+export type HouseholdModuleState = components['schemas']['HouseholdModuleState'];
+
+export async function getHouseholdModule(signal?: AbortSignal): Promise<HouseholdModuleState> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/household-module', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function stopHouseholdModule(): Promise<HouseholdModuleState> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/system/household-module/stop');
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function enableHouseholdModule(): Promise<HouseholdModuleState> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/system/household-module/enable');
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
 export async function resolveSymptom(id: number, input: SymptomTransitionBody): Promise<Symptom> {
 	return symptomTransition(id, 'resolve', input);
 }

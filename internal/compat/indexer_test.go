@@ -188,17 +188,55 @@ func TestCompatAC008IndexerPushPull(t *testing.T) {
 		t.Fatalf("unknown pull err = %v, want indexer-unknown", err)
 	}
 
-	// Persona DELETE membership-only is blocked: no durable
-	// persona-indexer membership table exists in the landed schema
-	// (compat_indexer has no persona column; library_indexer/
-	// slot_indexer are allowlist restrictions, not memberships), so
-	// the refusal must leave the shared indexer fully intact.
-	err = compat.DeleteIndexerMembership(t.Context(), w.run, "movie-4k", w.sourceURL, w.externalID)
-	if !errors.Is(err, compat.ErrIndexerMembershipUnavailable) {
-		t.Fatalf("persona delete err = %v, want membership-unavailable", err)
+	// Persona DELETE drops only that persona's membership: seed a
+	// membership for each persona, delete one, and the shared row
+	// plus the other persona's membership survive intact.
+	for _, persona := range []string{"movie-4k", "movie-1080p"} {
+		if err := w.run(t.Context(), func(q *storedb.Queries) error {
+			_, err := q.UpsertCompatIndexerMembership(t.Context(), storedb.UpsertCompatIndexerMembershipParams{
+				PersonaKey: persona, IndexerID: first.ID, CreatedAt: 1,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	membershipCount := func(persona string) int {
+		var n int
+		if err := w.db.Read(t.Context(), func(tx *sql.Tx) error {
+			return tx.QueryRowContext(t.Context(),
+				`SELECT count(*) FROM compat_indexer_membership WHERE persona_key = ? AND indexer_id = ?`,
+				persona, first.ID).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if membershipCount("movie-4k") != 1 || membershipCount("movie-1080p") != 1 {
+		t.Fatalf("seeded memberships = 4k:%d 1080p:%d, want 1/1",
+			membershipCount("movie-4k"), membershipCount("movie-1080p"))
+	}
+	if err := compat.DeleteIndexerMembership(t.Context(), w.run, "movie-4k", w.sourceURL, w.externalID); err != nil {
+		t.Fatal(err)
+	}
+	if got := membershipCount("movie-4k"); got != 0 {
+		t.Fatalf("deleted persona memberships = %d, want 0", got)
+	}
+	if got := membershipCount("movie-1080p"); got != 1 {
+		t.Fatalf("surviving persona memberships = %d, want 1", got)
 	}
 	if got := w.pull(t); got.ID != first.ID || got.Revision != 3 {
-		t.Fatalf("blocked persona delete damaged shared indexer: %+v", got)
+		t.Fatalf("persona delete damaged shared indexer: %+v", got)
+	}
+	// Repeat delete is a no-op; unknown persona/indexer refuse.
+	if err := compat.DeleteIndexerMembership(t.Context(), w.run, "movie-4k", w.sourceURL, w.externalID); err != nil {
+		t.Fatalf("repeat delete err = %v, want nil", err)
+	}
+	if err := compat.DeleteIndexerMembership(t.Context(), w.run, "nope", w.sourceURL, w.externalID); !errors.Is(err, compat.ErrPersonaUnknown) {
+		t.Fatalf("unknown persona delete err = %v, want persona-unknown", err)
+	}
+	if err := compat.DeleteIndexerMembership(t.Context(), w.run, "movie-1080p", w.sourceURL, "absent"); !errors.Is(err, compat.ErrIndexerUnknown) {
+		t.Fatalf("unknown indexer delete err = %v, want indexer-unknown", err)
 	}
 
 	// Invalid pushes refuse and create nothing.

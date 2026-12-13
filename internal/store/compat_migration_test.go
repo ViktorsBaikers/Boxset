@@ -13,7 +13,8 @@ import (
 // ordinal; 00012 is the landed profile migration) applies on a fresh
 // store, reopens with nothing pending, refuses junk rows at its
 // closed arms, and leaves the compat contract tables in place. The
-// later 00048 request-cancel and 00049 symptom migrations apply after it.
+// later 00048 request-cancel and 00049 symptom migrations apply after
+// it, then 00050 membership.
 func TestCompatSchemaMigration(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "boxset.db")
@@ -21,7 +22,7 @@ func TestCompatSchemaMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tables := []string{"compat_id", "compat_key", "compat_operation", "compat_import_file", "compat_indexer", "compat_config_scope", "compat_extract"}
+	tables := []string{"compat_id", "compat_key", "compat_operation", "compat_import_file", "compat_indexer", "compat_config_scope", "compat_extract", "compat_indexer_membership"}
 	if err := db.Read(ctx, func(tx *sql.Tx) error {
 		for _, table := range tables {
 			var n int
@@ -36,8 +37,8 @@ func TestCompatSchemaMigration(t *testing.T) {
 		if err := tx.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&version); err != nil {
 			return err
 		}
-		if version != 49 {
-			t.Errorf("latest applied migration = %d, want 49", version)
+		if version != 50 {
+			t.Errorf("latest applied migration = %d, want 50", version)
 		}
 		return nil
 	}); err != nil {

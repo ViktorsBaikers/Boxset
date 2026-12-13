@@ -3,10 +3,14 @@
 	import {
 		ApiError,
 		chooseHouseholdRecovery,
+		enableHouseholdModule,
+		getHouseholdModule,
 		getHouseholdRecovery,
 		session,
+		stopHouseholdModule,
 		type RecoveryItem
 	} from '../../../lib/api';
+	import ModuleState from '../../../lib/requests/ModuleState.svelte';
 	import Button from '../../../lib/ui/Button.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
@@ -31,6 +35,25 @@
 		gcTime: 0,
 		staleTime: 0,
 		enabled: canRecover
+	}));
+
+	const householdModule = createQuery(() => ({
+		queryKey: ['household-module'],
+		queryFn: ({ signal }) => getHouseholdModule(signal),
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0,
+		enabled: canRecover
+	}));
+	const moduleStopped = $derived(
+		householdModule.data !== undefined && householdModule.data.state !== 'enabled'
+	);
+	const moduleToggle = createMutation(() => ({
+		mutationFn: () => (moduleStopped ? enableHouseholdModule() : stopHouseholdModule()),
+		onSuccess: (data) => {
+			queryClient.setQueryData(['household-module'], data);
+		}
 	}));
 
 	// Checked requests the owner moves to excluded for this review.
@@ -141,6 +164,21 @@
 		<span class="flex gap-2">
 			<Button onclick={() => save.mutate()} disabled={save.isPending}>
 				{save.isPending ? m.household_recovery_pending() : m.household_recovery_save()}
+			</Button>
+		</span>
+		{#if householdModule.data && householdModule.data.state !== 'enabled'}
+			<ModuleState state={householdModule.data.state} />
+		{/if}
+		{#if moduleToggle.isError}
+			<Status tone="fault">{m.household_module_failed()}</Status>
+		{/if}
+		<span class="flex gap-2">
+			<Button onclick={() => moduleToggle.mutate()} disabled={moduleToggle.isPending}>
+				{moduleToggle.isPending
+					? m.household_module_pending()
+					: moduleStopped
+						? m.household_module_enable_action()
+						: m.household_module_stop_action()}
 			</Button>
 		</span>
 	{/if}

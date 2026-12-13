@@ -1386,5 +1386,11 @@
 	"household_recovery_failed": "The recovery scope could not be saved. Please try again.",
 	"household_recovery_loading": "Loading recovery scope…",
 	"household_recovery_denied": "Only an Admin can review household recovery.",
-	"household_recovery_error": "The recovery scope could not be loaded."
+	"household_recovery_error": "The recovery scope could not be loaded.",
+	"household_module_stopping": "Requests are stopping. Work already accepted will finish or be reconciled; nothing new is being taken.",
+	"household_module_disabled": "Requests are off. Work already accepted will finish or be reconciled, and nothing new is being taken. Admins can still open Household recovery.",
+	"household_module_stop_action": "Stop requests",
+	"household_module_enable_action": "Turn requests back on",
+	"household_module_pending": "Working…",
+	"household_module_failed": "That change could not be saved. Please try again."
 }

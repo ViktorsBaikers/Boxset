@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -24,13 +23,6 @@ var (
 	// ErrIndexerUnknown: no compat_indexer row carries the pushed
 	// identity. A pull never invents one.
 	ErrIndexerUnknown = errors.New("compat_indexer_unknown")
-	// ErrIndexerMembershipUnavailable: no durable persona-indexer
-	// membership table exists in the landed schema (compat_indexer
-	// has no persona column, and library_indexer/slot_indexer are
-	// canonical allowlist restrictions, not memberships), so a
-	// persona DELETE cannot yet drop only its membership. The
-	// shared row is never deleted on this refusal.
-	ErrIndexerMembershipUnavailable = errors.New("compat_indexer_membership_unavailable")
 )
 
 // Indexer identity bounds mirror the canonical base_url column cap.
@@ -303,11 +295,10 @@ func PersonaIndexerView(ctx context.Context, run PersonaTx, persona, sourceURL, 
 	return view, nil
 }
 
-// DeleteIndexerMembership is the persona DELETE seam. It refuses
-// with ErrIndexerMembershipUnavailable: the landed schema has no
-// persona-indexer membership table to drop one membership from, and
-// deleting the shared compat_indexer row would delete it for every
-// persona. The refusal leaves the shared row intact.
+// DeleteIndexerMembership drops only this persona's membership row
+// for the shared indexer. The compat_indexer row and every other
+// persona's membership survive. Deleting an absent membership is a
+// no-op; an unknown persona or indexer refuses.
 func DeleteIndexerMembership(ctx context.Context, run PersonaTx, persona, sourceURL, externalID string) error {
 	if err := validateIndexerIdentity(sourceURL, externalID); err != nil {
 		return err
@@ -319,13 +310,20 @@ func DeleteIndexerMembership(ctx context.Context, run PersonaTx, persona, source
 		if _, err := ResolvePersonaSlotKey(ctx, q, persona); err != nil {
 			return err
 		}
-		if _, err := q.ReadCompatIndexer(ctx, sourceURL, externalID); err != nil {
+		row, err := q.ReadCompatIndexer(ctx, sourceURL, externalID)
+		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("indexer %s/%s: %w", sourceURL, externalID, ErrIndexerUnknown)
 			}
 			return err
 		}
-		return fmt.Errorf("persona %q indexer %s/%s: %w",
-			strings.ToLower(persona), sourceURL, externalID, ErrIndexerMembershipUnavailable)
+		folded, err := FoldPersonaKey(persona)
+		if err != nil {
+			return err
+		}
+		_, err = q.DeleteCompatIndexerMembership(ctx, db.DeleteCompatIndexerMembershipParams{
+			PersonaKey: folded, IndexerID: row.ID,
+		})
+		return err
 	})
 }

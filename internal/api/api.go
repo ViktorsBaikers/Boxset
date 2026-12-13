@@ -301,6 +301,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, interopSyncFormatsOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
 	ops = append(ops, requestOperations(h)...)
+	ops = append(ops, householdModuleOperations(h)...)
 	ops = append(ops, symptomOperations(h)...)
 	ops = append(ops, recoveryOperations(h)...)
 	ops = append(ops, approvalOperations(h)...)

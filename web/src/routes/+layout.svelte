@@ -3,7 +3,7 @@
 	import { onMount, type Snippet } from 'svelte';
 	import '../app.css';
 	import { m } from '../../.svelte-kit/paraglide/messages.js';
-	import { ApiError, type EventsIdentity, type Session } from '../lib/api';
+	import { ApiError, getHouseholdModule, type EventsIdentity, type Session } from '../lib/api';
 	import { leaveEvents, startEvents, stopEvents } from '../lib/events/client';
 	import {
 		announceProtectedInvalidation,
@@ -15,6 +15,7 @@
 	import { access, libraryScope, type Access } from '../lib/session';
 	import { applyUpdate, updateWaiting, watchForUpdates } from '../lib/updates.svelte';
 	import Shell from '../lib/shell/Shell.svelte';
+	import ModuleState from '../lib/requests/ModuleState.svelte';
 
 	let { children }: { children: Snippet } = $props();
 
@@ -55,6 +56,24 @@
 	}
 
 	let readySession = $state<Session | undefined>(undefined);
+
+	// The household stop is app-wide state: read it only once a
+	// session is confirmed, and show its banner above every route.
+	// When enabled the banner renders nothing.
+	const householdModule = createQuery(
+		() => ({
+			queryKey: ['household-module'],
+			queryFn: ({ signal }) => getHouseholdModule(signal),
+			networkMode: 'always',
+			retry: false,
+			gcTime: 0,
+			staleTime: 0,
+			enabled: readySession !== undefined
+		}),
+		() => queryClient
+	);
+
+	const householdState = $derived(householdModule.data?.state);
 
 	// The stream belongs to the app, not to a route. This tab confirms only with the
 	// values its own session response carries, and the client invalidates through this
@@ -157,6 +176,11 @@
 		<button type="button" class="text-control underline" onclick={() => applyUpdate()}>
 			{m.update_apply()}
 		</button>
+	</div>
+{/if}
+{#if householdState && householdState !== 'enabled'}
+	<div class="flex items-center gap-3 bg-ground px-4 py-2">
+		<ModuleState state={householdState} />
 	</div>
 {/if}
 <QueryClientProvider client={queryClient}>

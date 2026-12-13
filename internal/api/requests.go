@@ -23,22 +23,48 @@ type RequestService interface {
 	CancelRequest(context.Context, auth.Actor, int64) (requests.Detail, error)
 }
 
+// HouseholdModuleService is the household stop capability. The
+// composition supplies it through the concrete Server; doubles that
+// predate it keep the smaller surface, and ordinary handlers then
+// treat the module as enabled.
+type HouseholdModuleService interface {
+	HouseholdModuleState() requests.ModuleState
+	StopHousehold() requests.ModuleState
+	EnableHousehold() requests.ModuleState
+}
+
+// householdModule resolves the optional module capability.
+func (h *handlers) householdModule() (HouseholdModuleService, bool) {
+	svc, ok := h.svc.(HouseholdModuleService)
+	return svc, ok
+}
+
+// householdStopped reports whether ordinary household routes must
+// answer 404 now. A service without the capability never stops.
+func (h *handlers) householdStopped() bool {
+	svc, ok := h.householdModule()
+	if !ok {
+		return false
+	}
+	return svc.HouseholdModuleState().State != "enabled"
+}
+
 func requestOperations(h *handlers) []operation {
 	return []operation{
 		{
 			op:       huma.Operation{OperationID: "createRequest", Method: http.MethodPost, Path: Prefix + "/requests", Summary: "Create a private request", Tags: []string{"requests"}, DefaultStatus: 201, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.createRequest) }, class: ClassPrincipal, right: auth.RightRequestsWriteOwn,
-			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 409: {"request_conflict", "request_already_exists"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"request_not_found"}, 409: {"request_conflict", "request_already_exists"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "joinRequest", Method: http.MethodPost, Path: Prefix + "/requests/join", Summary: "Join an open private request", Tags: []string{"requests"}, DefaultStatus: 201, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.joinRequest) }, class: ClassPrincipal, right: auth.RightRequestsWriteOwn,
-			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"request_no_candidate"}, 409: {"request_conflict"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"request_not_found", "request_no_candidate"}, 409: {"request_conflict"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "listRequests", Method: http.MethodGet, Path: Prefix + "/requests", Summary: "List own requests", Tags: []string{"requests"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listRequests) }, class: ClassPrincipal, right: auth.RightRequestsReadOwn,
-			errors: map[int][]string{401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 503: {"draining", "recovering"}},
+			errors: map[int][]string{401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"request_not_found"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "getRequest", Method: http.MethodGet, Path: Prefix + "/requests/{id}", Summary: "Read one own request", Tags: []string{"requests"}},
@@ -156,6 +182,8 @@ func requestProblem(err error) error {
 		return NewProblem(404, "request_no_candidate")
 	case errors.Is(err, requests.ErrRequestNotFound):
 		return NewProblem(404, "request_not_found")
+	case errors.Is(err, requests.ErrHouseholdDisabled):
+		return NewProblem(404, "request_not_found")
 	case errors.Is(err, requests.ErrRequestConflict), errors.Is(err, requests.ErrScopeConflict):
 		return NewProblem(409, "request_conflict")
 	case errors.Is(err, requests.ErrScopeInvalid):
@@ -192,6 +220,9 @@ func (h *handlers) createRequest(ctx context.Context, in *RequestCreateInput) (*
 	if !ok {
 		return nil, NewProblem(401, "credential_invalid")
 	}
+	if h.householdStopped() {
+		return nil, NewProblem(404, "request_not_found")
+	}
 	svc, err := h.requestSvc()
 	if err != nil {
 		return nil, err
@@ -215,6 +246,9 @@ func (h *handlers) joinRequest(ctx context.Context, in *RequestJoinInput) (*Requ
 	if !ok {
 		return nil, NewProblem(401, "credential_invalid")
 	}
+	if h.householdStopped() {
+		return nil, NewProblem(404, "request_not_found")
+	}
 	svc, err := h.requestSvc()
 	if err != nil {
 		return nil, err
@@ -237,6 +271,9 @@ func (h *handlers) listRequests(ctx context.Context, in *RequestListInput) (*Req
 	actor, ok := auth.ActorFrom(ctx)
 	if !ok {
 		return nil, NewProblem(401, "credential_invalid")
+	}
+	if h.householdStopped() {
+		return nil, NewProblem(404, "request_not_found")
 	}
 	svc, err := h.requestSvc()
 	if err != nil {
@@ -264,6 +301,9 @@ func (h *handlers) getRequest(ctx context.Context, in *RequestGetInput) (*Reques
 	actor, ok := auth.ActorFrom(ctx)
 	if !ok {
 		return nil, NewProblem(401, "credential_invalid")
+	}
+	if h.householdStopped() {
+		return nil, NewProblem(404, "request_not_found")
 	}
 	svc, err := h.requestSvc()
 	if err != nil {
@@ -308,6 +348,9 @@ func (h *handlers) cancelRequest(ctx context.Context, in *RequestCancelInput) (*
 	if !ok {
 		return nil, NewProblem(401, "credential_invalid")
 	}
+	if h.householdStopped() {
+		return nil, NewProblem(404, "request_not_found")
+	}
 	svc, err := h.requestSvc()
 	if err != nil {
 		return nil, err
@@ -317,4 +360,83 @@ func (h *handlers) cancelRequest(ctx context.Context, in *RequestCancelInput) (*
 		return nil, requestProblem(err)
 	}
 	return &RequestCancelOutput{Body: requestOf(d)}, nil
+}
+
+// HouseholdModuleState is the household stop state every principal
+// may read: the state word and revision only.
+type HouseholdModuleState struct {
+	State    string `json:"state" enum:"enabled,stopping,disabled"`
+	Revision int64  `json:"revision" minimum:"1"`
+}
+
+type HouseholdModuleGetInput struct{}
+type HouseholdModuleGetOutput struct{ Body HouseholdModuleState }
+type HouseholdModuleStopInput struct{}
+type HouseholdModuleStopOutput struct{ Body HouseholdModuleState }
+type HouseholdModuleEnableInput struct{}
+type HouseholdModuleEnableOutput struct{ Body HouseholdModuleState }
+
+func householdModuleOf(s requests.ModuleState) HouseholdModuleState {
+	return HouseholdModuleState{State: s.State, Revision: s.Revision}
+}
+
+func householdModuleOperations(h *handlers) []operation {
+	return []operation{
+		{
+			op:       huma.Operation{OperationID: "getHouseholdModule", Method: http.MethodGet, Path: Prefix + "/system/household-module", Summary: "Read the household module state", Tags: []string{"system"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getHouseholdModule) }, class: ClassPrincipal, right: "",
+			errors: map[int][]string{401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "stopHouseholdModule", Method: http.MethodPost, Path: Prefix + "/system/household-module/stop", Summary: "Stop household scheduling", Tags: []string{"system"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.stopHouseholdModule) }, class: ClassPrincipal, right: auth.RightSystemRecover,
+			errors: map[int][]string{401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "enableHouseholdModule", Method: http.MethodPost, Path: Prefix + "/system/household-module/enable", Summary: "Re-enable household scheduling", Tags: []string{"system"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.enableHouseholdModule) }, class: ClassPrincipal, right: auth.RightSystemRecover,
+			errors: map[int][]string{401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 503: {"draining", "recovering"}},
+		},
+	}
+}
+
+func (h *handlers) getHouseholdModule(ctx context.Context, in *HouseholdModuleGetInput) (*HouseholdModuleGetOutput, error) {
+	if _, ok := auth.PrincipalFrom(ctx); !ok {
+		return nil, NewProblem(401, "unauthenticated")
+	}
+	svc, ok := h.householdModule()
+	if !ok {
+		return nil, NewProblem(503, "recovering")
+	}
+	return &HouseholdModuleGetOutput{Body: householdModuleOf(svc.HouseholdModuleState())}, nil
+}
+
+func (h *handlers) stopHouseholdModule(ctx context.Context, in *HouseholdModuleStopInput) (*HouseholdModuleStopOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(401, "unauthenticated")
+	}
+	if !p.Has(auth.RightSystemRecover) {
+		return nil, NewProblem(403, "forbidden")
+	}
+	svc, ok := h.householdModule()
+	if !ok {
+		return nil, NewProblem(503, "recovering")
+	}
+	return &HouseholdModuleStopOutput{Body: householdModuleOf(svc.StopHousehold())}, nil
+}
+
+func (h *handlers) enableHouseholdModule(ctx context.Context, in *HouseholdModuleEnableInput) (*HouseholdModuleEnableOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(401, "unauthenticated")
+	}
+	if !p.Has(auth.RightSystemRecover) {
+		return nil, NewProblem(403, "forbidden")
+	}
+	svc, ok := h.householdModule()
+	if !ok {
+		return nil, NewProblem(503, "recovering")
+	}
+	return &HouseholdModuleEnableOutput{Body: householdModuleOf(svc.EnableHousehold())}, nil
 }

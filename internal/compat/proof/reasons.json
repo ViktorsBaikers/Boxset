@@ -14,6 +14,10 @@
     {"code": "compat_persona_slot_missing", "boundary": "the persona's slot key has no slot on the named title; refusal creates nothing"},
     {"code": "compat_indexer_invalid", "boundary": "shared indexer identity empty or oversize, fields not a JSON object, or a category field not an integer array"},
     {"code": "compat_indexer_unknown", "boundary": "no compat_indexer row carries the pushed sourceURL/externalID identity; a pull never invents one"},
-    {"code": "compat_indexer_membership_unavailable", "boundary": "no durable persona-indexer membership table in the landed schema; persona delete refuses and leaves the shared row intact"}
+    {"code": "compat_indexer_membership_unavailable", "boundary": "no durable persona-indexer membership table in the landed schema; persona delete refuses and leaves the shared row intact"},
+    {"code": "compat_config_invalid", "boundary": "config scope or durable location empty or oversize, no declared managed fields, unbounded reapply bound, or fields not a JSON object; refusal creates nothing"},
+    {"code": "compat_config_unknown", "boundary": "no compat_config_scope row owns the scope; a read or preview never invents one"},
+    {"code": "compat_config_conflict", "boundary": "identical reapplies of the accepted managed baseline spent the finite configured bound; visible conflict retains accepted intent, no guessed external winner"},
+    {"code": "compat_config_stopped", "boundary": "further reapply after conflict stops affected new writes for the scope; retained accepted intent stays until a genuinely changed managed baseline"}
   ]
 }

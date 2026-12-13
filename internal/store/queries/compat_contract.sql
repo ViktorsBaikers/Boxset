@@ -51,6 +51,15 @@ SELECT id, source_url, external_id, fields_json, revision, created_at, updated_a
 FROM compat_indexer
 WHERE source_url = ? AND external_id = ?;
 
+-- name: UpsertCompatIndexerMembership :execrows
+INSERT INTO compat_indexer_membership (persona_key, indexer_id, created_at)
+VALUES (?, ?, ?)
+ON CONFLICT (persona_key, indexer_id) DO NOTHING;
+
+-- name: DeleteCompatIndexerMembership :execrows
+DELETE FROM compat_indexer_membership
+WHERE persona_key = ? AND indexer_id = ?;
+
 -- name: UpsertCompatConfigScope :one
 INSERT INTO compat_config_scope (scope_key, managed_json, durable_location, conflict_state, reapply_count, updated_at)
 VALUES (?, ?, ?, ?, ?, ?)

@@ -181,9 +181,10 @@ type Server struct {
 	// touch them while they are held: reading a bounded collection drops what has
 	// aged out, so the replay ring would report 0 B at a sample taken after its
 	// five-minute age while its whole cap is still retained.
-	retainedLog    *bounded.Ring
-	retainedCache  *bounded.Cache
-	retainedReplay *bounded.Ring
+	retainedLog     *bounded.Ring
+	retainedCache   *bounded.Cache
+	retainedReplay  *bounded.Ring
+	householdModule atomic.Pointer[requests.Lifecycle]
 }
 
 // benchSlowHooks is the slow control's seam: the benchslow build defines the
@@ -614,6 +615,37 @@ func (s *Server) ChooseHouseholdRecovery(ctx context.Context, actor auth.Actor, 
 		return requests.RecoveryScope{}, err
 	}
 	return svc.ChooseHouseholdRecovery(ctx, actor, in)
+}
+
+// HouseholdModuleState is the household stop delegate.
+func (s *Server) HouseholdModuleState() requests.ModuleState {
+	return s.householdLifecycle().State()
+}
+
+// StopHousehold stops new ordinary household scheduling. Accepted
+// work and System recovery stay reachable.
+func (s *Server) StopHousehold() requests.ModuleState {
+	return s.householdLifecycle().StopHousehold()
+}
+
+// EnableHousehold re-enables household scheduling. It grants
+// nothing: later acceptances recheck current authority.
+func (s *Server) EnableHousehold() requests.ModuleState {
+	return s.householdLifecycle().EnableHousehold()
+}
+
+// householdLifecycle is the one installed household participant,
+// created on first use so a Server built without Attach still
+// reports its enabled state honestly.
+func (s *Server) householdLifecycle() *requests.Lifecycle {
+	if l := s.householdModule.Load(); l != nil {
+		return l
+	}
+	l := requests.NewLifecycle()
+	if s.householdModule.CompareAndSwap(nil, l) {
+		return l
+	}
+	return s.householdModule.Load()
 }
 
 // DecideRequest is the manual-decision operation's service delegate.

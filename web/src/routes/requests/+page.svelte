@@ -4,6 +4,7 @@
 	import {
 		ApiError,
 		createRequest,
+		getHouseholdModule,
 		joinRequest,
 		listRequests,
 		session,
@@ -14,6 +15,7 @@
 	import Field from '../../lib/ui/Field.svelte';
 	import RequestReview from '../../lib/requests/RequestReview.svelte';
 	import Status from '../../lib/ui/Status.svelte';
+	import ModuleState from '../../lib/requests/ModuleState.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
 	import Button from '../../lib/ui/Button.svelte';
@@ -41,6 +43,17 @@
 		gcTime: 0,
 		staleTime: 0
 	}));
+	const householdModule = createQuery(() => ({
+		queryKey: ['household-module'],
+		queryFn: ({ signal }) => getHouseholdModule(signal),
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0,
+		enabled: canRequest
+	}));
+	const householdState = $derived(householdModule.data?.state);
+	const householdStopped = $derived(householdState !== undefined && householdState !== 'enabled');
 	const failure = $derived.by(() => {
 		const status = current.error instanceof ApiError ? current.error.status : 0;
 		if (status === 401) return m.requests_denied();
@@ -108,6 +121,8 @@
 		<Status tone="fault">{failure}</Status>
 	{:else if !canRequest}
 		<Status tone="fault">{m.requests_denied()}</Status>
+	{:else if householdStopped}
+		<ModuleState state={householdState ?? 'enabled'} />
 	{:else}
 		{#if !paint}
 			<Status>{m.requests_loading()}</Status>
