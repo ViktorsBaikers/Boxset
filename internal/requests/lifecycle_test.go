@@ -19,7 +19,10 @@ import (
 func TestHouseholdModuleStopOrders(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
-	lc := NewLifecycle()
+	lc := NewDurableLifecycle(f.db)
+	if err := lc.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if got := lc.State(); got.State != "enabled" || got.Revision != 1 {
 		t.Fatalf("initial state = %+v, want enabled rev 1", got)
 	}
@@ -95,7 +98,10 @@ func TestHouseholdModuleStopOrders(t *testing.T) {
 	if len(again.Checked)+len(again.Excluded)+len(again.Unknown) != len(scope.Checked)+len(scope.Excluded)+len(scope.Unknown) {
 		t.Fatalf("recovery after restart = %+v, want same partition as %+v", again, scope)
 	}
-	fresh := NewLifecycle()
+	fresh := NewDurableLifecycle(f.db)
+	if err := fresh.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
 	var moduleState ModuleState
 	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -104,8 +110,16 @@ func TestHouseholdModuleStopOrders(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if moduleState.State != "enabled" {
-		t.Fatalf("restarted module state = %+v, want enabled (in-memory marker resets; rows are the durable truth)", moduleState)
+	if moduleState.State != "disabled" || moduleState.Revision != stopped.Revision {
+		t.Fatalf("restarted module state = %+v, want disabled rev %d (durable row survives restart)", moduleState, stopped.Revision)
+	}
+	if fresh.Admitted() {
+		t.Fatal("restarted lifecycle admits while durable state is disabled")
+	}
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		return fresh.CheckAdmission(ctx, tx)
+	}); !errors.Is(err, ErrHouseholdDisabled) {
+		t.Fatalf("restarted admission = %v, want ErrHouseholdDisabled", err)
 	}
 }
 
@@ -179,5 +193,77 @@ func TestHouseholdModuleReenableRevivesNothing(t *testing.T) {
 	bobRef := requestRootRef(t, ctx, f, bobRoot)
 	if err := recheck(bobRef); err != nil {
 		t.Fatalf("bob root after alice cancel + stop/enable = %v, want nil", err)
+	}
+}
+
+// TestHouseholdModuleStateSurvivesRestart proves the durable row is
+// the restart truth: a stop persisted by one Lifecycle is loaded by
+// a new Lifecycle over the same store, the acting user is recorded
+// on a caller-transaction transition, and a stale participant loses
+// its revision CAS and reloads instead of resurrecting enabled.
+func TestHouseholdModuleStateSurvivesRestart(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	aliceID := userIDByName(t, ctx, f, "alice")
+
+	first := NewDurableLifecycle(f.db)
+	if err := first.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stopped := first.StopHousehold()
+	if stopped.State != "disabled" || stopped.Revision != 3 {
+		t.Fatalf("stopped = %+v, want disabled rev 3 (enabled -> stopping -> disabled)", stopped)
+	}
+
+	restarted := NewDurableLifecycle(f.db)
+	if err := restarted.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.State(); got.State != "disabled" || got.Revision != 3 {
+		t.Fatalf("restarted state = %+v, want disabled rev 3", got)
+	}
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		return restarted.CheckAdmission(ctx, tx)
+	}); !errors.Is(err, ErrHouseholdDisabled) {
+		t.Fatalf("restarted admission = %v, want ErrHouseholdDisabled", err)
+	}
+
+	var enabled ModuleState
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		enabled, err = restarted.EnableHouseholdTx(ctx, tx, aliceID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if enabled.State != "enabled" || enabled.Revision != 4 {
+		t.Fatalf("enabled = %+v, want enabled rev 4", enabled)
+	}
+	var rowState string
+	var rowRevision, rowBy int64
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT state, revision, updated_by FROM household_module_state WHERE module_key = 'household'`).Scan(&rowState, &rowRevision, &rowBy)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rowState != "enabled" || rowRevision != 4 || rowBy != aliceID {
+		t.Fatalf("durable row = %q rev %d by %d, want enabled rev 4 by alice %d", rowState, rowRevision, rowBy, aliceID)
+	}
+
+	again := NewDurableLifecycle(f.db)
+	if err := again.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := again.State(); got.State != "enabled" || got.Revision != 4 {
+		t.Fatalf("re-restarted state = %+v, want enabled rev 4", got)
+	}
+
+	stale := NewDurableLifecycle(f.db)
+	if err := stale.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	again.StopHousehold()
+	if got := stale.EnableHousehold(); got.State != "disabled" {
+		t.Fatalf("stale enable = %+v, want disabled (lost CAS reloads the durable row)", got)
 	}
 }

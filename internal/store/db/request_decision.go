@@ -1,6 +1,9 @@
 package db
 
-import "context"
+import (
+	"context"
+	"database/sql"
+)
 
 // Hand-written in sqlc style (the generator cannot parse the full
 // migration chain in this environment; see requests.sql). Types for
@@ -447,4 +450,66 @@ SELECT id, revision, restore_epoch, actor_id, partition_json, partition_digest, 
 
 func (q *Queries) GetLatestRecoveryChoice(ctx context.Context, restoreEpoch int64) (HouseholdRecoveryChoice, error) {
 	return scanHouseholdRecoveryChoice(q.db.QueryRowContext(ctx, getLatestRecoveryChoice, restoreEpoch))
+}
+
+// HouseholdModuleState is the single durable household module row
+// (00052): lifecycle state plus the revision each transition bumps.
+// UpdatedBy is NULL for a system transition with no acting user.
+type HouseholdModuleState struct {
+	ModuleKey string
+	State     string
+	Revision  int64
+	UpdatedAt int64
+	UpdatedBy sql.NullInt64
+}
+
+const getHouseholdModuleState = `-- name: GetHouseholdModuleState :one
+SELECT module_key, state, revision, updated_at, updated_by FROM household_module_state WHERE module_key = ?
+`
+
+func scanHouseholdModuleState(row interface{ Scan(...any) error }) (HouseholdModuleState, error) {
+	var s HouseholdModuleState
+	err := row.Scan(&s.ModuleKey, &s.State, &s.Revision, &s.UpdatedAt, &s.UpdatedBy)
+	return s, err
+}
+
+func (q *Queries) GetHouseholdModuleState(ctx context.Context, moduleKey string) (HouseholdModuleState, error) {
+	return scanHouseholdModuleState(q.db.QueryRowContext(ctx, getHouseholdModuleState, moduleKey))
+}
+
+const insertHouseholdModuleState = `-- name: InsertHouseholdModuleState :one
+INSERT INTO household_module_state (module_key, state, revision, updated_at, updated_by)
+VALUES (?, ?, ?, ?, ?) RETURNING module_key, state, revision, updated_at, updated_by
+`
+
+type InsertHouseholdModuleStateParams struct {
+	ModuleKey string
+	State     string
+	Revision  int64
+	UpdatedAt int64
+	UpdatedBy sql.NullInt64
+}
+
+func (q *Queries) InsertHouseholdModuleState(ctx context.Context, arg InsertHouseholdModuleStateParams) (HouseholdModuleState, error) {
+	return scanHouseholdModuleState(q.db.QueryRowContext(ctx, insertHouseholdModuleState,
+		arg.ModuleKey, arg.State, arg.Revision, arg.UpdatedAt, arg.UpdatedBy))
+}
+
+const updateHouseholdModuleState = `-- name: UpdateHouseholdModuleState :one
+UPDATE household_module_state SET state = ?, revision = ?, updated_at = ?, updated_by = ?
+WHERE module_key = ? AND revision = ? RETURNING module_key, state, revision, updated_at, updated_by
+`
+
+type UpdateHouseholdModuleStateParams struct {
+	State            string
+	Revision         int64
+	UpdatedAt        int64
+	UpdatedBy        sql.NullInt64
+	ModuleKey        string
+	ExpectedRevision int64
+}
+
+func (q *Queries) UpdateHouseholdModuleState(ctx context.Context, arg UpdateHouseholdModuleStateParams) (HouseholdModuleState, error) {
+	return scanHouseholdModuleState(q.db.QueryRowContext(ctx, updateHouseholdModuleState,
+		arg.State, arg.Revision, arg.UpdatedAt, arg.UpdatedBy, arg.ModuleKey, arg.ExpectedRevision))
 }

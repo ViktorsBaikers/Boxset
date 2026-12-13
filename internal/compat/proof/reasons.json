@@ -22,6 +22,11 @@
     {"code": "compat_import_invalid", "boundary": "import scope/operation/file identity empty or oversize, path not canonical relative, root or size malformed, duplicate file, or provenance presented at the wrong level; refusal creates nothing and has no file effect"},
     {"code": "compat_import_slot_unknown", "boundary": "no slot row carries the per-file slot identity; refusal creates nothing and has no file effect"},
     {"code": "compat_import_confirmation_missing", "boundary": "explicitly untracked import presented without its preview confirmation; no client identity or acquisition is invented"},
-    {"code": "compat_import_failed", "boundary": "canonical import refused one file after its operation row was accepted; earlier per-file receipts stay, the failed file and operation record the reason"}
+    {"code": "compat_import_failed", "boundary": "canonical import refused one file after its operation row was accepted; earlier per-file receipts stay, the failed file and operation record the reason"},
+    {"code": "compat_extract_invalid", "boundary": "extractor identity empty or oversize, deadline/poll bound unbounded or malformed, or the selected extractor reported a missing, duplicated or unknown per-file state; refusal has no import or deletion effect"},
+    {"code": "compat_extract_unknown", "boundary": "no compat_extract row owns the scope/operation identity; a read never invents one"},
+    {"code": "compat_extract_blocked", "boundary": "every selected file is terminally unimportable (proof/sample/encrypted/unsupported) so no ready selected file exists; no import and no deletion"},
+    {"code": "compat_extract_deadline", "boundary": "finite poll count or persisted deadline spent while multi-volume/growing/temporary/interrupted/delayed files remain not ready; uncertainty blocks import and deletion and polling stops"},
+    {"code": "compat_extract_failed", "boundary": "selected extractor seam erred or canonical import refused a ready file; no file is deleted on uncertainty"}
   ]
 }

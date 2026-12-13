@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ViktorsBaikers/Boxset/internal/decode"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 )
 
@@ -164,6 +166,7 @@ func (q *QBittorrent) Add(ctx context.Context, submission Submission, artifact A
 	if submission.ClientID != q.cfg.ID || submission.Protocol != ProtocolTorrent || artifact.SizeBytes <= 0 || artifact.Open == nil {
 		return ItemRef{}, ErrConfigField
 	}
+	hash := torrentInfoHash(ctx, artifact)
 	if err := q.login(ctx); err != nil {
 		return ItemRef{}, err
 	}
@@ -182,14 +185,14 @@ func (q *QBittorrent) Add(ctx context.Context, submission Submission, artifact A
 		ContentType: contentType,
 	})
 	if err != nil {
-		return ItemRef{}, err
+		return q.outcomeRef(ctx, hash, err), err
 	}
 	if strings.TrimSpace(response.Body) == "Fails." {
-		return ItemRef{}, fmt.Errorf("%w: qbittorrent refused the torrent", ErrClientRejected)
+		return ItemRef{ClientID: q.cfg.ID}, fmt.Errorf("%w: qbittorrent refused the torrent", ErrClientRejected)
 	}
-	// qBittorrent's add endpoint does not return the new hash; the next Sync is
-	// the owner that reconciles the exact item under its observed identity.
-	return ItemRef{ClientID: q.cfg.ID}, nil
+	// qBittorrent's add endpoint does not return the new hash; the locally
+	// computed infohash is the exact identity the next observation reconciles.
+	return ItemRef{ClientID: q.cfg.ID, ItemID: hash}, nil
 }
 
 // AddMagnet submits one recorded magnet redirect to the configured origin. The
@@ -198,6 +201,7 @@ func (q *QBittorrent) AddMagnet(ctx context.Context, submission Submission, magn
 	if submission.ClientID != q.cfg.ID || submission.Protocol != ProtocolTorrent || !strings.HasPrefix(magnet, "magnet:") {
 		return ItemRef{}, ErrConfigField
 	}
+	hash := magnetInfoHash(magnet)
 	if err := q.login(ctx); err != nil {
 		return ItemRef{}, err
 	}
@@ -212,15 +216,71 @@ func (q *QBittorrent) AddMagnet(ctx context.Context, submission Submission, magn
 		// Keep the caller's own end as the refusal cause instead of an opaque
 		// mutation outcome; a reconcile still treats both as unknown.
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ItemRef{}, ctxErr
+			return q.outcomeRef(ctx, hash, ctxErr), ctxErr
 		}
-		return ItemRef{}, err
+		return q.outcomeRef(ctx, hash, err), err
 	}
 	if strings.TrimSpace(response.Body) == "Fails." {
-		return ItemRef{}, fmt.Errorf("%w: qbittorrent refused the magnet", ErrClientRejected)
+		return ItemRef{ClientID: q.cfg.ID}, fmt.Errorf("%w: qbittorrent refused the magnet", ErrClientRejected)
 	}
-	// The add endpoint returns no hash; the next Sync owns the observed item.
-	return ItemRef{ClientID: q.cfg.ID}, nil
+	// The add endpoint returns no hash; the magnet's btih is the exact identity
+	// the next observation reconciles.
+	return ItemRef{ClientID: q.cfg.ID, ItemID: hash}, nil
+}
+
+// torrentInfoHash reads one fresh artifact open and returns its v1 infohash
+// under the artifact's own size bound. An artifact that does not decode keeps
+// the empty identity; the upload path still surfaces its own refusal.
+func torrentInfoHash(ctx context.Context, artifact Artifact) string {
+	rc, err := artifact.Open(ctx)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = rc.Close() }()
+	manifest, err := decode.Torrent(rc, artifact.SizeBytes)
+	if err != nil {
+		return ""
+	}
+	return manifest.InfoHashV1
+}
+
+// magnetInfoHash reads the btih identity of one magnet as the lowercase hex
+// qBittorrent reports, accepting the 40-character hex and 32-character base32
+// forms. Any other shape stays empty and never matches an observation.
+func magnetInfoHash(magnet string) string {
+	parsed, err := url.Parse(magnet)
+	if err != nil {
+		return ""
+	}
+	value, ok := strings.CutPrefix(strings.ToLower(parsed.Query().Get("xt")), "urn:btih:")
+	if !ok {
+		return ""
+	}
+	if len(value) == 40 {
+		if _, err := hex.DecodeString(value); err == nil {
+			return value
+		}
+		return ""
+	}
+	if len(value) == 32 {
+		raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(value))
+		if err == nil && len(raw) == 20 {
+			return hex.EncodeToString(raw)
+		}
+	}
+	return ""
+}
+
+// outcomeRef is the item identity an unsuccessful add returns. The hash rides
+// back only when the peer may already have applied the submission (an unknown
+// mutation outcome or a caller end mid-send), so reconciliation can observe
+// that exact hash instead of guessing; a definite refusal invents no item.
+func (q *QBittorrent) outcomeRef(ctx context.Context, hash string, err error) ItemRef {
+	refusal := &outbound.Error{}
+	if hash != "" && (errors.As(err, &refusal) && refusal.Unknown || ctx.Err() != nil) {
+		return ItemRef{ClientID: q.cfg.ID, ItemID: hash}
+	}
+	return ItemRef{ClientID: q.cfg.ID}
 }
 
 type torrentInfo struct {
@@ -260,7 +320,7 @@ func (q *QBittorrent) Locate(ctx context.Context, ref ItemRef) (SelectedMember, 
 		return SelectedMember{}, err
 	}
 	for _, member := range members {
-		if member.ItemID == ref.ItemID {
+		if strings.EqualFold(member.ItemID, ref.ItemID) {
 			return member, nil
 		}
 	}

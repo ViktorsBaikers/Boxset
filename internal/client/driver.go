@@ -158,13 +158,9 @@ func (q *QBittorrent) Observe(ctx context.Context) ([]ItemObservation, error) {
 	out := make([]ItemObservation, 0, len(rows))
 	for _, row := range rows {
 		state, reason := qbittorrentState(row.State)
-		path := row.ContentPath
-		if path == "" && state == ItemCompleted {
-			path = row.Name
-		}
 		out = append(out, ItemObservation{
 			ItemRef: ItemRef{ClientID: q.cfg.ID, ItemID: row.Hash}, Name: row.Name,
-			SizeBytes: row.Size, State: state, Reason: reason, ContentPath: path,
+			SizeBytes: row.Size, State: state, Reason: reason, ContentPath: row.ContentPath,
 		})
 	}
 	return out, nil

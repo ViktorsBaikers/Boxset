@@ -41,6 +41,16 @@ func NewLifecycle() *Lifecycle {
 	return &Lifecycle{state: StateEnabled, revision: 1}
 }
 
+// Restore sets state and revision from the durable row loaded on
+// install or restart. The caller validates the persisted words;
+// Restore itself only adopts them.
+func (l *Lifecycle) Restore(state State, revision int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.state = state
+	l.revision = revision
+}
+
 // StateRevision reads the current desired state and revision.
 func (l *Lifecycle) StateRevision() (State, int64) {
 	l.mu.Lock()

@@ -3,6 +3,9 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
@@ -556,4 +559,118 @@ func TestQBittorrentForeignCookieNameRefused(t *testing.T) {
 			t.Fatalf("cookie %q: err = %v, want the no-session refusal", name, err)
 		}
 	}
+}
+
+// TestQBittorrentContract proves recoverable acceptance: the exact infohash is
+// known before the send, rides back on success and on an unknown outcome, and
+// is never invented for a definite refusal or an unobserved content path.
+func TestQBittorrentContract(t *testing.T) {
+	creds := map[string][]byte{"username": []byte("admin"), "password": []byte("s3cret")}
+	info := "d6:lengthi1e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789e"
+	doc := []byte("d4:info" + info + "e")
+	sum := sha1.Sum([]byte(info))
+	wantHash := hex.EncodeToString(sum[:])
+	submission := Submission{ClientID: "cinema", Title: "Release", Protocol: ProtocolTorrent}
+
+	t.Run("add returns the exact hash", func(t *testing.T) {
+		server, exchanges, mu := newQbitTestServer(t, "Ok.")
+		driver := newQbitDriver(t, server, creds)
+		ref, err := driver.Add(t.Context(), submission, torrentArtifact(doc))
+		if err != nil {
+			t.Fatalf("add: %v", err)
+		}
+		if ref.ItemID != wantHash {
+			t.Fatalf("ref = %+v, want item %q", ref, wantHash)
+		}
+		mu.Lock()
+		adds := 0
+		for _, ex := range *exchanges {
+			if ex.path == "/api/v2/torrents/add" {
+				adds++
+			}
+		}
+		mu.Unlock()
+		if adds != 1 {
+			t.Fatalf("adds = %d, want exactly 1", adds)
+		}
+	})
+
+	t.Run("magnet hashes normalize to the observed hex identity", func(t *testing.T) {
+		server, _, _ := newQbitTestServer(t, "Ok.")
+		driver := newQbitDriver(t, server, creds)
+		upper := "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567"
+		ref, err := driver.AddMagnet(t.Context(), submission, upper)
+		if err != nil {
+			t.Fatalf("add magnet: %v", err)
+		}
+		if want := "0123456789abcdef0123456789abcdef01234567"; ref.ItemID != want {
+			t.Fatalf("ref = %+v, want item %q", ref, want)
+		}
+		raw := bytes.Repeat([]byte{0x61}, 20)
+		b32 := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw)
+		ref, err = driver.AddMagnet(t.Context(), submission, "magnet:?xt=urn:btih:"+b32)
+		if err != nil {
+			t.Fatalf("add base32 magnet: %v", err)
+		}
+		if want := hex.EncodeToString(raw); ref.ItemID != want {
+			t.Fatalf("ref = %+v, want item %q", ref, want)
+		}
+	})
+
+	t.Run("a definite refusal invents no item identity", func(t *testing.T) {
+		server, _, _ := newQbitTestServer(t, "Fails.")
+		driver := newQbitDriver(t, server, creds)
+		ref, err := driver.Add(t.Context(), submission, torrentArtifact(doc))
+		if !errors.Is(err, ErrClientRejected) {
+			t.Fatalf("add = %v, want ErrClientRejected", err)
+		}
+		if ref.ItemID != "" {
+			t.Fatalf("ref = %+v, want no item on a definite refusal", ref)
+		}
+	})
+
+	t.Run("an unknown outcome keeps the hash and is never resent", func(t *testing.T) {
+		var adds int
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/auth/login":
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "session"})
+				_, _ = io.WriteString(w, "Ok.")
+			case "/api/v2/torrents/add":
+				adds++
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		driver := newQbitDriver(t, server, creds)
+		ref, err := driver.Add(t.Context(), submission, torrentArtifact(doc))
+		if err == nil {
+			t.Fatal("add on a dropped connection = nil, want an unknown-outcome error")
+		}
+		if ref.ItemID != wantHash {
+			t.Fatalf("ref = %+v, want hash %q retained for reconciliation (err %v)", ref, wantHash, err)
+		}
+		if adds != 1 {
+			t.Fatalf("physical adds = %d, want exactly 1 (no blind resend)", adds)
+		}
+	})
+
+	t.Run("observe never fabricates a content path from the name", func(t *testing.T) {
+		server, _, _ := newQbitTestServer(t, "Ok.")
+		driver := newQbitDriver(t, server, creds)
+		obs, err := driver.Observe(t.Context())
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		for _, o := range obs {
+			if o.State == ItemCompleted && o.ContentPath != "" {
+				t.Fatalf("completed observation %+v carries invented path %q", o, o.ContentPath)
+			}
+		}
+	})
 }

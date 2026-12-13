@@ -791,8 +791,8 @@ func TestGrabStreamClient(t *testing.T) {
 	if _, err := driver.Add(t.Context(), Submission{ReleaseKey: "r1", Title: "Release", Protocol: ProtocolTorrent, ClientID: "cinema"}, artifact); err != nil {
 		t.Fatalf("qbit add: %v", err)
 	}
-	if opens != 2 {
-		t.Fatalf("artifact opens = %d, want a scan and one fresh stream reader", opens)
+	if opens != 3 {
+		t.Fatalf("artifact opens = %d, want a hash read, a scan and one fresh stream reader", opens)
 	}
 	mu.Lock()
 	defer mu.Unlock()

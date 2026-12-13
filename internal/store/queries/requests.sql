@@ -154,3 +154,14 @@ VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *;
 
 -- name: GetLatestRecoveryChoice :one
 SELECT * FROM recovery_choice WHERE restore_epoch = ? ORDER BY id DESC LIMIT 1;
+
+-- name: GetHouseholdModuleState :one
+SELECT module_key, state, revision, updated_at, updated_by FROM household_module_state WHERE module_key = ?;
+
+-- name: InsertHouseholdModuleState :one
+INSERT INTO household_module_state (module_key, state, revision, updated_at, updated_by)
+VALUES (?, ?, ?, ?, ?) RETURNING module_key, state, revision, updated_at, updated_by;
+
+-- name: UpdateHouseholdModuleState :one
+UPDATE household_module_state SET state = ?, revision = ?, updated_at = ?, updated_by = ?
+WHERE module_key = ? AND revision = ? RETURNING module_key, state, revision, updated_at, updated_by;
