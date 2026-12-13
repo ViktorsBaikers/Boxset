@@ -302,3 +302,40 @@ FROM selected_work w
 LEFT JOIN download_item d ON d.selected_work_id = w.id
 LEFT JOIN client_cleanup_intent i ON i.branch = 'completed' AND i.completion_id = w.id AND i.item_record_id = d.id
 WHERE w.state = 'completed' ORDER BY w.id LIMIT ?;
+
+-- name: InsertClientRecoveryAttempt :exec
+INSERT INTO client_recovery_attempt (
+    operation_namespace, operation_id, blocker_kind, evidence_revision,
+    environment_revision, ordinal, revision, state, due_at, reserved_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetClientRecoveryAttempt :one
+SELECT operation_namespace, operation_id, blocker_kind, evidence_revision,
+    environment_revision, ordinal, revision, state, due_at, reserved_at,
+    finished_at, reason
+FROM client_recovery_attempt
+WHERE operation_namespace = ? AND operation_id = ? AND blocker_kind = ?
+  AND evidence_revision = ? AND environment_revision = ? AND ordinal = ?;
+
+-- name: GetClientRecoveryUnresolved :one
+SELECT operation_namespace, operation_id, blocker_kind, evidence_revision,
+    environment_revision, ordinal, revision, state, due_at, reserved_at,
+    finished_at, reason
+FROM client_recovery_attempt
+WHERE operation_namespace = ? AND operation_id = ? AND blocker_kind = ?
+  AND evidence_revision = ? AND environment_revision = ?
+  AND state IN ('reserved', 'running', 'unknown')
+ORDER BY ordinal DESC LIMIT 1;
+
+-- name: CountClientRecoveryAttempts :one
+SELECT COUNT(*) FROM client_recovery_attempt
+WHERE operation_namespace = ? AND operation_id = ? AND blocker_kind = ?
+  AND evidence_revision = ? AND environment_revision = ?;
+
+-- name: ListClientRecoveryAttempts :many
+SELECT operation_namespace, operation_id, blocker_kind, evidence_revision,
+    environment_revision, ordinal, revision, state, due_at, reserved_at,
+    finished_at, reason
+FROM client_recovery_attempt
+ORDER BY operation_namespace, operation_id, blocker_kind, evidence_revision,
+    environment_revision, ordinal LIMIT ?;

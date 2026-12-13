@@ -1,0 +1,9 @@
+{
+  "reasons": [
+    {"code": "compat_wire_blocked", "boundary": "record has no advertised version (HZN-001 open); dispatch refuses instead of guessing"},
+    {"code": "compat_route_unknown", "boundary": "no exact method/path record in the finite manifest"},
+    {"code": "compat_operation_conflict", "boundary": "operation scope key reused with a changed payload hash"},
+    {"code": "compat_import_provenance_missing", "boundary": "tracked import file lacks client/download/slot association"},
+    {"code": "compat_wire_id_missing", "boundary": "no stable wire ID mapping for a canonical identity; reconcile, never allocate from row order"}
+  ]
+}

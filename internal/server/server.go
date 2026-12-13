@@ -31,6 +31,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/bounded"
 	"github.com/ViktorsBaikers/Boxset/internal/client"
+	"github.com/ViktorsBaikers/Boxset/internal/compat"
 	"github.com/ViktorsBaikers/Boxset/internal/connections"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/delivery"
@@ -172,6 +173,7 @@ type Server struct {
 	current       atomic.Pointer[auth.BypassConfig]
 	cop           *http.CrossOriginProtection
 	admission     *admission
+	compat        *compat.Service
 	routeDeadline time.Duration
 	// retainedLog, retainedCache and retainedReplay are the benchfill fixture's
 	// own full-cap collections, kept here so they stay reachable for the process
@@ -220,13 +222,20 @@ func newServer(dist fs.FS, base string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{started: time.Now(), throttle: newThrottle(), loginThrottle: newThrottle(), base: sh.base, cop: http.NewCrossOriginProtection(), admission: newAdmission(), routeDeadline: routeDeadline}
+	compatSvc, err := compat.NewService()
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{started: time.Now(), throttle: newThrottle(), loginThrottle: newThrottle(), base: sh.base, cop: http.NewCrossOriginProtection(), admission: newAdmission(), compat: compatSvc, routeDeadline: routeDeadline}
 	s.state.Store(Starting)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ping", s.ping)
 	routes := map[string]api.Route{"GET /ping": {Pattern: "GET /ping", Class: api.ClassPublicDoc}}
 	for _, p := range sh.register(mux) {
 		routes[p] = api.Route{Pattern: p, Class: api.ClassPublicDoc}
+	}
+	for _, r := range s.registerCompat(mux) {
+		routes[r.Pattern] = r
 	}
 	_, apiRoutes := api.New(mux, s)
 	mux.HandleFunc("GET /img/{id}", s.poster)
@@ -853,6 +862,16 @@ func (s *Server) Correction(ctx context.Context, namespace string, id int64) (gr
 		return grab.CorrectionView{}, api.NewProblem(503, "recovering")
 	}
 	return b.Grab.Correction(ctx, namespace, id)
+}
+
+// Recoveries reads the bounded affected-recovery ledger: one row per
+// charged attempt with its durable next action.
+func (s *Server) Recoveries(ctx context.Context, limit int) (queue.RecoveryPage, error) {
+	b := s.backend.Load()
+	if b == nil || b.Queue == nil {
+		return queue.RecoveryPage{}, api.NewProblem(503, "recovering")
+	}
+	return b.Queue.Recoveries(ctx, limit)
 }
 
 // Queue reads one tracked activity page plus one cursor page of the restored

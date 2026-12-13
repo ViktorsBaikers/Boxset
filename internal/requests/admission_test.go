@@ -408,3 +408,122 @@ func TestHouseholdDimensionAdmission(t *testing.T) {
 		t.Fatalf("invalid configure wrote a policy: %+v", pol)
 	}
 }
+
+// TestHouseholdApprovalLimits proves the cancellation side of the
+// SAME limit provider: a missing policy refuses (unknown is never a
+// guessed refund), a disabled policy refunds nothing because it
+// charged nothing, an enabled charge refunds exactly once and frees
+// the window for the next admission, overlapping cancels cannot
+// refund twice, dimension charges refund with the singleton charge,
+// another request's charge is untouched, and an enclosing rollback
+// reopens the exact charge.
+func TestHouseholdApprovalLimits(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	created, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-approvallimit-1", Selection: selection(), ScopeText: "movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chargeCountLocal := func(ff fixture, requestID int64) int {
+		var n int
+		if err := ff.db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT count(*) FROM limit_charge WHERE request_id = ?`, requestID).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// Unknown policy: refuse, never refund by guess.
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return CancelLimit(ctx, tx, created.ID) }); !errors.Is(err, ErrLimitPolicyMissing) {
+		t.Fatalf("cancel without policy = %v, want ErrLimitPolicyMissing", err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return CancelLimit(ctx, tx, 999999) }); !errors.Is(err, ErrRequestNotFound) {
+		t.Fatalf("cancel unknown request = %v, want ErrRequestNotFound", err)
+	}
+	// Explicitly disabled: known policy, nothing charged, refund no-ops.
+	setPolicy(t, ctx, f, 0, 0)
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return CancelLimit(ctx, tx, created.ID) }); err != nil {
+		t.Fatalf("cancel under disabled policy = %v, want nil", err)
+	}
+	if n := chargeCountLocal(f, created.ID); n != 0 {
+		t.Fatalf("disabled-policy charges = %d, want 0", n)
+	}
+	// Enabled maximum one: charge, refund once, window frees.
+	setPolicy(t, ctx, f, 1, 1)
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeLimit(ctx, tx, created.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.svc.Create(ctx, f.alice, CreateInput{
+		RequestID: "alice-approvallimit-2", ScopeText: "movie",
+		Selection: library.RequestSelection{MetadataID: "tmdb:606", Kind: "movie", Name: "Limit Two", SlotKey: "default"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return EvaluateLimit(ctx, tx, other.ID) }); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("evaluate over limit = %v, want ErrLimitExceeded", err)
+	}
+	// Enclosing rollback reopens the exact charge.
+	boom := fmt.Errorf("boom")
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+		if err := CancelLimit(ctx, tx, created.ID); err != nil {
+			return err
+		}
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("rolled-back cancel = %v, want boom", err)
+	}
+	if n := chargeCountLocal(f, created.ID); n != 1 {
+		t.Fatalf("charges after rolled-back cancel = %d, want 1", n)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return CancelLimit(ctx, tx, created.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	if n := chargeCountLocal(f, created.ID); n != 0 {
+		t.Fatalf("charges after refund = %d, want 0", n)
+	}
+	// Overlapping cancel cannot refund twice; cancelling the
+	// uncharged other request touches nothing.
+	for range 2 {
+		if err := f.db.Write(ctx, func(tx *sql.Tx) error { return CancelLimit(ctx, tx, created.ID) }); err != nil {
+			t.Fatalf("repeat cancel = %v, want nil", err)
+		}
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return CancelLimit(ctx, tx, other.ID) }); err != nil {
+		t.Fatalf("cancel uncharged = %v, want nil", err)
+	}
+	if n := chargeCountLocal(f, created.ID) + chargeCountLocal(f, other.ID); n != 0 {
+		t.Fatalf("total charges after refunds = %d, want 0", n)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return EvaluateLimit(ctx, tx, other.ID) }); err != nil {
+		t.Fatalf("evaluate after refund frees window = %v, want nil", err)
+	}
+	// Dimension charges refund with the singleton charge, once.
+	f = newFixture(t)
+	aliceID := userIDByName(t, ctx, f, "alice")
+	configureWithRules(t, ctx, f, 0, []DimensionRule{{
+		Dimension: PolicyDimensionUser, Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600,
+		Members: []string{fmt.Sprint(aliceID)},
+	}})
+	dimReq, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-approvallimit-3", Selection: selection(), ScopeText: "movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeAutoAdmission(ctx, tx, dimReq.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	if n := dimChargeCount(t, ctx, f, dimReq.ID); n != 1 {
+		t.Fatalf("dimension charges before cancel = %d, want 1", n)
+	}
+	for range 2 {
+		if err := f.db.Write(ctx, func(tx *sql.Tx) error { return CancelLimit(ctx, tx, dimReq.ID) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := dimChargeCount(t, ctx, f, dimReq.ID); n != 0 {
+		t.Fatalf("dimension charges after cancel = %d, want 0", n)
+	}
+	if n := chargeCountLocal(f, dimReq.ID); n != 0 {
+		t.Fatalf("singleton charges after cancel = %d, want 0", n)
+	}
+}

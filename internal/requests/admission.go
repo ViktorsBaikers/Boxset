@@ -533,3 +533,31 @@ func ChargeAutoAdmission(ctx context.Context, tx *sql.Tx, requestID int64) error
 	}
 	return chargeDimensions(ctx, tx, requestID)
 }
+
+// CancelLimit refunds the exact recorded limit charge of requestID
+// inside the caller's transaction: the singleton charge and every
+// dimension charge recorded for that request are deleted together,
+// so evaluation, scoped cancel, decision and handoff commit or roll
+// back together. The refund is the recorded charge only, never a
+// guessed amount, reset or another request's charge. Repeating the
+// cancel deletes nothing further. A missing policy refuses: unknown
+// configuration is never read as a refundable disabled policy. An
+// explicitly disabled policy charged nothing at admission under it;
+// any charge recorded while enabled is refunded the same exact way.
+// shortcut: raw tx SQL instead of generated GetRequestLimitCancellation/
+// RecordRequestLimitCancellation queries; no cancellation ledger table
+// exists in the applied schema, and the charge rows themselves are the
+// refund record. Add generated queries when a cancellation ledger lands.
+func CancelLimit(ctx context.Context, tx *sql.Tx, requestID int64) error {
+	if _, _, err := limitRequester(ctx, tx, requestID); err != nil {
+		return err
+	}
+	if _, err := limitPolicy(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM policy_dimension_charge WHERE request_id = ?`, requestID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM limit_charge WHERE request_id = ?`, requestID)
+	return err
+}

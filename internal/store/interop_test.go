@@ -28,7 +28,7 @@ func TestInteropMigrationApplyReopen(t *testing.T) {
 	}
 	hashes := storedHashes(t, path)
 	last := hashes[len(hashes)-1]
-	if want := "46|" + fileSHA(t, "migrations/00046_policy_dimensions.sql"); last != want {
+	if want := "47|" + fileSHA(t, "migrations/00047_compat_contract.sql"); last != want {
 		t.Fatalf("last stored hash = %q, want %q (all: %v)", last, want, hashes)
 	}
 	if got := gooseVersions(t, path); !strings.Contains(got, ",40") && !strings.HasPrefix(got, "40,") && got != "40" {
@@ -58,7 +58,7 @@ func TestInteropMigrationPreservation(t *testing.T) {
 	}
 	prior := fstest.MapFS{}
 	for _, name := range all {
-		if name == "00040_interop.sql" || name == "00041_handoff_fk_fixup.sql" || name == "00042_everyday.sql" || name == "00043_household.sql" || name == "00044_request_decision.sql" || name == "00045_calendar_feed.sql" || name == "00046_policy_dimensions.sql" {
+		if name == "00040_interop.sql" || name == "00041_handoff_fk_fixup.sql" || name == "00042_everyday.sql" || name == "00043_household.sql" || name == "00044_request_decision.sql" || name == "00045_calendar_feed.sql" || name == "00046_policy_dimensions.sql" || name == "00047_compat_contract.sql" {
 			continue
 		}
 		body, err := fs.ReadFile(src, name)
@@ -76,14 +76,14 @@ func TestInteropMigrationPreservation(t *testing.T) {
 		`INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:1', 'movie', 'Kept Title')`,
 	)
 	before := rawRows(t, path, `SELECT id, metadata_id, kind, name FROM title ORDER BY id`)
-	// Apply 00040 through 00046 behind the backup hook shape production uses.
+	// Apply 00040 through 00047 behind the backup hook shape production uses.
 	var pending []Pending
 	closeIt(t, mustOpenSet(t, path, Options{BeforeMigrate: func(_ context.Context, p Pending) error {
 		pending = append(pending, p)
 		return nil
 	}}, mustSub(t)))
-	if len(pending) != 1 || pending[0].To != 46 {
-		t.Fatalf("preservation pending = %+v, want one apply to 46", pending)
+	if len(pending) != 1 || pending[0].To != 47 {
+		t.Fatalf("preservation pending = %+v, want one apply to 47", pending)
 	}
 	after := rawRows(t, path, `SELECT id, metadata_id, kind, name FROM title ORDER BY id`)
 	if !slices.Equal(before, after) {

@@ -22,6 +22,13 @@ type ActivityService interface {
 	Blocklist(context.Context, int64, int) (queue.BlocklistPage, error)
 }
 
+// RecoveryService is the optional affected-recovery ledger read. It rides
+// beside ActivityService instead of widening it, so compositions without
+// the ledger keep answering the activity reads.
+type RecoveryService interface {
+	Recoveries(context.Context, int) (queue.RecoveryPage, error)
+}
+
 type QueueListInput struct {
 	After       int64 `query:"after" minimum:"0" default:"0"`
 	Limit       int   `query:"limit" minimum:"1" maximum:"500" default:"50"`
@@ -57,9 +64,36 @@ type BlocklistListOutput struct {
 	Body         queue.BlocklistPage
 }
 
+type RecoveryListInput struct {
+	Limit int `query:"limit" minimum:"1" maximum:"500" default:"50"`
+}
+
+type RecoveryListOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         queue.RecoveryPage
+}
+
 func activityService(svc Service) (ActivityService, bool) {
 	activity, ok := svc.(ActivityService)
 	return activity, ok
+}
+
+func (h *handlers) listRecoveries(ctx context.Context, in *RecoveryListInput) (*RecoveryListOutput, error) {
+	if err := activityManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(RecoveryService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	page, err := svc.Recoveries(ctx, in.Limit)
+	if err != nil {
+		if problem := queueProblem(err); problem != nil {
+			return nil, problem
+		}
+		return nil, err
+	}
+	return &RecoveryListOutput{CacheControl: "no-store", Body: page}, nil
 }
 
 func (h *handlers) listQueue(ctx context.Context, in *QueueListInput) (*QueueListOutput, error) {
@@ -164,6 +198,11 @@ func activityOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "listBlocklist", Method: http.MethodGet, Path: Prefix + "/activity/blocklist", Summary: "List active blocklist entries", Tags: []string{"activity"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listBlocklist) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: read,
+		},
+		{
+			op:       huma.Operation{OperationID: "listRecoveries", Method: http.MethodGet, Path: Prefix + "/activity/recoveries", Summary: "List affected-recovery attempts", Tags: []string{"activity"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listRecoveries) }, class: ClassPrincipal, right: auth.RightLibraryManage,
 			errors: read,
 		},
 	}

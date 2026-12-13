@@ -71,7 +71,7 @@ func (s *Server) guard(mux *http.ServeMux, routes map[string]api.Route) http.Han
 			s.calendarFeedDelivery(w, r)
 			return
 		}
-		if redact.QueryHasSecret(r.URL.RawQuery) {
+		if redact.QueryHasSecret(r.URL.RawQuery) && !s.compatQuerySecretAllowed(r) {
 			// The refusal carries the route deadline like every other guarded path, so it
 			// is bounded once the route is classified instead of answering outside the
 			// deadline the rest of the request would have carried.
@@ -81,7 +81,7 @@ func (s *Server) guard(mux *http.ServeMux, routes map[string]api.Route) http.Han
 		}
 		h, pattern := mux.Handler(r)
 		route, listed := routes[pattern]
-		isAPI := r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/")
+		isAPI := compatProtocolPath(r.URL.Path)
 		switch {
 		case listed && route.Class == api.ClassPublicDoc:
 			s.routeBound(w)
