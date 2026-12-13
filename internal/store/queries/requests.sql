@@ -49,3 +49,9 @@ SELECT * FROM limit_charge WHERE request_id = ?;
 -- name: RecordRequestLimitCharge :one
 INSERT INTO limit_charge (id, revision, user_id, request_id, created_at)
 VALUES (?, ?, ?, ?, ?) RETURNING *;
+
+-- name: UpsertRequestPolicy :one
+INSERT INTO request_policy (id, revision, enabled, max_admissions, window_seconds)
+VALUES (1, 1, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET revision = revision + 1, enabled = excluded.enabled, max_admissions = excluded.max_admissions, window_seconds = excluded.window_seconds
+RETURNING *;

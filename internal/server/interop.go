@@ -12,6 +12,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/profile"
 )
 
 // interopServiceOf is the attached source-inspection service, or nil until
@@ -249,6 +250,59 @@ func (s *Server) InteropExecuteTagsSync(ctx context.Context, actor auth.Actor, i
 	op, err := svc.InteropExecuteTagsSync(s.tagsCtx(ctx), actor, in)
 	if err != nil {
 		return interop.TagsOperation{}, err
+	}
+	s.publishInterop(op.ID, "", op.Revision)
+	return op, nil
+}
+
+// profilesLocalWriter applies whole-profile pulls through the canonical
+// M04 profile writer inside the caller's transaction, so a failed save
+// rolls back with its reserve and audit rows.
+type profilesLocalWriter struct{}
+
+func (w *profilesLocalWriter) ApplyLocalProfile(ctx context.Context, tx *sql.Tx, pw interop.ProfileLocalWrite) error {
+	items := make([]profile.Item, len(pw.Row.Items))
+	for i, it := range pw.Row.Items {
+		items[i] = profile.Item{Quality: it.Quality, Allowed: it.Allowed, CustomFormatScore: it.CustomFormatScore}
+	}
+	_, err := profile.Update(ctx, tx, pw.Name, profile.Patch{
+		ExpectedRevision: pw.ExpectedRevision,
+		Cutoff:           pw.Row.Cutoff,
+		SizeMinMiB:       pw.Row.SizeMinMiB,
+		SizeMaxMiB:       pw.Row.SizeMaxMiB,
+		Items:            items,
+	})
+	return err
+}
+
+// profilesCtx binds the canonical local profile writer for one call.
+// No remote profile sender exists in the tree yet, so the remote seam
+// stays unbound: push stops truthfully, sends nothing and spends
+// nothing.
+func (s *Server) profilesCtx(ctx context.Context) context.Context {
+	return interop.WithProfilesWriters(ctx, &profilesLocalWriter{}, nil)
+}
+
+// InteropPreviewProfilesSync seals a profile preview; it writes no
+// canonical row and sends nothing.
+func (s *Server) InteropPreviewProfilesSync(ctx context.Context, actor auth.Actor, in interop.ProfilesPreviewInput) (interop.ProfilesPreview, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.ProfilesPreview{}, err
+	}
+	return svc.InteropPreviewProfilesSync(s.profilesCtx(ctx), actor, in)
+}
+
+// InteropExecuteProfilesSync executes a sealed profile preview and
+// publishes the committed revision hint after the durable outcomes.
+func (s *Server) InteropExecuteProfilesSync(ctx context.Context, actor auth.Actor, in interop.ProfilesExecuteInput) (interop.ProfilesOperation, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.ProfilesOperation{}, err
+	}
+	op, err := svc.InteropExecuteProfilesSync(s.profilesCtx(ctx), actor, in)
+	if err != nil {
+		return interop.ProfilesOperation{}, err
 	}
 	s.publishInterop(op.ID, "", op.Revision)
 	return op, nil

@@ -515,6 +515,24 @@ func (s *Server) DecideRequest(ctx context.Context, actor auth.Actor, in request
 	return svc.DecideRequest(ctx, actor, in)
 }
 
+// GetRequestPolicy is the request-policy read operation's delegate.
+func (s *Server) GetRequestPolicy(ctx context.Context, actor auth.Actor) (requests.LimitPolicy, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.LimitPolicy{}, err
+	}
+	return svc.GetRequestPolicy(ctx, actor)
+}
+
+// ConfigurePolicy is the request-policy configure operation's delegate.
+func (s *Server) ConfigurePolicy(ctx context.Context, actor auth.Actor, in requests.ConfigurePolicyInput) (requests.LimitPolicy, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.LimitPolicy{}, err
+	}
+	return svc.ConfigurePolicy(ctx, actor, in)
+}
+
 // ping is public: 200 "ok" with the lifecycle enum, never cached, in every state.
 func (s *Server) ping(w http.ResponseWriter, _ *http.Request) {
 	h := w.Header()

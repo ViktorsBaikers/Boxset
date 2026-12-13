@@ -109,6 +109,12 @@ type TagsSyncService interface {
 	InteropExecuteTagsSync(ctx context.Context, actor auth.Actor, in interop.TagsExecuteInput) (interop.TagsOperation, error)
 }
 
+// ProfilesSyncService is the quality-profile reconcile capability.
+type ProfilesSyncService interface {
+	InteropPreviewProfilesSync(ctx context.Context, actor auth.Actor, in interop.ProfilesPreviewInput) (interop.ProfilesPreview, error)
+	InteropExecuteProfilesSync(ctx context.Context, actor auth.Actor, in interop.ProfilesExecuteInput) (interop.ProfilesOperation, error)
+}
+
 // operation is the documented contract of one operation: its guard class and
 // right, the error codes each status may carry, whether its response outlives the
 // request read and its typed registration.
@@ -251,9 +257,11 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, interopManagerOperations(h)...)
 	ops = append(ops, interopSyncMembershipOperations(h)...)
 	ops = append(ops, interopSyncTagsOperations(h)...)
+	ops = append(ops, interopSyncProfilesOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
 	ops = append(ops, requestOperations(h)...)
 	ops = append(ops, approvalOperations(h)...)
+	ops = append(ops, requestPolicyOperations(h)...)
 	ops = append(ops, everydayOperations(h)...)
 	return ops
 }

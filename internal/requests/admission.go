@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
@@ -18,6 +19,120 @@ var (
 	// counted admissions in the policy window reached the maximum.
 	ErrLimitExceeded = errors.New("request_limit_exceeded")
 )
+
+// ErrPolicyInvalid refuses a malformed policy shape: a
+// non-positive window, a negative maximum, or an enabled policy
+// with no maximum admissions.
+var ErrPolicyInvalid = errors.New("request_policy_invalid")
+
+// ErrPolicyConflict refuses a configure whose expected revision
+// no longer matches the stored singleton.
+var ErrPolicyConflict = errors.New("request_policy_conflict")
+
+// LimitPolicy is the configured singleton limit. Configured is
+// false only when no row exists: unknown (refuse) is never read
+// as explicitly disabled (admit, charge nothing).
+type LimitPolicy struct {
+	Configured    bool
+	Revision      int64
+	Enabled       bool
+	MaxAdmissions int64
+	WindowSeconds int64
+}
+
+// ConfigurePolicyInput replaces the singleton: ExpectedRevision
+// is the revision read (0 only when none exists yet).
+type ConfigurePolicyInput struct {
+	ExpectedRevision int64
+	Enabled          bool
+	MaxAdmissions    int64
+	WindowSeconds    int64
+}
+
+func (in ConfigurePolicyInput) validate() error {
+	if in.ExpectedRevision < 0 || in.WindowSeconds < 1 || in.MaxAdmissions < 0 {
+		return ErrPolicyInvalid
+	}
+	if in.Enabled && in.MaxAdmissions < 1 {
+		return ErrPolicyInvalid
+	}
+	return nil
+}
+
+func limitPolicyOf(p storedb.RequestPolicy) LimitPolicy {
+	return LimitPolicy{Configured: true, Revision: p.Revision, Enabled: p.Enabled != 0,
+		MaxAdmissions: p.MaxAdmissions, WindowSeconds: p.WindowSeconds}
+}
+
+// GetRequestPolicy rechecks the caller against current authority
+// with the approve right, then reads the singleton. An absent row
+// returns Configured=false, never an error and never disabled.
+func (s *Service) GetRequestPolicy(ctx context.Context, actor auth.Actor) (LimitPolicy, error) {
+	var out LimitPolicy
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		if _, _, err := userIDOf(ctx, actor, q, auth.RightRequestsApprove, s.now().UTC(), s.current); err != nil {
+			return err
+		}
+		p, err := q.GetRequestLimitPolicy(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out = limitPolicyOf(p)
+		return nil
+	})
+	return out, err
+}
+
+// ConfigurePolicy rechecks the caller inside the writer
+// transaction (after the writer wait, never on a stale actor),
+// refuses a stale expected revision, and replaces the singleton
+// in one upsert. It touches no charge, decision or request row:
+// work accepted under an earlier policy stays accepted.
+func (s *Service) ConfigurePolicy(ctx context.Context, actor auth.Actor, in ConfigurePolicyInput) (LimitPolicy, error) {
+	if err := in.validate(); err != nil {
+		return LimitPolicy{}, err
+	}
+	var out LimitPolicy
+	err := s.db.Write(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		if _, _, err := userIDOf(ctx, actor, q, auth.RightRequestsApprove, s.now().UTC(), s.current); err != nil {
+			return err
+		}
+		current, err := q.GetRequestLimitPolicy(ctx)
+		var currentRevision int64
+		if err == nil {
+			currentRevision = current.Revision
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if in.ExpectedRevision != currentRevision {
+			return ErrPolicyConflict
+		}
+		enabled := int64(0)
+		if in.Enabled {
+			enabled = 1
+		}
+		// UpsertRequestPolicy (queries/requests.sql), executed
+		// inline: its generated home is request_decision.go,
+		// outside this slice's writer allowlist.
+		var p storedb.RequestPolicy
+		err = tx.QueryRowContext(ctx, `INSERT INTO request_policy (id, revision, enabled, max_admissions, window_seconds)
+			VALUES (1, 1, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET revision = revision + 1, enabled = excluded.enabled, max_admissions = excluded.max_admissions, window_seconds = excluded.window_seconds
+			RETURNING id, revision, enabled, max_admissions, window_seconds`,
+			enabled, in.MaxAdmissions, in.WindowSeconds).Scan(&p.ID, &p.Revision, &p.Enabled, &p.MaxAdmissions, &p.WindowSeconds)
+		if err != nil {
+			return err
+		}
+		out = limitPolicyOf(p)
+		return nil
+	})
+	return out, err
+}
 
 func limitPolicy(ctx context.Context, tx *sql.Tx) (storedb.RequestPolicy, error) {
 	p, err := storedb.New(tx).GetRequestLimitPolicy(ctx)

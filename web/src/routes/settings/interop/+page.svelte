@@ -5,6 +5,7 @@
 	import Manager from '../../../lib/interop/manager.svelte';
 	import Membership from '../../../lib/interop/sync_membership.svelte';
 	import Tags from '../../../lib/interop/sync_tags.svelte';
+	import Profiles from '../../../lib/interop/sync_profiles.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -41,5 +42,6 @@
 		<Manager editable={canRead} />
 		<Membership editable={canRead} />
 		<Tags editable={canRead} />
+		<Profiles editable={canRead} />
 	{/if}
 </main>

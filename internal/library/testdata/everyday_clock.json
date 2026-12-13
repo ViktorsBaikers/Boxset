@@ -1,0 +1,81 @@
+{
+	"unknownTotal": 1,
+	"cases": [
+		{
+			"name": "rollover_before_midnight_new_york",
+			"zone": "America/New_York",
+			"from": "2024-11-03",
+			"to": "2024-11-03",
+			"total": 2,
+			"dayCounts": {
+				"2024-11-03": 2
+			},
+			"events": [
+				{
+					"key": "series/941",
+					"civilDate": "2024-11-03",
+					"precision": "instant"
+				},
+				{
+					"key": "series/942",
+					"civilDate": "2024-11-03",
+					"precision": "instant"
+				},
+				{
+					"key": "series/944",
+					"civilDate": "",
+					"precision": "unknown"
+				}
+			]
+		},
+		{
+			"name": "rollover_after_midnight_new_york",
+			"zone": "America/New_York",
+			"from": "2024-11-04",
+			"to": "2024-11-04",
+			"total": 1,
+			"dayCounts": {
+				"2024-11-04": 1
+			},
+			"events": [
+				{
+					"key": "series/943",
+					"civilDate": "2024-11-04",
+					"precision": "date"
+				},
+				{
+					"key": "series/944",
+					"civilDate": "",
+					"precision": "unknown"
+				}
+			]
+		},
+		{
+			"name": "zone_change_same_instants_los_angeles",
+			"zone": "America/Los_Angeles",
+			"from": "2024-11-02",
+			"to": "2024-11-02",
+			"total": 2,
+			"dayCounts": {
+				"2024-11-02": 2
+			},
+			"events": [
+				{
+					"key": "series/941",
+					"civilDate": "2024-11-02",
+					"precision": "instant"
+				},
+				{
+					"key": "series/942",
+					"civilDate": "2024-11-02",
+					"precision": "instant"
+				},
+				{
+					"key": "series/944",
+					"civilDate": "",
+					"precision": "unknown"
+				}
+			]
+		}
+	]
+}

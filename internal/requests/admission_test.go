@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 )
 
@@ -110,5 +111,81 @@ func TestRequestLimitTransaction(t *testing.T) {
 	}
 	if n := chargeCount(other.ID); n != 0 {
 		t.Fatalf("over-limit charges = %d, want 0", n)
+	}
+}
+
+// TestHouseholdConfiguredAdmission proves the singleton policy is
+// configured only through the service: an absent row reads as
+// unknown (never as disabled), only a current Admin with the
+// approve right may read or write it, a stale expected revision
+// refuses, invalid shapes refuse, and later policy changes keep
+// charges already recorded.
+func TestHouseholdConfiguredAdmission(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+
+	p, err := f.svc.GetRequestPolicy(ctx, f.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Configured {
+		t.Fatalf("absent policy read as configured: %+v", p)
+	}
+	if _, err := f.svc.GetRequestPolicy(ctx, f.alice); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("member policy read = %v, want forbidden", err)
+	}
+	for name, in := range map[string]ConfigurePolicyInput{
+		"enabled without maximum": {Enabled: true, MaxAdmissions: 0, WindowSeconds: 3600},
+		"zero window":             {Enabled: true, MaxAdmissions: 1, WindowSeconds: 0},
+		"negative maximum":        {Enabled: false, MaxAdmissions: -1, WindowSeconds: 3600},
+	} {
+		if _, err := f.svc.ConfigurePolicy(ctx, f.admin, in); !errors.Is(err, ErrPolicyInvalid) {
+			t.Fatalf("%s = %v, want ErrPolicyInvalid", name, err)
+		}
+	}
+	if _, err := f.svc.ConfigurePolicy(ctx, f.alice, ConfigurePolicyInput{Enabled: false, WindowSeconds: 3600}); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("member configure = %v, want forbidden", err)
+	}
+
+	p, err = f.svc.ConfigurePolicy(ctx, f.admin, ConfigurePolicyInput{Enabled: false, WindowSeconds: 3600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Configured || p.Enabled || p.Revision != 1 {
+		t.Fatalf("disabled policy = %+v, want configured disabled revision 1", p)
+	}
+	if _, err := f.svc.ConfigurePolicy(ctx, f.admin, ConfigurePolicyInput{ExpectedRevision: 0, Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600}); !errors.Is(err, ErrPolicyConflict) {
+		t.Fatalf("stale configure = %v, want ErrPolicyConflict", err)
+	}
+	p, err = f.svc.ConfigurePolicy(ctx, f.admin, ConfigurePolicyInput{ExpectedRevision: 1, Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Enabled || p.MaxAdmissions != 1 || p.WindowSeconds != 3600 || p.Revision != 2 {
+		t.Fatalf("enabled policy = %+v", p)
+	}
+
+	created, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-configured-1", Selection: selection(), ScopeText: "movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeLimit(ctx, tx, created.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	p, err = f.svc.ConfigurePolicy(ctx, f.admin, ConfigurePolicyInput{ExpectedRevision: 2, Enabled: false, WindowSeconds: 7200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Revision != 3 || p.Enabled {
+		t.Fatalf("reconfigured policy = %+v", p)
+	}
+	var charges int
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM limit_charge WHERE request_id = ?`, created.ID).Scan(&charges)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if charges != 1 {
+		t.Fatalf("charges after later policy change = %d, want 1 (preserved)", charges)
 	}
 }

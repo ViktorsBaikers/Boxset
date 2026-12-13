@@ -1,0 +1,24 @@
+{
+  "baseline": [
+    {"sourceId": "1", "name": "HD", "cutoff": "bluray-720p", "items": [{"quality": "sdtv", "allowed": true}, {"quality": "bluray-720p", "allowed": true}]},
+    {"sourceId": "2", "name": "SD", "cutoff": "sdtv", "items": [{"quality": "sdtv", "allowed": true}]},
+    {"sourceId": "3", "name": "Both", "cutoff": "sdtv", "items": [{"quality": "sdtv", "allowed": true}]},
+    {"sourceId": "6", "name": "Scored", "cutoff": "sdtv", "items": [{"quality": "sdtv", "allowed": true}]},
+    {"sourceId": "7", "name": "Gone", "cutoff": "sdtv", "items": [{"quality": "sdtv", "allowed": true}]}
+  ],
+  "local": [
+    {"sourceId": "1", "name": "HD", "revision": 3, "row": {"sourceId": "1", "name": "HD", "cutoff": "bluray-720p", "items": [{"quality": "sdtv", "allowed": true}, {"quality": "bluray-720p", "allowed": true}]}},
+    {"sourceId": "2", "name": "SD", "revision": 2, "row": {"sourceId": "2", "name": "SD", "cutoff": "dvd", "items": [{"quality": "sdtv", "allowed": true}, {"quality": "dvd", "allowed": true}]}},
+    {"sourceId": "3", "name": "Both", "revision": 5, "row": {"sourceId": "3", "name": "Both", "cutoff": "dvd", "items": [{"quality": "sdtv", "allowed": true}, {"quality": "dvd", "allowed": true}]}},
+    {"sourceId": "6", "name": "Scored", "revision": 1, "row": {"sourceId": "6", "name": "Scored", "cutoff": "sdtv", "items": [{"quality": "sdtv", "allowed": true}]}},
+    {"sourceId": "7", "name": "Gone", "revision": 1, "row": {"sourceId": "7", "name": "Gone", "cutoff": "sdtv", "items": [{"quality": "sdtv", "allowed": true}]}},
+    {"sourceId": "local:Mine", "name": "Mine", "revision": 1, "row": {"sourceId": "local:Mine", "name": "Mine", "cutoff": "sdtv", "sizeMinMiB": 100, "items": [{"quality": "sdtv", "allowed": true}]}}
+  ],
+  "remote": [
+    {"sourceId": "1", "name": "HD", "cutoff": "bluray-1080p", "items": [{"quality": "sdtv", "allowed": true}, {"quality": "bluray-720p", "allowed": true}, {"quality": "bluray-1080p", "allowed": true}]},
+    {"sourceId": "2", "name": "SD", "cutoff": "sdtv", "items": [{"quality": "sdtv", "allowed": true}]},
+    {"sourceId": "3", "name": "Both", "cutoff": "bluray-720p", "items": [{"quality": "sdtv", "allowed": true}, {"quality": "bluray-720p", "allowed": true}]},
+    {"sourceId": "5", "name": "Ghost", "cutoff": "sdtv", "items": [{"quality": "sdtv", "allowed": true}]},
+    {"sourceId": "6", "name": "Scored", "cutoff": "dvd", "items": [{"quality": "sdtv", "allowed": true}, {"quality": "dvd", "allowed": true, "customFormatScore": 25}], "unsupported": ["score_unsupported"]}
+  ]
+}

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
+	import { onMount, untrack } from 'svelte';
 	import { createQuery, useQueryClient, type QueryClient } from '@tanstack/svelte-query';
 	import {
 		ApiError,
@@ -20,9 +21,14 @@
 	import WeekView from './week.svelte';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
+	import { createCalendarClock, type CalendarClockTimers } from '../series/calendar-clock.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
-
-	let { queryClient }: { queryClient?: QueryClient } = $props();
+	let {
+		queryClient,
+		clockNow,
+		clockTimers
+	}: { queryClient?: QueryClient; clockNow?: () => Date; clockTimers?: CalendarClockTimers } =
+		$props();
 	const contextClient = (() => {
 		try {
 			return useQueryClient();
@@ -62,21 +68,31 @@
 	let zoneInput = $state('');
 	const zone = $derived(zoneInput || savedZone || browserZone);
 
-	function civilToday(z: string): string {
-		const parts = new Intl.DateTimeFormat('en-CA', {
-			timeZone: z,
-			year: 'numeric',
-			month: '2-digit',
-			day: '2-digit'
-		}).format(new Date());
-		return parts;
-	}
+	// One active clock for this mount: it owns the civil today for the
+	// selected zone and bumps one generation at midnight, on zone
+	// change, or on resume. Display options and anchors below are never
+	// reset by a tick; only the range derived from `from` moves.
+	const clock = untrack(() =>
+		createCalendarClock({
+			zone: () => zone,
+			now: clockNow,
+			timers: clockTimers
+		})
+	);
+	onMount(() => {
+		clock.start();
+		return () => clock.dispose();
+	});
+	$effect(() => {
+		void zone;
+		untrack(() => clock.refresh());
+	});
 	function plusDays(date: string, days: number): string {
 		const d = new SvelteDate(`${date}T00:00:00Z`);
 		d.setUTCDate(d.getUTCDate() + days);
 		return d.toISOString().slice(0, 10);
 	}
-	const from = $derived(civilToday(zone));
+	const from = $derived(clock.today);
 	const agendaTo = $derived(plusDays(from, 30));
 
 	// Shared layout/presentation state is owned here; Month consumes the
@@ -167,7 +183,7 @@
 	});
 	$effect(() => {
 		const d = calendarQuery.data;
-		if (!d || d.from !== rangeFrom || d.to !== rangeTo) return;
+		if (!d || d.from !== rangeFrom || d.to !== rangeTo || d.zone !== zone) return;
 		const seen = new Set(loaded.map(eventKey));
 		const fresh = (d.events ?? []).filter((e) => !seen.has(eventKey(e)));
 		if (fresh.length > 0) loaded = [...loaded, ...fresh];
@@ -202,7 +218,11 @@
 	}
 
 	const events = $derived(
-		calendarQuery.data?.from === rangeFrom && calendarQuery.data?.to === rangeTo ? loaded : []
+		calendarQuery.data?.from === rangeFrom &&
+			calendarQuery.data?.to === rangeTo &&
+			calendarQuery.data?.zone === zone
+			? loaded
+			: []
 	);
 	const dated = $derived(events.filter((e) => e.precision !== 'unknown'));
 	const unknown = $derived(events.filter((e) => e.precision === 'unknown'));

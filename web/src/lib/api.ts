@@ -35,6 +35,12 @@ export type InteropTagsPreview = components['schemas']['TagsPreview'];
 export type InteropTagsExecuteInput = components['schemas']['TagsExecuteInput'];
 export type InteropTagsOperation = components['schemas']['TagsOperation'];
 export type InteropTagsDecision = components['schemas']['TagsDecision'];
+export type InteropProfilesPreviewInput = components['schemas']['ProfilesPreviewInput'];
+export type InteropProfilesPreview = components['schemas']['ProfilesPreview'];
+export type InteropProfilesExecuteInput = components['schemas']['ProfilesExecuteInput'];
+export type InteropProfilesOperation = components['schemas']['ProfilesOperation'];
+export type InteropProfilesDecision = components['schemas']['ProfilesDecision'];
+export type InteropProfilesFieldDiff = components['schemas']['ProfilesFieldDiff'];
 export type Movie = components['schemas']['Movie'];
 export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
@@ -313,6 +319,33 @@ export async function decideRequest(id: number, input: DecisionBody): Promise<Re
 	throw failure(result.response, result.error);
 }
 
+export type RequestLimitPolicy = components['schemas']['RequestLimitPolicy'];
+export type ConfigureRequestPolicyBody = components['schemas']['ConfigureRequestPolicyBody'];
+
+export async function getRequestPolicy(signal?: AbortSignal): Promise<RequestLimitPolicy> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/request-policy', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function configureRequestPolicy(
+	input: ConfigureRequestPolicyBody
+): Promise<RequestLimitPolicy> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/settings/request-policy', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export async function logout(): Promise<void> {
 	let result;
 	try {
@@ -500,6 +533,32 @@ export async function executeInteropTags(
 	let result;
 	try {
 		result = await client.POST('/api/v1/interop/sync/tags', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function previewInteropProfiles(
+	input: InteropProfilesPreviewInput
+): Promise<InteropProfilesPreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/profiles/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function executeInteropProfiles(
+	input: InteropProfilesExecuteInput
+): Promise<InteropProfilesOperation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/profiles', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
