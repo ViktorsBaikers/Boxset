@@ -219,8 +219,11 @@ func loadSlotPolicy(ctx context.Context, tx *sql.Tx, slotID SlotID) (slotPolicyR
 	r.edition = Edition{State: "unknown"}
 	r.ownRev, r.resRev, r.retRev = 1, 1, 1
 	r.stopping = StoppingPolicy{UpgradesAllowed: true, CutoffPolicyID: 1, CutoffRevision: 1, FiniteState: "none"}
+	// A series default carries future scope: the version_policy CHECK
+	// reserves (existing=1, future=0) for movie rows alone, so an
+	// episodes row materialized from this default must not use it.
 	if r.kind == kindSeries {
-		r.wanted = WantedScope{Kind: "episodes", Existing: true}
+		r.wanted = WantedScope{Kind: "episodes", Existing: true, Future: true}
 	} else {
 		r.wanted = WantedScope{Kind: "movie", Existing: true}
 	}
@@ -467,6 +470,7 @@ func (l *Library) CreateVersion(ctx context.Context, titleID TitleID, in Version
 		wantedKind, wExist, wFuture := "movie", int64(1), int64(0)
 		if kind == kindSeries {
 			wantedKind = "episodes"
+			wFuture = 1
 		}
 		var edValue any
 		if edition.Value != nil {
@@ -581,6 +585,9 @@ func validatePatchFields(ctx context.Context, tx *sql.Tx, r slotPolicyRow, p Ver
 		}
 		if r.kind == kindMovie && (!w.Existing || w.Future) {
 			return invalid("wanted", "a movie wanted scope is existing only")
+		}
+		if r.kind == kindSeries && w.Existing && !w.Future {
+			return invalid("wanted", "an episodes wanted scope cannot be existing only")
 		}
 	}
 	if p.Stopping != nil {

@@ -2,13 +2,14 @@
 	import { createInfiniteQuery } from '@tanstack/svelte-query';
 	import { ApiError } from '../api';
 	import { resolve } from '$app/paths';
-	import Artwork from '../media/Artwork.svelte';
+	import Display, { DEFAULT_VIEW_OPTIONS, type ViewOptions } from './display.svelte';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import Search from './search.svelte';
 	import Filters from './filters.svelte';
 	import Sort, { type LibrarySort } from './sort.svelte';
+	import Views from './Views.svelte';
 	import { libraryQueryOptions, type LibraryQueryScope } from './query';
 
 	let {
@@ -21,6 +22,10 @@
 		enabled?: boolean;
 	} = $props();
 
+	let viewOptions = $state<ViewOptions>({
+		...DEFAULT_VIEW_OPTIONS,
+		columns: DEFAULT_VIEW_OPTIONS.columns.map((column) => ({ ...column }))
+	});
 	let q = $state('');
 	let sort = $state<LibrarySort>('title');
 	let desc = $state(false);
@@ -54,38 +59,18 @@
 			(list.error.status === 401 || list.error.status === 403)
 	);
 
-	function name(row: { name?: string; nameUnavailableReason?: string }): string {
-		if (row.name) return row.name;
-		return row.nameUnavailableReason === 'rights_unavailable'
-			? m.movie_reason_rights_unavailable()
-			: row.nameUnavailableReason === 'identity_conflict'
-				? m.movie_reason_identity_conflict()
-				: m.library_posters_unavailable();
-	}
-
-	function mediaLabel(state: string): string {
-		if (state === 'on_disk') return m.library_on_disk();
-		if (state === 'upgrade') return m.library_upgrade();
-		if (state === 'live') return m.series_state_available();
-		if (state === 'unaired') return m.series_state_unaired();
-		return m.library_missing();
-	}
-
-	type Colour = [number, number, number];
-	// List rows may carry published evidence; absent fields fall back to the
-	// descriptor evidence inside Artwork, never a caller derivation.
-	function evidence(row: object) {
-		const r = row as { thumbhash?: string; fill?: Colour; ink?: Colour };
-		return {
-			thumbhash: r.thumbhash,
-			palette: r.fill && r.ink ? { fill: r.fill, ink: r.ink } : undefined
-		};
-	}
+	const heading = $derived(
+		viewOptions.view === 'shelf'
+			? m.library_display_shelf()
+			: viewOptions.view === 'table'
+				? m.library_display_table()
+				: m.library_posters()
+	);
 </script>
 
 <section class="flex flex-col gap-4" aria-labelledby="library-posters-heading">
 	<div class="flex flex-wrap items-baseline justify-between gap-2">
-		<h2 id="library-posters-heading" tabindex="-1" class="text-headline">{m.library_posters()}</h2>
+		<h2 id="library-posters-heading" tabindex="-1" class="text-headline">{heading}</h2>
 		{#if list.data}
 			<p class="text-data text-ink-muted">{m.library_posters_total({ total: String(total) })}</p>
 		{/if}
@@ -107,6 +92,9 @@
 			}}
 		/>
 		<Filters onfilter={(value) => (filter = value)} />
+	{/if}
+	{#if scope}
+		<Display options={viewOptions} onoptionschange={(next) => (viewOptions = next)} />
 	{/if}
 
 	{#if !scope}
@@ -140,34 +128,7 @@
 					: m.library_posters_empty()}
 		</Status>
 	{:else}
-		<ul class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-			{#each items as row (row.id)}
-				<li class="flex flex-col gap-2 rounded-cover border border-rule bg-board p-3">
-					<Artwork
-						titleId={row.id}
-						name={name(row)}
-						thumbhash={evidence(row).thumbhash}
-						palette={evidence(row).palette}
-					/>
-					<a
-						class="text-control text-ink underline decoration-rule hover:decoration-ink"
-						href={resolve('/movies/[id]', { id: String(row.id) })}
-						lang={resolvedLanguage}
-					>
-						{name(row)}
-					</a>
-					<p class="text-data text-ink-muted">{mediaLabel(row.mediaState)}</p>
-					{#if row.spine.marks.length > 0}
-						<p class="text-data text-ink-muted">
-							{m.library_posters_spine({
-								shown: String(row.spine.marks.length),
-								full: String(row.spine.fullCount)
-							})}
-						</p>
-					{/if}
-				</li>
-			{/each}
-		</ul>
+		<Views {items} {resolvedLanguage} options={viewOptions} />
 		{#if list.hasNextPage}
 			<Button variant="ghost" onclick={() => void list.fetchNextPage()}>
 				{m.library_posters_load_more()}

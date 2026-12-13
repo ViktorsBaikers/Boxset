@@ -37,6 +37,7 @@ const (
 	retainLibraryLeaves   = 30
 	retainWantedLeaves    = 45
 	retainVersionLeaves   = 6
+	retainAnimeLeaves     = 3
 	retainMaxRecord       = 2048
 	retainMaxEvents       = 256
 	retainMaxEventsBytes  = 262144
@@ -355,6 +356,13 @@ BC-M05	execution	version	commit	required_intent	status=explicit version transact
 BC-M05	execution	version	commit	transaction	status=enclosing commit acknowledgement	terminal
 BC-M05	cleanup	terminal	append	cause	status=cleanup appends its cause and never deletes or overwrites the retained primary or terminal	cleanup`
 
+// The Anime baseline3 partition: the two pre-enhancement B0 identity checks
+// plus the sole sample-writer bound. Registered beside the closure, Library,
+// Wanted and M05 partitions and never counted in the 618/95/713 census.
+const retentionAnimeTSV = `BC-ANIME	baseline	importer	compare	producer	identity=bind correct immutable B0 producer,not matcher guess	identity
+BC-ANIME	baseline	fixture	compare	manifest	identity=decode and compare frozen labelled input and manifest identity	identity
+BC-ANIME	serialize	samples	encode	bounded	write=complete result serialization or export fails after healthy checks	retain`
+
 const retentionOperationTSV = `BD-RETAIN-WRITE	retention	diagnostics	close	store_root	status=owned store directory release fails	retain
 BD-AUTHORITY	prepare	manifest,p,h,q,r,w1,w2,w3,w4,w5,w6,w7,runner	close	construction_handles	status=owned no-follow construction handle release fails	retain
 BD-AUTHORITY	prepare	manifest,p,h,q,r,w1,w2,w3,w4,w5,w6,w7,runner	close	held_object	status=owned admitted object release fails	retain
@@ -609,8 +617,9 @@ var (
 	retentionLibraryTable = mustRetentionLibraryLeaves()
 	retentionWantedTable  = mustRetentionWantedLeaves()
 	retentionVersionTable = mustRetentionVersionLeaves()
+	retentionAnimeTable   = mustRetentionAnimeLeaves()
 	retentionOperations   = mustRetentionOperations()
-	retentionByID         = retentionIndex(retentionTable, retentionOperations, retentionLibraryTable, retentionWantedTable, retentionVersionTable)
+	retentionByID         = retentionIndex(retentionTable, retentionOperations, retentionLibraryTable, retentionWantedTable, retentionVersionTable, retentionAnimeTable)
 	retentionDecisions    = map[string]bool{
 		"prepare": true, "access": true, "parser": true, "identity": true, "eligibility": true,
 		"protocol": true, "child": true, "transport": true, "terminal": true, "cleanup": true,
@@ -623,7 +632,7 @@ var (
 	retentionOutcomes = map[string]bool{
 		"failed": true, "unavailable": true, "ineligible": true, "interrupted": true,
 	}
-	retentionStages = retentionStageSet(append(append(append([]retentionLeaf{}, retentionTable...), retentionLibraryTable...), retentionWantedTable...))
+	retentionStages = retentionStageSet(append(append(append(append([]retentionLeaf{}, retentionTable...), retentionLibraryTable...), retentionWantedTable...), retentionAnimeTable...))
 )
 
 // observation_auto is a private input spelling; retained events use observation.
@@ -728,6 +737,24 @@ func mustRetentionVersionLeaves() []retentionLeaf {
 	}
 	if len(leaves) != retainVersionLeaves || countPrefix(leaves, "BC-M05") != retainVersionLeaves {
 		panic("m05 version leaf count drifted")
+	}
+	return leaves
+}
+
+// mustRetentionAnimeLeaves expands the separately registered Anime baseline3
+// table. It is indexed beside the closure tables for lookup but never counted
+// in the closure, Library, Wanted or M05 partitions.
+func mustRetentionAnimeLeaves() []retentionLeaf {
+	rows, err := parseRetentionRows(retentionAnimeTSV)
+	if err != nil {
+		panic(err)
+	}
+	leaves, err := expandRetention(rows)
+	if err != nil {
+		panic(err)
+	}
+	if len(leaves) != retainAnimeLeaves || countPrefix(leaves, "BC-ANIME") != retainAnimeLeaves {
+		panic("anime baseline leaf count drifted")
 	}
 	return leaves
 }
@@ -2631,6 +2658,9 @@ func runRetainWithOps(args []string, environ []string, stdin io.Reader, stdout i
 			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision)
 		}
 		for _, l := range retentionWantedTable {
+			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision)
+		}
+		for _, l := range retentionAnimeTable {
 			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", l.ID(), l.Decision)
 		}
 		return exitOK

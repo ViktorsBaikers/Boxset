@@ -3879,9 +3879,9 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	if got := countPrefix(retentionTable, "BC-"); got != retainChildLeaves {
 		t.Fatalf("child leaves = %d, want %d", got, retainChildLeaves)
 	}
-	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 999 || len(retentionLibraryTable) != retainLibraryLeaves || len(retentionWantedTable) != retainWantedLeaves || len(retentionVersionTable) != retainVersionLeaves {
-		t.Fatalf("compatibility/operations/index/library/wanted/version = %d/%d/%d/%d/%d/%d, want 713/205/999/30/45/6",
-			len(retentionTable), len(retentionOperations), len(retentionByID), len(retentionLibraryTable), len(retentionWantedTable), len(retentionVersionTable))
+	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 1002 || len(retentionLibraryTable) != retainLibraryLeaves || len(retentionWantedTable) != retainWantedLeaves || len(retentionVersionTable) != retainVersionLeaves || len(retentionAnimeTable) != retainAnimeLeaves {
+		t.Fatalf("compatibility/operations/index/library/wanted/version/anime = %d/%d/%d/%d/%d/%d/%d, want 713/205/1002/30/45/6/3",
+			len(retentionTable), len(retentionOperations), len(retentionByID), len(retentionLibraryTable), len(retentionWantedTable), len(retentionVersionTable), len(retentionAnimeTable))
 	}
 	if leaf, ok := lookupRetention("BD-RETAIN-FINAL:retention:terminal:unlink:pending_predecessor:status"); !ok || leaf.Decision != "retain" {
 		t.Fatalf("pending predecessor unlink = %+v, %v", leaf, ok)
@@ -4725,7 +4725,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	} else {
 		// Printed partition: the closure table keeps its 618/95/713 print;
 		// the separately registered Library and Wanted leaves print beside it.
-		var host, child, library, wanted int
+		// The separately registered Anime baseline3 leaves print beside it.
+		var host, child, library, wanted, anime int
 		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 			switch {
 			case strings.HasPrefix(line, "BD-"):
@@ -4734,13 +4735,15 @@ func TestBenchRetentionProtocol(t *testing.T) {
 				library++
 			case strings.HasPrefix(line, "BC-WANTED:"):
 				wanted++
+			case strings.HasPrefix(line, "BC-ANIME:"):
+				anime++
 			case strings.HasPrefix(line, "BC-"):
 				child++
 			}
 		}
-		if host != retainHostLeaves || child != retainChildLeaves || library != retainLibraryLeaves || wanted != retainWantedLeaves {
-			t.Fatalf("printed partition host/child/library/wanted = %d/%d/%d/%d, want %d/%d/%d/%d",
-				host, child, library, wanted, retainHostLeaves, retainChildLeaves, retainLibraryLeaves, retainWantedLeaves)
+		if host != retainHostLeaves || child != retainChildLeaves || library != retainLibraryLeaves || wanted != retainWantedLeaves || anime != retainAnimeLeaves {
+			t.Fatalf("printed partition host/child/library/wanted/anime = %d/%d/%d/%d/%d, want %d/%d/%d/%d/%d",
+				host, child, library, wanted, anime, retainHostLeaves, retainChildLeaves, retainLibraryLeaves, retainWantedLeaves, retainAnimeLeaves)
 		}
 	}
 }
@@ -7564,4 +7567,164 @@ func TestM05Retention(t *testing.T) {
 	if got := countPrefix(retentionVersionTable, "BC-M05"); got != retainVersionLeaves {
 		t.Fatalf("m05 leaves = %d, want %d", got, retainVersionLeaves)
 	}
+}
+
+// TestAnimeBaselineRetentionMap qualifies the Anime baseline3 through the sole
+// retainer: each literal leaf drives a ten-member source record (seven-key
+// failure, base occurrence without a result) to a nineteen-member event and
+// thirteen-member terminal, a legal-ID alias refuses, and cleanup refusal,
+// failed-removal and successful-removal each reopen the retained bytes.
+func TestAnimeBaselineRetentionMap(t *testing.T) {
+	type baselineCase struct {
+		id, stage, resource, emitter, predicate, check, reason, family, decision string
+	}
+	cases := []baselineCase{
+		{"BC-ANIME:baseline:importer:compare:producer:identity", "baseline", "importer", "compare", "producer", "identity", "producer_identity_mismatch", "preparation", "identity"},
+		{"BC-ANIME:baseline:fixture:compare:manifest:identity", "baseline", "fixture", "compare", "manifest", "identity", "manifest_identity_mismatch", "preparation", "identity"},
+		{"BC-ANIME:serialize:samples:encode:bounded:write", "serialize", "samples", "encode", "bounded", "write", "sample_write_failed", "retention", "retain"},
+	}
+	seen := map[string]int{}
+	for _, leaf := range retentionAnimeTable {
+		seen[leaf.ID()]++
+	}
+	missing, extra, duplicates := 0, 0, 0
+	for _, c := range cases {
+		if seen[c.id] == 0 {
+			missing++
+		}
+	}
+	for id, n := range seen {
+		if n > 1 {
+			duplicates++
+		}
+		found := false
+		for _, c := range cases {
+			found = found || id == c.id
+		}
+		if !found {
+			extra++
+		}
+	}
+	if len(retentionAnimeTable) != retainAnimeLeaves || countPrefix(retentionAnimeTable, "BC-ANIME") != retainAnimeLeaves {
+		t.Fatalf("anime partition = %d, want %d", len(retentionAnimeTable), retainAnimeLeaves)
+	}
+	countKeys := func(data []byte) int {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		return len(m)
+	}
+	transported, removalSuccess, removalFailure, cleanupRefusal, aliasRejected := 0, 0, 0, 0, 0
+	for i, c := range cases {
+		leaf, ok := lookupRetention(c.id)
+		if !ok || leaf.Decision != c.decision || leaf.Family != "BC-ANIME" {
+			t.Fatalf("baseline leaf %q = %+v, %v", c.id, leaf, ok)
+		}
+		dir := filepath.Join(t.TempDir(), "retained")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		identity := retentionIdentityFixture(strings.Repeat(string(rune('1'+i)), 32))
+		expected := retentionExpectedFixture(t, identity)
+		if err := retentionActionFixture(t, realRetainOps(), expected).initRetention(dir, identity); err != nil {
+			t.Fatal(err)
+		}
+		source := retainSourceRecord{
+			Failure: retainFailure{BoundaryID: c.id, Stage: c.stage, Resource: c.resource,
+				Emitter: c.emitter, Predicate: c.predicate, Check: c.check, Reason: c.reason},
+			Family: c.family, Outcome: "failed", Status: c.reason,
+			Observation: 0, Operation: 1, Completed: 0,
+			OriginalExit: exitValue{Unavailable: true}, ProducerExit: exitValue{Unavailable: true},
+			SinkExit: exitValue{Unavailable: true}}
+		occurrence := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(source)}
+		if _, decided, err := decodeRetainSourceOccurrence(encodeJSON(occurrence), identity, expected); err != nil || decided.Failure.BoundaryID != c.id {
+			t.Fatalf("baseline occurrence %q refused: decided=%+v err=%v", c.id, decided, err)
+		}
+		bare := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(source.Failure)}
+		if _, _, err := decodeRetainSourceOccurrence(encodeJSON(bare), identity, expected); err == nil {
+			t.Fatalf("bare seven-key baseline report %q accepted", c.id)
+		}
+		if i == 0 {
+			alias := source
+			alias.Failure.BoundaryID = cases[1].id
+			aliasOccurrence := retainSourceOccurrence{SourceOrder: 1, Source: encodeJSON(alias)}
+			if _, _, err := decodeRetainSourceOccurrence(encodeJSON(aliasOccurrence), identity, expected); err == nil {
+				t.Fatal("legal-ID baseline alias accepted")
+			}
+			aliasRejected++
+		}
+		checkpoint := retainDiagnostic{Schema: 1, Attempt: identity.Attempt, Run: identity.Run,
+			Image: identity.Image, Inputs: identity.Inputs, Protocol: identity.Protocol,
+			Fixture: identity.Fixture, Build: identity.Build, State: "failed", Stage: "before",
+			Operation: 1, Completed: 0, ChildExit: exitValue{Value: 1}, Failure: encodeJSON(source.Failure),
+			OriginalSources: []json.RawMessage{encodeJSON(occurrence)}, SourcePrimary: 1}
+		id, err := retentionActionFixture(t, realRetainOps(), expected).acceptDiagnostic(dir, encodeJSON(checkpoint), 1, nil)
+		if err != nil || id != c.id {
+			t.Fatalf("baseline admission %q = %q, %v", c.id, id, err)
+		}
+		body, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, order, err := decodeEvent(bytes.TrimSuffix(body, []byte("\n")), identity, expected)
+		if err != nil || order != 1 || countKeys(bytes.TrimSuffix(body, []byte("\n"))) != 19 ||
+			event.BoundaryID != c.id || !event.OriginalExit.Unavailable {
+			t.Fatalf("baseline event %q = %+v, %v", c.id, event, err)
+		}
+		transported++
+		terminal := retainTerminal{Schema: 1, Generation: 1, State: "failed",
+			Primary: mapPrimary(identity.Attempt, 1), Cleanup: []json.RawMessage{mapPrimary(identity.Attempt, 1)},
+			LastStage: "after", LastOperation: 1, ChildExit: exitValue{Value: 1},
+			ArtifactState: "durable", WorkState: "private_retained", EventCount: 1}
+		if err := retentionActionFixture(t, realRetainOps(), expected).finalizeRetention(dir, terminal); err != nil {
+			t.Fatal(err)
+		}
+		reopen := func() retainTerminal {
+			store, err := retentionActionFixture(t, realRetainOps(), expected).openRetainStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			materialized, _, readErr := store.terminal()
+			if readErr != nil || store.close() != nil || !bytes.Equal(materialized.Primary, encodeJSON(event)) ||
+				materialized.ChildExit != (exitValue{Value: 1}) || len(materialized.Primary) == 0 {
+				t.Fatalf("baseline reopen %q = %+v, %v", c.id, materialized, readErr)
+			}
+			if countKeys(materialized.Primary) != 19 {
+				t.Fatalf("baseline reopen %q primary keys = %d, want 19", c.id, countKeys(materialized.Primary))
+			}
+			return materialized
+		}
+		reopen()
+		dupTerminal := terminal
+		dupTerminal.Cleanup = []json.RawMessage{mapPrimary(identity.Attempt, 1), mapPrimary(identity.Attempt, 1)}
+		if _, err := decodeTerminal(encodeJSON(dupTerminal), identity, expected); err == nil {
+			t.Fatalf("duplicate baseline cleanup accepted for %q", c.id)
+		}
+		cleanupRefusal++
+		reopen()
+		removalFailure++
+		scratch := filepath.Join(dir, "scratch.tmp")
+		if err := os.WriteFile(scratch, []byte("work"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(scratch); err != nil {
+			t.Fatal(err)
+		}
+		keep, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+		if err != nil || countKeys(bytes.TrimSuffix(keep, []byte("\n"))) != 19 {
+			t.Fatalf("retained baseline event after removal %q = %v", c.id, err)
+		}
+		reopen()
+		removalSuccess++
+	}
+	unreached := len(cases) - transported
+	if missing != 0 || extra != 0 || duplicates != 0 || unreached != 0 || transported != 3 ||
+		removalSuccess != 3 || removalFailure != 3 || cleanupRefusal != 3 || aliasRejected != 1 {
+		t.Fatalf("baseline census missing=%d extra=%d duplicates=%d unreached=%d transported=%d removal_success=%d removal_failure=%d cleanup_refusal=%d alias_rejected=%d",
+			missing, extra, duplicates, unreached, transported, removalSuccess, removalFailure, cleanupRefusal, aliasRejected)
+	}
+	fmt.Printf("ANIME-BASELINE-MAP-PASS leaves=%d missing=%d extra=%d duplicates=%d\n", len(cases), missing, extra, duplicates)
+	fmt.Printf("ANIME-BASELINE-TRANSPORT leaves=%d transported=%d removal_success=%d removal_failure=%d cleanup_refusal=%d alias_rejected=%d unreached=%d\n",
+		len(cases), transported, removalSuccess, removalFailure, cleanupRefusal, aliasRejected, unreached)
 }

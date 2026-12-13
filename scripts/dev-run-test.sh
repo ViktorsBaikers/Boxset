@@ -5515,9 +5515,10 @@ EOF
 		}
 	}' "$_br_annex" | LC_ALL=C sort >"$_br/expected"
 	"$R" -bench-retain leaves | LC_ALL=C sort >"$_br/actual"
-	grep -v -e '^BC-LR:' -e '^BC-WANTED:' "$_br/actual" >"$_br/actual-closure" || exit 1
+	grep -v -e '^BC-LR:' -e '^BC-WANTED:' -e '^BC-ANIME:' "$_br/actual" >"$_br/actual-closure" || exit 1
 	grep '^BC-LR:' "$_br/actual" >"$_br/actual-library" || true
 	grep '^BC-WANTED:' "$_br/actual" >"$_br/actual-wanted" || true
+	grep '^BC-ANIME:' "$_br/actual" >"$_br/actual-anime" || true
 	# Printed closure partition stays 618/95/713; BC-LR and BC-WANTED count beside it.
 	_br_leaves=$(wc -l <"$_br/actual-closure" | tr -d ' ')
 	_br_host=$(awk -F: '$1 ~ /^BD-/' "$_br/actual-closure" | wc -l | tr -d ' ')
@@ -5609,14 +5610,24 @@ WantedExpectedEOF
 	_br_wanted=$(wc -l <"$_br/actual-wanted" | tr -d ' ')
 	_br_wanted_missing=$(LC_ALL=C comm -23 "$_br/wanted-expected" "$_br/actual-wanted" | wc -l | tr -d ' ')
 	_br_wanted_extra=$(LC_ALL=C comm -13 "$_br/wanted-expected" "$_br/actual-wanted" | wc -l | tr -d ' ')
+	{
+		printf '%s\t%s\n' 'BC-ANIME:baseline:fixture:compare:manifest:identity' identity
+		printf '%s\t%s\n' 'BC-ANIME:baseline:importer:compare:producer:identity' identity
+		printf '%s\t%s\n' 'BC-ANIME:serialize:samples:encode:bounded:write' retain
+	} >"$_br/anime-expected"
+	_br_anime=$(wc -l <"$_br/actual-anime" | tr -d ' ')
+	_br_anime_missing=$(LC_ALL=C comm -23 "$_br/anime-expected" "$_br/actual-anime" | wc -l | tr -d ' ')
+	_br_anime_extra=$(LC_ALL=C comm -13 "$_br/anime-expected" "$_br/actual-anime" | wc -l | tr -d ' ')
+	_br_anime_dup=$(cut -f1 "$_br/actual-anime" | uniq -d | wc -l | tr -d ' ')
 	_br_missing=$(LC_ALL=C comm -23 "$_br/expected" "$_br/actual-closure" | wc -l | tr -d ' ')
 	_br_extra=$(LC_ALL=C comm -13 "$_br/expected" "$_br/actual-closure" | wc -l | tr -d ' ')
 	_br_dup=$(cut -f1 "$_br/actual-closure" | uniq -d | wc -l | tr -d ' ')
-	[ "$_br_leaves" = 713 ] && [ "$_br_host" = 618 ] && [ "$_br_child" = 95 ] && [ "$_br_lr" = 30 ] && [ "$_br_wanted" = 45 ] &&
+	[ "$_br_leaves" = 713 ] && [ "$_br_host" = 618 ] && [ "$_br_child" = 95 ] && [ "$_br_lr" = 30 ] && [ "$_br_wanted" = 45 ] && [ "$_br_anime" = 3 ] &&
 		[ "$_br_lr_missing" = 0 ] && [ "$_br_lr_extra" = 0 ] &&
 		[ "$_br_wanted_missing" = 0 ] && [ "$_br_wanted_extra" = 0 ] &&
+		[ "$_br_anime_missing" = 0 ] && [ "$_br_anime_extra" = 0 ] && [ "$_br_anime_dup" = 0 ] &&
 		[ "$_br_missing" = 0 ] && [ "$_br_extra" = 0 ] && [ "$_br_dup" = 0 ] ||
-		_br_bad "annex inventory" "leaves=$_br_leaves host=$_br_host child=$_br_child library=$_br_lr library_missing=$_br_lr_missing library_extra=$_br_lr_extra wanted=$_br_wanted wanted_missing=$_br_wanted_missing wanted_extra=$_br_wanted_extra missing=$_br_missing extra=$_br_extra duplicates=$_br_dup"
+		_br_bad "annex inventory" "leaves=$_br_leaves host=$_br_host child=$_br_child library=$_br_lr library_missing=$_br_lr_missing library_extra=$_br_lr_extra wanted=$_br_wanted wanted_missing=$_br_wanted_missing wanted_extra=$_br_wanted_extra anime=$_br_anime anime_missing=$_br_anime_missing anime_extra=$_br_anime_extra anime_duplicates=$_br_anime_dup missing=$_br_missing extra=$_br_extra duplicates=$_br_dup"
 
 	# One fixture per shell-owned host leaf. The inventory is the annex's own
 	# expansion: the four pre-boundary BD-INPUTS rows are accounted separately,
@@ -6428,6 +6439,20 @@ original-workload-output' ] || return 1
 		_ls_ok=0
 	fi
 	[ "$_ls_ok" = 1 ] || _br_bad "library cohort" "go provider/retainer tests did not all pass"
+	# Anime baseline3 cohort: the sole-retainer map test transports each leaf
+	# through the canonical envelope/event/terminal and proves cleanup
+	# survival per leaf. Its marker prints only when that test passes here.
+	_an_ok=0
+	if command -v go >/dev/null 2>&1; then
+		(cd "$SRC" && CGO_ENABLED=0 go test -count=1 -timeout 600s -v ./deploy/dev/redact -run '^TestAnimeBaselineRetentionMap$') >"$_br/anime-retention.log" 2>&1
+		_an_st=$?
+		_an_ok=1
+		[ "$_an_st" = 0 ] || _an_ok=0
+		grep -Fq -- '--- PASS: TestAnimeBaselineRetentionMap' "$_br/anime-retention.log" || _an_ok=0
+		grep -Fq 'ANIME-BASELINE-MAP-PASS leaves=3 missing=0 extra=0 duplicates=0' "$_br/anime-retention.log" || _an_ok=0
+		grep -Fq 'ANIME-BASELINE-TRANSPORT leaves=3 transported=3 removal_success=3 removal_failure=3 cleanup_refusal=3 alias_rejected=1 unreached=0' "$_br/anime-retention.log" || _an_ok=0
+	fi
+	[ "$_an_ok" = 1 ] || _br_bad "anime baseline cohort" "go retainer map test did not pass"
 	if [ "$_br_fail" != 0 ]; then
 		printf 'BENCH-RETENTION-FAIL failed=%s leaves=%s shell=%s host=%s child=%s missing=%s extra=%s duplicates=%s library=%s wanted=%s\n' \
 			"$_br_fail" "$_br_leaves" "$_br_shell" "$_br_host" "$_br_child" "$_br_missing" "$_br_extra" "$_br_dup" "${_br_lr:-0}" "${_br_wanted:-0}" >&2
@@ -6450,6 +6475,9 @@ EOF
 	if [ "$_ls_ok" = 1 ]; then
 		printf 'LIBRARY-STAGE-HOST-PASS bc_lr=%s documented_unreachable=3\n' "${_br_lr:-0}"
 		printf 'LIBRARY-RETENTION-PASS bc_lr=%s\n' "${_br_lr:-0}"
+	fi
+	if [ "$_an_ok" = 1 ]; then
+		printf 'ANIME-BASELINE-HOST-PASS leaves=%s transported=3 removal_success=3 removal_failure=3 cleanup_refusal=3 missing=%s extra=%s duplicates=%s unreached=0 alias_rejected=1\n' "${_br_anime:-0}" "${_br_anime_missing:-1}" "${_br_anime_extra:-1}" "${_br_anime_dup:-1}"
 	fi
 	printf 'BENCH-RETENTION-PASS producer-faults=%s shell=%s\n' "$_br_reached" "$_br_reached"
 	exit 0

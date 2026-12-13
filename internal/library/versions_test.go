@@ -251,8 +251,9 @@ func TestM05VersionPolicy(t *testing.T) {
 		t.Fatalf("post-relabel stale err = %v, want ErrRevisionConflict", err)
 	}
 
-	// Expansion is allowed: series future scope can be widened, and the
-	// later narrowing refuses as retirement_required.
+	// Series scope starts existing+future (the stored CHECK reserves
+	// existing-only for movies): restating it is a no-op, and the later
+	// narrowing below refuses as retirement_required.
 	s1, err := w.lib.AddMembership(ctx, MembershipRequest{LibraryID: movies.ID, MetadataID: "tvdb:1399", Kind: "series", Name: "A Show"})
 	if err != nil {
 		t.Fatalf("series membership: %v", err)
@@ -262,17 +263,17 @@ func TestM05VersionPolicy(t *testing.T) {
 		RequestID: versionReq(30), ExpectedRevision: 1,
 		Wanted: &WantedScope{Kind: "episodes", Existing: true, Future: true},
 	}); err != nil {
-		t.Fatalf("widen series wanted: %v", err)
+		t.Fatalf("restate series wanted: %v", err)
 	}
 	if _, _, err := w.lib.PatchVersion(ctx, sslot, VersionPatch{
-		RequestID: versionReq(31), ExpectedRevision: 2,
+		RequestID: versionReq(31), ExpectedRevision: 1,
 		Wanted: &WantedScope{Kind: "episodes", Existing: true, Future: false},
 	}); !errors.Is(err, ErrRetirementRequired) {
 		t.Fatalf("series narrowing err = %v, want ErrRetirementRequired", err)
 	}
 	curS, err := w.lib.ReadVersion(ctx, sslot)
-	if err != nil || curS.Policy.Revision != 2 || !curS.Policy.Wanted.Future {
-		t.Fatalf("series after narrowing refusal = %+v err %v, want revision 2 future kept", curS.Policy, err)
+	if err != nil || curS.Policy.Revision != 1 || !curS.Policy.Wanted.Future {
+		t.Fatalf("series after narrowing refusal = %+v err %v, want revision 1 future kept", curS.Policy, err)
 	}
 
 	// Referenced file and sibling identity survive every edit above.

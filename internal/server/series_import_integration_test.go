@@ -705,3 +705,263 @@ func TestSeriesImportMembershipNativeImport(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestSeriesImportUnicodeNativeImport drives the same accept -> assign ->
+// rooted Place path as the membership boundary with multilingual names:
+// the exact bare-ordinal Cyrillic file and the cross-script conflict stay
+// ambiguous with no target row, while CJK-compact, RTL word-form and
+// numeric-title files assign to S01E02, and one publishes for real.
+func TestSeriesImportUnicodeNativeImport(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "boxset.db")
+	db, err := store.Open(ctx, dbPath, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var installation string
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT install_id FROM installation WHERE id = 1`).Scan(&installation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	slots := []int64{31, 32, 33, 34, 35}
+	files := map[int64]string{
+		31: "01. Жизнь заново.2026.WEB-DL 1080p.Files-x.mkv",
+		32: "Жизнь заново.第1季第2集.1080p.mkv",
+		33: "حياة جديدة.الموسم ١ الحلقة ٢.mkv",
+		34: "24.Жизнь заново.S01E02.2026.mkv",
+		35: "Show.S01E02.第2季第1集.mkv",
+	}
+	wantState := map[int64][2]string{
+		31: {"ambiguous", identify.CodeSeriesSeasonUnlabelled},
+		32: {"assigned", ""},
+		33: {"assigned", ""},
+		34: {"assigned", ""},
+		35: {"ambiguous", identify.CodeSeriesConflictingLabels},
+	}
+	seed := func(tx *sql.Tx) error {
+		stmts := []string{
+			`INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version,
+				origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
+				remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
+			 VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
+				'http', '127.0.0.1', 8080, NULL, '', 1, '{}', NULL, NULL, 1, 1)`,
+			`INSERT INTO indexer_config (key, name, kind, base_url, api_path, secret_id, enabled, priority,
+				config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
+			 VALUES ('news', 'Newznab', 'newznab', 'https://indexer.test', '/api', 1, 1, 5, 1, 1, 10, 60, 5, 60, 1, 1)`,
+			`INSERT INTO indexer_search (id, source_id, mode, state, accepted_at, completed_queries, total_queries,
+				physical_reserved, physical_finished, revision)
+			 VALUES (1, 1, 'interactive', 'complete', 1, 1, 1, 1, 1, 1)`,
+			`INSERT INTO indexer_query (id, search_id, mode, query, state, physical_used, result_count, reason, revision)
+			 VALUES (1, 1, 'movie', 'Neutral Show', 'complete', 1, 1, '', 1)`,
+			`INSERT INTO release_artifact (id, kind, sha256, infohash_v1, infohash_v2, size_bytes, expires_at, staging, locator, decoded_length, created_at)
+			 VALUES (1, 'torrent', NULL, NULL, NULL, NULL, NULL, 'unknown', '', NULL, 1)`,
+			`INSERT INTO release_cache (id, source_id, search_id, query_id, key, revision, protocol, name, artifact_id, body, created_at)
+			 VALUES (1, 1, 1, 1, 'rel-1', 1, 'torrent', 'Neutral Show pack', 1, '{"title":"Neutral Show pack"}', 1)`,
+			`INSERT INTO auth_execution (id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id,
+				subject_kind, subject_key, subject_user_id, credential_kind, credential_revision, permission_revision,
+				identity_config_revision, restore_epoch, accepted_rights, payload_sha256, binding_sha256, expires_at, created_at)
+			 VALUES (1, '` + installation + `', 'user_execution', 'grab', 1, 'release', 1, 'user', '` + strings.Repeat("a", 64) + `', 7,
+				'key', 1, 1, 1, 1, '["library:read"]', '` + strings.Repeat("b", 64) + `', '` + strings.Repeat("c", 64) + `', 999999, 1)`,
+			`INSERT INTO title (id, metadata_id, kind, name, year) VALUES (1, 'tmdb:1', 'series', 'Neutral Show', 2026)`,
+			`INSERT INTO selected_work (id, client_id, release_id, execution_id, installation_id, subject_kind, subject_key,
+				protocol, release_key, state, revision, created_at, updated_at)
+			 VALUES (1, 'cinema', 1, 1, '` + installation + `', 'user', '` + strings.Repeat("a", 64) + `',
+				'torrent', 'rel-1', 'submitted', 1, 1, 1)`,
+		}
+		eps := []struct{ id, season, number int64 }{{101, 1, 1}, {102, 1, 2}, {201, 2, 1}}
+		for si, slot := range slots {
+			primary := 0
+			if si == 0 {
+				primary = 1
+			}
+			stmts = append(stmts, fmt.Sprintf(
+				`INSERT INTO slot (id, title_id, slot_key, label, profile, is_primary, owner, monitored, naming_language, search_language, media_state, size_bytes)
+				 VALUES (%d, 1, 'slot-%d', 'Neutral Show', 'HD-1080p', %d, 'local', 1, 'en', 'en', 'missing', NULL)`, slot, slot, primary))
+			stmts = append(stmts, fmt.Sprintf(`INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state) VALUES (1, %d, %d, 'admitted')`, slot, slot-30))
+		}
+		for i, e := range eps {
+			stmts = append(stmts,
+				fmt.Sprintf(`INSERT INTO episode (id, title_id, ord, season, number, air_utc, air_precision) VALUES (%d, 1, %d, %d, %d, NULL, 'unknown')`, e.id, i+1, e.season, e.number),
+				fmt.Sprintf(`INSERT INTO episode_required_part (id, title_id, episode_id, revision, label, evidence) VALUES (%d, 1, %d, 1, 'main', '{}')`, e.id*10+1, e.id))
+			for _, slot := range slots {
+				stmts = append(stmts, fmt.Sprintf(
+					`INSERT INTO slot_episode (slot_id, episode_id, title_id, ord, monitored, state, size_bytes, air_utc) VALUES (%d, %d, 1, %d, 1, 'missing', 0, NULL)`,
+					slot, e.id, e.season*100+e.number))
+			}
+		}
+		for _, s := range stmts {
+			if _, err := tx.ExecContext(ctx, s); err != nil {
+				return err
+			}
+		}
+		n, err := queue.AcceptSeriesSelection(ctx, tx, 1, 1, 1000)
+		if err == nil && n != len(slots) {
+			err = fmt.Errorf("accepted %d members, want complete %d", n, len(slots))
+		}
+		return err
+	}
+	if err := db.Write(ctx, seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		for _, slot := range slots {
+			got, err := identify.AssignSeriesMember(ctx, tx, 1, slot, files[slot], 1001)
+			if err != nil {
+				return err
+			}
+			want := wantState[slot]
+			if got.State != want[0] || got.Reason != want[1] {
+				t.Fatalf("slot %d (%q) = %+v, want %s/%q", slot, files[slot], got, want[0], want[1])
+			}
+			if want[0] == "assigned" && (len(got.Targets) != 1 || got.Targets[0].EpisodeID != 102 || got.Targets[0].RequiredPartID != 1021) {
+				t.Fatalf("slot %d targets = %+v, want E02/part 1021", slot, got.Targets)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "media")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reg := fileplace.NewRegistry()
+	if err := reg.Register("media", root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.ObserveRoot(ctx, "media"); err != nil {
+		t.Fatal(err)
+	}
+	body := "real unicode s01e02 bytes"
+	srcRel := "incoming/" + files[32]
+	if err := os.MkdirAll(filepath.Join(root, "incoming"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(srcRel)), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(body))
+	srcSHA := hex.EncodeToString(sum[:])
+	rootID, ok := reg.Default()
+	if !ok {
+		t.Fatal("no default root")
+	}
+	_, rootRev, ok := reg.Lookup(rootID)
+	if !ok {
+		t.Fatal("root lookup failed")
+	}
+	dest, err := reg.ResolveMovieDestination(ctx, rootID, rootRev, "Neutral Show/Season 01", files[32], 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(dest.RelativePath) != files[32] {
+		t.Fatalf("destination base = %q, want original name %q unrewritten", filepath.Base(dest.RelativePath), files[32])
+	}
+	var fileID int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO file (slot_id, root_key, relative_path, size_bytes) VALUES (32, 'media', ?, ?)`, dest.RelativePath, len(body))
+		if err != nil {
+			return err
+		}
+		fileID, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = queue.AdvanceOutcome(ctx, tx, 1, 32, queue.OutcomeImporting, "", queue.Placement{}, 1003)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	placed, err := fileplace.NewPlacer(reg, db).Place(ctx, fileplace.Request{
+		OperationID: 5002,
+		WorkKind:    fileplace.WorkImport,
+		FileID:      &fileID,
+		Selection:   &fileplace.SelectionBinding{SelectionID: 1, SelectionRevision: 1},
+		Source: fileplace.PathRef{
+			RootID: rootID, RootRevision: rootRev, RelativePath: srcRel,
+		},
+		Destination: fileplace.PathRef{
+			RootID: rootID, RootRevision: rootRev, RelativePath: dest.RelativePath,
+		},
+		SourceIdentity: fileplace.FileIdentity{SizeBytes: int64(len(body)), SHA256: srcSHA},
+		Mode:           fileplace.ModeAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if placed.Transfer == nil || placed.Transfer.Destination.SHA256 != srcSHA || placed.Publication == nil {
+		t.Fatalf("placed = %+v transfer=%+v, want verified receipt", placed, placed.Transfer)
+	}
+	receiptID := placed.Publication.ID
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := queue.AdvanceOutcome(ctx, tx, 1, 32, queue.OutcomeImported, "", queue.Placement{
+			OperationID: &placed.OperationID, PublicationReceiptID: &receiptID,
+			EvidenceSHA256: placed.Publication.SHA256, CheckState: "verified",
+		}, 1004); err != nil {
+			return err
+		}
+		var outcomeID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM download_outcome WHERE selected_work_id = 1 AND slot_id = 32`).Scan(&outcomeID); err != nil {
+			return err
+		}
+		if err := queue.AttestSeriesOutcome(ctx, tx, outcomeID, 1, 32, 102, 1021, &receiptID, placed.Publication.SHA256, 1005); err != nil {
+			return err
+		}
+		return identify.RecordSeriesEpisodeLink(ctx, tx, 1, 32, 102, 1021, fileID, 1, 1, 1006, receiptID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(dest.RelativePath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != body {
+		t.Fatalf("published bytes = %q, want %q", data, body)
+	}
+	if err := db.Read(ctx, func(tx *sql.Tx) error {
+		for _, slot := range slots {
+			var state, reason string
+			var targets int
+			if err := tx.QueryRowContext(ctx, `SELECT state, reason FROM series_import_member WHERE selected_work_id = 1 AND slot_id = ?`, slot).Scan(&state, &reason); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series_member_target WHERE selected_work_id = 1 AND slot_id = ?`, slot).Scan(&targets); err != nil {
+				return err
+			}
+			switch slot {
+			case 32:
+				if state != "published" || targets != 1 {
+					t.Fatalf("slot 32 state=%s targets=%d, want published/1", state, targets)
+				}
+			case 31, 35:
+				if state != "ambiguous" || targets != 0 {
+					t.Fatalf("slot %d state=%s targets=%d, want ambiguous/0", slot, state, targets)
+				}
+			default:
+				if state != "assigned" || targets != 1 {
+					t.Fatalf("slot %d state=%s targets=%d, want assigned/1", slot, state, targets)
+				}
+			}
+		}
+		var atReceipt int64
+		if err := tx.QueryRowContext(ctx, `SELECT publication_receipt_id FROM series_member_outcome_attestation WHERE outcome_id = (SELECT id FROM download_outcome WHERE selected_work_id = 1 AND slot_id = 32)`).Scan(&atReceipt); err != nil {
+			return err
+		}
+		if atReceipt != receiptID {
+			t.Fatalf("attestation receipt = %d, want real receipt %d", atReceipt, receiptID)
+		}
+		var linkedFile int64
+		if err := tx.QueryRowContext(ctx, `SELECT file_id FROM episode_file_part WHERE episode_id = 102 AND slot_id = 32`).Scan(&linkedFile); err != nil {
+			return err
+		}
+		if linkedFile != fileID {
+			t.Fatalf("episode link file = %d, want %d", linkedFile, fileID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

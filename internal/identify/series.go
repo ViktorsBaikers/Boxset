@@ -372,48 +372,51 @@ var (
 // SeriesContextClaims reads the labelled season/episode evidence from one
 // file name. A multi-episode label (S01E03E04) yields one claim per number;
 // two seasons, a repeated label or a bare number yield no claim and the
-// reason that keeps the member reviewable.
+// reason that keeps the member reviewable. Supported word-form labels in
+// other scripts and digit systems are read from a folded comparison copy
+// (see series_unicode.go); the original name bytes are never rewritten.
 func SeriesContextClaims(filename string) ([]SeriesEpisodeClaim, string) {
-	base := path.Base(filename)
-	m := seriesLabelRe.FindAllStringSubmatch(base, -1)
-	if len(m) == 0 {
-		if leadingOrdinal(base) {
-			return nil, CodeSeriesSeasonUnlabelled
-		}
-		// A lone trailing number with no season label has two meanings:
-		// episode number or part of the title. Never guess.
-		if bareTrailingNumber(base) {
-			return nil, CodeSeriesSeasonUnlabelled
-		}
-		return nil, CodeSeriesUnlabelled
-	}
+	base := seriesUnicodeFold(path.Base(filename))
 	var claims []SeriesEpisodeClaim
-	seen := map[[2]int]bool{}
-	seasons := map[int]bool{}
-	for _, g := range m {
+	for _, g := range seriesLabelRe.FindAllStringSubmatch(base, -1) {
 		season, err1 := strconv.Atoi(g[1])
 		number, err2 := strconv.Atoi(g[2])
 		if err1 != nil || err2 != nil {
 			return nil, CodeSeriesUnlabelled
 		}
-		claim := SeriesEpisodeClaim{Season: season, Number: number}
-		if seen[[2]int{season, number}] {
-			return nil, CodeSeriesDuplicateLabel
-		}
-		seen[[2]int{season, number}] = true
-		seasons[season] = true
-		claims = append(claims, claim)
+		claims = append(claims, SeriesEpisodeClaim{Season: season, Number: number})
 		if g[3] != "" {
 			extra, err := strconv.Atoi(g[3])
 			if err != nil {
 				return nil, CodeSeriesUnlabelled
 			}
-			if seen[[2]int{season, extra}] {
-				return nil, CodeSeriesDuplicateLabel
-			}
-			seen[[2]int{season, extra}] = true
 			claims = append(claims, SeriesEpisodeClaim{Season: season, Number: extra})
 		}
+	}
+	wordClaims, episodeOnly, seasonOnly := seriesUnicodeClaims(base)
+	claims = append(claims, wordClaims...)
+	if len(claims) == 0 {
+		switch {
+		case leadingOrdinal(base):
+			return nil, CodeSeriesSeasonUnlabelled
+		case seasonOnly && !episodeOnly:
+			return nil, CodeSeriesUnlabelled
+		case episodeOnly || bareTrailingNumber(base):
+			// An episode-only label or a lone trailing number has two
+			// meanings: episode number or part of the title. Never guess.
+			return nil, CodeSeriesSeasonUnlabelled
+		default:
+			return nil, CodeSeriesUnlabelled
+		}
+	}
+	seen := map[[2]int]bool{}
+	seasons := map[int]bool{}
+	for _, c := range claims {
+		if seen[[2]int{c.Season, c.Number}] {
+			return nil, CodeSeriesDuplicateLabel
+		}
+		seen[[2]int{c.Season, c.Number}] = true
+		seasons[c.Season] = true
 	}
 	if len(seasons) > 1 {
 		return nil, CodeSeriesConflictingLabels

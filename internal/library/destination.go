@@ -240,6 +240,7 @@ func (l *Library) BackfillVersions(ctx context.Context) (int64, int64, error) {
 					wantedKind, existingFlag, futureFlag := kindMovie, int64(1), int64(0)
 					if b.kind == kindSeries {
 						wantedKind = "episodes"
+						futureFlag = 1
 					}
 					if _, err := q.InsertVersionPolicy(ctx, db.InsertVersionPolicyParams{
 						SlotID: b.slotID, TitleID: b.titleID, EditionState: "unknown",
