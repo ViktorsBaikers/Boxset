@@ -144,6 +144,25 @@ func strikeFailure(ctx context.Context, tx *sql.Tx, clientID, itemID, reason str
 		// automatic re-download search.
 		policy.SkipReDownload = true
 	}
+	if handling, configured, herr := ReadAcquisitionHandling(ctx, tx); herr != nil {
+		return out, herr
+	} else if configured {
+		// An explicit handling choice governs this failure in the same
+		// transaction that records it. Unconfigured fields preserve the
+		// caller policy above; the interactive field applies only to a
+		// user-origin grab, never to an automatic one.
+		if handling.AutoRedownloadFailed != nil && !*handling.AutoRedownloadFailed {
+			policy.ReSearch = false
+		}
+		if handling.AutoRedownloadInteractiveFailures != nil && !*handling.AutoRedownloadInteractiveFailures {
+			var origin string
+			if err := tx.QueryRowContext(ctx, `SELECT origin FROM auth_execution WHERE id = ?`, executionID).Scan(&origin); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return out, err
+			} else if origin == "user_execution" {
+				policy.ReSearch = false
+			}
+		}
+	}
 	if policy.ReSearch && !policy.SkipReDownload && out.SourceID > 0 {
 		out.ReSearch = true
 		if err := enqueueResearch(ctx, tx, workID, &out, now); err != nil {

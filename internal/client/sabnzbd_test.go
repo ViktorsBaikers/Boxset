@@ -35,7 +35,7 @@ func newSABDriverServer(t *testing.T, addResponse, queueResponse string) (*httpt
 			_, _ = io.WriteString(w, `{"version":"4.0.0"}`)
 		case "queue":
 			if query.Get("name") == "delete" {
-				_, _ = io.WriteString(w, `{"status":true}`)
+				_, _ = io.WriteString(w, `{"status":true,"nzo_ids":["`+query.Get("value")+`"]}`)
 				return
 			}
 			_, _ = io.WriteString(w, queueResponse)
@@ -256,4 +256,210 @@ func TestParseMegabytes(t *testing.T) {
 			t.Fatalf("parseMegabytes(%q) = %d, %v; want ErrMalformedSize", tc.in, got, err)
 		}
 	}
+}
+
+// sabContractState is one recorded SABnzbd test server answering queue,
+// history and addfile from fixed bodies so acceptance, post-processing and
+// removal discrimination run against the real driver codec.
+type sabContractState struct {
+	mu         sync.Mutex
+	modes      []string
+	addHits    int
+	deleteVal  string
+	queue      string
+	history    string
+	add        string
+	deleteBody string
+	dropAdd    bool
+}
+
+func (s *sabContractState) server(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		q := r.URL.Query()
+		s.mu.Lock()
+		s.modes = append(s.modes, q.Get("mode"))
+		switch q.Get("mode") {
+		case "queue":
+			if q.Get("name") == "delete" {
+				s.deleteVal = q.Get("value")
+				body := s.deleteBody
+				s.mu.Unlock()
+				_, _ = io.WriteString(w, body)
+				return
+			}
+			body := s.queue
+			s.mu.Unlock()
+			_, _ = io.WriteString(w, body)
+		case "history":
+			body := s.history
+			s.mu.Unlock()
+			_, _ = io.WriteString(w, body)
+		case "addfile":
+			s.addHits++
+			drop, body := s.dropAdd, s.add
+			s.mu.Unlock()
+			if drop {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+					}
+				}
+				return
+			}
+			_, _ = io.WriteString(w, body)
+		case "version":
+			s.mu.Unlock()
+			_, _ = io.WriteString(w, `{"version":"4.4.1"}`)
+		default:
+			s.mu.Unlock()
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func (s *sabContractState) recordedModes() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.modes...)
+}
+
+func TestSABnzbdContract(t *testing.T) {
+	ctx := t.Context()
+	data := []byte("3d3d3d")
+	submit := Submission{ClientID: "usenet", Title: "Release", Protocol: ProtocolUsenet}
+
+	t.Run("inventory", func(t *testing.T) {
+		schema, err := defaultSchema(ClientSABnzbd, "sabnzbd", "4.4.1", "2")
+		if err != nil || schema.ID != "sabnzbd.sabnzbd" {
+			t.Fatalf("schema = %+v, %v", schema, err)
+		}
+		byField := map[string]FieldSchema{}
+		for _, f := range schema.Fields {
+			byField[f.Field] = f
+		}
+		if f := byField["apiKey"]; !f.Secret || !f.Required {
+			t.Fatalf("apiKey field = %+v, want secret+required", f)
+		}
+		if _, ok := byField["category"]; !ok {
+			t.Fatalf("schema fields = %+v, want category retained", schema.Fields)
+		}
+		for _, name := range []string{"removeCompletedDownloads", "removeFailedDownloads"} {
+			if f, ok := byField[name]; !ok || !f.Nullable {
+				t.Fatalf("%s field = %+v, %v, want nullable", name, f, ok)
+			}
+		}
+	})
+
+	t.Run("failedhistory", func(t *testing.T) {
+		// status:true plus an ID can be a fail-to-history acceptance: the
+		// ID is real acceptance, the history row is the failure truth.
+		st := &sabContractState{
+			queue:   `{"queue":{"slots":[]}}`,
+			history: `{"history":{"slots":[{"nzo_id":"nzo-9","name":"Release","status":"Failed","storage":"","bytes":42}]}}`,
+			add:     `{"status":true,"nzo_ids":["nzo-9"]}`,
+		}
+		driver := newSABDriver(t, st.server(t), map[string][]byte{"apiKey": []byte("key")})
+		ref, err := driver.Add(ctx, submit, nzbArtifact(data))
+		if err != nil || ref.ItemID != "nzo-9" {
+			t.Fatalf("add = %+v, %v", ref, err)
+		}
+		obs, err := driver.Observe(ctx)
+		if err != nil || len(obs) != 1 || obs[0].State != ItemFailed || obs[0].Reason != "client_failed" || obs[0].ContentPath != "" {
+			t.Fatalf("observe = %+v, %v, want one failed observation", obs, err)
+		}
+	})
+
+	t.Run("postprocessing", func(t *testing.T) {
+		st := &sabContractState{
+			queue: `{"queue":{"slots":[]}}`,
+			history: `{"history":{"slots":[` +
+				`{"nzo_id":"nzo-pp","name":"PP","status":"Extracting","storage":"","bytes":10},` +
+				`{"nzo_id":"nzo-done","name":"Done","status":"Completed","storage":"/srv/complete/Done","bytes":20},` +
+				`{"nzo_id":"nzo-nostore","name":"NoStore","status":"Completed","storage":"","bytes":30}]}}`,
+		}
+		driver := newSABDriver(t, st.server(t), map[string][]byte{"apiKey": []byte("key")})
+		obs, err := driver.Observe(ctx)
+		if err != nil || len(obs) != 3 {
+			t.Fatalf("observe = %+v, %v", obs, err)
+		}
+		if obs[0].State != ItemDownloading || obs[0].Reason != "postprocessing" || obs[0].ContentPath != "" {
+			t.Fatalf("postproc obs = %+v, want downloading/postprocessing, no path", obs[0])
+		}
+		if obs[1].State != ItemCompleted || obs[1].ContentPath != "/srv/complete/Done" {
+			t.Fatalf("completed obs = %+v, want completed with storage path", obs[1])
+		}
+		if obs[2].State != ItemDownloading || obs[2].Reason != "postprocessing" {
+			t.Fatalf("completed-without-storage obs = %+v, want not completed", obs[2])
+		}
+		for _, mode := range st.recordedModes() {
+			if mode == "get_files" {
+				t.Fatalf("observe modes = %v, transport file list must never be consulted", st.recordedModes())
+			}
+		}
+	})
+
+	t.Run("dedupe", func(t *testing.T) {
+		// Same nzo_id in queue and history (still queued, history already
+		// terminal from a later read): one observation, queue copy wins.
+		st := &sabContractState{
+			queue:   `{"queue":{"slots":[{"nzo_id":"nzo-1","filename":"Release","mb":"1.0","status":"Downloading"}]}}`,
+			history: `{"history":{"slots":[{"nzo_id":"nzo-1","name":"Release","status":"Completed","storage":"/srv/Release","bytes":1048576}]}}`,
+		}
+		driver := newSABDriver(t, st.server(t), map[string][]byte{"apiKey": []byte("key")})
+		obs, err := driver.Observe(ctx)
+		if err != nil || len(obs) != 1 || obs[0].State != ItemDownloading {
+			t.Fatalf("observe = %+v, %v, want one downloading observation", obs, err)
+		}
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+			ok   bool
+		}{
+			{"removed", `{"status":true,"nzo_ids":["nzo-2"]}`, true},
+			{"refused", `{"status":false,"error":"No such item"}`, false},
+			{"otherid", `{"status":true,"nzo_ids":["nzo-other"]}`, false},
+			{"empty", `{"status":true,"nzo_ids":[]}`, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				st := &sabContractState{queue: `{"queue":{"slots":[]}}`, deleteBody: tc.body}
+				driver := newSABDriver(t, st.server(t), map[string][]byte{"apiKey": []byte("key")})
+				err := driver.Remove(ctx, ItemRef{ClientID: "usenet", ItemID: "nzo-2"})
+				if tc.ok && err != nil {
+					t.Fatalf("remove = %v, want nil", err)
+				}
+				if !tc.ok && !errors.Is(err, ErrSABRefused) {
+					t.Fatalf("remove = %v, want ErrSABRefused", err)
+				}
+				st.mu.Lock()
+				got := st.deleteVal
+				st.mu.Unlock()
+				if got != "nzo-2" {
+					t.Fatalf("delete value = %q, want exactly the targeted id", got)
+				}
+			})
+		}
+	})
+
+	t.Run("unknown-no-resend", func(t *testing.T) {
+		// A dropped addfile connection is unknown: exactly one physical
+		// send, no blind second submit from the driver.
+		st := &sabContractState{queue: `{"queue":{"slots":[]}}`, dropAdd: true}
+		driver := newSABDriver(t, st.server(t), map[string][]byte{"apiKey": []byte("key")})
+		if _, err := driver.Add(ctx, submit, nzbArtifact(data)); err == nil {
+			t.Fatal("add over dropped connection = nil, want error")
+		}
+		st.mu.Lock()
+		hits := st.addHits
+		st.mu.Unlock()
+		if hits != 1 {
+			t.Fatalf("addfile hits = %d, want exactly 1 (no blind resend)", hits)
+		}
+	})
 }

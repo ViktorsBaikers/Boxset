@@ -16,6 +16,7 @@ type Service struct {
 	records []Record
 	routes  []Route
 	reasons []Reason
+	streams *StreamRegistry
 }
 
 // NewService loads and validates the embedded manifest, route join
@@ -29,7 +30,7 @@ func NewService() (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Service{records: records, routes: Routes(records), reasons: reasons}, nil
+	return &Service{records: records, routes: Routes(records), reasons: reasons, streams: NewStreamRegistry(nil)}, nil
 }
 
 // Records returns the finite manifest records.
@@ -40,6 +41,11 @@ func (s *Service) Routes() []Route { return s.routes }
 
 // Reasons returns the finite reason registry.
 func (s *Service) Reasons() []Reason { return s.reasons }
+
+// Streams returns the service-level live-media stream registry.
+// Its check is nil: the guard rechecks authority at admission and
+// the registry enforces revoke/drain from that point.
+func (s *Service) Streams() *StreamRegistry { return s.streams }
 
 // Resolve returns every record matching the exact method+path.
 func (s *Service) Resolve(method, path string) []Record {

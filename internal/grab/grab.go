@@ -341,6 +341,9 @@ func (s *Service) Grab(ctx context.Context, actor auth.Actor, req Request) (Rece
 	if magnet == "" && artifact.Open == nil {
 		return Receipt{}, ErrArtifactUnavailable
 	}
+	if err := admitArtifact(ctx, kind, manifest, magnet, artifact); err != nil {
+		return Receipt{}, err
+	}
 	if blocked, err := s.blocked(ctx, retained, manifest, magnet); err != nil {
 		return Receipt{}, err
 	} else if blocked {
@@ -1103,8 +1106,8 @@ func (s *Service) prepare(ctx context.Context, release Release) (client.Artifact
 		if result.Magnet == "" {
 			return client.Artifact{}, decode.Manifest{}, "", "", nil, ErrArtifactUnavailable
 		}
-		if len(result.Magnet) > maxMagnetLocator {
-			return client.Artifact{}, decode.Manifest{}, "", "", nil, indexer.ErrArtifactInvalid
+		if err := validateMagnet(result.Magnet); err != nil {
+			return client.Artifact{}, decode.Manifest{}, "", "", nil, err
 		}
 		return client.Artifact{}, decode.Manifest{Kind: "magnet", SHA256: sha256String(result.Magnet)}, result.Magnet, "magnet", nil, nil
 	}
@@ -1123,8 +1126,8 @@ func (s *Service) prepare(ctx context.Context, release Release) (client.Artifact
 	}
 	if result.Magnet != "" {
 		writer.Cleanup()
-		if len(result.Magnet) > maxMagnetLocator {
-			return client.Artifact{}, decode.Manifest{}, "", "", nil, indexer.ErrArtifactInvalid
+		if err := validateMagnet(result.Magnet); err != nil {
+			return client.Artifact{}, decode.Manifest{}, "", "", nil, err
 		}
 		return client.Artifact{}, decode.Manifest{Kind: "magnet", SHA256: sha256String(result.Magnet)}, result.Magnet, "magnet", nil, nil
 	}

@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"github.com/ViktorsBaikers/Boxset/internal/store"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -115,5 +116,53 @@ func TestPingLifecycleCue(t *testing.T) {
 			!slices.Contains(enum, w.Header().Get("X-Boxset-State")) {
 			t.Errorf("state %s: %d %q Cache-Control %q X-Boxset-State %q", st, w.Code, w.Body.String(), w.Header().Get("Cache-Control"), w.Header().Get("X-Boxset-State"))
 		}
+	}
+}
+
+// TestHouseholdModuleDurableAcrossRestart proves Attach wires the
+// durable household participant: a stop survives reopening the store
+// under a fresh Server, instead of resetting to enabled in memory.
+func TestHouseholdModuleDurableAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.db")
+	db, err := store.Open(t.Context(), path, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Attach(Backend{DB: db, SchemaVersion: 4, Version: "test"})
+	if got := srv.HouseholdModuleState(); got.State != "enabled" {
+		t.Fatalf("initial household state = %+v, want enabled", got)
+	}
+	if got := srv.StopHousehold(); got.State != "disabled" {
+		t.Fatalf("stopped household state = %+v, want disabled", got)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := store.Open(t.Context(), path, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	restarted, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.Attach(Backend{DB: reopened, SchemaVersion: 4, Version: "test"})
+	if got := restarted.HouseholdModuleState(); got.State != "disabled" {
+		t.Fatalf("restarted household state = %+v, want disabled", got)
+	}
+
+	bare, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bare.HouseholdModuleState(); got.State != "enabled" {
+		t.Fatalf("storeless household state = %+v, want enabled", got)
 	}
 }

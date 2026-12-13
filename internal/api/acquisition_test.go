@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ViktorsBaikers/Boxset/internal/client"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -801,4 +802,53 @@ func TestM06PullHTTP(t *testing.T) {
 	if calls := manager.calls.Load(); calls != 5 {
 		t.Fatalf("denied requests reached the manager: %d GETs", calls)
 	}
+}
+
+// TestAcquisitionContract proves the SABnzbd arm reaches the HTTP contract:
+// its schema inventory (masked apiKey, category, nullable removal flags) is
+// served for kind=sabnzbd and a create saves that kind without echoing the
+// credential.
+func TestAcquisitionContract(t *testing.T) {
+	t.Run("sabnzbd", func(t *testing.T) {
+		digest := strings.Repeat("a", 64)
+		svc := &clientFake{
+			schema: ClientSchema{ID: "sabnzbd.sabnzbd", Revision: 1, Digest: digest, Implementation: "sabnzbd", Version: "4.4.1", APIVersion: "2",
+				Fields: []ClientField{
+					{Field: "apiKey", Type: "text", Required: true, Masked: true},
+					{Field: "category", Type: "text"},
+					{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
+					{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},
+				}},
+			view: ClientView{
+				ID: "usenet", Revision: 1, Kind: "sabnzbd", Name: "Usenet", Enabled: true,
+				Protocol: "usenet", Priority: 5, Implementation: "sabnzbd", Version: "4.4.1", APIVersion: "2",
+				OriginScheme: "https", OriginHost: "127.0.0.1", OriginPort: 8080, Category: "tv",
+				Credentials: []string{"apiKey"},
+			},
+		}
+		mux := http.NewServeMux()
+		New(mux, svc)
+		manage := []string{auth.RightProvidersManage}
+
+		w := settingsRequest(t, mux, "GET", "/settings/clients/schema?kind=sabnzbd", "", manage, "cookie")
+		body := w.Body.String()
+		if w.Code != http.StatusOK || !strings.Contains(body, `"id":"sabnzbd.sabnzbd"`) ||
+			!strings.Contains(body, `"field":"apiKey"`) || !strings.Contains(body, `"masked":true`) ||
+			!strings.Contains(body, `"field":"category"`) {
+			t.Fatalf("sabnzbd schema = %d %s", w.Code, body)
+		}
+
+		const key = "sab-secret-key"
+		create := `{"clientId":"usenet","requestId":"` + strings.Repeat("d", 32) + `","kind":"sabnzbd","implementation":"sabnzbd","version":"4.4.1","apiVersion":"2","schemaRevision":1,"schemaDigest":"` + digest + `","fields":["name","originScheme","originHost","originPort","category"],"values":{"name":"Usenet","originScheme":"https","originHost":"127.0.0.1","originPort":8080,"category":"tv"},"secrets":[{"field":"apiKey","action":"replace","value":"` + key + `"}]}`
+		w = settingsRequest(t, mux, "POST", "/settings/clients", create, manage, "cookie")
+		if w.Code != http.StatusCreated {
+			t.Fatalf("sabnzbd create = %d %s", w.Code, w.Body.String())
+		}
+		if svc.save.Kind != client.ClientSABnzbd || svc.save.Implementation != "sabnzbd" || svc.save.Version != "4.4.1" {
+			t.Fatalf("saved kind = %s/%s/%s, want sabnzbd arm", svc.save.Kind, svc.save.Implementation, svc.save.Version)
+		}
+		if strings.Contains(w.Body.String(), key) {
+			t.Fatal("sabnzbd create echoed the api key")
+		}
+	})
 }

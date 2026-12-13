@@ -202,24 +202,49 @@ func (s *SABnzbd) Observe(ctx context.Context) ([]ItemObservation, error) {
 	if err := json.Unmarshal([]byte(response.Body), &parsed); err != nil {
 		return nil, fmt.Errorf("client: sabnzbd history: %w", err)
 	}
+	seen := make(map[string]bool, len(queued))
 	out := make([]ItemObservation, 0, len(queued)+len(parsed.History.Slots))
 	for _, member := range queued {
+		seen[member.ItemID] = true
 		out = append(out, ItemObservation{ItemRef: member.ItemRef, Name: member.Name, SizeBytes: member.SizeBytes, State: ItemDownloading})
 	}
 	for _, slot := range parsed.History.Slots {
-		state, reason := ItemDownloading, ""
-		switch slot.Status {
-		case "Completed":
-			state = ItemCompleted
-		case "Failed":
-			state, reason = ItemFailed, "client_failed"
+		// One identity, one observation: a queued slot already reported
+		// above stays in progress this poll even if the history page
+		// (read after the queue) already shows its terminal state.
+		if slot.NZOID == "" || seen[slot.NZOID] {
+			continue
 		}
+		seen[slot.NZOID] = true
+		state, reason := sabHistoryState(slot)
 		out = append(out, ItemObservation{
 			ItemRef: ItemRef{ClientID: s.cfg.ID, ItemID: slot.NZOID}, Name: slot.Name,
 			SizeBytes: slot.Bytes, State: state, Reason: reason, ContentPath: slot.Storage,
 		})
 	}
 	return out, nil
+}
+
+// sabHistoryState normalizes one SABnzbd history slot. The history page
+// mixes active post-processing slots (status Extracting/Moving/Verifying/
+// Repairing/Running/QuickCheck, empty storage) with persisted terminal
+// rows. Only a Completed row carrying its final storage path is completed;
+// anything still post-processing stays downloading with that reason, never
+// completed on transport evidence alone.
+func sabHistoryState(slot sabHistorySlot) (ItemState, string) {
+	switch slot.Status {
+	case "Completed":
+		if slot.Storage != "" {
+			return ItemCompleted, ""
+		}
+		return ItemDownloading, "postprocessing"
+	case "Failed":
+		return ItemFailed, "client_failed"
+	case "Extracting", "Moving", "Verifying", "Repairing", "Running", "QuickCheck", "Queued":
+		return ItemDownloading, "postprocessing"
+	default:
+		return ItemDownloading, ""
+	}
 }
 
 // Artifact is one validated spool source a client upload consumes. Open returns

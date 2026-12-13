@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -172,17 +173,36 @@ func (s *SABnzbd) Locate(ctx context.Context, ref ItemRef) (SelectedMember, erro
 	return SelectedMember{}, ErrItemNotFound
 }
 
+type sabRemoveResponse struct {
+	Status bool     `json:"status"`
+	NZOIDs []string `json:"nzo_ids"`
+}
+
+// Remove deletes exactly one queued job. SABnzbd answers status
+// bool(removed) with the removed IDs; a refusal (status false, or the
+// requested ID absent from the removed list) is ErrSABRefused, never a
+// silent success. Bulk values ("all") are never sent from here.
 func (s *SABnzbd) Remove(ctx context.Context, ref ItemRef) error {
 	if ref.ClientID != s.cfg.ID || ref.ItemID == "" {
 		return ErrItemNotFound
 	}
-	_, err := s.http.Do(ctx, outbound.Op{
+	response, err := s.http.Do(ctx, outbound.Op{
 		Name:   "sabnzbd.delete",
 		Target: s.target(),
 		Method: http.MethodPost,
 		URL:    s.api("queue", url.Values{"name": {"delete"}, "value": {ref.ItemID}}),
 	}, nil)
-	return err
+	if err != nil {
+		return err
+	}
+	var parsed sabRemoveResponse
+	if err := json.Unmarshal([]byte(response.Body), &parsed); err != nil {
+		return fmt.Errorf("client: sabnzbd delete: %w", err)
+	}
+	if !parsed.Status || !slices.Contains(parsed.NZOIDs, ref.ItemID) {
+		return ErrSABRefused
+	}
+	return nil
 }
 
 // ErrMalformedSize: a SABnzbd slot size is not a bounded non-negative

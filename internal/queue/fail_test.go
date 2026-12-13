@@ -779,3 +779,128 @@ func TestFailureD06(t *testing.T) {
 		t.Fatalf("D06 intent carries a removal before genuine acceptance: %v", removal)
 	}
 }
+
+func saveHandling(t *testing.T, f queueFixture, expected int64, patch AcquisitionHandlingPatch) AcquisitionHandlingSettings {
+	t.Helper()
+	var out AcquisitionHandlingSettings
+	err := f.db.Write(t.Context(), func(tx *sql.Tx) error {
+		var err error
+		out, err = SaveAcquisitionHandling(t.Context(), tx, expected, patch, 5000)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestAcquisitionHandling(t *testing.T) {
+	t.Run("three fields save independently with CAS and sibling preservation", func(t *testing.T) {
+		f := newQueueFixture(t)
+		var configured bool
+		if err := f.db.Read(t.Context(), func(tx *sql.Tx) error {
+			_, cfg, err := ReadAcquisitionHandling(t.Context(), tx)
+			configured = cfg
+			return err
+		}); err != nil || configured {
+			t.Fatalf("unconfigured read = %v configured=%v, want not configured", err, configured)
+		}
+		got := saveHandling(t, f, 0, AcquisitionHandlingPatch{CompletedHandling: new(false)})
+		if got.Revision != 1 || got.CompletedHandling == nil || *got.CompletedHandling ||
+			got.AutoRedownloadFailed != nil || got.AutoRedownloadInteractiveFailures != nil {
+			t.Fatalf("create = %+v", got)
+		}
+		if got.ProvenanceDigest == "" || got.ProvenanceDigest != AcquisitionHandlingDigest(got) {
+			t.Fatalf("provenance digest = %q", got.ProvenanceDigest)
+		}
+		got = saveHandling(t, f, 1, AcquisitionHandlingPatch{AutoRedownloadFailed: new(true)})
+		if got.Revision != 2 || got.CompletedHandling == nil || *got.CompletedHandling ||
+			got.AutoRedownloadFailed == nil || !*got.AutoRedownloadFailed {
+			t.Fatalf("sibling patch = %+v, want completed preserved false", got)
+		}
+		staleErr := f.db.Write(t.Context(), func(tx *sql.Tx) error {
+			_, err := SaveAcquisitionHandling(t.Context(), tx, 1, AcquisitionHandlingPatch{AutoRedownloadInteractiveFailures: new(false)}, 5000)
+			return err
+		})
+		if !errors.Is(staleErr, ErrHandlingConflict) {
+			t.Fatalf("stale CAS = %v, want ErrHandlingConflict", staleErr)
+		}
+		got = saveHandling(t, f, 2, AcquisitionHandlingPatch{AutoRedownloadInteractiveFailures: new(false)})
+		if got.Revision != 3 || got.AutoRedownloadInteractiveFailures == nil || *got.AutoRedownloadInteractiveFailures ||
+			got.CompletedHandling == nil || *got.CompletedHandling {
+			t.Fatalf("interactive patch = %+v", got)
+		}
+	})
+
+	pollFailure := func(t *testing.T, setup func(t *testing.T, f queueFixture)) (FailureResult, int) {
+		t.Helper()
+		f := newQueueFixture(t)
+		setup(t, f)
+		machine := NewMachine(f.db)
+		machine.Now = func() time.Time { return time.Unix(3000, 0) }
+		var searches int
+		machine.Search = func(context.Context, int64, string) error { searches++; return nil }
+		machine.Failure = FailurePolicy{ReSearch: true}
+		report, err := machine.Poll(t.Context(), "cinema", fixedPoller{items: failedObservation("stalledDL")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Failures) != 1 {
+			t.Fatalf("report = %+v", report)
+		}
+		return report.Failures[0], searches
+	}
+
+	t.Run("auto redownload off suppresses re-search but keeps the strike", func(t *testing.T) {
+		failure, searches := pollFailure(t, func(t *testing.T, f queueFixture) {
+			saveHandling(t, f, 0, AcquisitionHandlingPatch{AutoRedownloadFailed: new(false)})
+		})
+		if !failure.Strike || failure.ReSearch || searches != 0 {
+			t.Fatalf("failure = %+v searches=%d, want strike without search", failure, searches)
+		}
+	})
+	t.Run("interactive failures off suppresses re-search for a user grab only", func(t *testing.T) {
+		failure, searches := pollFailure(t, func(t *testing.T, f queueFixture) {
+			saveHandling(t, f, 0, AcquisitionHandlingPatch{
+				AutoRedownloadFailed:              new(true),
+				AutoRedownloadInteractiveFailures: new(false),
+			})
+		})
+		if failure.ReSearch || searches != 0 {
+			t.Fatalf("user failure = %+v searches=%d, want no search", failure, searches)
+		}
+		failure, searches = pollFailure(t, func(t *testing.T, f queueFixture) {
+			saveHandling(t, f, 0, AcquisitionHandlingPatch{
+				AutoRedownloadFailed:              new(true),
+				AutoRedownloadInteractiveFailures: new(false),
+			})
+			if err := f.db.Write(t.Context(), func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(t.Context(), `UPDATE auth_execution SET origin = 'client_policy', subject_kind = 'client_policy',
+					subject_user_id = NULL, credential_kind = NULL, credential_revision = NULL, permission_revision = NULL,
+					identity_config_revision = NULL, accepted_rights = '[]', operation_kind = 'client_remove', resource_kind = 'client_item',
+					client_policy_client_id = 'cinema', client_policy_config_revision = 1, client_policy_revision = 1,
+					client_policy_branch = 'failed' WHERE id = 1`)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if !failure.ReSearch || searches != 1 {
+			t.Fatalf("automatic failure = %+v searches=%d, want one search", failure, searches)
+		}
+	})
+	t.Run("completed handling off changes neither poll nor failure handling", func(t *testing.T) {
+		failure, searches := pollFailure(t, func(t *testing.T, f queueFixture) {
+			saveHandling(t, f, 0, AcquisitionHandlingPatch{CompletedHandling: new(false)})
+		})
+		if !failure.Strike || !failure.ReSearch || searches != 1 {
+			t.Fatalf("failure = %+v searches=%d, want landed research preserved", failure, searches)
+		}
+	})
+	t.Run("unconfigured handling preserves the landed caller policy", func(t *testing.T) {
+		failure, searches := pollFailure(t, func(t *testing.T, f queueFixture) {})
+		if !failure.ReSearch || searches != 1 {
+			t.Fatalf("failure = %+v searches=%d, want landed research preserved", failure, searches)
+		}
+	})
+}

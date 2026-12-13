@@ -291,6 +291,16 @@ func (s *Server) Attach(b Backend) {
 	if b.Refresh == nil && b.Artwork != nil {
 		b.Refresh = media.NewRefreshService(b.Artwork)
 	}
+	if b.DB != nil {
+		lc := requests.NewDurableLifecycle(b.DB)
+		if err := lc.Install(context.Background()); err != nil {
+			if b.Log != nil {
+				b.Log.Warn("household module not installed", "reason", "household_module_install_failed")
+			}
+		} else {
+			s.householdModule.Store(lc)
+		}
+	}
 	input := auth.BypassConfig{
 		Enabled:        len(b.LocalBypass) > 0,
 		LocalBypass:    b.LocalBypass,
@@ -634,14 +644,25 @@ func (s *Server) EnableHousehold() requests.ModuleState {
 	return s.householdLifecycle().EnableHousehold()
 }
 
-// householdLifecycle is the one installed household participant,
-// created on first use so a Server built without Attach still
-// reports its enabled state honestly.
+// householdLifecycle is the one installed household participant.
+// Attach installs the durable participant when a store is attached;
+// this lazy path covers a Server used before Attach completes. With
+// no store it stays in-memory, as before persistence existed; with a
+// store a failed Install returns the uninstalled durable participant
+// (its transitions still persist) rather than an enabled in-memory one.
 func (s *Server) householdLifecycle() *requests.Lifecycle {
 	if l := s.householdModule.Load(); l != nil {
 		return l
 	}
-	l := requests.NewLifecycle()
+	var l *requests.Lifecycle
+	if b := s.backend.Load(); b != nil && b.DB != nil {
+		l = requests.NewDurableLifecycle(b.DB)
+		if err := l.Install(context.Background()); err != nil {
+			return l
+		}
+	} else {
+		l = requests.NewLifecycle()
+	}
 	if s.householdModule.CompareAndSwap(nil, l) {
 		return l
 	}

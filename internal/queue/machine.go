@@ -6,7 +6,9 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -32,6 +34,149 @@ const (
 // ErrPollBusy: another poll of the same client is running. The caller records
 // the coalesced request and does not start a second external call.
 var ErrPollBusy = errors.New("queue: poll already running")
+
+// ErrHandlingConflict: a handling save named a stale revision.
+var ErrHandlingConflict = errors.New("queue: handling_conflict")
+
+// AcquisitionHandlingSettings is the one acquisition_handling_config row
+// (00037). A nil field is unconfigured: no owner choice exists yet, so the
+// landed caller policies stay in force rather than a default invented here.
+// An explicit false governs; an explicit true confirms the landed path.
+type AcquisitionHandlingSettings struct {
+	Revision                          int64  `json:"revision"`
+	CompletedHandling                 *bool  `json:"completedHandling,omitempty"`
+	AutoRedownloadFailed              *bool  `json:"autoRedownloadFailed,omitempty"`
+	AutoRedownloadInteractiveFailures *bool  `json:"autoRedownloadInteractiveFailures,omitempty"`
+	ProvenanceDigest                  string `json:"provenanceDigest"`
+	UpdatedAt                         int64  `json:"updatedAt"`
+}
+
+// AcquisitionHandlingPatch carries one save: a nil field preserves the
+// stored value, a non-nil field replaces only that field.
+type AcquisitionHandlingPatch struct {
+	CompletedHandling                 *bool
+	AutoRedownloadFailed              *bool
+	AutoRedownloadInteractiveFailures *bool
+}
+
+func handlingField(v *bool) string {
+	switch {
+	case v == nil:
+		return "null"
+	case *v:
+		return "true"
+	default:
+		return "false"
+	}
+}
+
+// AcquisitionHandlingDigest digests the three stored choices, so a row can
+// be checked against the exact handling it claims to carry.
+func AcquisitionHandlingDigest(s AcquisitionHandlingSettings) string {
+	sum := sha256.Sum256([]byte("acquisition-handling|" + handlingField(s.CompletedHandling) + "|" +
+		handlingField(s.AutoRedownloadFailed) + "|" + handlingField(s.AutoRedownloadInteractiveFailures)))
+	return hex.EncodeToString(sum[:])
+}
+
+const handlingColumns = `revision, completed_handling, auto_redownload_failed,
+	auto_redownload_interactive_failures, provenance_digest, updated_at`
+
+func scanHandling(row interface{ Scan(...any) error }) (AcquisitionHandlingSettings, error) {
+	var s AcquisitionHandlingSettings
+	var completed, autoFailed, autoInteractive sql.NullInt64
+	err := row.Scan(&s.Revision, &completed, &autoFailed, &autoInteractive, &s.ProvenanceDigest, &s.UpdatedAt)
+	if err != nil {
+		return s, err
+	}
+	for _, f := range []struct {
+		dst **bool
+		src sql.NullInt64
+	}{{&s.CompletedHandling, completed}, {&s.AutoRedownloadFailed, autoFailed}, {&s.AutoRedownloadInteractiveFailures, autoInteractive}} {
+		if f.src.Valid {
+			v := f.src.Int64 != 0
+			*f.dst = &v
+		}
+	}
+	return s, nil
+}
+
+func nullBool(v *bool) sql.NullInt64 {
+	if v == nil {
+		return sql.NullInt64{}
+	}
+	if *v {
+		return sql.NullInt64{Int64: 1, Valid: true}
+	}
+	return sql.NullInt64{Int64: 0, Valid: true}
+}
+
+// ReadAcquisitionHandling reads the handling row in tx; configured is false
+// when no owner has saved one yet.
+func ReadAcquisitionHandling(ctx context.Context, tx *sql.Tx) (AcquisitionHandlingSettings, bool, error) {
+	s, err := scanHandling(tx.QueryRowContext(ctx,
+		`SELECT `+handlingColumns+` FROM acquisition_handling_config WHERE id = 1`))
+	if errors.Is(err, sql.ErrNoRows) {
+		return AcquisitionHandlingSettings{}, false, nil
+	}
+	return s, err == nil, err
+}
+
+// SaveAcquisitionHandling applies one patch under a compare-and-swap on the
+// expected revision (0 inserts revision 1). Omitted fields preserve their
+// stored values; the provenance digest is computed here, never by a caller.
+func SaveAcquisitionHandling(ctx context.Context, tx *sql.Tx, expectedRevision int64, patch AcquisitionHandlingPatch, now int64) (AcquisitionHandlingSettings, error) {
+	if expectedRevision < 0 || now < 0 {
+		return AcquisitionHandlingSettings{}, fmt.Errorf("%w: handling revision and time", ErrHandlingConflict)
+	}
+	current, configured, err := ReadAcquisitionHandling(ctx, tx)
+	if err != nil {
+		return AcquisitionHandlingSettings{}, err
+	}
+	next := current
+	if patch.CompletedHandling != nil {
+		next.CompletedHandling = patch.CompletedHandling
+	}
+	if patch.AutoRedownloadFailed != nil {
+		next.AutoRedownloadFailed = patch.AutoRedownloadFailed
+	}
+	if patch.AutoRedownloadInteractiveFailures != nil {
+		next.AutoRedownloadInteractiveFailures = patch.AutoRedownloadInteractiveFailures
+	}
+	next.ProvenanceDigest = AcquisitionHandlingDigest(next)
+	next.UpdatedAt = now
+	if !configured {
+		if expectedRevision != 0 {
+			return AcquisitionHandlingSettings{}, fmt.Errorf("%w: handling unconfigured at revision %d", ErrHandlingConflict, expectedRevision)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO acquisition_handling_config
+			(id, revision, completed_handling, auto_redownload_failed,
+			 auto_redownload_interactive_failures, provenance_digest, updated_at)
+			VALUES (1, 1, ?, ?, ?, ?, ?)`,
+			nullBool(next.CompletedHandling), nullBool(next.AutoRedownloadFailed),
+			nullBool(next.AutoRedownloadInteractiveFailures), next.ProvenanceDigest, now); err != nil {
+			return AcquisitionHandlingSettings{}, fmt.Errorf("%w: handling exists: %v", ErrHandlingConflict, err)
+		}
+		next.Revision = 1
+		return next, nil
+	}
+	if current.Revision != expectedRevision {
+		return AcquisitionHandlingSettings{}, fmt.Errorf("%w: stale handling revision %d", ErrHandlingConflict, expectedRevision)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE acquisition_handling_config SET
+		revision = revision + 1, completed_handling = ?, auto_redownload_failed = ?,
+		auto_redownload_interactive_failures = ?, provenance_digest = ?, updated_at = ?
+		WHERE id = 1 AND revision = ?`,
+		nullBool(next.CompletedHandling), nullBool(next.AutoRedownloadFailed),
+		nullBool(next.AutoRedownloadInteractiveFailures), next.ProvenanceDigest, now, expectedRevision)
+	if err != nil {
+		return AcquisitionHandlingSettings{}, err
+	}
+	if moved, _ := res.RowsAffected(); moved != 1 {
+		return AcquisitionHandlingSettings{}, fmt.Errorf("%w: stale handling revision %d", ErrHandlingConflict, expectedRevision)
+	}
+	next.Revision++
+	return next, nil
+}
 
 // PollReport is one poll's bounded result.
 type PollReport struct {
