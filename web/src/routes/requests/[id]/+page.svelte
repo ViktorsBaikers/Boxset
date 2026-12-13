@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import { ApiError, getRequest, session } from '../../../lib/api';
 	import RequestReview from '../../../lib/requests/RequestReview.svelte';
+	import StandingScope from '../../../lib/requests/StandingScope.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -46,7 +47,10 @@
 	{:else if detail.isError}
 		<Status tone="fault">{m.requests_error()}</Status>
 	{:else if detail.data}
-		<RequestReview request={detail.data} />
+		<span class="flex flex-col gap-6">
+			<RequestReview request={detail.data} />
+			<StandingScope request={detail.data} />
+		</span>
 	{/if}
 	<a class="text-control text-ink underline" href={resolve('/requests')}>{m.requests_back()}</a>
 </main>

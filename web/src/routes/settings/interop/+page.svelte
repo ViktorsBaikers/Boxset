@@ -3,6 +3,7 @@
 	import { ApiError, session } from '../../../lib/api';
 	import Source from '../../../lib/interop/source.svelte';
 	import Manager from '../../../lib/interop/manager.svelte';
+	import Membership from '../../../lib/interop/sync_membership.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -37,5 +38,6 @@
 	{:else}
 		<Source editable={canRead} {canPreview} />
 		<Manager editable={canRead} />
+		<Membership editable={canRead} />
 	{/if}
 </main>

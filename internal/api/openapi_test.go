@@ -637,6 +637,12 @@ var expected = map[string]struct {
 	"PATCH /api/v1/interop/sync/{id}": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
 		"400": {"body_invalid", "query_invalid"}, "401": {"credential_invalid", "unauthenticated"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"manager_conflict", "preview_stale", "revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"POST /api/v1/interop/sync/membership/preview": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"preview_stale", "revision_conflict"}, "413": {"body_too_large"}, "422": {"source_unsupported", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "recovering"},
+	}},
+	"POST /api/v1/interop/sync/membership": {ClassPrincipal, auth.RightLibraryManage, "202", map[string][]string{
+		"400": {"body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"preview_stale", "revision_conflict"}, "413": {"body_too_large"}, "422": {"source_unsupported", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "recovering"},
+	}},
 	"GET /api/v1/system/updates": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},

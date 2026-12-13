@@ -141,8 +141,11 @@ type Backend struct {
 	// ManagerSender is the bound declared-manager corrective writer. Nil
 	// means no writer is bound: manager correction stops truthfully.
 	ManagerSender interop.CorrectionSender
-	Connections   *connections.Service
-	Interop       *interop.Service
+	// MembershipSender is the bound remote membership writer. Nil means
+	// no sender is bound: membership push stops truthfully, sending 0.
+	MembershipSender interop.MembershipRemoteSender
+	Connections      *connections.Service
+	Interop          *interop.Service
 	// Outbound is the shared outbound client the update checker spends.
 	// Nil means honest unavailable, never a direct fetch.
 	Outbound *outbound.Client

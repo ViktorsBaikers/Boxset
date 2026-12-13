@@ -97,6 +97,12 @@ type ManagerService interface {
 	InteropSyncConfig(ctx context.Context, actor auth.Actor, id string, patch interop.SyncConfigPatch) (interop.ManagerScope, error)
 }
 
+// MembershipSyncService is the membership/monitoring reconcile capability.
+type MembershipSyncService interface {
+	InteropPreviewMembershipSync(ctx context.Context, actor auth.Actor, in interop.MembershipPreviewInput) (interop.MembershipPreview, error)
+	InteropExecuteMembershipSync(ctx context.Context, actor auth.Actor, in interop.MembershipExecuteInput) (interop.MembershipOperation, error)
+}
+
 // operation is the documented contract of one operation: its guard class and
 // right, the error codes each status may carry, whether its response outlives the
 // request read and its typed registration.
@@ -237,6 +243,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, connectionsOperations(h)...)
 	ops = append(ops, interopSourceOperations(h)...)
 	ops = append(ops, interopManagerOperations(h)...)
+	ops = append(ops, interopSyncMembershipOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
 	ops = append(ops, requestOperations(h)...)
 	ops = append(ops, everydayOperations(h)...)

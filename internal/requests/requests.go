@@ -77,6 +77,8 @@ type Detail struct {
 	NeedID    int64
 	Linked    string
 	CreatedAt time.Time
+	UpdatedAt time.Time
+	Standing  Standing
 }
 
 func acceptDigest(userID int64, op string, in CreateInput, effective string) string {
@@ -88,11 +90,14 @@ func acceptDigest(userID int64, op string, in CreateInput, effective string) str
 
 func detailOf(r storedb.HouseholdRequest, needID int64, linked string) Detail {
 	sc, _ := parseScope(r.ScopeText)
-	return Detail{
+	d := Detail{
 		ID: r.ID, Revision: r.Revision, TitleID: r.TitleID, SlotID: r.SlotID,
 		Status: r.Status, Reason: r.Reason, ScopeText: r.ScopeText, Scope: sc,
 		NeedID: needID, Linked: linked, CreatedAt: time.Unix(r.CreatedAt, 0).UTC(),
+		UpdatedAt: time.Unix(r.UpdatedAt, 0).UTC(),
 	}
+	d.Standing = standingOf(d)
+	return d
 }
 
 func userIDOf(ctx context.Context, actor auth.Actor, q *storedb.Queries, right string, now time.Time, current auth.CurrentAuthority) (int64, string, error) {

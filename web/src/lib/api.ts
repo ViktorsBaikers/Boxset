@@ -25,6 +25,11 @@ export type InteropSyncPreview = components['schemas']['SyncPreview'];
 export type InteropManagerScope = components['schemas']['ManagerScope'];
 export type InteropManagerReassignment = components['schemas']['ManagerReassignment'];
 export type InteropManagerFieldInput = components['schemas']['ManagerFieldInput'];
+export type InteropMembershipPreviewInput = components['schemas']['MembershipPreviewInput'];
+export type InteropMembershipPreview = components['schemas']['MembershipPreview'];
+export type InteropMembershipExecuteInput = components['schemas']['MembershipExecuteInput'];
+export type InteropMembershipOperation = components['schemas']['MembershipOperation'];
+export type InteropMembershipDecision = components['schemas']['MembershipDecision'];
 export type Movie = components['schemas']['Movie'];
 export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
@@ -422,6 +427,32 @@ export async function previewInteropSync(input: InteropSyncInput): Promise<Inter
 	let result;
 	try {
 		result = await client.POST('/api/v1/interop/sync/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function previewInteropMembership(
+	input: InteropMembershipPreviewInput
+): Promise<InteropMembershipPreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/membership/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function executeInteropMembership(
+	input: InteropMembershipExecuteInput
+): Promise<InteropMembershipOperation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/membership', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

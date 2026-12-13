@@ -10,6 +10,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/interop"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 )
 
@@ -132,6 +133,68 @@ func (s *Server) InteropSyncConfig(ctx context.Context, actor auth.Actor, id str
 	}
 	s.publishInterop(scope.ID, scope.InstanceID, scope.Revision)
 	return scope, nil
+}
+
+// membershipLocalWriter applies monitored pulls through the canonical
+// Library version writer. Membership add/remove has no mapped-library
+// producer yet, so it refuses truthfully instead of guessing a library.
+type membershipLocalWriter struct{ lib *library.Library }
+
+func (w *membershipLocalWriter) ApplyLocalMembership(ctx context.Context, mw interop.MembershipLocalWrite) error {
+	if w == nil || w.lib == nil {
+		return interop.ErrUnavailable
+	}
+	if mw.FieldID != interop.FieldMonitored {
+		return interop.ErrUnavailable
+	}
+	mon := mw.Monitored
+	_, err := w.lib.PatchVersions(ctx, []library.VersionPatchItem{{
+		SlotID: library.SlotID(mw.SlotID),
+		Patch: library.VersionPatch{
+			RequestID: mw.CorrelationDigest[:32], ExpectedRevision: mw.ExpectedSlotRevision,
+			Monitored: &mon,
+		},
+	}})
+	return err
+}
+
+// membershipCtx binds the canonical local writer and, when attached, the
+// remote membership sender for one call.
+func (s *Server) membershipCtx(ctx context.Context) context.Context {
+	b := s.backend.Load()
+	if b == nil {
+		return ctx
+	}
+	var local interop.MembershipLocalWriter
+	if b.Library != nil {
+		local = &membershipLocalWriter{lib: b.Library}
+	}
+	return interop.WithMembershipWriters(ctx, local, b.MembershipSender)
+}
+
+// InteropPreviewMembershipSync seals a membership preview; it writes no
+// canonical row and sends nothing.
+func (s *Server) InteropPreviewMembershipSync(ctx context.Context, actor auth.Actor, in interop.MembershipPreviewInput) (interop.MembershipPreview, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.MembershipPreview{}, err
+	}
+	return svc.InteropPreviewMembershipSync(s.membershipCtx(ctx), actor, in)
+}
+
+// InteropExecuteMembershipSync executes a sealed membership preview and
+// publishes the committed revision hint after the durable outcomes.
+func (s *Server) InteropExecuteMembershipSync(ctx context.Context, actor auth.Actor, in interop.MembershipExecuteInput) (interop.MembershipOperation, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.MembershipOperation{}, err
+	}
+	op, err := svc.InteropExecuteMembershipSync(s.membershipCtx(ctx), actor, in)
+	if err != nil {
+		return interop.MembershipOperation{}, err
+	}
+	s.publishInterop(op.ID, "", op.Revision)
+	return op, nil
 }
 
 // publishInterop announces one committed interop change on the installation

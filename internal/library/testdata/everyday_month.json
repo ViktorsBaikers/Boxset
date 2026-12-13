@@ -1,0 +1,21 @@
+{
+	"zone": "America/New_York",
+	"from": "2024-02-01",
+	"to": "2024-02-29",
+	"total": 4,
+	"unknownTotal": 2,
+	"dayCounts": {
+		"2024-02-08": 1,
+		"2024-02-10": 1,
+		"2024-02-28": 1,
+		"2024-02-29": 1
+	},
+	"events": [
+		{ "key": "series/901", "civilDate": "2024-02-08", "precision": "instant" },
+		{ "key": "series/902", "civilDate": "2024-02-10", "precision": "date" },
+		{ "key": "movie/cinema", "civilDate": "2024-02-28", "precision": "instant", "premiereFact": "known_true" },
+		{ "key": "series/904", "civilDate": "2024-02-29", "precision": "date" },
+		{ "key": "movie/physical", "civilDate": "", "precision": "unknown" },
+		{ "key": "series/903", "civilDate": "", "precision": "unknown" }
+	]
+}

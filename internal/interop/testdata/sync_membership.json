@@ -1,0 +1,18 @@
+{
+  "instanceId": "source-1",
+  "baseline": [
+    {"sourceId": "1", "present": true, "monitored": false},
+    {"sourceId": "2", "present": true, "monitored": true},
+    {"sourceId": "3", "present": false, "monitored": false}
+  ],
+  "local": [
+    {"sourceId": "1", "mapped": true, "slotId": 11, "owner": "local", "retired": false, "present": true, "monitored": false},
+    {"sourceId": "2", "mapped": true, "slotId": 12, "owner": "source-1", "retired": false, "present": true, "monitored": false},
+    {"sourceId": "3", "mapped": true, "slotId": 13, "owner": "local", "retired": true, "present": false, "monitored": false}
+  ],
+  "remote": [
+    {"sourceId": "1", "present": true, "monitored": true},
+    {"sourceId": "2", "present": true, "monitored": true},
+    {"sourceId": "3", "present": true, "monitored": false}
+  ]
+}
