@@ -312,5 +312,8 @@ test('the typed client retains only known validation fields from a serialized pr
 	expect(error.status).toBe(422);
 	expect(error.code).toBe('validation_failed');
 	expect(error.fields).toEqual(['username']);
-	expect(JSON.stringify(error)).not.toContain('sentinel');
+	// Fixed server messages ride in retained errors; submitted values never do.
+	expect(error.errors?.[0]?.message).toBe('server-message-sentinel');
+	expect(JSON.stringify(error)).not.toContain('value-sentinel');
+	expect(JSON.stringify(error)).not.toContain(PASSWORD);
 });

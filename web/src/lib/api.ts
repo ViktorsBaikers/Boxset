@@ -143,11 +143,14 @@ export class ApiError extends Error {
 function failure(response: Response, problem: Problem | undefined): ApiError {
 	const fields = new Set<ValidationField>();
 	const errors = Array.isArray(problem?.errors)
-		? problem.errors.slice(0, 32).map((error) => ({
-				location: typeof error?.location === 'string' ? error.location : undefined,
-				code: typeof error?.code === 'string' ? error.code : undefined,
-				message: typeof error?.message === 'string' ? error.message : undefined
-			}))
+		? problem.errors
+				.map((error) => ({
+					location: typeof error?.location === 'string' ? error.location : undefined,
+					code: typeof error?.code === 'string' ? error.code : undefined,
+					message: typeof error?.message === 'string' ? error.message : undefined
+				}))
+				.filter((error) => error.location || error.code || error.message)
+				.slice(0, 32)
 		: undefined;
 	for (const error of errors ?? []) {
 		if (error.location === 'body.username') fields.add('username');

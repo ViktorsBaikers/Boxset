@@ -1067,6 +1067,34 @@ func TestPredecessorFileAdopted(t *testing.T) {
 			t.Errorf("%s = %v, want %s", query, got, want)
 		}
 	}
+
+	// FK-enforced inserts into every mig41-repaired child prove the repaired
+	// parent spellings resolve at head; parent rows satisfy the other FKs.
+	installation := rawRows(t, path, "SELECT install_id FROM installation WHERE id = 1")[0]
+	hexA, hexB, hexC, hexD := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64), strings.Repeat("d", 64)
+	parents := []string{
+		`INSERT INTO client_config (id, revision, kind, name, enabled, protocol, priority, implementation, version, api_version, origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings, remove_completed_downloads, remove_failed_downloads, created_at, updated_at) VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8', 'http', '127.0.0.1', 8080, NULL, '', 1, '{}', NULL, NULL, 1, 1)`,
+		`INSERT INTO indexer_config (key, name, kind, base_url, api_path, secret_id, enabled, priority, config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at) VALUES ('news', 'News', 'newznab', 'https://indexer.test', '/api', 1, 1, 5, 1, 1, 10, 60, 5, 60, 1, 1)`,
+		`INSERT INTO indexer_search (id, source_id, mode, state, accepted_at, completed_queries, total_queries, physical_reserved, physical_finished, revision) VALUES (1, 1, 'interactive', 'complete', 1, 1, 1, 1, 1, 1)`,
+		`INSERT INTO indexer_query (id, search_id, mode, query, state, physical_used, result_count, reason, revision) VALUES (1, 1, 'movie', 'Dune', 'complete', 1, 1, '', 1)`,
+		`INSERT INTO release_artifact (id, kind, sha256, infohash_v1, infohash_v2, size_bytes, expires_at, staging, locator, decoded_length, created_at) VALUES (1, 'torrent', NULL, NULL, NULL, NULL, NULL, 'unknown', '', NULL, 1)`,
+		`INSERT INTO auth_execution (id, installation_id, origin, operation_kind, operation_id, resource_kind, resource_id, subject_kind, subject_key, subject_user_id, credential_kind, credential_revision, permission_revision, identity_config_revision, restore_epoch, accepted_rights, payload_sha256, binding_sha256, expires_at, created_at) VALUES (1, '` + installation + `', 'user_execution', 'grab', 1, 'release', 1, 'user', '` + hexA + `', 7, 'key', 1, 1, 1, 1, '["library:read"]', '` + hexB + `', '` + hexC + `', 999999, 1)`,
+		`INSERT INTO release_cache (id, source_id, search_id, query_id, key, revision, protocol, name, artifact_id, body, created_at) VALUES (1, 1, 1, 1, 'rel-1', 1, 'torrent', 'Movie 1 2021 1080p BluRay x264-GROUP', 1, '{"title":"Movie 1"}', 1)`,
+		`INSERT INTO selected_work (id, client_id, release_id, execution_id, installation_id, subject_kind, subject_key, protocol, release_key, state, revision, created_at, updated_at) VALUES (1, 'cinema', 1, 1, '` + installation + `', 'user', '` + hexA + `', 'torrent', 'rel-1', 'submitted', 1, 1, 1)`,
+		`INSERT INTO selected_member (selected_work_id, slot_id, ordinal, state) VALUES (1, 1, 1, 'admitted')`,
+		`INSERT INTO episode (id, title_id, ord, season, number, air_precision) VALUES (1, 1, 1, 1, 1, 'unknown')`,
+		`INSERT INTO episode_required_part (id, title_id, episode_id, revision, label, evidence) VALUES (1, 1, 1, 1, 'main', '{}')`,
+		`INSERT INTO series_import_member (selected_work_id, slot_id, title_id, ordinal, state, revision, created_at, updated_at) VALUES (1, 1, 1, 1, 'pending', 1, 1, 1)`,
+	}
+	children := []string{
+		`INSERT INTO download_item (id, client_id, selected_work_id, item_id, protocol, name, size_bytes, state, revision, created_at, updated_at) VALUES (1, 'cinema', 1, 'item-1', 'torrent', 'Movie 1', 11, 'downloading', 1, 1, 1)`,
+		`INSERT INTO download_observation (id, client_id, item_id, generation, sequence, state, observed_at) VALUES (1, 'cinema', 'item-1', 0, 0, 'downloading', 1)`,
+		`INSERT INTO download_poll (client_id, generation, state, coalesced, revision) VALUES ('cinema', 0, 'idle', 0, 1)`,
+		`INSERT INTO download_outcome (id, selected_work_id, slot_id, ordinal, state, revision, created_at, updated_at) VALUES (1, 1, 1, 1, 'pending', 1, 1, 1)`,
+		`INSERT INTO download_removal (id, selected_work_id, slot_id, client_id, item_id, execution_id, state, revision, created_at, updated_at) VALUES (1, 1, 1, 'cinema', 'item-1', 1, 'requested', 1, 1, 1)`,
+		`INSERT INTO series_member_outcome_attestation (outcome_id, selected_work_id, slot_id, title_id, episode_id, required_part_id, publication_receipt_id, evidence_sha256, attested_at) VALUES (1, 1, 1, 1, 1, 1, NULL, '` + hexD + `', 1)`,
+	}
+	rawExec(t, path, append([]string{"PRAGMA foreign_keys = ON"}, append(parents, children...)...)...)
 }
 
 // A predecessor file whose binary also embeds a later migration is adopted at

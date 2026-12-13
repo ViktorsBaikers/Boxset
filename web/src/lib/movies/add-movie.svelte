@@ -12,6 +12,7 @@
 	} from '../api';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
+	import { languageOf } from '../title-language';
 
 	let { onadded, onclose }: { onadded: () => void; onclose: () => void } = $props();
 	let query = $state('');
@@ -31,16 +32,6 @@
 	$effect(() => {
 		void load();
 	});
-
-	// languageOf names the script's own language so a browser picks per-script
-	// fallbacks instead of synthesizing Latin glyphs for another script.
-	function languageOf(text: string): string | undefined {
-		if (!text || /^[\p{Script=Latin}\p{N}\p{P}\p{Zs}]*$/u.test(text)) return 'en';
-		if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
-		if (/\p{Script=Hangul}/u.test(text)) return 'ko';
-		if (/\p{Script=Han}/u.test(text)) return 'zh';
-		return undefined;
-	}
 
 	async function load() {
 		try {

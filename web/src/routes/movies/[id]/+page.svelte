@@ -17,6 +17,7 @@
 	import Button from '../../../lib/ui/Button.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
+	import { languageOf } from '../../../lib/title-language';
 
 	const id = $derived(Number(page.params.id ?? 0));
 	const validId = $derived(Number.isInteger(id) && id > 0);
@@ -206,16 +207,6 @@
 			if (objectURL) URL.revokeObjectURL(objectURL);
 		};
 	});
-
-	// languageOf names the script's own language so a browser picks per-script
-	// fallbacks instead of synthesizing Latin glyphs for another script.
-	function languageOf(text: string): string | undefined {
-		if (!text || /^[\p{Script=Latin}\p{N}\p{P}\p{Zs}]*$/u.test(text)) return 'en';
-		if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
-		if (/\p{Script=Hangul}/u.test(text)) return 'ko';
-		if (/\p{Script=Han}/u.test(text)) return 'zh';
-		return undefined;
-	}
 
 	function stateLabel(mediaState: string): string {
 		if (mediaState === 'on_disk') return m.library_on_disk();

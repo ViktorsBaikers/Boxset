@@ -127,37 +127,7 @@ func TestCompletionToImportingCohortProductionComposition(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Migration 39's parent rebuild left stale client_config_old /
-	// fileplace_*_old names in tables outside its fixup list, so any Poll
-	// insert into those tables fails on HEAD. Repair the test database's
-	// schema text only, then reopen so pooled connections reload it;
-	// production fix is a separate forward migration.
-	if err := db.Write(ctx, func(tx *sql.Tx) error {
-		for _, stmt := range []string{
-			`PRAGMA writable_schema = ON`,
-			`UPDATE sqlite_schema SET sql = replace(sql, 'client_config_old', 'client_config') WHERE sql LIKE '%client_config_old%'`,
-			`UPDATE sqlite_schema SET sql = replace(sql, 'fileplace_file_operation_old', 'fileplace_file_operation') WHERE sql LIKE '%fileplace_file_operation_old%'`,
-			`UPDATE sqlite_schema SET sql = replace(sql, 'fileplace_publication_receipt_old', 'fileplace_publication_receipt') WHERE sql LIKE '%fileplace_publication_receipt_old%'`,
-			`PRAGMA writable_schema = OFF`,
-		} {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err = store.Open(ctx, dbPath, store.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	now := time.Unix(1000, 0)
-	clock := func() time.Time { return now }
+	clock := time.Now
 	machine := queue.NewMachine(db)
 	machine.Now = clock
 
@@ -199,7 +169,6 @@ func TestCompletionToImportingCohortProductionComposition(t *testing.T) {
 			SizeBytes: 11, State: client.ItemCompleted, ContentPath: paths[id],
 		}, nil
 	}
-	now = now.Add(2 * time.Second)
 	imp, err := importer.StartClient(ctx, "cinema")
 	if err != nil {
 		t.Fatal(err)

@@ -2,6 +2,7 @@
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
+	import { languageOf } from '../title-language';
 
 	export type BlocklistRow = {
 		id: number;
@@ -64,7 +65,7 @@
 			{#each rows as row (row.id)}
 				<li class="rounded-control border border-rule bg-board p-3">
 					<div class="flex flex-wrap items-baseline justify-between gap-2">
-						<p class="text-control text-ink">{row.title}</p>
+						<p class="text-control text-ink" lang={languageOf(row.title)}>{row.title}</p>
 						<p class="text-data text-ink-muted">
 							{origins[row.origin] ?? row.origin} · {states[row.state] ?? row.state}
 						</p>

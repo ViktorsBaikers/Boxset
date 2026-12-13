@@ -425,7 +425,7 @@ test('a 422 validation failure on add names the field problem', async () => {
 	await expect
 		.element(
 			page.getByText(
-				'Check the indexer fields and try again. body.baseUrl: required: Base URL is required.'
+				'Check the indexer fields and try again. baseUrl: required: Base URL is required.'
 			)
 		)
 		.toBeVisible();

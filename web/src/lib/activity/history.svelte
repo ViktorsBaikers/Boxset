@@ -2,6 +2,7 @@
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
+	import { languageOf } from '../title-language';
 
 	export type HistoryMapping = {
 		episodeId?: number;
@@ -26,6 +27,7 @@
 			origin?: { source?: string; sourceId?: string };
 			release?: {
 				title?: string;
+				language?: string;
 				year?: number;
 				quality?: string;
 				protocol?: string;
@@ -89,7 +91,13 @@
 			{#each rows as row (row.id)}
 				<li class="rounded-control border border-rule bg-board p-3">
 					<div class="flex flex-wrap items-baseline justify-between gap-2">
-						<p class="text-control text-ink">
+						<p
+							class="text-control text-ink"
+							lang={languageOf(
+								row.detail?.release?.title || row.detail?.origin?.sourceId || '',
+								row.detail?.release?.language
+							)}
+						>
 							{row.detail?.release?.title ||
 								row.detail?.origin?.sourceId ||
 								`${row.kind} #${row.id}`}

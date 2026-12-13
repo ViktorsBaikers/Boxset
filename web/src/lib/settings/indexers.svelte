@@ -160,7 +160,16 @@
 		)?.errors;
 		if (!Array.isArray(errors) || errors.length === 0) return fallback;
 		const detail = errors
-			.map((entry) => [entry?.location, entry?.code, entry?.message].filter(Boolean).join(': '))
+			.map((entry) => {
+				const location = entry?.location;
+				const shown =
+					location === 'body'
+						? 'this form'
+						: location?.startsWith('body.')
+							? location.slice('body.'.length)
+							: location;
+				return [shown, entry?.code, entry?.message].filter(Boolean).join(': ');
+			})
 			.filter(Boolean)
 			.join('; ');
 		return detail ? `${fallback} ${detail}.` : fallback;

@@ -1241,6 +1241,9 @@ func TestRouteClassTable(t *testing.T) {
 	// hand-kept list. A fake route and an empty registry both move the derivation,
 	// so a missing or extra registration is visible here.
 	expectedPublic := publicRowPatterns(shellRoutes, sh.worker != nil)
+	if sh.worker != nil && !slices.Contains(expectedPublic, "GET /service-worker.js") {
+		t.Errorf("expected public rows %v missing literal GET /service-worker.js", expectedPublic)
+	}
 	if !slices.Equal(public, expectedPublic) {
 		t.Errorf("public-doc rows %v, want the registry-derived %v", public, expectedPublic)
 	}

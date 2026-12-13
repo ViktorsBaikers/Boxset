@@ -123,18 +123,18 @@ func TestProbe(t *testing.T) {
 				return tc.result, nil
 			}}
 			result := prober.Inspect(ctx, material)
-			if !result.Admitted || result.Reason != tc.reason || result.Fields.Codec != "" || result.Output != "" {
+			if !result.Admitted || result.Reason != tc.reason || result.Fields.Codec != "" {
 				t.Fatalf("reason %s = %+v", tc.reason, result)
 			}
 		}
 	})
 
-	t.Run("child error never surfaces in Output", func(t *testing.T) {
+	t.Run("child error dropped, reason only", func(t *testing.T) {
 		prober := Prober{Admission: readyAdmission(t), Run: func(context.Context, child.Spec) (child.Result, error) {
 			return child.Result{}, errors.New("child failed with secret-token-123")
 		}}
 		result := prober.Inspect(ctx, material)
-		if !result.Admitted || result.Reason != "probe_child_failed" || result.Output != "" {
+		if !result.Admitted || result.Reason != "probe_child_failed" || strings.Contains(result.Reason, "secret") {
 			t.Fatalf("child error = %+v", result)
 		}
 	})

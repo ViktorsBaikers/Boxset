@@ -50,3 +50,24 @@ test('blocklist distinguishes empty, loading, denied and retryable error', async
 	});
 	await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
 });
+
+test('blocklist tags an Arabic title with its language', async () => {
+	await render(Blocklist, {
+		props: {
+			rows: [
+				{
+					id: 2,
+					releaseKey: 'rel-2',
+					title: 'فيلم',
+					protocol: 'torrent',
+					reason: 'wrong_movie',
+					origin: 'native',
+					state: 'active',
+					createdAt: 1
+				}
+			],
+			total: 1
+		}
+	});
+	expect(page.getByText('فيلم').element().getAttribute('lang')).toBe('ar');
+});

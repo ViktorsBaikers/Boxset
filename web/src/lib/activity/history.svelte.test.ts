@@ -36,6 +36,24 @@ test('history shows the imported release, profile and file links', async () => {
 	await expect.element(page.getByText('Indexer: News')).toBeVisible();
 });
 
+test('history tags a Thai release title, preferring its carried language', async () => {
+	await render(History, {
+		props: {
+			rows: [
+				{
+					...row,
+					detail: {
+						...row.detail,
+						release: { ...row.detail.release, title: 'ภาพยนตร์', language: 'th' }
+					}
+				}
+			],
+			total: 1
+		}
+	});
+	expect(page.getByText('ภาพยนตร์').element().getAttribute('lang')).toBe('th');
+});
+
 test('history shows a plural series mapping with every member', async () => {
 	await render(History, {
 		props: {

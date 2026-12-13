@@ -101,7 +101,6 @@ type ProbeResult struct {
 	Reason   string
 	Facts    TechnicalFacts
 	Fields   TechnicalFields
-	Output   string
 }
 
 // Binding is the immutable accepted evidence a placement carries. It names no

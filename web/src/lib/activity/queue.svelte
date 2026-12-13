@@ -2,6 +2,7 @@
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
+	import { languageOf } from '../title-language';
 
 	export type QueueRow = {
 		id: number;
@@ -77,16 +78,6 @@
 		ignored: m.activity_queue_state_ignored(),
 		handed_off: m.activity_queue_state_handed_off()
 	};
-
-	// languageOf names the script's own language so a browser picks per-script
-	// fallbacks instead of synthesizing Latin glyphs for another script.
-	function languageOf(text: string): string | undefined {
-		if (!text || /^[\p{Script=Latin}\p{N}\p{P}\p{Zs}]*$/u.test(text)) return 'en';
-		if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
-		if (/\p{Script=Hangul}/u.test(text)) return 'ko';
-		if (/\p{Script=Han}/u.test(text)) return 'zh';
-		return undefined;
-	}
 
 	function delay(row: QueueRow): string {
 		if (!row.completedAt || !row.importStartedAt) return '';

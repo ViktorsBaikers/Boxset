@@ -8,7 +8,7 @@
 	import AddMovie from './add-movie.svelte';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
-
+	import { languageOf } from '../title-language';
 	let { editable = false }: { editable?: boolean } = $props();
 	const client = useQueryClient();
 	let adding = $state(false);
@@ -139,16 +139,6 @@
 			if (error.status === 403) return m.library_denied();
 		}
 		return m.library_error();
-	}
-
-	// languageOf names the script's own language so a browser picks per-script
-	// fallbacks instead of synthesizing Latin glyphs for another script.
-	function languageOf(text: string): string | undefined {
-		if (!text || /^[\p{Script=Latin}\p{N}\p{P}\p{Zs}]*$/u.test(text)) return 'en';
-		if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
-		if (/\p{Script=Hangul}/u.test(text)) return 'ko';
-		if (/\p{Script=Han}/u.test(text)) return 'zh';
-		return undefined;
 	}
 
 	function name(movie: Movie): string {
@@ -333,7 +323,7 @@
 		</ul>
 	{:else}
 		<table class="w-full border-collapse text-left max-sm:block">
-			<thead class="max-sm:hidden">
+			<thead class="max-sm:sr-only">
 				<tr class="border-b border-rule text-label text-ink-muted">
 					<th class="py-2 pe-3">{m.library_title()}</th>
 					<th class="py-2 pe-3">{m.movie_detail_state()}</th>

@@ -118,3 +118,9 @@ test('queue distinguishes empty, loading, denied and a retryable error', async (
 	await expect.element(page.getByText('Activity could not be read.')).toBeVisible();
 	await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
 });
+
+test('queue tags a Cyrillic title with its language', async () => {
+	await render(Queue, { props: { rows: [{ ...rows[0], name: 'Брат' }], total: 1 } });
+	const title = page.getByText('Брат').element();
+	expect(title.getAttribute('lang')).toBe('ru');
+});
