@@ -1209,16 +1209,10 @@ func documentRoutes(t *testing.T) map[string]string {
 var huma4 = []string{"/api/v1/openapi.json", "/api/v1/openapi-3.0.json", "/api/v1/openapi.yaml", "/api/v1/openapi-3.0.yaml"}
 
 // publicRowPatterns derives the public-doc rows from the shell registry, so the
-// route-class check and the shell cannot disagree about a route.
-func publicRowPatterns(routes []string) []string {
-	patterns := []string{"GET /ping"}
-	for _, route := range routes {
-		if route == "/" {
-			route = "/{$}"
-		}
-		patterns = append(patterns, "GET "+route)
-	}
-	return append(patterns, "GET /_app/")
+// route-class check and the shell cannot disagree about a route. hasWorker is
+// the loaded shell's worker presence, the same condition register uses.
+func publicRowPatterns(routes []string, hasWorker bool) []string {
+	return append([]string{"GET /ping"}, shellPatterns(routes, hasWorker)...)
 }
 
 // The route-class table is exactly the document's operations, the four
@@ -1246,15 +1240,15 @@ func TestRouteClassTable(t *testing.T) {
 	// The expected public rows come from the sole shell registry, not a second
 	// hand-kept list. A fake route and an empty registry both move the derivation,
 	// so a missing or extra registration is visible here.
-	expectedPublic := publicRowPatterns(shellRoutes)
+	expectedPublic := publicRowPatterns(shellRoutes, sh.worker != nil)
 	if !slices.Equal(public, expectedPublic) {
 		t.Errorf("public-doc rows %v, want the registry-derived %v", public, expectedPublic)
 	}
 	fake := append(slices.Clone(shellRoutes), "/fake-route")
-	if slices.Equal(publicRowPatterns(fake), expectedPublic) {
+	if slices.Equal(publicRowPatterns(fake, sh.worker != nil), expectedPublic) {
 		t.Error("public-row derivation ignored a deliberate fake registration")
 	}
-	if got := publicRowPatterns(nil); !slices.Equal(got, []string{"GET /ping", "GET /_app/"}) {
+	if got := publicRowPatterns(nil, false); !slices.Equal(got, []string{"GET /ping", "GET /_app/"}) {
 		t.Errorf("zero-route derivation %v", got)
 	}
 	got := map[string]string{}

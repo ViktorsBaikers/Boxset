@@ -41,6 +41,28 @@ var (
 // +page.svelte routes must equal this list (TestShellRoutesMatchSPA).
 var shellRoutes = []string{"/", "/setup", "/sign-in", "/settings", "/settings/acquisition", "/settings/connections", "/settings/files", "/settings/interop", "/settings/system", "/library", "/wanted", "/activity", "/movies/{id}", "/series"}
 
+// serviceWorkerPattern is the public worker row, registered only when dist ships
+// service-worker.js. It is not a shellRoutes entry: it is not an SPA page route.
+const serviceWorkerPattern = "GET /service-worker.js"
+
+// shellPatterns is the single source for the public shell rows: page routes,
+// then the worker row when present, then the /_app/ asset row. register and
+// the route-class test both derive from it, so they cannot disagree.
+func shellPatterns(routes []string, hasWorker bool) []string {
+	patterns := make([]string, 0, len(routes)+2)
+	for _, route := range routes {
+		if route == "/" {
+			patterns = append(patterns, "GET /{$}")
+			continue
+		}
+		patterns = append(patterns, "GET "+route)
+	}
+	if hasWorker {
+		patterns = append(patterns, serviceWorkerPattern)
+	}
+	return append(patterns, "GET /_app/")
+}
+
 // placeholder is the base the web build is written under (web/vite.config.ts); loading
 // replaces every occurrence with the runtime base.
 const placeholder = "/__boxset_base__"
@@ -219,24 +241,21 @@ func contentSecurityPolicy(html []byte) string {
 		"connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 }
 
-// register adds the public shell rows to mux, every shellRoutes entry and the /_app/ files,
-// and returns their patterns.
+// register adds the public shell rows to mux (every shellRoutes entry, the
+// service worker when present, and the /_app/ files) and returns their patterns.
 func (sh *shell) register(mux *http.ServeMux) []string {
-	var patterns []string
-	for _, route := range shellRoutes {
-		pattern := "GET " + route
-		if route == "/" {
-			pattern = "GET /{$}"
+	patterns := shellPatterns(shellRoutes, sh.worker != nil)
+	for _, pattern := range patterns {
+		switch pattern {
+		case serviceWorkerPattern:
+			mux.HandleFunc(pattern, sh.serveWorker)
+		case "GET /_app/":
+			mux.HandleFunc(pattern, sh.serveAsset)
+		default:
+			mux.HandleFunc(pattern, sh.servePage)
 		}
-		mux.HandleFunc(pattern, sh.servePage)
-		patterns = append(patterns, pattern)
 	}
-	if sh.worker != nil {
-		mux.HandleFunc("GET /service-worker.js", sh.serveWorker)
-		patterns = append(patterns, "GET /service-worker.js")
-	}
-	mux.HandleFunc("GET /_app/", sh.serveAsset)
-	return append(patterns, "GET /_app/")
+	return patterns
 }
 
 // serveWorker answers the public-shell worker script. It is never cached as
