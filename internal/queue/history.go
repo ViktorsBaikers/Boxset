@@ -1144,6 +1144,21 @@ type QueuePage struct {
 	ReviewNext  int64               `json:"reviewNext,omitempty"`
 	Handoffs    []HandoffProjection `json:"handoffs,omitempty"`
 	HandoffMore bool                `json:"handoffMore,omitempty"`
+	Cleanups    []CleanupProjection `json:"cleanups,omitempty"`
+}
+
+// CleanupProjection is one completed work's typed cleanup consequence: the
+// waiting variant carries its durable intent with a NULL removal, the
+// clientless variant carries no intent at all. A completed work completed
+// before this projection existed (no intent, but a tracked item) surfaces
+// as waiting with no intent id rather than being hidden.
+type CleanupProjection struct {
+	SelectedWorkID     int64  `json:"selectedWorkId"`
+	Variant            string `json:"variant"`
+	State              string `json:"state,omitempty"`
+	CleanupIntentID    *int64 `json:"cleanupIntentId,omitempty"`
+	RemovalOperationID *int64 `json:"removalOperationId,omitempty"`
+	ProducerDigest     string `json:"producerDigest,omitempty"`
 }
 
 // HandoffProjection is the redacted current view of one local handoff: its
@@ -1297,6 +1312,44 @@ func (m *Machine) Handoffs(ctx context.Context, after int64, limit int) ([]Hando
 	return out, more, nil
 }
 
+// Cleanups reads the typed cleanup consequence of completed works, bounded
+// by the same page limit. Clientless works (no tracked item) report the
+// no_client_cleanup variant; client-backed works join their waiting intent.
+func (m *Machine) Cleanups(ctx context.Context, limit int) ([]CleanupProjection, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	var out []CleanupProjection
+	err := m.DB.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT w.id,
+			CASE WHEN d.id IS NULL THEN 'no_client_cleanup' ELSE 'waiting' END,
+			COALESCE(i.state, ''), i.id, i.removal_operation_id, COALESCE(i.producer_digest, '')
+			FROM selected_work w
+			LEFT JOIN download_item d ON d.selected_work_id = w.id
+			LEFT JOIN client_cleanup_intent i ON i.branch = 'completed' AND i.completion_id = w.id AND i.item_record_id = d.id
+			WHERE w.state = 'completed' ORDER BY w.id LIMIT ?`, limit)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var p CleanupProjection
+			var intent, removal sql.NullInt64
+			if err := rows.Scan(&p.SelectedWorkID, &p.Variant, &p.State, &intent, &removal, &p.ProducerDigest); err != nil {
+				return err
+			}
+			p.CleanupIntentID = intPtr(intent)
+			p.RemovalOperationID = intPtr(removal)
+			out = append(out, p)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 // Queue is the queue service read of one tracked item page.
 func (m *Machine) Queue(ctx context.Context, after int64, limit int) (QueuePage, error) {
 	items, total, more, err := m.ListItems(ctx, after, limit)
@@ -1307,5 +1360,9 @@ func (m *Machine) Queue(ctx context.Context, after int64, limit int) (QueuePage,
 	if err != nil {
 		return QueuePage{}, err
 	}
-	return QueuePage{Items: items, Total: total, More: more, Handoffs: handoffs, HandoffMore: handoffMore}, nil
+	cleanups, err := m.Cleanups(ctx, limit)
+	if err != nil {
+		return QueuePage{}, err
+	}
+	return QueuePage{Items: items, Total: total, More: more, Handoffs: handoffs, HandoffMore: handoffMore, Cleanups: cleanups}, nil
 }

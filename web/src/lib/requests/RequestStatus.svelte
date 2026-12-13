@@ -23,9 +23,32 @@
 				return { mark: '○', text: m.request_status_requested() };
 		}
 	});
+
+	const notification = $derived.by(() => {
+		switch (request.notification) {
+			case 'delivered':
+				return { mark: '✓', text: m.request_notification_delivered() };
+			case 'pending':
+				return { mark: '◐', text: m.request_notification_pending() };
+			case 'uncertain':
+				return { mark: '?', text: m.request_notification_uncertain() };
+			case 'exhausted':
+				return { mark: '✕', text: m.request_notification_exhausted() };
+			case 'withheld':
+				return { mark: '○', text: m.request_notification_withheld() };
+			default:
+				return null;
+		}
+	});
 </script>
 
 <span class="flex items-center gap-2" role="status">
 	<span aria-hidden="true" class="text-data text-ink-muted">{line.mark}</span>
 	<span class="text-body text-ink">{line.text}</span>
+	{#if notification}
+		<span class="flex items-center gap-2" role="status">
+			<span aria-hidden="true" class="text-data text-ink-muted">{notification.mark}</span>
+			<span class="text-body text-ink-muted">{notification.text}</span>
+		</span>
+	{/if}
 </span>

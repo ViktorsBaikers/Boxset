@@ -100,6 +100,7 @@ type Request struct {
 	Available        bool   `json:"available"`
 	Fulfillment      string `json:"fulfillment,omitempty" enum:"requested,awaiting_approval,approved,denied,available"`
 	DecisionNote     string `json:"decisionNote,omitempty"`
+	Notification     string `json:"notification,omitempty" enum:"pending,uncertain,exhausted,withheld,delivered"`
 	CreatedAt        int64  `json:"createdAt"`
 }
 
@@ -271,6 +272,15 @@ func (h *handlers) getRequest(ctx context.Context, in *RequestGetInput) (*Reques
 		}
 		body.Available = view.State == "available"
 		body.Fulfillment = view.State
+	}
+	if viewer, ok := svc.(interface {
+		NotificationOutcome(context.Context, auth.Actor, int64) (string, error)
+	}); ok {
+		outcome, err := viewer.NotificationOutcome(ctx, actor, in.ID)
+		if err != nil {
+			return nil, requestProblem(err)
+		}
+		body.Notification = outcome
 	}
 	return &RequestGetOutput{Body: body}, nil
 }

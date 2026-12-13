@@ -124,3 +124,20 @@ test('queue tags a Cyrillic title with its language', async () => {
 	const title = page.getByText('Брат').element();
 	expect(title.getAttribute('lang')).toBe('ru');
 });
+
+test('queue shows typed cleanup variants beside the completed import', async () => {
+	await render(Queue, {
+		props: {
+			rows: [{ ...rows[0], state: 'imported' }],
+			total: 1,
+			cleanups: [
+				{ selectedWorkId: 7, variant: 'no_client_cleanup' },
+				{ selectedWorkId: 8, variant: 'waiting', state: 'waiting_eligibility', cleanupIntentId: 3 }
+			]
+		}
+	});
+	await expect.element(page.getByRole('heading', { name: 'Cleanup' })).toBeVisible();
+	await expect.element(page.getByText('No client cleanup needed')).toBeVisible();
+	await expect.element(page.getByText('Cleanup waiting')).toBeVisible();
+	await expect.element(page.getByText('waiting_eligibility')).toBeVisible();
+});

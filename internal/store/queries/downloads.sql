@@ -274,3 +274,31 @@ FROM download_history_mapping WHERE history_id = ? ORDER BY ordinal;
 INSERT INTO download_removal (selected_work_id, slot_id, client_id, item_id, execution_id, state, reason, revision, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, 'requested', ?, 1, ?, ?)
 RETURNING id;
+
+-- name: InsertClientCleanupIntent :one
+INSERT INTO client_cleanup_intent (
+    revision, removal_operation_id, item_record_id, item_revision, branch,
+    completion_id, failure_history_id, producer_digest, effect, config_revision,
+    policy_state, policy_config_revision, policy_revision, policy_restore_epoch,
+    seeding_revision, dependency_namespace, dependency_id, dependency_revision,
+    dependency_digest, state, reason
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id;
+
+-- name: GetClientCleanupIntentByCompletion :one
+SELECT
+    id, revision, removal_operation_id, item_record_id, item_revision, branch,
+    completion_id, failure_history_id, producer_digest, effect, config_revision,
+    policy_state, policy_config_revision, policy_revision, policy_restore_epoch,
+    seeding_revision, dependency_namespace, dependency_id, dependency_revision,
+    dependency_digest, state, reason
+FROM client_cleanup_intent
+WHERE branch = 'completed' AND completion_id = ? AND item_record_id = ?;
+
+-- name: ListCompletedCleanupProjections :many
+SELECT w.id, i.id, i.removal_operation_id, i.producer_digest, i.state
+FROM selected_work w
+LEFT JOIN download_item d ON d.selected_work_id = w.id
+LEFT JOIN client_cleanup_intent i ON i.branch = 'completed' AND i.completion_id = w.id AND i.item_record_id = d.id
+WHERE w.state = 'completed' ORDER BY w.id LIMIT ?;

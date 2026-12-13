@@ -33,6 +33,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/client"
 	"github.com/ViktorsBaikers/Boxset/internal/connections"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
+	"github.com/ViktorsBaikers/Boxset/internal/delivery"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/files"
@@ -533,6 +534,40 @@ func (s *Server) FulfillmentFor(ctx context.Context, actor auth.Actor, id int64)
 		return requests.FulfillmentView{}, err
 	}
 	return svc.FulfillmentFor(ctx, actor, id)
+}
+
+// NotificationOutcome is the notification-outcome delegate behind
+// the request detail overlay.
+func (s *Server) NotificationOutcome(ctx context.Context, actor auth.Actor, id int64) (string, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return "", err
+	}
+	return svc.NotificationOutcome(ctx, actor, id)
+}
+
+// requestRecipientCurrent is the concrete Server current-recipient
+// callback for the delivery owner: it delegates to the requests
+// owner's saved-state read in the caller's transaction, so delivery
+// never imports requests.
+func (s *Server) requestRecipientCurrent(ctx context.Context, tx *sql.Tx, requestID, recipientUserID int64) (bool, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return false, err
+	}
+	return svc.RecipientCurrent(ctx, tx, requestID, recipientUserID)
+}
+
+// DeliverRequestNotification drives one request's logical delivery
+// intent through the delivery owner. No M10 physical provider
+// sender is bound in-tree yet, so the sender stays nil: every
+// handoff remains pending and no ack is faked.
+func (s *Server) DeliverRequestNotification(ctx context.Context, requestID int64) ([]delivery.DeliveryResult, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return nil, err
+	}
+	return svc.DeliverNotification(ctx, requestID, nil, s.requestRecipientCurrent)
 }
 
 // RecheckRequestRoot is the concrete current-authority delegate for

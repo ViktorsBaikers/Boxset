@@ -9,6 +9,7 @@
 	import Delay from '../../../lib/interop/sync_delay.svelte';
 	import Roots from '../../../lib/interop/sync_roots.svelte';
 	import Indexers from '../../../lib/interop/sync_indexers.svelte';
+	import Formats from '../../../lib/interop/sync_formats.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -49,5 +50,6 @@
 		<Delay editable={canRead} />
 		<Roots editable={canRead} />
 		<Indexers editable={canRead} />
+		<Formats editable={canRead} />
 	{/if}
 </main>

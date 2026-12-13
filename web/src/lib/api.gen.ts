@@ -676,6 +676,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/interop/sync/formats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Execute custom format sync */
+        post: operations["executeInteropFormats"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/interop/sync/formats/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview custom format sync */
+        post: operations["previewInteropFormats"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/interop/sync/indexers": {
         parameters: {
             query?: never;
@@ -2207,6 +2241,17 @@ export interface components {
             generation?: components["schemas"]["Generation"];
             observations: components["schemas"]["Observation"][] | null;
         };
+        CleanupProjection: {
+            /** Format: int64 */
+            cleanupIntentId?: number;
+            producerDigest?: string;
+            /** Format: int64 */
+            removalOperationId?: number;
+            /** Format: int64 */
+            selectedWorkId: number;
+            state?: string;
+            variant: string;
+        };
         ClearResult: {
             complete: boolean;
             /** Format: int64 */
@@ -2845,6 +2890,86 @@ export interface components {
         FollowSeriesBody: {
             /** Format: int64 */
             scopeId: number;
+        };
+        FormatConditionRow: {
+            id?: string;
+            kind: string;
+            /** Format: int64 */
+            max?: number;
+            /** Format: int64 */
+            min?: number;
+            name: string;
+            negate: boolean;
+            pattern?: string;
+            required: boolean;
+            values?: string[] | null;
+        };
+        FormatsDecision: {
+            choice: string;
+            sourceId: string;
+        };
+        FormatsExecuteInput: {
+            decisions?: components["schemas"]["FormatsDecision"][] | null;
+            expectedPreviewRevision: string;
+            formatSourceIds?: string[] | null;
+            mode: string;
+            previewId: string;
+            requestId: string;
+        };
+        FormatsFieldChange: {
+            field: string;
+            local?: string;
+            remote?: string;
+        };
+        FormatsFieldDiff: {
+            action: string;
+            baseline: string | null;
+            change: string;
+            conditions?: components["schemas"]["FormatConditionRow"][] | null;
+            fields?: components["schemas"]["FormatsFieldChange"][] | null;
+            formatKey: string;
+            local: string | null;
+            /** Format: int64 */
+            localRevision?: number;
+            mapped: boolean;
+            name: string;
+            remote: string | null;
+            sourceId: string;
+            unmanaged: boolean;
+            unsupported?: string[] | null;
+        };
+        FormatsFieldOutcome: {
+            action: string;
+            formatKey: string;
+            name: string;
+            outcome: string;
+            reason?: string;
+            sourceId: string;
+        };
+        FormatsOperation: {
+            /** Format: int64 */
+            applied: number;
+            id: string;
+            outcomes: components["schemas"]["FormatsFieldOutcome"][] | null;
+            revision: string;
+            state: string;
+            /** Format: int64 */
+            total: number;
+        };
+        FormatsPreview: {
+            complete: boolean;
+            diffs: components["schemas"]["FormatsFieldDiff"][] | null;
+            expiresAt: string;
+            id: string;
+            instanceId: string;
+            mode: string;
+            revision: string;
+            snapshotDigest: string;
+        };
+        FormatsPreviewInput: {
+            formatSourceIds?: string[] | null;
+            instanceId: string;
+            mode: string;
         };
         Fulfillment: {
             available: boolean;
@@ -4249,6 +4374,7 @@ export interface components {
             updatedAt: number;
         };
         QueuePage: {
+            cleanups?: components["schemas"]["CleanupProjection"][] | null;
             handoffMore?: boolean;
             handoffs?: components["schemas"]["HandoffProjection"][] | null;
             items: components["schemas"]["QueueItem"][] | null;
@@ -4443,6 +4569,8 @@ export interface components {
             linked?: "created" | "joined";
             /** Format: int64 */
             needId?: number;
+            /** @enum {string} */
+            notification?: "pending" | "uncertain" | "exhausted" | "withheld" | "delivered";
             reason: string;
             /** Format: int64 */
             revision: number;
@@ -9745,6 +9873,216 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DelayReleasePreview"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    executeInteropFormats: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FormatsExecuteInput"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FormatsOperation"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    previewInteropFormats: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FormatsPreviewInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FormatsPreview"];
                 };
             };
             /** @description Bad Request */

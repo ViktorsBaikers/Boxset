@@ -451,6 +451,40 @@ func (s *Server) InteropExecuteRootSync(ctx context.Context, actor auth.Actor, i
 	return op, nil
 }
 
+// formatsCtx binds no local writer and no remote sender: no canonical
+// format store or writer exists yet (configuration adoption), so pull
+// stops truthfully (blocked_unmapped / blocked_unsupported /
+// stopped/no_local_writer) and push stops truthfully
+// (stopped/no_remote_sender), sends nothing and spends nothing.
+func (s *Server) formatsCtx(ctx context.Context) context.Context {
+	return interop.WithFormatsWriters(ctx, nil, nil)
+}
+
+// InteropPreviewFormatsSync seals a custom-format preview; it writes
+// no canonical row and sends nothing.
+func (s *Server) InteropPreviewFormatsSync(ctx context.Context, actor auth.Actor, in interop.FormatsPreviewInput) (interop.FormatsPreview, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.FormatsPreview{}, err
+	}
+	return svc.InteropPreviewFormatsSync(s.formatsCtx(ctx), actor, in)
+}
+
+// InteropExecuteFormatsSync executes a sealed custom-format preview
+// and publishes the committed revision hint after the durable outcomes.
+func (s *Server) InteropExecuteFormatsSync(ctx context.Context, actor auth.Actor, in interop.FormatsExecuteInput) (interop.FormatsOperation, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.FormatsOperation{}, err
+	}
+	op, err := svc.InteropExecuteFormatsSync(s.formatsCtx(ctx), actor, in)
+	if err != nil {
+		return interop.FormatsOperation{}, err
+	}
+	s.publishInterop(op.ID, "", op.Revision)
+	return op, nil
+}
+
 // publishInterop announces one committed interop change on the installation
 // hub. The payload carries revisions only.
 func (s *Server) publishInterop(operationID, instanceID, revision string) {

@@ -59,6 +59,12 @@ export type InteropIndexersExecuteInput = components['schemas']['IndexerExecuteI
 export type InteropIndexersOperation = components['schemas']['IndexerOperation'];
 export type InteropIndexersDecision = components['schemas']['IndexerDecision'];
 export type InteropIndexersDiff = components['schemas']['IndexersDiffDTO'];
+export type InteropFormatsPreviewInput = components['schemas']['FormatsPreviewInput'];
+export type InteropFormatsPreview = components['schemas']['FormatsPreview'];
+export type InteropFormatsExecuteInput = components['schemas']['FormatsExecuteInput'];
+export type InteropFormatsOperation = components['schemas']['FormatsOperation'];
+export type InteropFormatsDecision = components['schemas']['FormatsDecision'];
+export type InteropFormatsFieldDiff = components['schemas']['FormatsFieldDiff'];
 export type Movie = components['schemas']['Movie'];
 export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
@@ -658,6 +664,32 @@ export async function executeInteropIndexers(
 	let result;
 	try {
 		result = await client.POST('/api/v1/interop/sync/indexers', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function previewInteropFormats(
+	input: InteropFormatsPreviewInput
+): Promise<InteropFormatsPreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/formats/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function executeInteropFormats(
+	input: InteropFormatsExecuteInput
+): Promise<InteropFormatsOperation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/formats', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

@@ -41,6 +41,7 @@
 	const queueTotal = $derived(queue.data?.pages[0]?.total ?? 0);
 	const queueReview = $derived(queue.data?.pages.flatMap((page) => page.review ?? []) ?? []);
 	const queueHandoffs = $derived(queue.data?.pages.flatMap((page) => page.handoffs ?? []) ?? []);
+	const queueCleanups = $derived(queue.data?.pages.flatMap((page) => page.cleanups ?? []) ?? []);
 	const reviewMore = $derived(queue.data?.pages.at(-1)?.reviewMore ?? false);
 	const history = createQuery(() => ({
 		queryKey: pageKey('activity/history', { titleId: 0, after: 0, limit: 50 }),
@@ -91,6 +92,7 @@
 			rows={queueRows}
 			review={queueReview}
 			handoffs={queueHandoffs}
+			cleanups={queueCleanups}
 			total={queueTotal}
 			{reviewMore}
 			reviewLoading={queue.isFetchingNextPage}

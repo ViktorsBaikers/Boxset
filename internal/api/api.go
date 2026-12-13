@@ -133,6 +133,12 @@ type IndexersSyncService interface {
 	InteropExecuteIndexersSync(ctx context.Context, actor auth.Actor, in interop.IndexerExecuteInput) (interop.IndexerOperation, error)
 }
 
+// FormatsSyncService is the custom-format reconcile capability.
+type FormatsSyncService interface {
+	InteropPreviewFormatsSync(ctx context.Context, actor auth.Actor, in interop.FormatsPreviewInput) (interop.FormatsPreview, error)
+	InteropExecuteFormatsSync(ctx context.Context, actor auth.Actor, in interop.FormatsExecuteInput) (interop.FormatsOperation, error)
+}
+
 // operation is the documented contract of one operation: its guard class and
 // right, the error codes each status may carry, whether its response outlives the
 // request read and its typed registration.
@@ -279,6 +285,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, interopSyncDelayOperations(h)...)
 	ops = append(ops, interopSyncRootsOperations(h)...)
 	ops = append(ops, interopSyncIndexersOperations(h)...)
+	ops = append(ops, interopSyncFormatsOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
 	ops = append(ops, requestOperations(h)...)
 	ops = append(ops, approvalOperations(h)...)

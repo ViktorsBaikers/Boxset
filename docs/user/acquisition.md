@@ -143,3 +143,16 @@ A masked manager key cannot become a local secret. A new source without a usable
 key, a non-scalar managed field or an indexer kind this build does not support is
 listed as a skip with its reason, never silently dropped or corrected. Boxset
 does not discover indexers from Prowlarr and never pushes local changes back.
+
+## Selected files and cleanup
+
+A selected download completes when every accepted file has either imported
+with verified placement evidence or been skipped with a recorded reason.
+Files still downloading do not block the ones that finished, and a file that
+was carried into a later selection keeps its original evidence.
+
+Cleanup of the client item is separate from that completion. A download
+that arrived without a client item needs no cleanup. A client-backed
+completion instead records waiting cleanup work; no client item is removed
+until that separate cleanup is accepted, and a cleanup problem never
+reopens a completed import.
