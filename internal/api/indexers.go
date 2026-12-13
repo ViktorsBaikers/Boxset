@@ -22,7 +22,7 @@ type Indexer struct {
 	APIPath string `json:"apiPath" minLength:"1" maxLength:"512"`
 	// SizeUnit and SourceContractDigest are the torrentpotato-only producer
 	// profile; empty for every other kind.
-	SizeUnit             string `json:"sizeUnit,omitempty" enum:"decimal_megabytes,binary_mebibytes"`
+	SizeUnit             string `json:"sizeUnit,omitempty" enum:"binary_mebibytes"`
 	SourceContractDigest string `json:"sourceContractDigest,omitempty" maxLength:"64"`
 	Masked               string `json:"masked" maxLength:"32"`
 	Unreadable           bool   `json:"unreadable,omitempty"`
@@ -46,7 +46,7 @@ type IndexerInput struct {
 	APIKey               string `json:"apiKey,omitempty" maxLength:"512"`
 	Username             string `json:"username,omitempty" maxLength:"512"`
 	Passkey              string `json:"passkey,omitempty" maxLength:"512"`
-	SizeUnit             string `json:"sizeUnit,omitempty" enum:"decimal_megabytes,binary_mebibytes"`
+	SizeUnit             string `json:"sizeUnit,omitempty" enum:"binary_mebibytes"`
 	SourceContractDigest string `json:"sourceContractDigest,omitempty" maxLength:"64"`
 	Enabled              bool   `json:"enabled"`
 	APILimit             uint32 `json:"apiLimit" minimum:"1" maximum:"1000000"`
@@ -82,7 +82,7 @@ type IndexerCapability struct {
 	AnimeCategories []int `json:"animeCategories,omitempty"`
 	// SizeUnit and SourceContractDigest are the torrentpotato-only producer
 	// profile the capability was recorded under.
-	SizeUnit             string `json:"sizeUnit,omitempty" enum:"decimal_megabytes,binary_mebibytes"`
+	SizeUnit             string `json:"sizeUnit,omitempty" enum:"binary_mebibytes"`
 	SourceContractDigest string `json:"sourceContractDigest,omitempty" maxLength:"64"`
 }
 

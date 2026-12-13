@@ -921,6 +921,64 @@ const bridgeSchemaFixture = {
 	]
 };
 
+const sabBridgeSchemaFixture = {
+	id: 'sabnzbd.decypharr_sab',
+	revision: 1,
+	digest: 'd'.repeat(64),
+	implementation: 'decypharr_sab',
+	version: '2.7',
+	apiVersion: '4.5.0',
+	fields: [
+		{
+			field: 'apiKey',
+			type: 'text',
+			required: true,
+			masked: true,
+			readOnly: false,
+			nullable: false,
+			maxLength: 4096
+		},
+		{
+			field: 'category',
+			type: 'text',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: false,
+			maxLength: 64
+		}
+	]
+};
+
+const rdtSabSchemaFixture = {
+	id: 'sabnzbd.rdt_sab',
+	revision: 1,
+	digest: 'b'.repeat(64),
+	implementation: 'rdt_sab',
+	version: '2.0.142',
+	apiVersion: '4.4.0',
+	fields: [
+		{
+			field: 'apiKey',
+			type: 'text',
+			required: true,
+			masked: true,
+			readOnly: false,
+			nullable: false,
+			maxLength: 4096
+		},
+		{
+			field: 'category',
+			type: 'text',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: false,
+			maxLength: 64
+		}
+	]
+};
+
 test('a client is added with a confirmed pin and then tested', async () => {
 	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
 	api.createClientConfig.mockResolvedValue(structuredClone(clientViewFixture));
@@ -1030,6 +1088,105 @@ test('the Decypharr profile refetches its schema without unsupported fields', as
 			version: '2.7',
 			apiVersion: '2.7',
 			schemaDigest: 'c'.repeat(64)
+		})
+	);
+});
+
+test('the Decypharr SAB profile refetches its schema without removal fields', async () => {
+	api.clientSchema.mockImplementation(async (query: { implementation?: string; kind?: string }) =>
+		structuredClone(
+			query.implementation === 'decypharr_sab'
+				? sabBridgeSchemaFixture
+				: query.kind === 'sabnzbd'
+					? sabSchemaFixture
+					: clientSchemaFixture
+		)
+	);
+	api.createClientConfig.mockResolvedValue({
+		...structuredClone(clientViewFixture),
+		id: 'bridge-sab',
+		kind: 'sabnzbd',
+		name: 'Bridge SAB',
+		implementation: 'decypharr_sab',
+		version: '2.7',
+		apiVersion: '4.5.0'
+	});
+	await render(Clients, {});
+	await userEvent.selectOptions(page.getByRole('combobox', { name: 'Client type' }), 'sabnzbd');
+	await userEvent.selectOptions(
+		page.getByRole('combobox', { name: 'SABnzbd profile' }),
+		'decypharr_sab'
+	);
+	expect(api.clientSchema).toHaveBeenLastCalledWith({
+		kind: 'sabnzbd',
+		implementation: 'decypharr_sab',
+		version: '2.7',
+		apiVersion: '4.5.0'
+	});
+	expect(page.getByLabelText(/Remove completed/).query()).toBeNull();
+	await userEvent.fill(page.getByRole('textbox', { name: 'Client ID' }), 'bridge-sab');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'Bridge SAB');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Host' }), '127.0.0.1');
+	await userEvent.fill(page.getByRole('spinbutton', { name: 'Port' }), '8080');
+	await userEvent.fill(page.getByLabelText(/API key/), 'sab-key');
+	await userEvent.click(page.getByRole('button', { name: 'Add client' }));
+	await expect.element(page.getByText('Saved Bridge SAB.')).toBeVisible();
+	expect(api.createClientConfig).toHaveBeenCalledWith(
+		expect.objectContaining({
+			clientId: 'bridge-sab',
+			kind: 'sabnzbd',
+			implementation: 'decypharr_sab',
+			version: '2.7',
+			apiVersion: '4.5.0',
+			schemaDigest: 'd'.repeat(64)
+		})
+	);
+});
+
+test('the rdt-client SAB profile refetches its schema without removal fields', async () => {
+	api.clientSchema.mockImplementation(async (query: { implementation?: string; kind?: string }) =>
+		structuredClone(
+			query.implementation === 'rdt_sab'
+				? rdtSabSchemaFixture
+				: query.kind === 'sabnzbd'
+					? sabSchemaFixture
+					: clientSchemaFixture
+		)
+	);
+	api.createClientConfig.mockResolvedValue({
+		...structuredClone(clientViewFixture),
+		id: 'rdt-sab',
+		kind: 'sabnzbd',
+		name: 'Rdt SAB',
+		implementation: 'rdt_sab',
+		version: '2.0.142',
+		apiVersion: '4.4.0'
+	});
+	await render(Clients, {});
+	await userEvent.selectOptions(page.getByRole('combobox', { name: 'Client type' }), 'sabnzbd');
+	await userEvent.selectOptions(page.getByRole('combobox', { name: 'SABnzbd profile' }), 'rdt_sab');
+	expect(api.clientSchema).toHaveBeenLastCalledWith({
+		kind: 'sabnzbd',
+		implementation: 'rdt_sab',
+		version: '2.0.142',
+		apiVersion: '4.4.0'
+	});
+	expect(page.getByLabelText(/Remove completed/).query()).toBeNull();
+	await userEvent.fill(page.getByRole('textbox', { name: 'Client ID' }), 'rdt-sab');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'Rdt SAB');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Host' }), '127.0.0.1');
+	await userEvent.fill(page.getByRole('spinbutton', { name: 'Port' }), '8080');
+	await userEvent.fill(page.getByLabelText(/API key/), 'sab-key');
+	await userEvent.click(page.getByRole('button', { name: 'Add client' }));
+	await expect.element(page.getByText('Saved Rdt SAB.')).toBeVisible();
+	expect(api.createClientConfig).toHaveBeenCalledWith(
+		expect.objectContaining({
+			clientId: 'rdt-sab',
+			kind: 'sabnzbd',
+			implementation: 'rdt_sab',
+			version: '2.0.142',
+			apiVersion: '4.4.0',
+			schemaDigest: 'b'.repeat(64)
 		})
 	);
 });

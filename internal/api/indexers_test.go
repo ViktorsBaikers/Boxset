@@ -569,8 +569,8 @@ func TestTorrentPotatoFieldSchemaAndProblems(t *testing.T) {
 			unitOptions = field.Options
 		}
 	}
-	if len(unitOptions) != 2 || unitOptions[0] != "binary_mebibytes" || unitOptions[1] != "decimal_megabytes" {
-		t.Fatalf("sizeUnit options = %v, want the admitted closed pair", unitOptions)
+	if len(unitOptions) != 1 || unitOptions[0] != "binary_mebibytes" {
+		t.Fatalf("sizeUnit options = %v, want the one admitted producer unit", unitOptions)
 	}
 	if kinds["username"] != "secret" || kinds["passkey"] != "secret" || kinds["sourceContractDigest"] != "text" {
 		t.Fatalf("torrentpotato fields = username %q passkey %q digest %q", kinds["username"], kinds["passkey"], kinds["sourceContractDigest"])

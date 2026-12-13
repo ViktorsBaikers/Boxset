@@ -27,7 +27,7 @@ type SABnzbd struct {
 // NewSABnzbd builds the driver from one loaded configuration and its resolved
 // credential values.
 func NewSABnzbd(cfg ClientConfig, httpClient *outbound.Client, creds map[string][]byte) (*SABnzbd, error) {
-	if cfg.Kind != ClientSABnzbd || httpClient == nil || len(creds["apiKey"]) == 0 {
+	if cfg.Kind != ClientSABnzbd || cfg.Implementation == DecypharrSABImplementation || cfg.Implementation == RdtSABImplementation || httpClient == nil || len(creds["apiKey"]) == 0 {
 		return nil, ErrConfigField
 	}
 	return &SABnzbd{cfg: cfg, http: httpClient, creds: creds}, nil

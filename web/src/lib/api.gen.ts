@@ -3747,7 +3747,7 @@ export interface components {
             /** Format: int64 */
             priority: number;
             /** @enum {string} */
-            sizeUnit?: "decimal_megabytes" | "binary_mebibytes";
+            sizeUnit?: "binary_mebibytes";
             sourceContractDigest?: string;
             unreadable?: boolean;
         };
@@ -3768,7 +3768,7 @@ export interface components {
             representation: "newznab" | "torznab" | "rss" | "btn" | "filelist" | "hdbit" | "ptp" | "torrentpotato";
             searchModes: string[] | null;
             /** @enum {string} */
-            sizeUnit?: "decimal_megabytes" | "binary_mebibytes";
+            sizeUnit?: "binary_mebibytes";
             sourceContractDigest?: string;
             unsupportedModes?: string[] | null;
             version?: string;
@@ -3829,7 +3829,7 @@ export interface components {
             name: string;
             passkey?: string;
             /** @enum {string} */
-            sizeUnit?: "decimal_megabytes" | "binary_mebibytes";
+            sizeUnit?: "binary_mebibytes";
             sourceContractDigest?: string;
             username?: string;
         };

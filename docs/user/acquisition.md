@@ -138,14 +138,15 @@ them again. Search sends the title (plus the year when given), or the IMDb
 ID when one is given. Series and special searches refuse instead of
 returning an empty result.
 
-Sizes arrive in the producer's own unit, not bytes. Choose the size unit
-and the source contract digest your producer contract proves: decimal
-megabytes convert at exactly 1000000 bytes each and binary mebibytes at
-exactly 1048576, bound to the matching digest. An unproved unit, an
-unknown digest, or a unit that does not match its digest refuses instead
-of guessing a scale, and a size too large to convert exactly is refused
-rather than rounded or read as zero. A negative seeder count is the
-producer's unknown marker and stays unknown. Zero matches in a successful
+Sizes arrive in the producer's own unit, not bytes. The admitted producer
+emits binary mebibytes, converting at exactly 1048576 bytes per wire unit,
+bound to its source contract digest; the producer truncates sub-mebibyte
+remainders, so only the wire value converts. No other unit is admitted:
+an unproved unit, an unknown digest, or a unit that does not match its
+digest refuses instead of guessing a scale, and a size too large to
+convert is refused rather than rounded or read as zero. A negative seeder
+count is the producer's unknown marker and stays unknown.
+Zero matches in a successful
 body is a completed empty result. Downloading through this source refuses
 typed until its download credential placement is verified.
 
@@ -227,3 +228,45 @@ start-paused or metadata-stop setting for this profile, and completed or
 failed downloads are never removed from the bridge automatically: its
 delete cannot prove the files stay where they are. Removing them remains a
 manual cleanup decision outside Boxset.
+
+An rdt-client bridge can likewise be configured as its own qBittorrent
+profile, chosen explicitly and never guessed from the reported versions.
+Its add can wait on the backing provider for a long time, so Boxset's own
+deadline bounds the wait: if the deadline passes first, the download
+stays unknown with its exact hash kept for reconciliation, and the add is
+never sent twice. An empty success is accepted only when that hash is
+observed in the bridge's list within a small fixed number of checks. A
+torrent the provider calls finished is not yet importable: the finished
+folder still has to prove itself complete before anything is imported.
+Local pause does not stop the provider's metadata work, so Boxset refuses
+pause, resume and recheck for this profile, offers no start-paused or
+metadata-stop setting, and never removes downloads through the bridge:
+its finished-action removal forgets only its own list row and cannot
+prove the files stay where they are.
+
+A Decypharr bridge can also be configured as its own SABnzbd profile,
+chosen explicitly in the same way; testing it requires the bridge's exact
+emulated version, so a native SABnzbd at the same address does not pass as
+a bridge. Adding a download is accepted only when the bridge reports
+success with no error and returns an item identity; the bridge allocates a
+fresh identity for every request, so adding the same NZB twice gives two
+separate items. There is no remove-completed or remove-failed setting for
+this profile: the bridge's delete always removes the downloaded files, so
+it cannot be used to forget a download while keeping its files. Boxset
+refuses that removal instead of sending it, and removing the bridge's
+downloads remains a manual cleanup decision outside Boxset.
+
+An rdt-client bridge can also be configured as its own SABnzbd profile,
+chosen explicitly in the same way; testing it requires the bridge's exact
+emulated version and a present success, so a missing or empty answer does
+not pass as success. Adding a NZB is only the bridge's local admission:
+it returns the identity of the file itself before its backend accepts
+anything, so an accepted add does not yet mean the download will run or
+finish. The bridge may show a download as completed before anything has
+been unpacked or checked, so Boxset does not treat that display as ready
+to import. There is no remove-completed or remove-failed setting for
+this profile: its finished-action acknowledgement can mean nothing was
+removed at all, so it cannot be used to forget a download while keeping
+its files. Boxset refuses that removal instead of sending it, and
+removing the bridge's downloads remains a manual cleanup decision
+outside Boxset.

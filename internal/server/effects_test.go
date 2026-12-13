@@ -1760,6 +1760,63 @@ func TestClientConfigComposition(t *testing.T) {
 	if len(bridgeSchema.Fields) != 3 {
 		t.Fatalf("bridge schema fields = %+v, want username/password/category", bridgeSchema.Fields)
 	}
+	// The rdt-client qBit profile is its own explicit triple on the same
+	// kind, with the same unsupported subset absent.
+	rdtBody := request(h, "GET", "/api/v1/settings/clients/schema?kind=qbittorrent&implementation=rdt_qbit&version=2.0.142&apiVersion=2.7", "", "Cookie", cookieHeader)
+	if rdtBody.Code != http.StatusOK {
+		t.Fatalf("rdt schema = %d %s", rdtBody.Code, rdtBody.Body.String())
+	}
+	var rdtSchema api.ClientSchema
+	if err := json.Unmarshal(rdtBody.Body.Bytes(), &rdtSchema); err != nil {
+		t.Fatal(err)
+	}
+	if rdtSchema.Implementation != "rdt_qbit" || rdtSchema.Version != "2.0.142" || rdtSchema.APIVersion != "2.7" || len(rdtSchema.Fields) != 3 {
+		t.Fatalf("rdt schema = %+v, want rdt_qbit 2.0.142/2.7 with username/password/category", rdtSchema)
+	}
+	// The Decypharr SAB profile is an explicit configured triple on the SAB
+	// kind: its schema carries only apiKey/category, never the remove fields
+	// its forced-payload delete cannot honour.
+	sabBridgeBody := request(h, "GET", "/api/v1/settings/clients/schema?kind=sabnzbd&implementation=decypharr_sab&version=2.7&apiVersion=4.5.0", "", "Cookie", cookieHeader)
+	if sabBridgeBody.Code != http.StatusOK {
+		t.Fatalf("sab bridge schema = %d %s", sabBridgeBody.Code, sabBridgeBody.Body.String())
+	}
+	var sabBridgeSchema api.ClientSchema
+	if err := json.Unmarshal(sabBridgeBody.Body.Bytes(), &sabBridgeSchema); err != nil {
+		t.Fatal(err)
+	}
+	if sabBridgeSchema.Implementation != "decypharr_sab" || sabBridgeSchema.Version != "2.7" || sabBridgeSchema.APIVersion != "4.5.0" {
+		t.Fatalf("sab bridge schema = %+v", sabBridgeSchema)
+	}
+	if len(sabBridgeSchema.Fields) != 2 {
+		t.Fatalf("sab bridge schema fields = %+v, want apiKey/category", sabBridgeSchema.Fields)
+	}
+	for _, field := range sabBridgeSchema.Fields {
+		if field.Field == "removeCompletedDownloads" || field.Field == "removeFailedDownloads" {
+			t.Fatalf("sab bridge schema offers unsupported field %q: %+v", field.Field, sabBridgeSchema.Fields)
+		}
+	}
+	// The rdt-client SAB profile is its own explicit triple on the SAB
+	// kind: apiKey/category only, never the remove fields its
+	// FinishedAction=None acknowledgement cannot honour.
+	rdtSABBody := request(h, "GET", "/api/v1/settings/clients/schema?kind=sabnzbd&implementation=rdt_sab&version=2.0.142&apiVersion=4.4.0", "", "Cookie", cookieHeader)
+	if rdtSABBody.Code != http.StatusOK {
+		t.Fatalf("rdt sab schema = %d %s", rdtSABBody.Code, rdtSABBody.Body.String())
+	}
+	var rdtSABSchema api.ClientSchema
+	if err := json.Unmarshal(rdtSABBody.Body.Bytes(), &rdtSABSchema); err != nil {
+		t.Fatal(err)
+	}
+	if rdtSABSchema.Implementation != "rdt_sab" || rdtSABSchema.Version != "2.0.142" || rdtSABSchema.APIVersion != "4.4.0" {
+		t.Fatalf("rdt sab schema = %+v", rdtSABSchema)
+	}
+	if len(rdtSABSchema.Fields) != 2 {
+		t.Fatalf("rdt sab schema fields = %+v, want apiKey/category", rdtSABSchema.Fields)
+	}
+	for _, field := range rdtSABSchema.Fields {
+		if field.Field == "removeCompletedDownloads" || field.Field == "removeFailedDownloads" {
+			t.Fatalf("rdt sab schema offers unsupported field %q: %+v", field.Field, rdtSABSchema.Fields)
+		}
+	}
 
 	create := func(req, pinValue string) *httptest.ResponseRecorder {
 		body, err := json.Marshal(map[string]any{
@@ -4639,6 +4696,20 @@ func TestBTNConsumerDispatch(t *testing.T) {
 	}
 	if posts != postsBefore || gets != 0 {
 		t.Fatalf("refused btn searches sent: posts %d->%d gets %d", postsBefore, posts, gets)
+	}
+	// Get-error cell: a failed configuration read refuses on every BTN arm
+	// before dispatch — no feed GET, no JSON-RPC POST, no key anywhere.
+	if _, _, err := server.TestBTNIndexer(ctx, 999999); err == nil {
+		t.Fatal("TestBTNIndexer on a missing source = nil error, want refusal")
+	}
+	if _, err := server.SearchIndexer(ctx, 999999, "neutral"); err == nil {
+		t.Fatal("SearchIndexer on a missing source = nil error, want refusal")
+	}
+	if err := indexerSearch(source)(ctx, 999999, "neutral"); err == nil {
+		t.Fatal("machine re-search on a missing source = nil error, want refusal")
+	}
+	if posts != postsBefore || gets != 0 {
+		t.Fatalf("Get-error arms sent: posts %d->%d gets %d, want unchanged and zero GETs", postsBefore, posts, gets)
 	}
 }
 

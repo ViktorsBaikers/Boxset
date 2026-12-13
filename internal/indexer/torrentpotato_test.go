@@ -30,8 +30,11 @@ var potatoBinaryProfile = TorrentPotatoProfile{
 	SizeUnit: torrentPotatoUnitBinaryMiB, SourceContractDigest: torrentPotatoDigestBinaryMiB,
 }
 
-var potatoDecimalProfile = TorrentPotatoProfile{
-	SizeUnit: torrentPotatoUnitDecimalMB, SourceContractDigest: torrentPotatoDigestDecimalMB,
+// potatoDecimalRejectedProfile names the separate consumer parser's decimal
+// reading. It is not an admitted producer unit: every use below expects a
+// typed refusal, never a conversion.
+var potatoDecimalRejectedProfile = TorrentPotatoProfile{
+	SizeUnit: "decimal_megabytes", SourceContractDigest: "069a49902b10eb28ce3e94e8a55eab976cef3b49",
 }
 
 type potatoCaptured struct {
@@ -162,20 +165,18 @@ func enablePotato(t *testing.T, source *Source, saved Indexer) Indexer {
 }
 
 func TestM06TorrentPotato(t *testing.T) {
-	t.Run("decimal and binary golden bytes are digest-bound and checked", func(t *testing.T) {
-		// The admitted discriminator: 1048576 source bytes truncate to wire 1
-		// in the binary producer, and a decimal consumer reads that wire 1 as
-		// 1000000 bytes, losing 48576. The configured digest names which
-		// reading is exact; the endpoint name never chooses.
+	t.Run("producer binary golden bytes are digest-bound and checked", func(t *testing.T) {
+		// The admitted discriminator: the producer truncates 1048576 source
+		// bytes to wire 1 MiB; converting that wire value back at the
+		// producer scale gives 1048576. A separate consumer parser reads
+		// wire 1 as 1000000 bytes — that reading is not a producer unit,
+		// admits no profile here, and its digest refuses as unproved. The
+		// endpoint name never chooses a unit.
 		cells := []struct {
 			wire    int64
 			profile TorrentPotatoProfile
 			want    int64
 		}{
-			{0, potatoDecimalProfile, 0},
-			{1, potatoDecimalProfile, 1000000},
-			{2, potatoDecimalProfile, 2000000},
-			{math.MaxInt64 / 1000000, potatoDecimalProfile, (math.MaxInt64 / 1000000) * 1000000},
 			{0, potatoBinaryProfile, 0},
 			{1, potatoBinaryProfile, 1048576},
 			{1048576, potatoBinaryProfile, 1099511627776},
@@ -192,32 +193,31 @@ func TestM06TorrentPotato(t *testing.T) {
 			profile TorrentPotatoProfile
 			want    error
 		}{
-			{math.MaxInt64/1000000 + 1, potatoDecimalProfile, ErrTorrentPotatoSize},
+			{1, potatoDecimalRejectedProfile, ErrTorrentPotatoProfileUnknown},
 			{math.MaxInt64/1048576 + 1, potatoBinaryProfile, ErrTorrentPotatoSize},
-			{-1, potatoDecimalProfile, ErrTorrentPotatoSize},
 			{-1, potatoBinaryProfile, ErrTorrentPotatoSize},
 			{1, TorrentPotatoProfile{}, ErrTorrentPotatoProfileUnknown},
-			{1, TorrentPotatoProfile{SizeUnit: torrentPotatoUnitDecimalMB, SourceContractDigest: torrentPotatoDigestBinaryMiB}, ErrTorrentPotatoProfileUnknown},
-			{1, TorrentPotatoProfile{SizeUnit: torrentPotatoUnitBinaryMiB, SourceContractDigest: torrentPotatoDigestDecimalMB}, ErrTorrentPotatoProfileUnknown},
-			{1, TorrentPotatoProfile{SizeUnit: torrentPotatoUnitDecimalMB, SourceContractDigest: strings.Repeat("0", 64)}, ErrTorrentPotatoProfileUnknown},
-			{1, TorrentPotatoProfile{SizeUnit: "megabytes", SourceContractDigest: torrentPotatoDigestDecimalMB}, ErrTorrentPotatoProfileUnknown},
+			{1, TorrentPotatoProfile{SizeUnit: "decimal_megabytes", SourceContractDigest: torrentPotatoDigestBinaryMiB}, ErrTorrentPotatoProfileUnknown},
+			{1, TorrentPotatoProfile{SizeUnit: torrentPotatoUnitBinaryMiB, SourceContractDigest: potatoDecimalRejectedProfile.SourceContractDigest}, ErrTorrentPotatoProfileUnknown},
+			{1, TorrentPotatoProfile{SizeUnit: torrentPotatoUnitBinaryMiB, SourceContractDigest: strings.Repeat("0", 64)}, ErrTorrentPotatoProfileUnknown},
+			{1, TorrentPotatoProfile{SizeUnit: "megabytes", SourceContractDigest: torrentPotatoDigestBinaryMiB}, ErrTorrentPotatoProfileUnknown},
 		} {
 			if _, err := torrentPotatoBytes(bad.wire, bad.profile); !errors.Is(err, bad.want) {
 				t.Fatalf("bytes(%d,%+v) err = %v, want %v", bad.wire, bad.profile, err, bad.want)
 			}
 		}
 		for _, bad := range []TorrentPotatoProfile{
-			{SizeUnit: torrentPotatoUnitDecimalMB, SourceContractDigest: torrentPotatoDigestBinaryMiB},
-			{SizeUnit: torrentPotatoUnitBinaryMiB, SourceContractDigest: torrentPotatoDigestDecimalMB},
-			{SizeUnit: torrentPotatoUnitDecimalMB, SourceContractDigest: strings.Repeat("0", 64)},
-			{SizeUnit: "megabytes", SourceContractDigest: torrentPotatoDigestDecimalMB},
+			{SizeUnit: "decimal_megabytes", SourceContractDigest: torrentPotatoDigestBinaryMiB},
+			{SizeUnit: torrentPotatoUnitBinaryMiB, SourceContractDigest: potatoDecimalRejectedProfile.SourceContractDigest},
+			{SizeUnit: torrentPotatoUnitBinaryMiB, SourceContractDigest: strings.Repeat("0", 64)},
+			{SizeUnit: "megabytes", SourceContractDigest: torrentPotatoDigestBinaryMiB},
 			{SizeUnit: "", SourceContractDigest: ""},
 		} {
 			if _, err := ValidateTorrentPotatoProfile(bad.SizeUnit, bad.SourceContractDigest); !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("validate(%+v) err = %v, want invalid", bad, err)
 			}
 		}
-		if got := fmt.Sprint(TorrentPotatoSizeUnits()); got != "[binary_mebibytes decimal_megabytes]" {
+		if got := fmt.Sprint(TorrentPotatoSizeUnits()); got != "[binary_mebibytes]" {
 			t.Fatalf("size units = %s", got)
 		}
 	})
@@ -387,12 +387,12 @@ func TestM06TorrentPotato(t *testing.T) {
 			t.Fatalf("missing profile save err = %v, want invalid", err)
 		}
 		mismatch := base
-		mismatch.SizeUnit, mismatch.SourceContractDigest = potatoDecimalProfile.SizeUnit, potatoBinaryProfile.SourceContractDigest
+		mismatch.SizeUnit, mismatch.SourceContractDigest = "decimal_megabytes", potatoBinaryProfile.SourceContractDigest
 		if _, err := source.Save(t.Context(), mismatch); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("mismatched profile save err = %v, want invalid", err)
 		}
 		unknown := base
-		unknown.SizeUnit, unknown.SourceContractDigest = potatoDecimalProfile.SizeUnit, strings.Repeat("0", 64)
+		unknown.SizeUnit, unknown.SourceContractDigest = potatoBinaryProfile.SizeUnit, strings.Repeat("0", 64)
 		if _, err := source.Save(t.Context(), unknown); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("unknown digest save err = %v, want invalid", err)
 		}
@@ -576,17 +576,18 @@ func TestM06TorrentPotato(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// Enabling with a changed profile is a changed tested configuration.
+		// Enabling under a changed, unproved profile refuses at validation:
+		// only the one admitted producer profile can ever be unchanged.
 		changed := SaveInput{
 			ID: enabled.ID, Key: enabled.Key, Name: enabled.Name, Kind: enabled.Kind, BaseURL: enabled.BaseURL,
 			APIPath: enabled.APIPath, Enabled: true,
-			SizeUnit: potatoDecimalProfile.SizeUnit, SourceContractDigest: potatoDecimalProfile.SourceContractDigest,
+			SizeUnit: potatoDecimalRejectedProfile.SizeUnit, SourceContractDigest: potatoDecimalRejectedProfile.SourceContractDigest,
 			APILimit: enabled.APILimit, APIWindowSeconds: enabled.APIWindowSeconds,
 			GrabLimit: enabled.GrabLimit, GrabWindowSeconds: enabled.GrabWindowSeconds,
 			ExpectedRevision: enabled.ConfigRevision,
 		}
-		if _, err := source.Save(t.Context(), changed); !errors.Is(err, ErrTestFailed) {
-			t.Fatalf("enable with changed profile err = %v, want a fresh Test first", err)
+		if _, err := source.Save(t.Context(), changed); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("enable with unproved profile err = %v, want invalid", err)
 		}
 		// Kind-swap guards both directions need a fresh credential.
 		feedEdit := SaveInput{
@@ -753,7 +754,7 @@ func TestM06TorrentPotato(t *testing.T) {
 		}
 	})
 
-	t.Run("decimal wire size converts exact on the search surface", func(t *testing.T) {
+	t.Run("producer wire size converts at the producer scale on the search surface", func(t *testing.T) {
 		captured := &potatoCaptured{}
 		srv := potatoServer(t, captured, func(q url.Values) (int, string) {
 			if q.Get("search") == "-" {
@@ -763,13 +764,31 @@ func TestM06TorrentPotato(t *testing.T) {
 		})
 		defer srv.Close()
 		source, _ := potatoTestSource(t)
-		enabled := enablePotato(t, source, savePotatoProfile(t, source, srv.URL, potatoDecimalProfile))
+		enabled := enablePotato(t, source, savePotato(t, source, srv.URL))
 		result, err := source.TorrentPotatoQuery(t.Context(), enabled.ID, TorrentPotatoFilter{Text: "neutral"})
 		if err != nil || len(result.Releases) != 1 {
-			t.Fatalf("decimal search = %+v err %v", result, err)
+			t.Fatalf("producer search = %+v err %v", result, err)
 		}
-		if result.Releases[0].SizeBytes != 1183000000 {
-			t.Fatalf("decimal bytes = %d, want literal 1183 decimal megabytes", result.Releases[0].SizeBytes)
+		if result.Releases[0].SizeBytes != 1240465408 {
+			t.Fatalf("producer bytes = %d, want literal 1183 binary mebibytes", result.Releases[0].SizeBytes)
+		}
+	})
+
+	t.Run("unproved decimal profile refuses save with zero sends", func(t *testing.T) {
+		captured := &potatoCaptured{}
+		srv := potatoServer(t, captured, func(q url.Values) (int, string) { return 0, potatoEnvelope() })
+		defer srv.Close()
+		source, _ := potatoTestSource(t)
+		if _, err := source.Save(t.Context(), SaveInput{
+			Key: "potdec", Name: "Decimal", Kind: "torrentpotato", BaseURL: srv.URL, APIPath: "/api",
+			Username: potatoUser, Passkey: potatoPass,
+			SizeUnit: potatoDecimalRejectedProfile.SizeUnit, SourceContractDigest: potatoDecimalRejectedProfile.SourceContractDigest,
+			APILimit: 100, APIWindowSeconds: 3600, GrabLimit: 10, GrabWindowSeconds: 3600,
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("decimal profile save err = %v, want invalid", err)
+		}
+		if captured.count != 0 {
+			t.Fatal("decimal profile save reached the wire")
 		}
 	})
 
@@ -816,7 +835,7 @@ func TestM06TorrentPotato(t *testing.T) {
 							if err := tx.QueryRowContext(ctx, `SELECT payload FROM indexer_capability WHERE source_id = ?`, savedID).Scan(&payload); err != nil {
 								return err
 							}
-							payload = strings.Replace(payload, potatoBinaryProfile.SourceContractDigest, potatoDecimalProfile.SourceContractDigest, 1)
+							payload = strings.Replace(payload, potatoBinaryProfile.SourceContractDigest, strings.Repeat("0", 64), 1)
 							_, err := tx.ExecContext(ctx, `UPDATE indexer_capability SET payload = ? WHERE source_id = ?`, payload, savedID)
 							return err
 						}
@@ -864,7 +883,7 @@ func TestM06TorrentPotato(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		mismatched := strings.Replace(payload, potatoBinaryProfile.SourceContractDigest, potatoDecimalProfile.SourceContractDigest, 1)
+		mismatched := strings.Replace(payload, potatoBinaryProfile.SourceContractDigest, strings.Repeat("0", 64), 1)
 		mutate(`UPDATE indexer_capability SET payload = ? WHERE source_id = ?`, mismatched, int64(enabled.ID))
 		before := captured.count
 		if _, err := source.TorrentPotatoQuery(t.Context(), enabled.ID, TorrentPotatoFilter{Text: "neutral"}); !errors.Is(err, ErrTorrentPotatoProfileUnknown) {

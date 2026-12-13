@@ -6,12 +6,14 @@ package indexer
 // The configured Source owns transport, credentials, persistence and retry
 // policy; this file owns only the protocol shape: the search parameters, the
 // results envelope and the checked size conversion. The wire size is in
-// producer units, never bytes: decimal megabytes (1000000) and binary
-// mebibytes (1048576) differ, and the endpoint name never chooses between
-// them. The configured sourceContractDigest binds the unit: only the two
-// admitted producer/consumer digests below name a unit, and any other digest
-// refuses typed as unproved instead of guessing a scale. Conversion is
-// integer arithmetic only, with overflow refused, never a fabricated zero.
+// producer units, never bytes: the one admitted producer emits truncated
+// binary mebibytes (1048576), and the endpoint name never chooses a unit.
+// The configured sourceContractDigest binds the unit: only the admitted
+// producer digest below names a unit, and any other digest refuses typed
+// as unproved instead of guessing a scale. A separate consumer parser's
+// decimal reading is not a producer unit and is never used here.
+// Conversion is integer arithmetic only, with overflow refused, never a
+// fabricated zero; the producer's truncated remainder is unrecoverable.
 import (
 	"context"
 	"database/sql"
@@ -53,11 +55,8 @@ const (
 	torrentpotatoProtocol        = "torrent"
 	torrentpotatoSource          = "torrentpotato"
 	maxTorrentPotatoBodyBytes    = 1 << 20
-	torrentPotatoDecimalScale    = 1000000
 	torrentPotatoBinaryScale     = 1048576
-	torrentPotatoUnitDecimalMB   = "decimal_megabytes"
 	torrentPotatoUnitBinaryMiB   = "binary_mebibytes"
-	torrentPotatoDigestDecimalMB = "069a49902b10eb28ce3e94e8a55eab976cef3b49"
 	torrentPotatoDigestBinaryMiB = "4c02087e22a490117ef9862b1a8342e87b7c9978"
 )
 
@@ -70,14 +69,12 @@ type TorrentPotatoProfile struct {
 }
 
 // torrentPotatoDigestUnits is the admitted digest-to-unit binding. The
-// binary digest is the Jackett producer controller blob (admitted refs
-// define-01 TorrentPotato claim and the plan evidence row for SLICE-030: it
-// emits size=(long)sourceSize/(1024*1024), truncated MiB). The decimal
-// digest is the movie consumer parser blob in the same refs (it multiplies
-// the wire size by 1000*1000). No other digest is admitted, so no other
-// producer gets a guessed unit.
+// binary digest is the producer controller blob (admitted refs define-01
+// TorrentPotato claim and the plan evidence row for SLICE-030: it emits
+// size=(long)sourceSize/(1024*1024), truncated MiB). No other digest is
+// admitted, so no other producer gets a guessed unit; an unknown digest
+// or unit stays unknown and refuses at send.
 var torrentPotatoDigestUnits = map[string]string{
-	torrentPotatoDigestDecimalMB: torrentPotatoUnitDecimalMB,
 	torrentPotatoDigestBinaryMiB: torrentPotatoUnitBinaryMiB,
 }
 
@@ -93,7 +90,7 @@ func ValidateTorrentPotatoProfile(unit, digest string) (TorrentPotatoProfile, er
 	switch {
 	case !admitted:
 		return TorrentPotatoProfile{}, fmt.Errorf("%w: torrentpotato sourceContractDigest unproved", ErrInvalidInput)
-	case unit != torrentPotatoUnitDecimalMB && unit != torrentPotatoUnitBinaryMiB:
+	case unit != torrentPotatoUnitBinaryMiB:
 		return TorrentPotatoProfile{}, fmt.Errorf("%w: torrentpotato sizeUnit unsupported", ErrInvalidInput)
 	case bound != unit:
 		return TorrentPotatoProfile{}, fmt.Errorf("%w: torrentpotato sizeUnit does not match sourceContractDigest", ErrInvalidInput)
@@ -101,31 +98,30 @@ func ValidateTorrentPotatoProfile(unit, digest string) (TorrentPotatoProfile, er
 	return TorrentPotatoProfile{SizeUnit: unit, SourceContractDigest: digest}, nil
 }
 
-// TorrentPotatoSizeUnits returns the admitted size-unit tokens in sorted
-// order, for the schema-driven form. It is a copy; callers cannot widen the
-// inventory.
+// TorrentPotatoSizeUnits returns the admitted size-unit tokens, for the
+// schema-driven form: the one actual producer unit. It is a copy; callers
+// cannot widen the inventory.
 func TorrentPotatoSizeUnits() []string {
-	return []string{torrentPotatoUnitBinaryMiB, torrentPotatoUnitDecimalMB}
+	return []string{torrentPotatoUnitBinaryMiB}
 }
 
 // torrentPotatoScale is the digest-bound byte scale of one profile: the
 // digest chooses, the configured unit must agree, and an unproved pairing
 // refuses typed before any conversion.
 func torrentPotatoScale(profile TorrentPotatoProfile) (int64, error) {
-	unit, err := ValidateTorrentPotatoProfile(profile.SizeUnit, profile.SourceContractDigest)
-	if err != nil {
+	if _, err := ValidateTorrentPotatoProfile(profile.SizeUnit, profile.SourceContractDigest); err != nil {
 		return 0, ErrTorrentPotatoProfileUnknown
-	}
-	if unit.SizeUnit == torrentPotatoUnitDecimalMB {
-		return torrentPotatoDecimalScale, nil
 	}
 	return torrentPotatoBinaryScale, nil
 }
 
-// torrentPotatoBytes converts one wire size to exact bytes with checked
-// integer multiplication only. A negative wire size or a product past
-// signed 64 bits refuses typed; no float intermediary ever stands between
-// the wire value and the retained byte count.
+// torrentPotatoBytes converts one wire size to bytes with checked
+// integer multiplication only: wire mebibytes times the producer-declared
+// 1048576. The producer truncates sub-MiB remainders, so the result is
+// exact for the wire value, never a claim about the untruncated source
+// size. A negative wire size or a product past signed 64 bits refuses
+// typed; no float intermediary ever stands between the wire value and
+// the retained byte count.
 func torrentPotatoBytes(wire int64, profile TorrentPotatoProfile) (int64, error) {
 	scale, err := torrentPotatoScale(profile)
 	if err != nil {

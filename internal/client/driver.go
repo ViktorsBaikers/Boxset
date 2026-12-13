@@ -692,8 +692,17 @@ func NewDriver(ctx context.Context, service *ConfigService, httpClient *outbound
 		if cfg.Implementation == DecypharrQBitImplementation {
 			return NewDecypharrQBit(cfg, httpClient, creds)
 		}
+		if cfg.Implementation == RdtQBitImplementation {
+			return NewRdtQBit(cfg, httpClient, creds)
+		}
 		return NewQBittorrent(cfg, httpClient, creds)
 	case ClientSABnzbd:
+		if cfg.Implementation == DecypharrSABImplementation {
+			return NewDecypharrSAB(cfg, httpClient, creds)
+		}
+		if cfg.Implementation == RdtSABImplementation {
+			return NewRdtSAB(cfg, httpClient, creds)
+		}
 		return NewSABnzbd(cfg, httpClient, creds)
 	case ClientTorrentBlackhole:
 		return NewTorrentBlackhole(cfg)
@@ -1116,7 +1125,7 @@ func validateConfig(cfg ClientConfig, _ ConfigSchema) error {
 		if cfg.Protocol != ProtocolTorrent {
 			return ErrConfigField
 		}
-		if cfg.Implementation == DecypharrQBitImplementation && cfg.Settings["startPaused"] != "" {
+		if (cfg.Implementation == DecypharrQBitImplementation || cfg.Implementation == RdtQBitImplementation) && cfg.Settings["startPaused"] != "" {
 			return ErrConfigField
 		}
 	case ClientSABnzbd, ClientNZBGet:
@@ -1409,18 +1418,53 @@ func defaultSchema(kind ClientKind, implementation, version, apiVersion string) 
 				{Field: "password", Type: "text", Required: true, Secret: true, MaxLength: 4096},
 				{Field: "category", Type: "text", MaxLength: 64},
 			}
+		case RdtQBitImplementation:
+			// Exact configured profile only: the legacy add handler ignores
+			// paused/stopped and FinishedAction removal cannot prove
+			// record-only disposal, so neither startPaused nor the remove
+			// fields exist.
+			if version != RdtQBitVersion || apiVersion != RdtQBitAPIVersion {
+				return ConfigSchema{}, ErrConfigSchema
+			}
+			fields = []FieldSchema{
+				{Field: "username", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+				{Field: "password", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+				{Field: "category", Type: "text", MaxLength: 64},
+			}
 		default:
 			return ConfigSchema{}, ErrConfigSchema
 		}
 	case ClientSABnzbd:
-		if implementation != string(ClientSABnzbd) {
+		switch implementation {
+		case string(ClientSABnzbd):
+			fields = []FieldSchema{
+				{Field: "apiKey", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+				{Field: "category", Type: "text", MaxLength: 64},
+				{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
+				{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},
+			}
+		case DecypharrSABImplementation:
+			// Exact configured profile only: the bridge delete forces
+			// payload deletion, so the remove fields do not exist.
+			if version != DecypharrSABVersion || apiVersion != DecypharrSABAPIVersion {
+				return ConfigSchema{}, ErrConfigSchema
+			}
+			fields = []FieldSchema{
+				{Field: "apiKey", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+				{Field: "category", Type: "text", MaxLength: 64},
+			}
+		case RdtSABImplementation:
+			// Exact configured profile only: FinishedAction=None can
+			// acknowledge no effect, so the remove fields do not exist.
+			if version != RdtSABVersion || apiVersion != RdtSABAPIVersion {
+				return ConfigSchema{}, ErrConfigSchema
+			}
+			fields = []FieldSchema{
+				{Field: "apiKey", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+				{Field: "category", Type: "text", MaxLength: 64},
+			}
+		default:
 			return ConfigSchema{}, ErrConfigSchema
-		}
-		fields = []FieldSchema{
-			{Field: "apiKey", Type: "text", Required: true, Secret: true, MaxLength: 4096},
-			{Field: "category", Type: "text", MaxLength: 64},
-			{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
-			{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},
 		}
 	case ClientNZBGet:
 		if implementation != string(ClientNZBGet) {

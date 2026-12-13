@@ -432,7 +432,7 @@ func TestM06IndexerSettingsHTTP(t *testing.T) {
 	if names["username"].Kind != "secret" || names["passkey"].Kind != "secret" {
 		t.Fatalf("filelist credential fields = %+v", settings.Fields)
 	}
-	if len(names["sizeUnit"].Options) != 2 || names["sizeUnit"].Options[0] != "binary_mebibytes" || names["sizeUnit"].Options[1] != "decimal_megabytes" || names["sourceContractDigest"].Kind != "text" {
+	if len(names["sizeUnit"].Options) != 1 || names["sizeUnit"].Options[0] != "binary_mebibytes" || names["sourceContractDigest"].Kind != "text" {
 		t.Fatalf("torrentpotato profile fields = %+v", settings.Fields)
 	}
 	if settings.RSS.Minutes != 30 || settings.RSS.Clamped != 30 || !settings.RSS.Enabled || settings.RSS.Revision != 1 {
@@ -849,6 +849,128 @@ func TestAcquisitionContract(t *testing.T) {
 		}
 		if strings.Contains(w.Body.String(), key) {
 			t.Fatal("sabnzbd create echoed the api key")
+		}
+	})
+
+	t.Run("decypharr-sab", func(t *testing.T) {
+		digest := strings.Repeat("e", 64)
+		svc := &clientFake{
+			schema: ClientSchema{ID: "sabnzbd.decypharr_sab", Revision: 1, Digest: digest, Implementation: "decypharr_sab", Version: "2.7", APIVersion: "4.5.0",
+				Fields: []ClientField{
+					{Field: "apiKey", Type: "text", Required: true, Masked: true},
+					{Field: "category", Type: "text"},
+				}},
+			view: ClientView{
+				ID: "bridge-sab", Revision: 1, Kind: "sabnzbd", Name: "Bridge SAB", Enabled: true,
+				Protocol: "usenet", Priority: 5, Implementation: "decypharr_sab", Version: "2.7", APIVersion: "4.5.0",
+				OriginScheme: "https", OriginHost: "127.0.0.1", OriginPort: 8080, Category: "tv",
+				Credentials: []string{"apiKey"},
+			},
+		}
+		mux := http.NewServeMux()
+		New(mux, svc)
+		manage := []string{auth.RightProvidersManage}
+
+		w := settingsRequest(t, mux, "GET", "/settings/clients/schema?kind=sabnzbd&implementation=decypharr_sab&version=2.7&apiVersion=4.5.0", "", manage, "cookie")
+		body := w.Body.String()
+		if w.Code != http.StatusOK || !strings.Contains(body, `"id":"sabnzbd.decypharr_sab"`) ||
+			!strings.Contains(body, `"field":"apiKey"`) || !strings.Contains(body, `"masked":true`) ||
+			strings.Contains(body, "removeCompletedDownloads") || strings.Contains(body, "removeFailedDownloads") {
+			t.Fatalf("decypharr-sab schema = %d %s", w.Code, body)
+		}
+
+		const key = "bridge-secret-key"
+		create := `{"clientId":"bridge-sab","requestId":"` + strings.Repeat("f", 32) + `","kind":"sabnzbd","implementation":"decypharr_sab","version":"2.7","apiVersion":"4.5.0","schemaRevision":1,"schemaDigest":"` + digest + `","fields":["name","originScheme","originHost","originPort","category"],"values":{"name":"Bridge SAB","originScheme":"https","originHost":"127.0.0.1","originPort":8080,"category":"tv"},"secrets":[{"field":"apiKey","action":"replace","value":"` + key + `"}]}`
+		w = settingsRequest(t, mux, "POST", "/settings/clients", create, manage, "cookie")
+		if w.Code != http.StatusCreated {
+			t.Fatalf("decypharr-sab create = %d %s", w.Code, w.Body.String())
+		}
+		if svc.save.Kind != client.ClientSABnzbd || svc.save.Implementation != "decypharr_sab" || svc.save.Version != "2.7" || svc.save.APIVersion != "4.5.0" {
+			t.Fatalf("saved kind = %s/%s/%s/%s, want decypharr_sab profile", svc.save.Kind, svc.save.Implementation, svc.save.Version, svc.save.APIVersion)
+		}
+		if strings.Contains(w.Body.String(), key) {
+			t.Fatal("decypharr-sab create echoed the api key")
+		}
+	})
+	t.Run("rdt-qbit", func(t *testing.T) {
+		digest := strings.Repeat("a", 64)
+		svc := &clientFake{
+			schema: ClientSchema{ID: "qbittorrent.rdt_qbit", Revision: 1, Digest: digest, Implementation: "rdt_qbit", Version: "2.0.142", APIVersion: "2.7",
+				Fields: []ClientField{
+					{Field: "username", Type: "text", Required: true, Masked: true},
+					{Field: "password", Type: "text", Required: true, Masked: true},
+					{Field: "category", Type: "text"},
+				}},
+			view: ClientView{
+				ID: "rdt", Revision: 1, Kind: "qbittorrent", Name: "Rdt", Enabled: true,
+				Protocol: "torrent", Priority: 5, Implementation: "rdt_qbit", Version: "2.0.142", APIVersion: "2.7",
+				OriginScheme: "https", OriginHost: "127.0.0.1", OriginPort: 8080, Category: "movies",
+				Credentials: []string{"username", "password"},
+			},
+		}
+		mux := http.NewServeMux()
+		New(mux, svc)
+		manage := []string{auth.RightProvidersManage}
+
+		w := settingsRequest(t, mux, "GET", "/settings/clients/schema?kind=qbittorrent&implementation=rdt_qbit&version=2.0.142&apiVersion=2.7", "", manage, "cookie")
+		body := w.Body.String()
+		if w.Code != http.StatusOK || !strings.Contains(body, `"id":"qbittorrent.rdt_qbit"`) ||
+			!strings.Contains(body, `"field":"password"`) || !strings.Contains(body, `"masked":true`) ||
+			strings.Contains(body, "startPaused") || strings.Contains(body, "removeCompletedDownloads") || strings.Contains(body, "removeFailedDownloads") {
+			t.Fatalf("rdt-qbit schema = %d %s", w.Code, body)
+		}
+
+		const key = "rdt-secret"
+		create := `{"clientId":"rdt","requestId":"` + strings.Repeat("d", 32) + `","kind":"qbittorrent","implementation":"rdt_qbit","version":"2.0.142","apiVersion":"2.7","schemaRevision":1,"schemaDigest":"` + digest + `","fields":["name","originScheme","originHost","originPort","category"],"values":{"name":"Rdt","originScheme":"https","originHost":"127.0.0.1","originPort":8080,"category":"movies"},"secrets":[{"field":"username","action":"replace","value":"admin"},{"field":"password","action":"replace","value":"` + key + `"}]}`
+		w = settingsRequest(t, mux, "POST", "/settings/clients", create, manage, "cookie")
+		if w.Code != http.StatusCreated {
+			t.Fatalf("rdt-qbit create = %d %s", w.Code, w.Body.String())
+		}
+		if svc.save.Kind != client.ClientQBittorrent || svc.save.Implementation != "rdt_qbit" || svc.save.Version != "2.0.142" || svc.save.APIVersion != "2.7" {
+			t.Fatalf("saved kind = %s/%s/%s/%s, want rdt_qbit profile", svc.save.Kind, svc.save.Implementation, svc.save.Version, svc.save.APIVersion)
+		}
+		if strings.Contains(w.Body.String(), key) {
+			t.Fatal("rdt-qbit create echoed the password")
+		}
+	})
+	t.Run("rdt-sab", func(t *testing.T) {
+		digest := strings.Repeat("b", 64)
+		svc := &clientFake{
+			schema: ClientSchema{ID: "sabnzbd.rdt_sab", Revision: 1, Digest: digest, Implementation: "rdt_sab", Version: "2.0.142", APIVersion: "4.4.0",
+				Fields: []ClientField{
+					{Field: "apiKey", Type: "text", Required: true, Masked: true},
+					{Field: "category", Type: "text"},
+				}},
+			view: ClientView{
+				ID: "rdt-sab", Revision: 1, Kind: "sabnzbd", Name: "Rdt SAB", Enabled: true,
+				Protocol: "usenet", Priority: 5, Implementation: "rdt_sab", Version: "2.0.142", APIVersion: "4.4.0",
+				OriginScheme: "https", OriginHost: "127.0.0.1", OriginPort: 8080, Category: "tv",
+				Credentials: []string{"apiKey"},
+			},
+		}
+		mux := http.NewServeMux()
+		New(mux, svc)
+		manage := []string{auth.RightProvidersManage}
+
+		w := settingsRequest(t, mux, "GET", "/settings/clients/schema?kind=sabnzbd&implementation=rdt_sab&version=2.0.142&apiVersion=4.4.0", "", manage, "cookie")
+		body := w.Body.String()
+		if w.Code != http.StatusOK || !strings.Contains(body, `"id":"sabnzbd.rdt_sab"`) ||
+			!strings.Contains(body, `"field":"apiKey"`) || !strings.Contains(body, `"masked":true`) ||
+			strings.Contains(body, "removeCompletedDownloads") || strings.Contains(body, "removeFailedDownloads") {
+			t.Fatalf("rdt-sab schema = %d %s", w.Code, body)
+		}
+
+		const key = "rdt-sab-secret-key"
+		create := `{"clientId":"rdt-sab","requestId":"` + strings.Repeat("c", 32) + `","kind":"sabnzbd","implementation":"rdt_sab","version":"2.0.142","apiVersion":"4.4.0","schemaRevision":1,"schemaDigest":"` + digest + `","fields":["name","originScheme","originHost","originPort","category"],"values":{"name":"Rdt SAB","originScheme":"https","originHost":"127.0.0.1","originPort":8080,"category":"tv"},"secrets":[{"field":"apiKey","action":"replace","value":"` + key + `"}]}`
+		w = settingsRequest(t, mux, "POST", "/settings/clients", create, manage, "cookie")
+		if w.Code != http.StatusCreated {
+			t.Fatalf("rdt-sab create = %d %s", w.Code, w.Body.String())
+		}
+		if svc.save.Kind != client.ClientSABnzbd || svc.save.Implementation != "rdt_sab" || svc.save.Version != "2.0.142" || svc.save.APIVersion != "4.4.0" {
+			t.Fatalf("saved kind = %s/%s/%s/%s, want rdt_sab profile", svc.save.Kind, svc.save.Implementation, svc.save.Version, svc.save.APIVersion)
+		}
+		if strings.Contains(w.Body.String(), key) {
+			t.Fatal("rdt-sab create echoed the api key")
 		}
 	})
 }

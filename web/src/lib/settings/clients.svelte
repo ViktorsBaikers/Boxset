@@ -27,7 +27,9 @@
 	let schema = $state<ClientSchema | null>(null);
 	let client = $state<ClientView | null>(null);
 	let kind = $state<'qbittorrent' | 'sabnzbd'>('qbittorrent');
-	let profile = $state<'native' | 'decypharr_qbit'>('native');
+	let profile = $state<'native' | 'decypharr_qbit' | 'rdt_qbit' | 'decypharr_sab' | 'rdt_sab'>(
+		'native'
+	);
 	let form = $state<Record<string, string | number | boolean>>({});
 	let secrets = $state<Record<string, string>>({});
 	let pinConfirmed = $state(false);
@@ -128,7 +130,16 @@
 				schema = loadedSchema;
 				client = loaded;
 				kind = loaded.kind === 'sabnzbd' ? 'sabnzbd' : 'qbittorrent';
-				profile = loaded.implementation === 'decypharr_qbit' ? 'decypharr_qbit' : 'native';
+				profile =
+					loaded.implementation === 'decypharr_qbit'
+						? 'decypharr_qbit'
+						: loaded.implementation === 'rdt_qbit'
+							? 'rdt_qbit'
+							: loaded.implementation === 'decypharr_sab'
+								? 'decypharr_sab'
+								: loaded.implementation === 'rdt_sab'
+									? 'rdt_sab'
+									: 'native';
 				fill(loaded);
 			} else if (!(await choose(kind))) {
 				phase = denied(switchFailure) ? 'denied' : 'error';
@@ -145,7 +156,7 @@
 
 	async function choose(
 		next: 'qbittorrent' | 'sabnzbd',
-		nextProfile: 'native' | 'decypharr_qbit' = 'native'
+		nextProfile: 'native' | 'decypharr_qbit' | 'rdt_qbit' | 'decypharr_sab' | 'rdt_sab' = 'native'
 	): Promise<boolean> {
 		if (dirty) {
 			status = m.settings_clients_unsaved();
@@ -159,12 +170,27 @@
 		failedKind = null;
 		switchFailure = null;
 		try {
-			const bridge = next === 'qbittorrent' && nextProfile === 'decypharr_qbit';
-			const loaded = await clientSchema(
-				bridge
+			const bridgeQuery =
+				next === 'qbittorrent' && nextProfile === 'decypharr_qbit'
 					? { kind: next, implementation: 'decypharr_qbit', version: '2.7', apiVersion: '2.7' }
-					: { kind: next }
-			);
+					: next === 'qbittorrent' && nextProfile === 'rdt_qbit'
+						? { kind: next, implementation: 'rdt_qbit', version: '2.0.142', apiVersion: '2.7' }
+						: next === 'sabnzbd' && nextProfile === 'decypharr_sab'
+							? {
+									kind: next,
+									implementation: 'decypharr_sab',
+									version: '2.7',
+									apiVersion: '4.5.0'
+								}
+							: next === 'sabnzbd' && nextProfile === 'rdt_sab'
+								? {
+										kind: next,
+										implementation: 'rdt_sab',
+										version: '2.0.142',
+										apiVersion: '4.4.0'
+									}
+								: { kind: next };
+			const loaded = await clientSchema(bridgeQuery);
 			schema = loaded;
 			client = null;
 			form = {
@@ -481,7 +507,7 @@
 							disabled={switching}
 							onchange={(event) => {
 								const select = event.currentTarget;
-								const next = select.value as 'native' | 'decypharr_qbit';
+								const next = select.value as 'native' | 'decypharr_qbit' | 'rdt_qbit';
 								void choose('qbittorrent', next).then((accepted) => {
 									if (!accepted) select.value = profile;
 								});
@@ -489,6 +515,28 @@
 						>
 							<option value="native">{m.settings_clients_profile_native()}</option>
 							<option value="decypharr_qbit">{m.settings_clients_profile_decypharr()}</option>
+							<option value="rdt_qbit">{m.settings_clients_profile_rdt()}</option>
+						</select>
+					</label>
+				{:else}
+					<label class="flex flex-col gap-1 text-label text-ink-muted">
+						{m.settings_clients_sab_profile()}
+						<select
+							data-kind-switch
+							class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
+							value={profile}
+							disabled={switching}
+							onchange={(event) => {
+								const select = event.currentTarget;
+								const next = select.value as 'native' | 'decypharr_sab' | 'rdt_sab';
+								void choose('sabnzbd', next).then((accepted) => {
+									if (!accepted) select.value = profile;
+								});
+							}}
+						>
+							<option value="native">{m.settings_clients_sab_profile_native()}</option>
+							<option value="decypharr_sab">{m.settings_clients_profile_decypharr_sab()}</option>
+							<option value="rdt_sab">{m.settings_clients_profile_rdt_sab()}</option>
 						</select>
 					</label>
 				{/if}

@@ -885,11 +885,13 @@ func TestM06PTPSourceReach(t *testing.T) {
 }
 
 // TestM06TorrentPotatoSourceReach drives the real torrentpotato configured
-// source through the actual Server: save with the decimal profile, Test,
+// source through the actual Server: save with the producer profile, Test,
 // authorized query, then a reopened installation that still holds the
-// accepted configuration, credential and the SAME exact converted bytes.
-// Wire size 1183 in decimal megabytes is 1183000000 bytes, never a float
-// rounding and never the binary reading.
+// accepted configuration, credential and the SAME converted bytes.
+// Wire size 1183 in producer binary mebibytes is 1240465408 bytes, never a
+// float rounding and never the decimal consumer reading. The producer
+// truncates sub-MiB remainders, so the wire value, not the untruncated
+// source size, is what converts.
 func TestM06TorrentPotatoSourceReach(t *testing.T) {
 	dir := t.TempDir()
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -919,7 +921,7 @@ func TestM06TorrentPotatoSourceReach(t *testing.T) {
 	input := api.IndexerInput{
 		Key: "torrentpotato", Name: "TorrentPotato", Kind: "torrentpotato", BaseURL: provider.URL, APIPath: "/api",
 		Username: "potato-user", Passkey: "secret-key",
-		SizeUnit: "decimal_megabytes", SourceContractDigest: "069a49902b10eb28ce3e94e8a55eab976cef3b49",
+		SizeUnit: "binary_mebibytes", SourceContractDigest: "4c02087e22a490117ef9862b1a8342e87b7c9978",
 		APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
 	}
 	saved, err := srv.SaveIndexer(t.Context(), input, 0)
@@ -929,14 +931,14 @@ func TestM06TorrentPotatoSourceReach(t *testing.T) {
 	if strings.Contains(saved.Masked, "secret-key") || !strings.HasPrefix(saved.Masked, "••••") {
 		t.Fatalf("masked = %q", saved.Masked)
 	}
-	if saved.SizeUnit != "decimal_megabytes" || saved.SourceContractDigest != "069a49902b10eb28ce3e94e8a55eab976cef3b49" {
+	if saved.SizeUnit != "binary_mebibytes" || saved.SourceContractDigest != "4c02087e22a490117ef9862b1a8342e87b7c9978" {
 		t.Fatalf("saved profile = %q %q, want the configured digest-bound pair", saved.SizeUnit, saved.SourceContractDigest)
 	}
 	caps, status, err := srv.TestIndexer(t.Context(), saved.ID)
 	if err != nil || status.State != "ok" || caps.Representation != "torrentpotato" {
 		t.Fatalf("test = %+v %+v %v", caps, status, err)
 	}
-	if caps.SizeUnit != "decimal_megabytes" || caps.SourceContractDigest != "069a49902b10eb28ce3e94e8a55eab976cef3b49" {
+	if caps.SizeUnit != "binary_mebibytes" || caps.SourceContractDigest != "4c02087e22a490117ef9862b1a8342e87b7c9978" {
 		t.Fatalf("caps profile = %q %q", caps.SizeUnit, caps.SourceContractDigest)
 	}
 	input.Key, input.ExpectedRevision, input.Enabled = saved.Key, saved.ConfigRevision, true
@@ -953,8 +955,8 @@ func TestM06TorrentPotatoSourceReach(t *testing.T) {
 		t.Fatalf("search = %+v", result)
 	}
 	size := result.Releases[0].SizeBytes
-	if size != 1183000000 {
-		t.Fatalf("converted size = %d, want 1183 decimal megabytes exact", size)
+	if size != 1240465408 {
+		t.Fatalf("converted size = %d, want 1183 producer binary mebibytes", size)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -975,7 +977,7 @@ func TestM06TorrentPotatoSourceReach(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Kind != "torrentpotato" || !list[0].Enabled || strings.Contains(list[0].Masked, "secret-key") {
 		t.Fatalf("reopened list = %+v %v", list, err)
 	}
-	if list[0].SizeUnit != "decimal_megabytes" || list[0].SourceContractDigest != "069a49902b10eb28ce3e94e8a55eab976cef3b49" {
+	if list[0].SizeUnit != "binary_mebibytes" || list[0].SourceContractDigest != "4c02087e22a490117ef9862b1a8342e87b7c9978" {
 		t.Fatalf("reopened profile = %q %q, want the retained digest-bound pair", list[0].SizeUnit, list[0].SourceContractDigest)
 	}
 	afterRestart, err := restarted.SearchIndexer(t.Context(), list[0].ID, "reach")
