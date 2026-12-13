@@ -9,7 +9,8 @@
 		membershipComparison,
 		removeMembership,
 		session,
-		versionDestination
+		versionDestination,
+		versionState
 	} from '../../lib/api';
 	import { libraryScope } from '../../lib/session';
 	import {
@@ -21,6 +22,7 @@
 	} from '../../lib/restoration.svelte';
 	import { libraryQueryKey, type LibraryQuery } from '../../lib/library/query';
 	import Destination from '../../lib/versions/Destination.svelte';
+	import VersionState from '../../lib/versions/VersionState.svelte';
 	import Libraries from '../../lib/versions/Libraries.svelte';
 	import MovieLibrary from '../../lib/movies/library.svelte';
 	import PosterLibrary from '../../lib/library/Library.svelte';
@@ -124,6 +126,20 @@
 		return status === 401 || status === 403;
 	});
 	const destinationFailed = $derived(destination.isError && !destinationDenied);
+	const versionSt = createQuery(() => ({
+		queryKey: ['version-state', destinationSlot],
+		queryFn: ({ signal }) => versionState(destinationSlot, signal),
+		enabled: canRead && destinationSlot > 0,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const versionStateDenied = $derived.by(() => {
+		const status = versionSt.error instanceof ApiError ? versionSt.error.status : 0;
+		return status === 401 || status === 403;
+	});
+	const versionStateFailed = $derived(versionSt.isError && !versionStateDenied);
 	const libraries = createQuery(() => ({
 		queryKey: ['library-configurations'],
 		queryFn: ({ signal }) => libraryConfigurations(signal),
@@ -264,6 +280,13 @@
 					denied={destinationDenied}
 					failed={destinationFailed}
 					onretry={() => void destination.refetch()}
+				/>
+				<VersionState
+					state={versionSt.data}
+					loading={versionSt.isPending}
+					denied={versionStateDenied}
+					failed={versionStateFailed}
+					onretry={() => void versionSt.refetch()}
 				/>
 			{/if}
 		{/if}

@@ -212,3 +212,38 @@ func TestSeriesContextCanonicalAssignment(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestSeriesContextMultiClaimAtomicity proves a multi-episode label whose
+// second number is outside the slot's monitored set leaves the member
+// ambiguous with zero target rows: no partial assignment survives.
+func TestSeriesContextMultiClaimAtomicity(t *testing.T) {
+	db, _, _ := newImportFixture(t)
+	seedSeriesImportWork(t, db)
+	ctx := t.Context()
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		got, err := AssignSeriesMember(ctx, tx, 7, 72, "Neutral.Show.S01E02E99.mkv", 1001)
+		if err != nil {
+			return err
+		}
+		if got.State != "ambiguous" || got.Reason != CodeSeriesOutsideScope || len(got.Targets) != 0 {
+			t.Fatalf("member = %+v, want ambiguous outside_scope with no targets", got)
+		}
+		var targets int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series_member_target WHERE selected_work_id = 7 AND slot_id = 72`).Scan(&targets); err != nil {
+			return err
+		}
+		if targets != 0 {
+			t.Fatalf("partial target rows = %d, want 0", targets)
+		}
+		var state, reason string
+		if err := tx.QueryRowContext(ctx, `SELECT state, reason FROM series_import_member WHERE selected_work_id = 7 AND slot_id = 72`).Scan(&state, &reason); err != nil {
+			return err
+		}
+		if state != "ambiguous" || reason != CodeSeriesOutsideScope {
+			t.Fatalf("member row = %s/%q, want ambiguous/outside_scope", state, reason)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

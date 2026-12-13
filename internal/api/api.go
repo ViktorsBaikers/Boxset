@@ -280,6 +280,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, libraryOperations(h)...)
 	ops = append(ops, artworkOperations(h)...)
 	ops = append(ops, seriesImportOperations(h)...)
+	ops = append(ops, seriesSelectionOperations(h)...)
 	ops = append(ops, versionsOperations(h)...)
 	ops = append(ops, librarySelectionOperations(h)...)
 	ops = append(ops, grabOperations(h)...)

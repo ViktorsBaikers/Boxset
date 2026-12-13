@@ -123,3 +123,21 @@ func (s *Server) ListTitleVersions(ctx context.Context, titleID library.TitleID)
 	}
 	return b.Library.ListTitleVersions(ctx, titleID)
 }
+
+// ReadVersionState reads one slot's public wanted/restriction projection.
+func (s *Server) ReadVersionState(ctx context.Context, slotID library.SlotID) (library.VersionState, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.VersionState{}, api.NewProblem(503, "recovering")
+	}
+	return b.Library.ReadVersionState(ctx, slotID)
+}
+
+// ListTitleVersionStates lists one title's slot projections in slot order.
+func (s *Server) ListTitleVersionStates(ctx context.Context, titleID library.TitleID) ([]library.VersionState, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return nil, api.NewProblem(503, "recovering")
+	}
+	return b.Library.ListTitleVersionStates(ctx, titleID)
+}

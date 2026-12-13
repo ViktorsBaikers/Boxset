@@ -31,7 +31,7 @@ func untouched(t *testing.T, before, after map[int64]rollupLine, touched TitleID
 	}
 }
 
-func TestBatchAddEpisodesOneRevisionPerSlot(t *testing.T) {
+func TestLibraryBatchAddEpisodesOneRevisionPerSlot(t *testing.T) {
 	w := applyS2(t)
 	pinWAL(t, w.db)
 	ctx := t.Context()
@@ -100,7 +100,7 @@ func TestBatchAddEpisodesOneRevisionPerSlot(t *testing.T) {
 	requireOracle(t, w.db)
 }
 
-func TestBatchSetEpisodeAirOneRevisionPerSlot(t *testing.T) {
+func TestLibraryBatchSetEpisodeAirOneRevisionPerSlot(t *testing.T) {
 	w := newS2World(t)
 	pinWAL(t, w.db)
 	specs := make([]EpisodeSpec, 30)
@@ -155,11 +155,11 @@ func TestBatchSetEpisodeAirOneRevisionPerSlot(t *testing.T) {
 	requireOracle(t, w.db)
 }
 
-// TestBatchOneTransactionMultiSlot drives the transaction-level writers for
+// TestLibraryBatchOneTransactionMultiSlot drives the transaction-level writers for
 // several slots of two titles inside one Write closure: the oracle agrees
 // inside the open transaction and after commit, and the untouched title's
 // rollups are byte-identical.
-func TestBatchOneTransactionMultiSlot(t *testing.T) {
+func TestLibraryBatchOneTransactionMultiSlot(t *testing.T) {
 	w := applyS2(t)
 	ctx := t.Context()
 	hd9001, uhd9001 := w.slotID("tvdb:9001", "hd"), w.slotID("tvdb:9001", "uhd")
@@ -212,4 +212,66 @@ func TestBatchOneTransactionMultiSlot(t *testing.T) {
 	if got := rollupOf(t, w.lib, movieTitle, movie); got.Revision != movieB.Revision+1 || got.Spine != "U" || got.Missing != 0 || got.SizeBytes != 7 || got.Episodes != 1 {
 		t.Errorf("movie after batch = %+v, want revision %d, spine U, 0 missing, 7 bytes, 1 episode", got, movieB.Revision+1)
 	}
+}
+
+// TestLibraryBatchSetSlotEpisodesCoalescesPerSlot: one setSlotEpisodes call
+// carrying three marks for one slot and one for its sibling applies exactly
+// one rollup revision move per affected slot (not one per mark), leaves every
+// other title untouched, and replaying the identical call writes nothing.
+func TestLibraryBatchSetSlotEpisodesCoalescesPerSlot(t *testing.T) {
+	w := applyS2(t)
+	pinWAL(t, w.db)
+	ctx := t.Context()
+	title := w.titles["tvdb:9001"]
+	hd, uhd := w.slotID("tvdb:9001", "hd"), w.slotID("tvdb:9001", "uhd")
+	hdB, uhdB := rollupOf(t, w.lib, title, hd), rollupOf(t, w.lib, title, uhd)
+	before := rollupSnapshot(t, w.db)
+
+	batch := func() {
+		err := w.db.Write(ctx, func(tx *sql.Tx) error {
+			changes := []SlotEpisodeChange{
+				{SlotID: hd, Monitored: true, State: "on_disk", SizeBytes: 100},
+				{SlotID: hd, Monitored: true, State: "on_disk", SizeBytes: 101},
+				{SlotID: hd, Monitored: true, State: "on_disk", SizeBytes: 102},
+				{SlotID: uhd, Monitored: false, State: "live"},
+			}
+			coords := [][2]int{{1, 1}, {1, 2}, {1, 3}, {1, 2}}
+			for i := range changes {
+				id, err := slotEpisodeIDTx(ctx, tx, changes[i].SlotID, coords[i][0], coords[i][1])
+				if err != nil {
+					return err
+				}
+				changes[i].EpisodeID = EpisodeID(id)
+			}
+			if err := setSlotEpisodes(ctx, tx, changes); err != nil {
+				return err
+			}
+			return oracleCheck(ctx, tx)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	frames := framesOf(t, w.db, batch)
+	t.Logf("setSlotEpisodes batch of 3+1 marks on 2 slots: %d WAL frames", frames)
+	if frames == 0 {
+		t.Fatal("a real batch wrote no WAL frame: the frame probe is blind")
+	}
+	if got := rollupOf(t, w.lib, title, hd); got.Revision != hdB.Revision+1 {
+		t.Errorf("hd revision moved %d, want exactly 1 for three marks in one transaction", got.Revision-hdB.Revision)
+	}
+	if got := rollupOf(t, w.lib, title, uhd); got.Revision != uhdB.Revision+1 {
+		t.Errorf("uhd revision moved %d, want exactly 1", got.Revision-uhdB.Revision)
+	}
+	untouched(t, before, rollupSnapshot(t, w.db), title, "setSlotEpisodes batch")
+	requireOracle(t, w.db)
+
+	mid := rollupSnapshot(t, w.db)
+	if got := framesOf(t, w.db, batch); got != 0 {
+		t.Errorf("replayed batch wrote %d WAL frames, want 0", got)
+	}
+	if after := rollupSnapshot(t, w.db); !slices.Equal(sortedLines(after), sortedLines(mid)) {
+		t.Errorf("replayed batch moved a rollup")
+	}
+	requireOracle(t, w.db)
 }

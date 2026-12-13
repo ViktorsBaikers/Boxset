@@ -847,6 +847,9 @@ func TestM06PTPSourceReach(t *testing.T) {
 	if fmt.Sprint(flags) != "[golden approved freeleech]" {
 		t.Fatalf("flags = %v, want golden/approved/freeleech", flags)
 	}
+	if rel := result.Releases[0]; rel.ProviderIdentities.IMDB == nil || rel.ProviderIdentities.IMDB.State != indexer.FactKnown || rel.ProviderIdentities.IMDB.Value != "tt0000100" {
+		t.Fatalf("imdb identity = %+v, want known tt0000100", rel.ProviderIdentities.IMDB)
+	}
 	if got := indexer.PTPRequiredFlagState([]string{"golden"}, flags); got != "satisfied" {
 		t.Fatalf("golden over emitted flags = %s, want satisfied", got)
 	}
@@ -855,6 +858,17 @@ func TestM06PTPSourceReach(t *testing.T) {
 	}
 	if got := indexer.PTPRequiredFlagState([]string{"internal"}, flags); got != "unknown" {
 		t.Fatalf("internal over emitted flags = %s, want unknown held", got)
+	}
+	// A configured required flag outside the admitted vocabulary refuses at
+	// save; it is never persisted as a guessed bit policy.
+	for _, bad := range [][]string{{"bogus"}, make([]string, 33)} {
+		if _, err := source.Save(t.Context(), indexer.SaveInput{
+			Key: "ptpbad", Name: "PTP Bad", Kind: "ptp", BaseURL: provider.URL, APIPath: "/api",
+			Username: "ptp-user", Passkey: "secret-key", RequiredFlags: bad,
+			APILimit: 10, APIWindowSeconds: 60, GrabLimit: 5, GrabWindowSeconds: 60,
+		}); !errors.Is(err, indexer.ErrInvalidInput) {
+			t.Fatalf("save requiredFlags %v err = %v, want invalid", bad, err)
+		}
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -881,6 +895,15 @@ func TestM06PTPSourceReach(t *testing.T) {
 	}
 	if fmt.Sprint(afterRestart.Releases[0].IndexerFlags) != fmt.Sprint(flags) {
 		t.Fatalf("reloaded flags = %v, want the SAME emitted %v", afterRestart.Releases[0].IndexerFlags, flags)
+	}
+	if fmt.Sprint(afterRestart.Releases[0].Languages) != fmt.Sprint(result.Releases[0].Languages) {
+		t.Fatalf("reloaded languages = %v, want the SAME emitted %v", afterRestart.Releases[0].Languages, result.Releases[0].Languages)
+	}
+	if got := indexer.PTPRequiredFlagState([]string{"golden"}, afterRestart.Releases[0].IndexerFlags); got != "satisfied" {
+		t.Fatalf("golden over reloaded flags = %s, want satisfied", got)
+	}
+	if got := indexer.PTPRequiredFlagState([]string{"internal"}, afterRestart.Releases[0].IndexerFlags); got != "unknown" {
+		t.Fatalf("internal over reloaded flags = %s, want unknown held", got)
 	}
 }
 

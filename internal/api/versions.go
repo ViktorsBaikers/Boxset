@@ -271,6 +271,22 @@ type VersionsService interface {
 	ListTitleVersions(ctx context.Context, titleID library.TitleID) ([]library.VersionSummary, error)
 }
 
+// VersionStateService is the read-only wanted/restriction projection
+// capability. It is asserted separately so compositions without it answer
+// recovering for the state operations only.
+type VersionStateService interface {
+	ReadVersionState(ctx context.Context, slotID library.SlotID) (library.VersionState, error)
+	ListTitleVersionStates(ctx context.Context, titleID library.TitleID) ([]library.VersionState, error)
+}
+
+func versionStateService(h *handlers) (VersionStateService, error) {
+	svc, ok := h.svc.(VersionStateService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return svc, nil
+}
+
 func versionPolicyService(h *handlers) (VersionsService, error) {
 	svc, ok := h.svc.(VersionsService)
 	if !ok {
@@ -383,6 +399,61 @@ func (h *handlers) readVersion(ctx context.Context, in *VersionDestinationInput)
 		return nil, versionsProblem(err)
 	}
 	return &VersionReadOutput{Body: sum}, nil
+}
+
+// VersionStateOutput is one slot's wanted/restriction projection.
+type VersionStateOutput struct {
+	Body library.VersionState
+}
+
+// VersionStateListOutput is one title's slot projections.
+type VersionStateListOutput struct {
+	Body struct {
+		Items []library.VersionState `json:"items" nullable:"false"`
+	}
+}
+
+func (h *handlers) readVersionState(ctx context.Context, in *VersionDestinationInput) (*VersionStateOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, err := versionStateService(h)
+	if err != nil {
+		return nil, err
+	}
+	st, err := svc.ReadVersionState(ctx, library.SlotID(in.ID))
+	if err != nil {
+		return nil, versionsProblem(err)
+	}
+	return &VersionStateOutput{Body: st}, nil
+}
+
+func (h *handlers) listTitleVersionStates(ctx context.Context, in *VersionListInput) (*VersionStateListOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryRead) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, err := versionStateService(h)
+	if err != nil {
+		return nil, err
+	}
+	items, err := svc.ListTitleVersionStates(ctx, library.TitleID(in.ID))
+	if err != nil {
+		return nil, versionsProblem(err)
+	}
+	if items == nil {
+		items = []library.VersionState{}
+	}
+	out := &VersionStateListOutput{}
+	out.Body.Items = items
+	return out, nil
 }
 
 func (h *handlers) patchVersion(ctx context.Context, in *VersionPatchInput) (*VersionPatchOutput, error) {
@@ -513,6 +584,16 @@ func versionsOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "readVersion", Method: http.MethodGet, Path: Prefix + "/versions/{id}", Summary: "Read one version policy", Tags: []string{"versions"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.readVersion) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: errorsFor(nil),
+		},
+		{
+			op:       huma.Operation{OperationID: "readVersionState", Method: http.MethodGet, Path: Prefix + "/versions/{id}/state", Summary: "Read one version's wanted and restriction state", Tags: []string{"versions"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.readVersionState) }, class: ClassPrincipal, right: auth.RightLibraryRead,
+			errors: errorsFor(nil),
+		},
+		{
+			op:       huma.Operation{OperationID: "listTitleVersionStates", Method: http.MethodGet, Path: Prefix + "/titles/{id}/versions/state", Summary: "List one title's version states", Tags: []string{"versions"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listTitleVersionStates) }, class: ClassPrincipal, right: auth.RightLibraryRead,
 			errors: errorsFor(nil),
 		},
 		{

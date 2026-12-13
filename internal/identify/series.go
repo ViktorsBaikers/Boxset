@@ -497,7 +497,14 @@ func AssignSeriesMember(ctx context.Context, tx *sql.Tx, workID, slotID int64, f
 	if err := rows.Err(); err != nil {
 		return SeriesAssignment{}, err
 	}
-	var resolved []SeriesEpisodeClaim
+	type resolvedTarget struct {
+		claim  SeriesEpisodeClaim
+		target target
+	}
+	// Resolve every claim before inserting any target: a multi-episode
+	// label whose later number is outside scope must leave no partial
+	// target rows behind for the ambiguous member.
+	var pending []resolvedTarget
 	for _, c := range claims {
 		cands := byCoord[[2]int{c.Season, c.Number}]
 		if len(cands) == 0 {
@@ -506,7 +513,14 @@ func AssignSeriesMember(ctx context.Context, tx *sql.Tx, workID, slotID int64, f
 		if len(cands) > 1 {
 			return ambiguous(CodeSeriesRequiredPart)
 		}
-		t := cands[0]
+		pending = append(pending, resolvedTarget{claim: c, target: cands[0]})
+	}
+	if err := rows.Close(); err != nil {
+		return SeriesAssignment{}, err
+	}
+	var resolved []SeriesEpisodeClaim
+	for _, p := range pending {
+		c, t := p.claim, p.target
 		claim := c
 		claim.EpisodeID = t.episodeID
 		claim.RequiredPartID = t.partID

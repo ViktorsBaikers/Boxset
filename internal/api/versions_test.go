@@ -43,6 +43,14 @@ func (c composedVersions) ListTitleVersions(ctx context.Context, titleID library
 	return c.lib.ListTitleVersions(ctx, titleID)
 }
 
+func (c composedVersions) ReadVersionState(ctx context.Context, slotID library.SlotID) (library.VersionState, error) {
+	return c.lib.ReadVersionState(ctx, slotID)
+}
+
+func (c composedVersions) ListTitleVersionStates(ctx context.Context, titleID library.TitleID) ([]library.VersionState, error) {
+	return c.lib.ListTitleVersionStates(ctx, titleID)
+}
+
 func (c composedVersions) PatchVersions(ctx context.Context, items []library.VersionPatchItem) ([]library.VersionSummary, error) {
 	return c.lib.PatchVersions(ctx, items)
 }
@@ -117,6 +125,34 @@ func TestVersionDestinationHTTP(t *testing.T) {
 	denied, _ := versionsHTTPServer(t)
 	var deniedProblem Problem
 	if code := doJSON(t, http.MethodGet, denied.URL+"/api/v1/versions/1/destination", nil, &deniedProblem); code != http.StatusForbidden || deniedProblem.Code != "forbidden" {
+		t.Fatalf("no right = %d %+v, want 403 forbidden", code, deniedProblem.Code)
+	}
+}
+
+func TestVersionStateHTTP(t *testing.T) {
+	ts, slotID := versionsHTTPServer(t, auth.RightLibraryRead)
+	var st library.VersionState
+	url := ts.URL + "/api/v1/versions/" + itoa(int64(slotID)) + "/state"
+	if code := doJSON(t, http.MethodGet, url, nil, &st); code != http.StatusOK {
+		t.Fatalf("state = %d %+v, want 200", code, st)
+	}
+	if !st.Standing || st.Files != 1 || st.Status != "wanted" || st.Restrictions.Paused {
+		t.Fatalf("state = %+v, want standing wanted with one file", st)
+	}
+	var list struct {
+		Items []library.VersionState `json:"items"`
+	}
+	listURL := ts.URL + "/api/v1/titles/" + itoa(int64(st.Policy.TitleID)) + "/versions/state"
+	if code := doJSON(t, http.MethodGet, listURL, nil, &list); code != http.StatusOK || len(list.Items) != 1 || list.Items[0].Policy.SlotID != slotID {
+		t.Fatalf("list = %d %+v, want the one slot state", code, list)
+	}
+	var problem Problem
+	if code := doJSON(t, http.MethodGet, ts.URL+"/api/v1/versions/999999/state", nil, &problem); code != http.StatusNotFound || problem.Code != "resource_not_found" {
+		t.Fatalf("missing slot = %d %+v, want 404 resource_not_found", code, problem)
+	}
+	denied, deniedSlot := versionsHTTPServer(t)
+	var deniedProblem Problem
+	if code := doJSON(t, http.MethodGet, denied.URL+"/api/v1/versions/"+itoa(int64(deniedSlot))+"/state", nil, &deniedProblem); code != http.StatusForbidden || deniedProblem.Code != "forbidden" {
 		t.Fatalf("no right = %d %+v, want 403 forbidden", code, deniedProblem.Code)
 	}
 }

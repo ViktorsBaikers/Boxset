@@ -67,7 +67,7 @@ active generation) and never reads the term index.
 Commands (worktree, `CGO_ENABLED=0`):
 
 ```sh
-go test -count=1 -timeout 300s -v ./internal/library -run 'TestBatch|TestSearchOracleMatchesAfterBatchWrites|TestKilledBatchWriterLeavesNoPartialRows'
+go test -count=1 -timeout 300s -v ./internal/library -run 'TestLibraryBatch|TestSearchOracleMatchesAfterBatchWrites|TestKilledBatchWriterLeavesNoPartialRows|TestSeriesScopeMembershipBatchCoalescesRollup'
 go test -count=1 -timeout 300s ./internal/server -run 'TestLibraryProjection'
 BOXSET_ORACLE_SEED=42 go test -count=1 -timeout 300s ./internal/library -run 'TestRandomizedMutationsMatchOracle'
 ```
@@ -89,6 +89,11 @@ scope fixtures; frame counts are that run's snapshot, not budget claims):
   byte-identical. Killing that writer mid-transaction leaves base rows and
   rollups unchanged and oracle-equal after reopen; replay lands all three
   writes, each with its exact expected revision delta and counts.
+- One `setSlotEpisodes` call carrying three marks for one slot and one for
+  its sibling: 3 WAL frames in the captured run, revision +1 per affected
+  slot (not per mark), oracle equal inside the open transaction and after
+  commit, every other title untouched; replaying the identical batch wrote
+  0 frames and moved no revision.
 - Membership batch (series scope): applying a preset that monitors three
   episodes of one slot in one transaction writes the rows together and
   moves that slot's rollup revision exactly once (12 WAL frames in the

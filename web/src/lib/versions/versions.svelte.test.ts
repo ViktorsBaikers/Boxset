@@ -5,6 +5,8 @@ import Destination from './Destination.svelte';
 import type { DestinationBinding } from '../api';
 import Libraries from './Libraries.svelte';
 import VersionEditor from './VersionEditor.svelte';
+import VersionState from './VersionState.svelte';
+import type { VersionState as VersionStateT } from '../api';
 import type { LibraryConfiguration } from '../api';
 
 afterEach(async () => {
@@ -136,4 +138,98 @@ test('VersionEditor shows the retained policy and names a retirement refusal', a
 	expect(label?.value).toBe('Main');
 	const profile = document.querySelector<HTMLInputElement>('#version-editor-profile');
 	expect(profile?.value).toBe('any');
+});
+
+function vstate(status: string, extra?: Partial<VersionStateT>): VersionStateT {
+	return {
+		policy: {
+			slotId: 7,
+			titleId: 3,
+			key: 'hd',
+			label: 'Main',
+			revision: 2,
+			profileName: 'any',
+			profile: { ID: 1, Revision: 1, Name: 'any' },
+			edition: { state: 'unknown' },
+			monitored: true,
+			namingLanguage: 'en',
+			searchLanguage: 'en',
+			wanted: { kind: 'movie', existing: true, future: false },
+			stopping: {
+				upgradesAllowed: true,
+				cutoffPolicyId: 1,
+				cutoffRevision: 1,
+				finiteState: 'none'
+			},
+			ownership: { state: 'local', revision: 1 },
+			restrictionRevision: 1,
+			retirementRevision: 1
+		},
+		status,
+		standing: true,
+		satisfied: status === 'satisfied',
+		episodes: 1,
+		monitoredMarks: 1,
+		onDisk: status === 'satisfied' ? 1 : 0,
+		missing: status === 'satisfied' ? 0 : 1,
+		live: 0,
+		upgrade: 0,
+		files: 1,
+		sizeBytes: 10,
+		spine: 'F',
+		spineFull: 1,
+		spineOmitted: 0,
+		rollupRevision: 3,
+		restrictions: { restricted: false, paused: false, allowed: [], revision: 1, causes: [] },
+		...extra
+	};
+}
+
+test('VersionState names satisfied and wanted counts for the one slot', async () => {
+	await render(VersionState, { props: { state: vstate('satisfied') } });
+	await expect
+		.element(page.getByText('Satisfied — this version has what it stands for'))
+		.toBeVisible();
+	await expect.element(page.getByText('1 on disk · 0 missing · 1 files')).toBeVisible();
+	await cleanup();
+	await render(VersionState, { props: { state: vstate('wanted') } });
+	await expect.element(page.getByText('Wanted — this version is still missing')).toBeVisible();
+	await expect.element(page.getByText('0 on disk · 1 missing · 1 files')).toBeVisible();
+});
+
+test('VersionState names a restriction pause and its allowed indexers', async () => {
+	await render(VersionState, {
+		props: {
+			state: vstate('restricted', {
+				restrictions: {
+					restricted: true,
+					paused: true,
+					allowed: ['idx-b'],
+					revision: 1,
+					causes: []
+				}
+			})
+		}
+	});
+	await expect
+		.element(
+			page.getByText('Paused by restrictions — acquisition for this version only is stopped')
+		)
+		.toBeVisible();
+	await expect.element(page.getByText('Allowed indexers: idx-b')).toBeVisible();
+});
+
+test('VersionState loading, denied and failed states are explicit', async () => {
+	await render(VersionState, { props: { loading: true } });
+	await expect.element(page.getByText('Checking this version…')).toBeVisible();
+	await cleanup();
+	await render(VersionState, { props: { denied: true } });
+	await expect
+		.element(page.getByText('You do not have access to check this version.'))
+		.toBeVisible();
+	await cleanup();
+	await render(VersionState, { props: { failed: true } });
+	await expect
+		.element(page.getByText("This version's state could not be checked. Nothing was changed."))
+		.toBeVisible();
 });

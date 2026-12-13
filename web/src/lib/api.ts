@@ -144,6 +144,13 @@ export type SeriesSearchCheckpoint = components['schemas']['SeriesSearchCheckpoi
 export type SeriesSearchPage = components['schemas']['SeriesSearchPage'];
 export type SeriesReleaseSummary = components['schemas']['SeriesReleaseSummary'];
 export type SeriesFulfillment = components['schemas']['Fulfillment'];
+export type SeriesSelection = components['schemas']['SeriesSelectionView'];
+export type SeriesSelectionMember = components['schemas']['SeriesMemberView'];
+export type SeriesSelectionCompletion = components['schemas']['SeriesCompletionView'];
+export type SeriesSkipBody =
+	paths['/api/v1/series/{id}/selections/{workId}/members/{slotId}/skip']['post']['requestBody']['content']['application/json'];
+export type SeriesCompleteBody =
+	paths['/api/v1/series/{id}/selections/{workId}/complete']['post']['requestBody']['content']['application/json'];
 export type SeriesSearchBody =
 	paths['/api/v1/series/{id}/searches']['post']['requestBody']['content']['application/json'];
 export type SeriesGrabBody =
@@ -1239,6 +1246,62 @@ export async function seriesFulfillment(
 			params: { path: { id, episodeId }, query },
 			cache: 'no-store',
 			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function getSeriesSelection(
+	id: number,
+	workId: number,
+	signal?: AbortSignal
+): Promise<SeriesSelection> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}/selections/{workId}', {
+			params: { path: { id, workId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function skipSeriesSelectionMember(
+	id: number,
+	workId: number,
+	slotId: number,
+	body: SeriesSkipBody
+): Promise<SeriesSelection> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/selections/{workId}/members/{slotId}/skip', {
+			params: { path: { id, workId, slotId } },
+			body
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function completeSeriesSelection(
+	id: number,
+	workId: number,
+	body: SeriesCompleteBody
+): Promise<SeriesSelectionCompletion> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/series/{id}/selections/{workId}/complete', {
+			params: { path: { id, workId } },
+			body
 		});
 	} catch {
 		throw new ApiError(0, 'offline');
@@ -2359,6 +2422,44 @@ export async function versionDestination(
 		throw new ApiError(0, 'offline');
 	}
 	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type VersionState = components['schemas']['VersionState'];
+
+// Reads one version's public wanted/restriction projection. A read never
+// moves standing intent: missing coverage shows as state, not as a policy edit.
+export async function versionState(slotId: number, signal?: AbortSignal): Promise<VersionState> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/versions/{id}/state', {
+			params: { path: { id: slotId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Reads every version state of one title in slot order.
+export async function titleVersionStates(
+	titleId: number,
+	signal?: AbortSignal
+): Promise<VersionState[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/titles/{id}/versions/state', {
+			params: { path: { id: titleId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data.items;
 	throw failure(result.response, result.error);
 }
 

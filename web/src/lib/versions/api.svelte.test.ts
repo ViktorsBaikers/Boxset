@@ -5,6 +5,7 @@ import {
 	libraryConfigurations,
 	patchVersionPolicy,
 	versionDestination,
+	versionState,
 	type VersionSummary
 } from '../api';
 
@@ -35,6 +36,20 @@ test('versionDestination reads the current binding for one slot', async () => {
 	const got = await versionDestination(7);
 	expect(got).toEqual(binding);
 	expect(seen.some((u) => u.includes('/api/v1/versions/7/destination'))).toBe(true);
+});
+
+test('versionState reads the projection for one slot only', async () => {
+	const seen: string[] = [];
+	vi.stubGlobal(
+		'fetch',
+		vi.fn(async (input: RequestInfo | URL) => {
+			seen.push(String(input instanceof Request ? input.url : input));
+			return Response.json({ status: 'wanted', standing: true, files: 1 });
+		})
+	);
+	const got = await versionState(7);
+	expect(got.status).toBe('wanted');
+	expect(seen.some((u) => u.includes('/api/v1/versions/7/state'))).toBe(true);
 });
 
 test('versionDestination surfaces a 404 as an ApiError', async () => {
