@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -565,17 +566,39 @@ func (im *Importer) startItem(ctx context.Context, item pendingImport) string {
 		im.block(ctx, item, evidence.MemberSlot, "client_item_not_completed")
 		return queue.OutcomeBlocked
 	}
-	rootAbsolute, relative, err := im.sourcePath(member.ContentPath)
+	rootAbsolute, relative, rootRevision, err := im.sourcePath(member.ContentPath)
 	if err != nil {
 		im.block(ctx, item, evidence.MemberSlot, codeForError(err))
 		return queue.OutcomeBlocked
 	}
-	evidence.Content = member.ContentPath
-	evidence.Input.ContentPath = member.ContentPath
+	entries, complete, isDir := enumerateRooted(rootAbsolute, relative)
+	currentRevision := rootRevision
+	if rootID, hasRoot := im.Roots.Default(); hasRoot {
+		if _, revision, ok := im.Roots.Lookup(rootID); ok {
+			currentRevision = revision
+		}
+	}
+	verdict := client.AssessReadiness(client.ReadinessInput{
+		ItemRef: member.ItemRef, State: member.State, Reason: member.Reason,
+		ContentPath: member.ContentPath, RootRevision: currentRevision,
+		ExpectedRootRevision: rootRevision, ManifestComplete: complete, Entries: entries,
+	})
+	if verdict.Readiness != client.ReadinessReady {
+		im.block(ctx, item, evidence.MemberSlot, verdict.Code)
+		return queue.OutcomeBlocked
+	}
+	effective := relative
+	effectiveContent := member.ContentPath
+	if isDir {
+		effective = path.Join(relative, verdict.Members[0])
+		effectiveContent = filepath.Join(rootAbsolute, filepath.FromSlash(effective))
+	}
+	evidence.Content = effectiveContent
+	evidence.Input.ContentPath = effectiveContent
 	evidence.Input.ObservationClientID = member.ClientID
-	evidence.Input.SizeBytes = member.SizeBytes
-	evidence.Input.Filename = path.Base(filepath.ToSlash(member.ContentPath))
-	evidence.Input.MaterialCount = countMainFeatures(rootAbsolute, relative)
+	evidence.Input.SizeBytes = memberSize(entries, verdict.Members[0])
+	evidence.Input.Filename = path.Base(effective)
+	evidence.Input.MaterialCount = len(verdict.Members)
 
 	probe := ProbeResult{Reason: CodeProbeUnadmitted}
 	if im.Prober.Admission.Executable != "" {
@@ -811,38 +834,38 @@ func ensureOperation(ctx context.Context, tx *sql.Tx, workID, executionID int64)
 
 // sourcePath proves the client's content path is absolute, inside the default
 // media root, and not a symlink before any Stat, ReadDir or child opens it.
-func (im *Importer) sourcePath(content string) (string, string, error) {
+func (im *Importer) sourcePath(content string) (string, string, int64, error) {
 	if im.Roots == nil {
-		return "", "", ErrRoot
+		return "", "", 0, ErrRoot
 	}
 	if !filepath.IsAbs(content) {
-		return "", "", errSourceNotRooted
+		return "", "", 0, errSourceNotRooted
 	}
 	rootID, ok := im.Roots.Default()
 	if !ok {
-		return "", "", ErrRoot
+		return "", "", 0, ErrRoot
 	}
-	absolute, _, ok := im.Roots.Lookup(rootID)
+	absolute, revision, ok := im.Roots.Lookup(rootID)
 	if !ok {
-		return "", "", ErrRoot
+		return "", "", 0, ErrRoot
 	}
 	relative, ok := rootedRelative(absolute, content)
 	if !ok {
-		return "", "", errSourceOutsideRoot
+		return "", "", 0, errSourceOutsideRoot
 	}
 	root, err := os.OpenRoot(absolute)
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	defer func() { _ = root.Close() }()
 	info, err := root.Lstat(relative)
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return "", "", errSourceSymlink
+		return "", "", 0, errSourceSymlink
 	}
-	return absolute, relative, nil
+	return absolute, relative, revision, nil
 }
 
 // destination renders the current naming configuration over the canonical
@@ -1053,41 +1076,68 @@ func rootedRelative(rootAbsolute, content string) (string, bool) {
 // maxMaterialEntries bounds the directory scan one completed member may cause.
 const maxMaterialEntries = 1000
 
-func countMainFeatures(rootAbsolute, relative string) int {
+// enumerateRooted walks one completed content path inside its root and
+// returns the complete manifest relative to that path. A file is its own
+// single-entry manifest; a directory is walked recursively through the
+// rooted handle, symlinks recorded but never followed. Any error, an
+// over-bound walk or a vanished entry makes the manifest incomplete.
+func enumerateRooted(rootAbsolute, relative string) ([]client.ManifestEntry, bool, bool) {
 	root, err := os.OpenRoot(rootAbsolute)
 	if err != nil {
-		return 0
+		return nil, false, false
 	}
 	defer func() { _ = root.Close() }()
 	info, err := root.Lstat(relative)
-	if err != nil || !info.IsDir() {
-		if err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return 0
+	if err != nil {
+		return nil, false, false
+	}
+	if !info.IsDir() {
+		return []client.ManifestEntry{{
+			Path: path.Base(relative), SizeBytes: info.Size(),
+			Symlink: info.Mode()&os.ModeSymlink != 0,
+		}}, true, false
+	}
+	var entries []client.ManifestEntry
+	complete := true
+	err = fs.WalkDir(root.FS(), relative, func(name string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		return 1
-	}
-	directory, err := root.Open(relative)
+		if name == relative {
+			return nil
+		}
+		rel := strings.TrimPrefix(name, relative+"/")
+		fileInfo, infoErr := entry.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		symlink := entry.Type()&os.ModeSymlink != 0 || fileInfo.Mode()&os.ModeSymlink != 0
+		entries = append(entries, client.ManifestEntry{
+			Path: filepath.ToSlash(rel), SizeBytes: fileInfo.Size(),
+			Dir: entry.IsDir(), Symlink: symlink,
+		})
+		if len(entries) > maxMaterialEntries {
+			complete = false
+			return fs.SkipAll
+		}
+		if symlink && entry.IsDir() {
+			return fs.SkipDir
+		}
+		return nil
+	})
 	if err != nil {
-		return 0
+		return nil, false, true
 	}
-	defer func() { _ = directory.Close() }()
-	entries, err := directory.ReadDir(maxMaterialEntries + 1)
-	if err != nil {
-		return 0
-	}
-	if len(entries) > maxMaterialEntries {
-		return maxMaterialEntries + 1
-	}
-	count := 0
+	return entries, complete, true
+}
+
+func memberSize(entries []client.ManifestEntry, member string) int64 {
 	for _, entry := range entries {
-		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		if _, media := nonMediaReason(entry.Name()); !media {
-			count++
+		if entry.Path == member {
+			return entry.SizeBytes
 		}
 	}
-	return count
+	return 0
 }
 
 func codeForError(err error) string {

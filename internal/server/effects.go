@@ -297,7 +297,23 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		if err != nil {
 			return client.SelectedMember{}, err
 		}
-		return driver.Locate(ctx, client.ItemRef{ClientID: clientID, ItemID: itemID})
+		member, locateErr := driver.Locate(ctx, client.ItemRef{ClientID: clientID, ItemID: itemID})
+		if locateErr == nil && member.State != "" && member.ContentPath != "" {
+			return member, nil
+		}
+		// A completed item lives in client history, not its queue (SABnzbd
+		// final output): the poller's observation is the same correlated
+		// evidence, so consult it before reporting the item missing.
+		if poller, ok := driver.(client.Poller); ok {
+			if observations, pollErr := poller.Observe(ctx); pollErr == nil {
+				for _, observation := range observations {
+					if observation.ClientID == clientID && observation.ItemID == itemID {
+						return client.SelectedMember(observation), nil
+					}
+				}
+			}
+		}
+		return member, locateErr
 	}
 	startImport = func(ctx context.Context, clientID string) (identify.ImportReport, error) {
 		return importer.StartClient(ctx, clientID)

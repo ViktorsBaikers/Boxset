@@ -46,6 +46,7 @@ type ClientKind string
 const (
 	ClientQBittorrent      ClientKind = "qbittorrent"
 	ClientSABnzbd          ClientKind = "sabnzbd"
+	ClientNZBGet           ClientKind = "nzbget"
 	ClientTransmission     ClientKind = "transmission"
 	ClientTorrentBlackhole ClientKind = "torrent_blackhole"
 )
@@ -991,7 +992,7 @@ func defaultConfig(save ConfigSave) ClientConfig {
 	case ClientTorrentBlackhole:
 		cfg.Protocol = ProtocolTorrent
 		cfg.OriginScheme, cfg.OriginHost, cfg.OriginPort = "https", "blackhole.invalid", 443
-	case ClientSABnzbd:
+	case ClientSABnzbd, ClientNZBGet:
 		cfg.Protocol = ProtocolUsenet
 	}
 	return cfg
@@ -1112,7 +1113,7 @@ func validateConfig(cfg ClientConfig, _ ConfigSchema) error {
 		if cfg.Protocol != ProtocolTorrent {
 			return ErrConfigField
 		}
-	case ClientSABnzbd:
+	case ClientSABnzbd, ClientNZBGet:
 		if cfg.Protocol != ProtocolUsenet {
 			return ErrConfigField
 		}
@@ -1397,6 +1398,18 @@ func defaultSchema(kind ClientKind, implementation, version, apiVersion string) 
 		}
 		fields = []FieldSchema{
 			{Field: "apiKey", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+			{Field: "category", Type: "text", MaxLength: 64},
+			{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
+			{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},
+		}
+	case ClientNZBGet:
+		if implementation != string(ClientNZBGet) {
+			return ConfigSchema{}, ErrConfigSchema
+		}
+		fields = []FieldSchema{
+			{Field: "username", Type: "text", Secret: true, MaxLength: 4096},
+			{Field: "password", Type: "text", Secret: true, MaxLength: 4096},
+			{Field: "addPaused", Type: "boolean"},
 			{Field: "category", Type: "text", MaxLength: 64},
 			{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
 			{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},

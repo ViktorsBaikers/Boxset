@@ -38,6 +38,14 @@
     {"code": "compat_spool_invalid", "boundary": "spool key part empty/oversize, persona not folded charset, malformed query, or non-positive revision; refusal builds and serves nothing"},
     {"code": "compat_spool_too_large", "boundary": "one spooled gzip body exceeds the 256 MiB LRU cap; temp discarded, nothing published, caller must not buffer it in memory instead"},
     {"code": "compat_spool_stale_epoch", "boundary": "build finished or key presented under a superseded restore epoch; body discarded unpublished, caller rebuilds under the current epoch"},
-    {"code": "compat_spool_corrupt", "boundary": "spool metadata present but payload missing/unreadable or metadata hash mismatch; entry evicted and refused, never served as a guess"}
+    {"code": "compat_spool_corrupt", "boundary": "spool metadata present but payload missing/unreadable or metadata hash mismatch; entry evicted and refused, never served as a guess"},
+    {"code": "compat_restore_unknown", "boundary": "restored-world intent has no observation, or provenance/root/client/payload evidence is missing or inaccessible; unknown stays explicit, intent and evidence preserved, no blind replay or disposal inferred"},
+    {"code": "compat_restore_collision", "boundary": "newer-world file collides with the restored intent destination; preserved for review, nothing replayed or disposed"},
+    {"code": "compat_admission_invalid", "boundary": "admission observation malformed (scope/hash empty or oversize, negative revision/epoch/bytes, unknown or duplicated space scope); refusal admits nothing"},
+    {"code": "compat_admission_stale", "boundary": "previewed revision, restore epoch, rights or ownership no longer matches current; new effect conflicts and must re-preview, external progress untouched"},
+    {"code": "compat_admission_paused", "boundary": "scope/installation paused (including paused restart); new compat effects wait, accepted work and external progress preserved"},
+    {"code": "compat_admission_space", "boundary": "allocating effect needs a root/staging/bin/database scope that is near-full or whose capacity is unknown (unknown is never sufficient); effect waits"},
+    {"code": "compat_ingress_invalid", "boundary": "ingress/cause observation malformed (scope/correlation/cause empty or oversize, or no presenting user); nothing projected"},
+    {"code": "compat_ingress_unavailable", "boundary": "scope outside the recorded available ingress scope; no authority or correlation fabricated, unbuilt M12/M13 state not certified"}
   ]
 }

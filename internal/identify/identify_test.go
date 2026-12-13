@@ -566,8 +566,9 @@ func TestSourcePathValidation(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if got := countMainFeatures(root, "download"); got != maxMaterialEntries+1 {
-			t.Fatalf("material count = %d, want %d", got, maxMaterialEntries+1)
+		_, complete, _ := enumerateRooted(root, "download")
+		if complete {
+			t.Fatalf("over-bound walk reported complete, want incomplete")
 		}
 	})
 }
@@ -633,4 +634,65 @@ func TestBlockedCompletionNamesCause(t *testing.T) {
 	if started.Valid {
 		t.Fatal("unhealthy member recorded an import start")
 	}
+}
+
+// TestNativeReadinessConsumer proves the actual importer admits only a
+// complete rooted final folder: a finished folder holding one media file
+// imports, while a partial sibling, a symlink or a still-downloading
+// observation admits nothing and names its own blocker.
+func TestNativeReadinessConsumer(t *testing.T) {
+	run := func(t *testing.T, files map[string]string, link bool, state client.ItemState) (ImportReport, *store.DB) {
+		t.Helper()
+		db, reg, media := newImportFixture(t)
+		seedImportWork(t, db, 1, false)
+		dir := filepath.Join(media, "Done")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if link && os.Symlink(filepath.Join(dir, "feature.mkv"), filepath.Join(dir, "linked.mkv")) != nil {
+			t.Skip("symlinks unavailable")
+		}
+		importer := &Importer{DB: db, Identifier: newIdentifier(t), Library: library.New(db),
+			Roots: reg, Placer: fileplace.NewPlacer(reg, db), Now: func() time.Time { return time.Unix(1002, 0) }}
+		importer.Locate = func(_ context.Context, clientID, itemID string) (client.SelectedMember, error) {
+			return client.SelectedMember{ItemRef: client.ItemRef{ClientID: clientID, ItemID: itemID},
+				Name: "Done", SizeBytes: 11, State: state, ContentPath: dir}, nil
+		}
+		report, err := importer.StartClient(t.Context(), "cinema")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report, db
+	}
+	t.Run("complete folder imports", func(t *testing.T) {
+		report, _ := run(t, map[string]string{"feature.mkv": "movie bytes"}, false, client.ItemCompleted)
+		if report.Placed != 1 || report.Blocked != 0 {
+			t.Fatalf("report = %+v, want one placed", report)
+		}
+	})
+	t.Run("partial sibling admits nothing", func(t *testing.T) {
+		report, db := run(t, map[string]string{"feature.mkv": "movie bytes", "feature.mkv.part": "x"}, false, client.ItemCompleted)
+		if report.Placed != 0 || report.Blocked != 1 {
+			t.Fatalf("report = %+v, want one blocked", report)
+		}
+		assertBlockedReason(t, db, "incomplete_output")
+	})
+	t.Run("symlink member admits nothing", func(t *testing.T) {
+		report, db := run(t, map[string]string{"feature.mkv": "movie bytes"}, true, client.ItemCompleted)
+		if report.Placed != 0 || report.Blocked != 1 {
+			t.Fatalf("report = %+v, want one blocked", report)
+		}
+		assertBlockedReason(t, db, "unsafe_symlink")
+	})
+	t.Run("still downloading admits nothing", func(t *testing.T) {
+		report, _ := run(t, map[string]string{"feature.mkv": "movie bytes"}, false, client.ItemDownloading)
+		if report.Placed != 0 || report.Blocked != 1 {
+			t.Fatalf("report = %+v, want one blocked", report)
+		}
+	})
 }

@@ -10,6 +10,30 @@ Add an indexer with a key, name, base URL and API path. The API key is sealed an
 only its masked tail is shown again. Test the source before enabling it: a
 source cannot start enabled until a Test at its current configuration succeeds.
 
+## Newznab caps and search
+
+A Newznab source is tested against the provider's own caps answer. The Test
+reads the advertised server version, page limits, search modes and categories
+from that answer; nothing is assumed from the kind alone. A caps answer with
+no version or no page limit is an explicit incomplete refusal, and the source
+stays untested for that configuration. A mode the provider marked
+unavailable is named as unsupported; a mode the answer never mentions stays
+unknown, never supported.
+
+A provider that refuses the credential inside an otherwise successful answer
+(the credential, privilege and suspended-account codes) is an explicit
+authentication refusal. Any other error body, an HTML answer or an unreadable
+document is refused as a body error. Neither becomes a successful empty
+result, and a refused Test changes nothing about the stored configuration.
+
+Search asks the stored caps about its own mode before sending: when the caps
+mark the movie mode unavailable, the query is refused with no provider call.
+Otherwise the query runs against the configured origin with the sealed API
+key, and the parsed releases are retained as evidence of what the provider
+returned. A completed search proves only that the provider answered the
+query; it is not proof that a release is eligible or that a grab will
+follow. Zero matches is a completed empty result.
+
 ## Torznab torrent facts
 
 A Torznab result carries torrent evidence only when the provider reports it:
@@ -171,3 +195,16 @@ that arrived without a client item needs no cleanup. A client-backed
 completion instead records waiting cleanup work; no client item is removed
 until that separate cleanup is accepted, and a cleanup problem never
 reopens a completed import.
+
+## When a finished download becomes importable
+
+A completed download is importable only when the client reports it finished
+and the finished folder itself checks out: the folder is inside a configured
+media root, it holds at least one media file, and nothing in it is still
+growing, partial, temporary, a leftover volume or proof file, or a symbolic
+link. A download that is still post-processing (extracting, verifying or
+moving) waits instead of importing. A failed download imports nothing. When
+the evidence is missing or the root changed since it was gathered, the
+download waits for fresh evidence rather than guessing. Waiting never
+deletes the download; the same finished folder can be picked up again once
+its evidence is complete.
