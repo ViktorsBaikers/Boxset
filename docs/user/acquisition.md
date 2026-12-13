@@ -140,9 +140,24 @@ before applying. Repeating an apply whose values already landed reports the
 sources as unchanged instead of writing again.
 
 A masked manager key cannot become a local secret. A new source without a usable
-key, a non-scalar managed field or an indexer kind this build does not support is
-listed as a skip with its reason, never silently dropped or corrected. Boxset
-does not discover indexers from Prowlarr and never pushes local changes back.
+key, a non-scalar, unknown or duplicated manager field or an indexer kind this
+build does not support is listed as a skip with its reason, never silently
+dropped or corrected. Boxset does not discover indexers from Prowlarr and
+never pushes local changes back, and a pull never changes category state.
+
+## RSS feeds and delivery
+
+One RSS fetch is shared by every consumer that needs it: Boxset fetches the
+feed once, stores the releases, and keeps a delivery record for each consumer
+before the feed position advances. Two consumers of the same kind each keep
+their own record, so neither loses a release the other processed.
+
+If Boxset stops after storing a feed but before a consumer finishes, the
+pending deliveries are retained and resume on the next start without fetching
+again. A consumer acknowledges a delivery only after its own result is stored;
+an older acknowledgement is refused rather than overwriting the newer state.
+The first fetch of a feed establishes its starting position only — it never
+claims releases from before that point were covered.
 
 ## Selected files and cleanup
 

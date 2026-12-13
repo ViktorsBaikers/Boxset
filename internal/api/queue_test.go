@@ -163,3 +163,93 @@ func TestPathMappingPreviewVerify(t *testing.T) {
 		}
 	}
 }
+
+type handlingService struct {
+	fakeService
+	settings queue.AcquisitionHandlingSettings
+}
+
+func (s *handlingService) ReadAcquisitionHandling(context.Context) (queue.AcquisitionHandlingSettings, error) {
+	return s.settings, nil
+}
+
+func (s *handlingService) SaveAcquisitionHandling(_ context.Context, expected int64, patch queue.AcquisitionHandlingPatch) (queue.AcquisitionHandlingSettings, error) {
+	if s.settings.Revision != expected {
+		return queue.AcquisitionHandlingSettings{}, queue.ErrHandlingConflict
+	}
+	next := s.settings
+	if patch.CompletedHandling != nil {
+		next.CompletedHandling = patch.CompletedHandling
+	}
+	if patch.AutoRedownloadFailed != nil {
+		next.AutoRedownloadFailed = patch.AutoRedownloadFailed
+	}
+	if patch.AutoRedownloadInteractiveFailures != nil {
+		next.AutoRedownloadInteractiveFailures = patch.AutoRedownloadInteractiveFailures
+	}
+	next.Revision++
+	next.ProvenanceDigest = queue.AcquisitionHandlingDigest(next)
+	s.settings = next
+	return next, nil
+}
+
+func TestAcquisitionHandlingSettings(t *testing.T) {
+	svc := &handlingService{settings: queue.AcquisitionHandlingSettings{
+		Revision: 1, CompletedHandling: new(false),
+	}}
+	h := &handlers{svc: svc}
+
+	if _, err := h.getAcquisitionHandling(t.Context(), &struct{}{}); err == nil {
+		t.Fatal("unauthenticated getAcquisitionHandling answered")
+	}
+	ctx := auth.WithPrincipal(t.Context(), auth.Principal{Rights: []string{auth.RightLibraryRead}})
+	if _, err := h.saveAcquisitionHandling(ctx, &AcquisitionHandlingPatchInput{Body: AcquisitionHandlingPatch{ExpectedRevision: 1}}); err == nil {
+		t.Fatal("read-only principal saved handling settings")
+	}
+	ctx = auth.WithPrincipal(t.Context(), auth.Principal{Rights: []string{auth.RightLibraryManage}})
+
+	out, err := h.getAcquisitionHandling(ctx, &struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.CacheControl != "no-store" || out.Body.Revision != 1 || out.Body.CompletedHandling == nil || *out.Body.CompletedHandling {
+		t.Fatalf("read = %+v", out)
+	}
+
+	// One field saves; the sibling choice is preserved.
+	out, err = h.saveAcquisitionHandling(ctx, &AcquisitionHandlingPatchInput{Body: AcquisitionHandlingPatch{
+		ExpectedRevision: 1, AutoRedownloadFailed: new(true),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Body.Revision != 2 || out.Body.CompletedHandling == nil || *out.Body.CompletedHandling ||
+		out.Body.AutoRedownloadFailed == nil || !*out.Body.AutoRedownloadFailed ||
+		out.Body.AutoRedownloadInteractiveFailures != nil {
+		t.Fatalf("sibling save = %+v", out.Body)
+	}
+
+	// A stale revision conflicts instead of overwriting the sibling save.
+	_, err = h.saveAcquisitionHandling(ctx, &AcquisitionHandlingPatchInput{Body: AcquisitionHandlingPatch{
+		ExpectedRevision: 1, AutoRedownloadInteractiveFailures: new(false),
+	}})
+	var problem *Problem
+	if !errors.As(err, &problem) || problem.Status != http.StatusConflict || problem.Code != "revision_conflict" {
+		t.Fatalf("stale save err = %v, want 409 revision_conflict", err)
+	}
+
+	// A service without handling reports recovering, never an empty success.
+	h = &handlers{svc: fakeService{}}
+	for _, call := range []func() error{
+		func() error { _, err := h.getAcquisitionHandling(ctx, &struct{}{}); return err },
+		func() error {
+			_, err := h.saveAcquisitionHandling(ctx, &AcquisitionHandlingPatchInput{Body: AcquisitionHandlingPatch{ExpectedRevision: 2}})
+			return err
+		},
+	} {
+		err := call()
+		if !errors.As(err, &problem) || problem.Status != http.StatusServiceUnavailable || problem.Code != "recovering" {
+			t.Fatalf("missing handling err = %v, want 503 recovering", err)
+		}
+	}
+}

@@ -46,6 +46,7 @@ type ClientKind string
 const (
 	ClientQBittorrent      ClientKind = "qbittorrent"
 	ClientSABnzbd          ClientKind = "sabnzbd"
+	ClientTransmission     ClientKind = "transmission"
 	ClientTorrentBlackhole ClientKind = "torrent_blackhole"
 )
 
@@ -985,7 +986,7 @@ func defaultConfig(save ConfigSave) ClientConfig {
 		Settings:       map[string]string{},
 	}
 	switch save.Kind {
-	case ClientQBittorrent:
+	case ClientQBittorrent, ClientTransmission:
 		cfg.Protocol = ProtocolTorrent
 	case ClientTorrentBlackhole:
 		cfg.Protocol = ProtocolTorrent
@@ -1107,7 +1108,7 @@ func validateConfig(cfg ClientConfig, _ ConfigSchema) error {
 		if cfg.Protocol != ProtocolTorrent || cfg.Settings["watchDirectory"] == "" {
 			return ErrConfigField
 		}
-	case ClientQBittorrent:
+	case ClientQBittorrent, ClientTransmission:
 		if cfg.Protocol != ProtocolTorrent {
 			return ErrConfigField
 		}
@@ -1396,6 +1397,19 @@ func defaultSchema(kind ClientKind, implementation, version, apiVersion string) 
 		}
 		fields = []FieldSchema{
 			{Field: "apiKey", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+			{Field: "category", Type: "text", MaxLength: 64},
+			{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
+			{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},
+		}
+	case ClientTransmission:
+		if implementation != string(ClientTransmission) {
+			return ConfigSchema{}, ErrConfigSchema
+		}
+		fields = []FieldSchema{
+			{Field: "username", Type: "text", Secret: true, MaxLength: 4096},
+			{Field: "password", Type: "text", Secret: true, MaxLength: 4096},
+			{Field: "addPaused", Type: "boolean"},
+			{Field: "downloadDir", Type: "text", MaxLength: 1024},
 			{Field: "category", Type: "text", MaxLength: 64},
 			{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
 			{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},

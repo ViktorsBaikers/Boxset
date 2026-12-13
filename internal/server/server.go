@@ -1034,6 +1034,44 @@ func (s *Server) VerifyMapping(ctx context.Context, req queue.MappingRequest) (q
 	return queue.VerifyMapping(ctx, b.Roots, req)
 }
 
+// ReadAcquisitionHandling reads the one acquisition-handling row through
+// the queue machine's store. Unconfigured answers revision 0 with no
+// choices set; it never invents a default.
+func (s *Server) ReadAcquisitionHandling(ctx context.Context) (queue.AcquisitionHandlingSettings, error) {
+	b := s.backend.Load()
+	if b == nil || b.Queue == nil || b.Queue.DB == nil {
+		return queue.AcquisitionHandlingSettings{}, api.NewProblem(503, "recovering")
+	}
+	var out queue.AcquisitionHandlingSettings
+	err := b.Queue.DB.Read(ctx, func(tx *sql.Tx) error {
+		settings, _, err := queue.ReadAcquisitionHandling(ctx, tx)
+		out = settings
+		return err
+	})
+	return out, err
+}
+
+// SaveAcquisitionHandling compare-and-swaps one handling patch through the
+// queue machine's store. The queue owner computes the provenance digest;
+// this delegate only supplies its clock.
+func (s *Server) SaveAcquisitionHandling(ctx context.Context, expectedRevision int64, patch queue.AcquisitionHandlingPatch) (queue.AcquisitionHandlingSettings, error) {
+	b := s.backend.Load()
+	if b == nil || b.Queue == nil || b.Queue.DB == nil {
+		return queue.AcquisitionHandlingSettings{}, api.NewProblem(503, "recovering")
+	}
+	now := time.Now().UTC()
+	if b.Queue.Now != nil {
+		now = b.Queue.Now()
+	}
+	var out queue.AcquisitionHandlingSettings
+	err := b.Queue.DB.Write(ctx, func(tx *sql.Tx) error {
+		settings, err := queue.SaveAcquisitionHandling(ctx, tx, expectedRevision, patch, now.Unix())
+		out = settings
+		return err
+	})
+	return out, err
+}
+
 // Queue reads one tracked activity page plus one cursor page of the restored
 // items the queue never tracked, so the activity surface can show "unknown after
 // restore" without inventing a title, slot or client assignment.

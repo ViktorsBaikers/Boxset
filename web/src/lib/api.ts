@@ -2304,6 +2304,42 @@ export async function verifyPathMapping(input: PathMappingRequest): Promise<Path
 	throw failure(result.response, result.error);
 }
 
+export type AcquisitionHandlingSettings = components['schemas']['AcquisitionHandlingSettings'];
+export type AcquisitionHandlingPatch = components['schemas']['AcquisitionHandlingPatch'];
+
+// Reads the acquisition handling choices. Revision 0 with no choices set
+// means no owner has saved one yet; the read invents no default.
+export async function acquisitionHandling(
+	signal?: AbortSignal
+): Promise<AcquisitionHandlingSettings> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/acquisition-handling', {
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Saves one handling patch under its expected revision. Fields absent from
+// the patch keep their stored choice.
+export async function saveAcquisitionHandling(
+	input: AcquisitionHandlingPatch
+): Promise<AcquisitionHandlingSettings> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/settings/acquisition-handling', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type DestinationBinding = components['schemas']['DestinationBinding'];
 
 // Reads one version's current rooted destination admission. The binding is

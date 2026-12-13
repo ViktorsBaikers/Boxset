@@ -27,6 +27,13 @@ import (
 type pullManager struct {
 	mu   sync.Mutex
 	rows []pullRow
+	raw  string
+}
+
+func (m *pullManager) setRaw(body string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.raw = body
 }
 
 func (m *pullManager) set(rows []pullRow) {
@@ -44,6 +51,10 @@ func (m *pullManager) serve(t *testing.T) *httptest.Server {
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if m.raw != "" {
+			_, _ = w.Write([]byte(m.raw))
+			return
+		}
 		if err := json.NewEncoder(w).Encode(m.rows); err != nil {
 			t.Errorf("encode manager answer: %v", err)
 		}
@@ -698,5 +709,76 @@ func TestM06PullRecordsUnsupportedField(t *testing.T) {
 	}
 	if len(list) != 0 {
 		t.Fatalf("unsupported field created sources: %+v", list)
+	}
+}
+
+// TestM06PullUnknownFieldSkipped proves a manager field this build does not
+// manage (categories) or a duplicated managed field is an explicit skip,
+// never silently dropped or first-wins coerced into a write.
+func TestM06PullUnknownFieldSkipped(t *testing.T) {
+	source, _ := testSource(t)
+	manager := &pullManager{}
+	manager.set([]pullRow{{
+		Name: "Categorized", Implementation: "newznab",
+		Fields: []pullField{
+			{Name: "baseUrl", Value: "http://cat.test"},
+			{Name: "apiPath", Value: "/api"},
+			{Name: "apiKey", Value: "cat-key"},
+			{Name: "categories", Value: []any{2000.0, 5000.0}},
+		},
+	}, {
+		Name: "Duplicated", Implementation: "newznab",
+		Fields: []pullField{
+			{Name: "baseUrl", Value: "http://dup.test"},
+			{Name: "baseUrl", Value: "http://evil.test"},
+			{Name: "apiKey", Value: "dup-key"},
+		},
+	}})
+	srv := manager.serve(t)
+	preview, err := source.PullPreview(t.Context(), PullPreviewInput{BaseURL: srv.URL, APIKey: "manager-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.Skipped) != 2 || preview.Skipped[0].Reason != "field_unsupported" ||
+		preview.Skipped[1].Reason != "field_unsupported" || len(preview.Changes) != 0 {
+		t.Fatalf("preview = %+v", preview)
+	}
+	list, err := source.List(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("unknown-field rows created sources: %+v", list)
+	}
+}
+
+// TestM06PullTopLevelDriftConflicts proves a change to a manager row field
+// outside the managed field list (enable) between preview and apply is a
+// bounded conflict, not a silent apply to a changed answer.
+func TestM06PullTopLevelDriftConflicts(t *testing.T) {
+	source, _ := testSource(t)
+	manager := &pullManager{}
+	body := func(enable bool) string {
+		return fmt.Sprintf(`[{"name":"Drifty","implementation":"newznab","enable":%t,"priority":25,"fields":[{"name":"baseUrl","value":"http://drifty.test"},{"name":"apiPath","value":"/api"},{"name":"apiKey","value":"drift-key"}]}]`, enable)
+	}
+	manager.setRaw(body(true))
+	srv := manager.serve(t)
+	preview, err := source.PullPreview(t.Context(), PullPreviewInput{BaseURL: srv.URL, APIKey: "manager-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.TargetCount != 1 {
+		t.Fatalf("preview = %+v", preview)
+	}
+	manager.setRaw(body(false))
+	if _, err := pullApply(t, source, preview, srv.URL); !errors.Is(err, ErrPullConflict) {
+		t.Fatalf("drifted apply err = %v, want pull conflict", err)
+	}
+	list, err := source.List(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("drifted apply created sources: %+v", list)
 	}
 }

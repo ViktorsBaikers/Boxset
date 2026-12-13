@@ -1,0 +1,36 @@
+{
+  "represented": [
+    {"field": "titles[].wire_id", "source": "compat_id(kind=title) for title.id"},
+    {"field": "titles[].metadata_id", "source": "title.metadata_id"},
+    {"field": "titles[].kind", "source": "title.kind"},
+    {"field": "titles[].name", "source": "title.name"},
+    {"field": "titles[].slot.wire_id", "source": "compat_id(kind=slot) for slot.id"},
+    {"field": "titles[].slot.key", "source": "slot.slot_key (immutable persona mapping)"},
+    {"field": "titles[].slot.label", "source": "slot.label"},
+    {"field": "titles[].slot.profile", "source": "slot.profile"},
+    {"field": "titles[].slot.monitored", "source": "slot.monitored"},
+    {"field": "titles[].slot.media_state", "source": "slot.media_state"},
+    {"field": "titles[].slot.size_bytes", "source": "slot.size_bytes"},
+    {"field": "titles[].slot.has_file", "source": "derived: slot has a file row"},
+    {"field": "titles[].slot.files[].wire_id", "source": "compat_id(kind=file) for file.id"},
+    {"field": "titles[].slot.files[].root_key", "source": "file.root_key"},
+    {"field": "titles[].slot.files[].relative_path", "source": "file.relative_path"},
+    {"field": "titles[].slot.files[].size_bytes", "source": "file.size_bytes"},
+    {"field": "titles[].slot.episodes[].wire_id", "source": "compat_id(kind=episode) for slot_episode.episode_id"},
+    {"field": "titles[].slot.episodes[].season", "source": "episode.season"},
+    {"field": "titles[].slot.episodes[].number", "source": "episode.number"},
+    {"field": "titles[].slot.episodes[].monitored", "source": "slot_episode.monitored"},
+    {"field": "titles[].slot.episodes[].state", "source": "slot_episode.state"},
+    {"field": "titles[].slot.episodes[].size_bytes", "source": "slot_episode.size_bytes"}
+  ],
+  "progress_only": [
+    {"field": "(none)", "source": "job rows and in-memory progress/percentages/liveness are execution state, never represented; they never bump the represented revision"}
+  ],
+  "revision": {
+    "table": "collection_revision",
+    "name": "compat-represented",
+    "epoch_name": "compat-spool-epoch",
+    "bump_rule": "every represented-field mutation bumps compat-represented in the same transaction; progress-only writes do not",
+    "trigger_status": "blocked: migration ordinal 00013 in the slice allowlist is already landed (00013_movie.sql), the next ordinal exceeds the dispatch cap 00052, and the migration pins live outside the allowlist; explicit in-transaction bumps are the reachable seam until the horizon settles"
+  }
+}

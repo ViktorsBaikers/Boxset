@@ -34,6 +34,10 @@
     {"code": "compat_stream_upgrade_invalid", "boundary": "websocket opening handshake malformed (method, Upgrade/Connection, version or key); refusal upgrades nothing"},
     {"code": "compat_stream_revoked", "boundary": "current-authority recheck failed or key/user revoked during stream life; stream closes explicitly before another frame"},
     {"code": "compat_stream_draining", "boundary": "installation draining; new stream admission and post-drain publication refuse, open streams close explicitly"},
-    {"code": "compat_stream_overflow", "boundary": "stalled consumer filled its bounded per-connection queue; stream closes for resync instead of blocking the publisher or holding a snapshot"}
+    {"code": "compat_stream_overflow", "boundary": "stalled consumer filled its bounded per-connection queue; stream closes for resync instead of blocking the publisher or holding a snapshot"},
+    {"code": "compat_spool_invalid", "boundary": "spool key part empty/oversize, persona not folded charset, malformed query, or non-positive revision; refusal builds and serves nothing"},
+    {"code": "compat_spool_too_large", "boundary": "one spooled gzip body exceeds the 256 MiB LRU cap; temp discarded, nothing published, caller must not buffer it in memory instead"},
+    {"code": "compat_spool_stale_epoch", "boundary": "build finished or key presented under a superseded restore epoch; body discarded unpublished, caller rebuilds under the current epoch"},
+    {"code": "compat_spool_corrupt", "boundary": "spool metadata present but payload missing/unreadable or metadata hash mismatch; entry evicted and refused, never served as a guess"}
   ]
 }

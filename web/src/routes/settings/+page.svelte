@@ -8,6 +8,7 @@
 	import Naming from '../../lib/settings/naming.svelte';
 	import Profiles from '../../lib/settings/profiles.svelte';
 	import MappingPreview from '../../lib/settings/MappingPreview.svelte';
+	import HandlingSettings from '../../lib/settings/HandlingSettings.svelte';
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
@@ -82,5 +83,6 @@
 			error={namingError}
 		/>
 		<MappingPreview editable={canManage} />
+		<HandlingSettings editable={canManage} />
 	{/if}
 </main>

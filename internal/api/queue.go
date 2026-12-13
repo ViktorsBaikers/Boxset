@@ -39,6 +39,40 @@ type MappingService interface {
 	VerifyMapping(context.Context, queue.MappingRequest) (queue.MappingDecision, error)
 }
 
+// HandlingService is the optional acquisition-handling settings capability.
+// It rides beside ActivityService like MappingService, so compositions
+// without the queue machine keep answering the activity reads.
+type HandlingService interface {
+	ReadAcquisitionHandling(context.Context) (queue.AcquisitionHandlingSettings, error)
+	SaveAcquisitionHandling(context.Context, int64, queue.AcquisitionHandlingPatch) (queue.AcquisitionHandlingSettings, error)
+}
+
+// AcquisitionHandlingPatch is one settings save: a nil field preserves the
+// stored choice, a present field replaces only that field.
+type AcquisitionHandlingPatch struct {
+	ExpectedRevision                  int64 `json:"expectedRevision" minimum:"0"`
+	CompletedHandling                 *bool `json:"completedHandling,omitempty"`
+	AutoRedownloadFailed              *bool `json:"autoRedownloadFailed,omitempty"`
+	AutoRedownloadInteractiveFailures *bool `json:"autoRedownloadInteractiveFailures,omitempty"`
+}
+
+func (p AcquisitionHandlingPatch) queuePatch() queue.AcquisitionHandlingPatch {
+	return queue.AcquisitionHandlingPatch{
+		CompletedHandling:                 p.CompletedHandling,
+		AutoRedownloadFailed:              p.AutoRedownloadFailed,
+		AutoRedownloadInteractiveFailures: p.AutoRedownloadInteractiveFailures,
+	}
+}
+
+type AcquisitionHandlingOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         queue.AcquisitionHandlingSettings
+}
+
+type AcquisitionHandlingPatchInput struct {
+	Body AcquisitionHandlingPatch
+}
+
 // PathMappingRequest claims one remote file renders under one local root and
 // publishes into another (or the same) root. An empty clientId means the
 // source is rooted-local output already inside sourceRoot.
@@ -180,6 +214,42 @@ type RecoveryListOutput struct {
 	Body         queue.RecoveryPage
 }
 
+func (h *handlers) getAcquisitionHandling(ctx context.Context, _ *struct{}) (*AcquisitionHandlingOutput, error) {
+	if err := activityManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(HandlingService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	settings, err := svc.ReadAcquisitionHandling(ctx)
+	if err != nil {
+		if problem := handlingProblem(err); problem != nil {
+			return nil, problem
+		}
+		return nil, err
+	}
+	return &AcquisitionHandlingOutput{CacheControl: "no-store", Body: settings}, nil
+}
+
+func (h *handlers) saveAcquisitionHandling(ctx context.Context, in *AcquisitionHandlingPatchInput) (*AcquisitionHandlingOutput, error) {
+	if err := activityManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(HandlingService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	settings, err := svc.SaveAcquisitionHandling(ctx, in.Body.ExpectedRevision, in.Body.queuePatch())
+	if err != nil {
+		if problem := handlingProblem(err); problem != nil {
+			return nil, problem
+		}
+		return nil, err
+	}
+	return &AcquisitionHandlingOutput{CacheControl: "no-store", Body: settings}, nil
+}
+
 func activityService(svc Service) (ActivityService, bool) {
 	activity, ok := svc.(ActivityService)
 	return activity, ok
@@ -312,6 +382,15 @@ func queueProblem(err error) error {
 	return nil
 }
 
+// handlingProblem maps a stale handling revision to the published
+// revision-conflict code every other CAS settings save uses.
+func handlingProblem(err error) error {
+	if errors.Is(err, queue.ErrHandlingConflict) {
+		return NewProblem(http.StatusConflict, "revision_conflict")
+	}
+	return nil
+}
+
 // activityOperations registers the three activity reads.
 func activityOperations(h *handlers) []operation {
 	read := map[int][]string{
@@ -362,6 +441,24 @@ func activityOperations(h *handlers) []operation {
 				http.StatusForbidden:           {"forbidden"},
 				http.StatusUnprocessableEntity: {"validation_failed"},
 				http.StatusServiceUnavailable:  {"draining", "recovering"},
+			},
+		},
+		{
+			op:       huma.Operation{OperationID: "getAcquisitionHandlingSettings", Method: http.MethodGet, Path: Prefix + "/settings/acquisition-handling", Summary: "Read acquisition handling settings", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getAcquisitionHandling) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: read,
+		},
+		{
+			op:       huma.Operation{OperationID: "saveAcquisitionHandlingSettings", Method: http.MethodPatch, Path: Prefix + "/settings/acquisition-handling", Summary: "Edit acquisition handling settings", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.saveAcquisitionHandling) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{
+				http.StatusBadRequest:            {"body_invalid", "secret_in_url"},
+				http.StatusUnauthorized:          {"unauthenticated", "credential_invalid"},
+				http.StatusForbidden:             {"forbidden", "cross_origin_denied"},
+				http.StatusConflict:              {"revision_conflict"},
+				http.StatusRequestEntityTooLarge: {"body_too_large"},
+				http.StatusUnprocessableEntity:   {"validation_failed"},
+				http.StatusServiceUnavailable:    {"draining", "recovering"},
 			},
 		},
 	}

@@ -139,11 +139,10 @@ type pullTarget struct {
 // PullPreview reads one bounded manager inventory and returns the reviewed plan
 // at cursor. A stale cursor is a conflict, not a silently different page.
 func (s *Source) PullPreview(ctx context.Context, in PullPreviewInput) (PullPreview, error) {
-	rows, err := s.fetchPullInventory(ctx, in.BaseURL, in.APIKey)
+	rows, managerRevision, err := s.fetchPullInventory(ctx, in.BaseURL, in.APIKey)
 	if err != nil {
 		return PullPreview{}, err
 	}
-	managerRevision := pullInventoryRevision(rows)
 	var targets []pullTarget
 	var skipped []PullSkip
 	var localRevision string
@@ -187,11 +186,11 @@ func (s *Source) PullApply(ctx context.Context, in PullApplyInput) (PullApplyRes
 	if in.SchemaRevision != PullSchemaRevision {
 		return PullApplyResult{}, ErrPullConflict
 	}
-	rows, err := s.fetchPullInventory(ctx, in.BaseURL, in.APIKey)
+	rows, managerRevision, err := s.fetchPullInventory(ctx, in.BaseURL, in.APIKey)
 	if err != nil {
 		return PullApplyResult{}, err
 	}
-	if pullInventoryRevision(rows) != in.ManagerRevision {
+	if managerRevision != in.ManagerRevision {
 		return PullApplyResult{}, ErrPullConflict
 	}
 	var out PullApplyResult
@@ -267,17 +266,19 @@ func pullConverged(targets []pullTarget) bool {
 }
 
 // fetchPullInventory reads one bounded manager inventory. Only GET is used.
-func (s *Source) fetchPullInventory(ctx context.Context, baseURL, apiKey string) ([]pullRow, error) {
+// The returned revision binds the complete canonical answer, including row
+// content outside the managed field list, so any later drift conflicts.
+func (s *Source) fetchPullInventory(ctx context.Context, baseURL, apiKey string) ([]pullRow, string, error) {
 	if baseURL == "" || apiKey == "" {
-		return nil, ErrPullFailed
+		return nil, "", ErrPullFailed
 	}
 	parsed, err := url.Parse(strings.TrimRight(baseURL, "/"))
 	if err != nil || parsed.Host == "" {
-		return nil, ErrPullFailed
+		return nil, "", ErrPullFailed
 	}
 	origin, _, _, err := originOf(storedb.IndexerConfig{BaseUrl: baseURL})
 	if err != nil {
-		return nil, ErrPullFailed
+		return nil, "", ErrPullFailed
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/api/v1/indexer"
 	parsed.RawQuery = ""
@@ -293,78 +294,51 @@ func (s *Source) fetchPullInventory(ctx context.Context, baseURL, apiKey string)
 	}
 	response, err := s.client.Do(ctx, op, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrPullFailed, err)
+		return nil, "", fmt.Errorf("%w: %v", ErrPullFailed, err)
 	}
 	if response.Status < 200 || response.Status > 299 {
-		return nil, fmt.Errorf("%w: status %d", ErrPullFailed, response.Status)
+		return nil, "", fmt.Errorf("%w: status %d", ErrPullFailed, response.Status)
 	}
 	if len(response.Body) > pullInventoryPage {
-		return nil, fmt.Errorf("%w: body too large", ErrPullFailed)
+		return nil, "", fmt.Errorf("%w: body too large", ErrPullFailed)
 	}
 	var rows []pullRow
 	if err := json.Unmarshal([]byte(response.Body), &rows); err != nil {
-		return nil, fmt.Errorf("%w: indexers malformed", ErrPullFailed)
+		return nil, "", fmt.Errorf("%w: indexers malformed", ErrPullFailed)
 	}
 	if len(rows) > pullInventoryRows {
-		return nil, fmt.Errorf("%w: indexers over limit", ErrPullFailed)
+		return nil, "", fmt.Errorf("%w: indexers over limit", ErrPullFailed)
 	}
-	return rows, nil
+	revision, err := pullInventoryRevision([]byte(response.Body))
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: indexers malformed", ErrPullFailed)
+	}
+	return rows, revision, nil
 }
 
-// pullInventoryRevision binds the preview to one exact manager answer, including
-// fields this build does not manage, so a later manager change is visible.
-func pullInventoryRevision(rows []pullRow) string {
-	type wireField struct {
-		Name  string `json:"name"`
-		Value string `json:"value"`
-		Kind  string `json:"kind"`
+// pullInventoryRevision binds the preview to one exact manager answer. Each
+// row is canonicalized from its complete wire value, so content outside the
+// managed field list (enable, priority, tags, unknown keys) also changes the
+// revision and a later drift is a conflict, never a silent apply.
+func pullInventoryRevision(body []byte) (string, error) {
+	var rawRows []json.RawMessage
+	if err := json.Unmarshal(body, &rawRows); err != nil {
+		return "", err
 	}
-	type wireRow struct {
-		Name           string      `json:"name"`
-		Implementation string      `json:"implementation"`
-		Fields         []wireField `json:"fields"`
-	}
-	canon := make([]wireRow, 0, len(rows))
-	for _, row := range rows {
-		fields := make([]wireField, 0, len(row.Fields))
-		for _, field := range row.Fields {
-			value, kind := pullWireValue(field.Value)
-			fields = append(fields, wireField{Name: strings.ToLower(field.Name), Value: value, Kind: kind})
+	canon := make([]string, 0, len(rawRows))
+	for _, raw := range rawRows {
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return "", err
 		}
-		sort.Slice(fields, func(i, j int) bool {
-			if fields[i].Name != fields[j].Name {
-				return fields[i].Name < fields[j].Name
-			}
-			return fields[i].Value < fields[j].Value
-		})
-		canon = append(canon, wireRow{Name: row.Name, Implementation: row.Implementation, Fields: fields})
-	}
-	sort.Slice(canon, func(i, j int) bool {
-		if canon[i].Name != canon[j].Name {
-			return canon[i].Name < canon[j].Name
+		canonical, err := json.Marshal(value)
+		if err != nil {
+			return "", err
 		}
-		return canon[i].Implementation < canon[j].Implementation
-	})
-	body, _ := json.Marshal(canon)
-	return pullDigest(body)
-}
-
-// pullWireValue is one field's stable wire text and kind. A non-scalar managed
-// value stays a distinct kind so the planner can refuse it explicitly.
-func pullWireValue(value any) (string, string) {
-	switch typed := value.(type) {
-	case string:
-		return typed, "string"
-	case float64:
-		return strconv.FormatFloat(typed, 'f', -1, 64), "number"
-	case bool:
-		return strconv.FormatBool(typed), "boolean"
-	case nil:
-		return "", "null"
-	default:
-		body, _ := json.Marshal(typed)
-		return string(body), "other"
+		canon = append(canon, string(canonical))
 	}
+	sort.Strings(canon)
+	return pullDigest([]byte(strings.Join(canon, "\n"))), nil
 }
 
 // pullPlan maps one manager inventory onto the local sources. Managed fields are
@@ -404,6 +378,27 @@ func (s *Source) pullPlan(ctx context.Context, tx *sql.Tx, rows []pullRow) ([]pu
 		kind := strings.ToLower(strings.TrimSpace(row.Implementation))
 		if kind != "newznab" && kind != "torznab" {
 			skipped = append(skipped, pullSkip(name, "kind_unsupported"))
+			continue
+		}
+		// An unmanaged or duplicated manager field is never dropped or
+		// first-wins coerced: the row is an explicit skip (categories
+		// included, so a pull can never mutate category state).
+		seenFields := make(map[string]struct{}, len(row.Fields))
+		unknownField := false
+		for _, field := range row.Fields {
+			key := strings.ToLower(field.Name)
+			if key != "baseurl" && key != "apipath" && key != "apikey" {
+				unknownField = true
+				break
+			}
+			if _, dup := seenFields[key]; dup {
+				unknownField = true
+				break
+			}
+			seenFields[key] = struct{}{}
+		}
+		if unknownField {
+			skipped = append(skipped, pullSkip(name, "field_unsupported"))
 			continue
 		}
 		baseURL, baseOK := row.scalar("baseUrl")
