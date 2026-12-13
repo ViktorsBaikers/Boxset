@@ -61,6 +61,15 @@ type EventInterop struct {
 	CollectionRevision string  `json:"collectionRevision"`
 }
 
+// EventRequest is one committed household-request change: a revision hint
+// for the linked requester or a current admin only. It carries no status,
+// identity beyond the request id the audience already holds, or count, and
+// the hub never fans it out beyond its typed audience.
+type EventRequest struct {
+	RequestID int64 `json:"requestId" minimum:"1"`
+	Revision  int64 `json:"revision" minimum:"1"`
+}
+
 // EventsInput carries the client's cursor, the last frame it received. The value
 // is unbounded here: the server's own header bound already limits it, and a cursor
 // the hub cannot parse is the recorded resync{invalid_id} of the stream contract,

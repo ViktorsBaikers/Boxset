@@ -115,6 +115,12 @@ type ProfilesSyncService interface {
 	InteropExecuteProfilesSync(ctx context.Context, actor auth.Actor, in interop.ProfilesExecuteInput) (interop.ProfilesOperation, error)
 }
 
+// DelaySyncService is the delay/release profile reconcile capability.
+type DelaySyncService interface {
+	InteropPreviewDelayReleaseSync(ctx context.Context, actor auth.Actor, in interop.DelayReleasePreviewInput) (interop.DelayReleasePreview, error)
+	InteropExecuteDelayReleaseSync(ctx context.Context, actor auth.Actor, in interop.DelayReleaseExecuteInput) (interop.DelayReleaseOperation, error)
+}
+
 // operation is the documented contract of one operation: its guard class and
 // right, the error codes each status may carry, whether its response outlives the
 // request read and its typed registration.
@@ -163,7 +169,7 @@ func New(mux *http.ServeMux, svc Service) (huma.API, []Route) {
 func registerEvents(a huma.API) {
 	registry := a.OpenAPI().Components.Schemas
 	refs := make([]*huma.Schema, 0, 6)
-	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}, EventIndexers{}, EventConnections{}, EventInterop{}} {
+	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}, EventIndexers{}, EventConnections{}, EventInterop{}, EventRequest{}} {
 		refs = append(refs, registry.Schema(reflect.TypeOf(payload), true, ""))
 	}
 	op := a.OpenAPI().Paths[Prefix+"/events"].Get
@@ -258,6 +264,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, interopSyncMembershipOperations(h)...)
 	ops = append(ops, interopSyncTagsOperations(h)...)
 	ops = append(ops, interopSyncProfilesOperations(h)...)
+	ops = append(ops, interopSyncDelayOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
 	ops = append(ops, requestOperations(h)...)
 	ops = append(ops, approvalOperations(h)...)

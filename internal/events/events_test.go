@@ -125,7 +125,8 @@ type options struct {
 	// The real decision still decides every other call: the wrapper can only make
 	// the stream stricter, never more permissive, so a test can end authority at a
 	// chosen point in a replay without racing a database write.
-	revoke func(call int) bool
+	revoke   func(call int) bool
+	audience func(context.Context, auth.CredentialRef, int64) bool
 }
 
 func newWorld(t *testing.T, opts options) *world {
@@ -162,13 +163,14 @@ func newWorld(t *testing.T, opts options) *world {
 		now = time.Now
 	}
 	w.hub = events.New(events.Config{
-		Boot:         "boot-events",
-		InstallID:    testInstallID,
-		RestoreEpoch: admin.RestoreEpoch,
-		Now:          opts.now,
-		Heartbeat:    opts.heartbeat,
-		Log:          w.logs.log,
-		Revalidate:   w.revalidator(db, now, opts.revoke),
+		Boot:            "boot-events",
+		InstallID:       testInstallID,
+		RestoreEpoch:    admin.RestoreEpoch,
+		Now:             opts.now,
+		Heartbeat:       opts.heartbeat,
+		Log:             w.logs.log,
+		Revalidate:      w.revalidator(db, now, opts.revoke),
+		RequestAudience: opts.audience,
 	})
 	t.Cleanup(w.hub.Close)
 	mux := http.NewServeMux()

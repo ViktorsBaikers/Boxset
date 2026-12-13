@@ -36,6 +36,8 @@ func TestInteropContract(t *testing.T) {
 		"/api/v1/interop/sync/tags":               {"post"},
 		"/api/v1/interop/sync/profiles/preview":   {"post"},
 		"/api/v1/interop/sync/profiles":           {"post"},
+		"/api/v1/interop/sync/delay/preview":      {"post"},
+		"/api/v1/interop/sync/delay":              {"post"},
 	}
 	for path, methods := range wantPaths {
 		item, ok := parsed.Paths[path]
@@ -61,7 +63,7 @@ func TestInteropContract(t *testing.T) {
 			}
 		}
 	}
-	for _, schema := range []string{"EventInterop", "ConnectionMeta", "ConnectionPage", "ImportReport", "SelectionInput", "ProfileRef", "SyncPreview", "ManagerScope", "ManagerReassignment", "SyncConfigPatch", "MembershipPreview", "MembershipOperation", "MembershipFieldDiff", "TagsPreview", "TagsOperation", "TagsFieldDiff", "TagsPreviewInput", "TagsExecuteInput", "TagsDecision", "ProfilesPreview", "ProfilesOperation", "ProfilesFieldDiff", "ProfilesPreviewInput", "ProfilesExecuteInput", "ProfilesDecision"} {
+	for _, schema := range []string{"EventInterop", "ConnectionMeta", "ConnectionPage", "ImportReport", "SelectionInput", "ProfileRef", "SyncPreview", "ManagerScope", "ManagerReassignment", "SyncConfigPatch", "MembershipPreview", "MembershipOperation", "MembershipFieldDiff", "TagsPreview", "TagsOperation", "TagsFieldDiff", "TagsPreviewInput", "TagsExecuteInput", "TagsDecision", "ProfilesPreview", "ProfilesOperation", "ProfilesFieldDiff", "ProfilesPreviewInput", "ProfilesExecuteInput", "ProfilesDecision", "DelayReleasePreview", "DelayReleaseOperation", "DelayReleaseFieldDiff", "DelayReleasePreviewInput", "DelayReleaseExecuteInput", "DelayReleaseDecision"} {
 		if _, ok := parsed.Components.Schemas[schema]; !ok {
 			t.Fatalf("document missing schema %s", schema)
 		}
@@ -145,5 +147,16 @@ func TestInteropContract(t *testing.T) {
 	mux.ServeHTTP(w, r)
 	if w.Code != 503 {
 		t.Fatalf("profiles preview without service = %d %s, want 503", w.Code, w.Body.String())
+	}
+	// Delay routes answer 503 recovering when no delay sync service
+	// is attached, never a fabricated success.
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/interop/sync/delay/preview", strings.NewReader(`{"instanceId":"x","mode":"pull"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: []string{auth.RightLibraryManage}}))
+	r = r.WithContext(auth.WithActor(r.Context(), auth.BypassActor(1, auth.BypassConfig{})))
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != 503 {
+		t.Fatalf("delay preview without service = %d %s, want 503", w.Code, w.Body.String())
 	}
 }

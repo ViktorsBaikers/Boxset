@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -20,6 +21,17 @@ var heartbeat = []byte(": hb\n\n")
 // waiting; this stream's own goroutine revalidates the credential before every
 // frame, writes it under the frame deadline and closes when authority, the queue
 // or the drain says so.
+
+// queuedFrame is one undelivered frame with its typed private audience:
+// zero requester is a broadcast frame, any other value is decided again
+// against the current principal at the final write.
+type queuedFrame struct {
+	frame     []byte
+	requester int64
+}
+
+var errAudienceRevoked = errors.New("audience_revoked")
+
 type Stream struct {
 	hub       *Hub
 	principal auth.Principal
@@ -29,9 +41,9 @@ type Stream struct {
 	watermark int64
 
 	mu         sync.Mutex
-	replay     [][]byte
+	replay     []queuedFrame
 	resync     string // a cursor the hub cannot honour; sent after hello
-	queue      [][]byte
+	queue      []queuedFrame
 	bytes      int
 	lastQueued int64
 	overflowAt int64
@@ -40,16 +52,28 @@ type Stream struct {
 	notify     chan struct{}
 }
 
-// reaches reports whether the stream's accepted rights deliver right. The
-// system state reaches every authorized reader. It runs under the stream mutex
-// because the stream replaces its principal with the first rechecked one.
-func (s *Stream) reaches(right string) bool {
-	if right == "" {
+// delivers reports whether this stream may receive a frame gated by right
+// for requester (zero for a broadcast frame). A private request frame needs
+// the read-own right and the typed audience: the linked requester or a
+// current admin. It runs under the stream mutex because the stream replaces
+// its principal with the first rechecked one.
+func (s *Stream) delivers(right string, requester int64) bool {
+	if right == "" && requester == 0 {
 		return true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if requester != 0 {
+		return audienceOK(s.principal, s.user, requester)
+	}
 	return s.principal.Has(right)
+}
+
+// audienceOK is the typed private audience decided against one principal:
+// the read-own right plus being the named requester or holding the approve
+// right only a current admin grant carries.
+func audienceOK(p auth.Principal, user, requester int64) bool {
+	return p.Has(auth.RightRequestsReadOwn) && (user == requester || p.Has(auth.RightRequestsApprove))
 }
 
 // signal wakes the stream's goroutine without waiting for it.
@@ -63,7 +87,7 @@ func (s *Stream) signal() {
 // enqueue accepts one encoded frame, or records that the queue overflowed: the
 // frame is never kept, and the stream will announce resync{overflow} with the
 // watermark of the last frame it did accept.
-func (s *Stream) enqueue(seq int64, frame []byte) {
+func (s *Stream) enqueue(seq int64, next queuedFrame) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.halted || s.draining {
@@ -74,13 +98,13 @@ func (s *Stream) enqueue(seq int64, frame []byte) {
 	if s.overflowAt != 0 {
 		return
 	}
-	if len(s.queue) >= queueFrames || s.bytes+len(frame) > queueBytes {
+	if len(s.queue) >= queueFrames || s.bytes+len(next.frame) > queueBytes {
 		s.overflowLocked(s.lastQueued)
 		s.signal()
 		return
 	}
-	s.queue = append(s.queue, frame)
-	s.bytes += len(frame)
+	s.queue = append(s.queue, next)
+	s.bytes += len(next.frame)
 	s.lastQueued = seq
 	s.signal()
 }
@@ -119,15 +143,15 @@ func (s *Stream) drain() {
 // pop hands the next queued frame to the stream's goroutine. lastQueued stays the
 // last frame the queue accepted: it is the watermark an overflow announces, and a
 // frame the peer has already been sent is never the bound of that.
-func (s *Stream) pop() ([]byte, bool) {
+func (s *Stream) pop() (queuedFrame, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.queue) == 0 {
-		return nil, false
+		return queuedFrame{}, false
 	}
 	next := s.queue[0]
 	s.queue = s.queue[1:]
-	s.bytes -= len(next)
+	s.bytes -= len(next.frame)
 	return next, true
 }
 
@@ -178,7 +202,7 @@ func (s *Stream) Serve(ctx huma.Context) {
 		if halted, _, _ := s.state(); halted {
 			return
 		}
-		if err := s.write(ctx, control, frame); err != nil {
+		if err := s.writeFrame(ctx, control, frame); err != nil {
 			return
 		}
 	}
@@ -197,7 +221,7 @@ func (s *Stream) Serve(ctx huma.Context) {
 			return
 		}
 		if frame, ok := s.pop(); ok {
-			if err := s.write(ctx, control, frame); err != nil {
+			if err := s.writeFrame(ctx, control, frame); err != nil {
 				return
 			}
 			continue
@@ -264,12 +288,36 @@ func (s *Stream) current(ctx context.Context) (auth.Principal, time.Time, error)
 // bounded by it, and a stalled client is bounded by it rather than by the
 // stream's life.
 func (s *Stream) write(ctx huma.Context, control *http.ResponseController, frame []byte) error {
+	return s.writeFrame(ctx, control, queuedFrame{frame: frame})
+}
+
+// writeFrame is the final write of one queued frame: it revalidates
+// authority and, for a private request frame, re-decides the audience
+// against the fresh principal — and the bound current linked-or-admin
+// decision, when one is bound — before any byte reaches the wire. A frame
+// whose audience ended while it sat queued closes this stream; it is never
+// written, and no other stream is touched. The decision runs on this
+// stream's goroutine under the frame deadline, never under the hub mutex.
+func (s *Stream) writeFrame(ctx huma.Context, control *http.ResponseController, next queuedFrame) error {
 	_ = control.SetWriteDeadline(time.Now().Add(frameDeadline))
-	if _, _, err := s.current(ctx.Context()); err != nil {
+	principal, _, err := s.current(ctx.Context())
+	if err != nil {
 		s.hub.log("stream_closed", "reason", "credential_invalid", "credential", s.ref.Credential())
 		return err
 	}
-	if _, err := ctx.BodyWriter().Write(frame); err != nil {
+	if next.requester != 0 {
+		allowed := audienceOK(principal, s.user, next.requester)
+		if allowed && s.hub.cfg.RequestAudience != nil {
+			check, cancel := context.WithTimeout(ctx.Context(), frameDeadline)
+			allowed = s.hub.cfg.RequestAudience(check, s.ref, next.requester)
+			cancel()
+		}
+		if !allowed {
+			s.hub.log("stream_closed", "reason", "audience_revoked", "credential", s.ref.Credential())
+			return errAudienceRevoked
+		}
+	}
+	if _, err := ctx.BodyWriter().Write(next.frame); err != nil {
 		return err
 	}
 	return control.Flush()

@@ -642,6 +642,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/interop/sync/delay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Execute delay/release profile sync */
+        post: operations["executeInteropDelay"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/interop/sync/delay/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview delay/release profile sync */
+        post: operations["previewInteropDelay"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/interop/sync/membership": {
         parameters: {
             query?: never;
@@ -2371,6 +2405,111 @@ export interface components {
             specType: "allowed" | "cutoff" | "size" | "already_have" | "blocklist" | "minimum_availability" | "file";
             subject?: string;
         };
+        DelayReleaseDecision: {
+            choice: string;
+            sourceId: string;
+        };
+        DelayReleaseExecuteInput: {
+            decisions?: components["schemas"]["DelayReleaseDecision"][] | null;
+            expectedPreviewRevision: string;
+            mode: string;
+            policySourceIds?: string[] | null;
+            previewId: string;
+            requestId: string;
+        };
+        DelayReleaseFieldChange: {
+            field: string;
+            local?: string;
+            remote?: string;
+        };
+        DelayReleaseFieldDiff: {
+            action: string;
+            baseline: string | null;
+            change: string;
+            fields?: components["schemas"]["DelayReleaseFieldChange"][] | null;
+            kind: string;
+            local: string | null;
+            /** Format: int64 */
+            localRevision?: number;
+            mapped: boolean;
+            name: string;
+            policyKey: string;
+            remote: string | null;
+            row?: components["schemas"]["DelayReleaseRow"];
+            sourceId: string;
+            unmanaged: boolean;
+            unsupported?: string[] | null;
+        };
+        DelayReleaseFieldOutcome: {
+            action: string;
+            kind: string;
+            name: string;
+            outcome: string;
+            policyKey: string;
+            reason?: string;
+            sourceId: string;
+        };
+        DelayReleaseOperation: {
+            /** Format: int64 */
+            applied: number;
+            id: string;
+            outcomes: components["schemas"]["DelayReleaseFieldOutcome"][] | null;
+            revision: string;
+            state: string;
+            /** Format: int64 */
+            total: number;
+        };
+        DelayReleasePreview: {
+            complete: boolean;
+            diffs: components["schemas"]["DelayReleaseFieldDiff"][] | null;
+            expiresAt: string;
+            id: string;
+            instanceId: string;
+            mode: string;
+            revision: string;
+            snapshotDigest: string;
+        };
+        DelayReleasePreviewInput: {
+            instanceId: string;
+            mode: string;
+            policySourceIds?: string[] | null;
+        };
+        DelayReleaseRow: {
+            /** Format: int64 */
+            airDateGraceHours?: number;
+            bypassFormatScore: boolean;
+            bypassHighestQuality: boolean;
+            /** Format: int64 */
+            earlyPackDays?: number;
+            enabled: boolean;
+            excludedTags?: string[] | null;
+            global: boolean;
+            ignoredTerms?: components["schemas"]["DelayTermRow"][] | null;
+            indexerSourceIds?: string[] | null;
+            kind: string;
+            /** Format: int64 */
+            minimumFormatScore?: number;
+            name: string;
+            /** Format: int64 */
+            order: number;
+            preferredProtocol?: string;
+            releaseKind?: string;
+            requiredTerms?: components["schemas"]["DelayTermRow"][] | null;
+            sourceId: string;
+            tags?: string[] | null;
+            /** Format: int64 */
+            torrentDelayMinutes: number;
+            torrentEnabled: boolean;
+            unsupported?: string[] | null;
+            /** Format: int64 */
+            usenetDelayMinutes: number;
+            usenetEnabled: boolean;
+        };
+        DelayTermRow: {
+            flags?: string;
+            match: string;
+            text: string;
+        };
         Destination: {
             /** Format: int64 */
             namingRevision: number;
@@ -2445,6 +2584,12 @@ export interface components {
             collectionRevision: number;
             /** Format: int64 */
             id: number;
+        };
+        EventRequest: {
+            /** Format: int64 */
+            requestId: number;
+            /** Format: int64 */
+            revision: number;
         };
         EventResync: {
             /** @enum {string} */
@@ -7050,7 +7195,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "text/event-stream": components["schemas"]["EventHello"] | components["schemas"]["EventResync"] | components["schemas"]["EventJob"] | components["schemas"]["EventUsers"] | components["schemas"]["EventSystem"] | components["schemas"]["EventMovie"] | components["schemas"]["EventIndexers"] | components["schemas"]["EventConnections"] | components["schemas"]["EventInterop"];
+                    "text/event-stream": components["schemas"]["EventHello"] | components["schemas"]["EventResync"] | components["schemas"]["EventJob"] | components["schemas"]["EventUsers"] | components["schemas"]["EventSystem"] | components["schemas"]["EventMovie"] | components["schemas"]["EventIndexers"] | components["schemas"]["EventConnections"] | components["schemas"]["EventInterop"] | components["schemas"]["EventRequest"];
                 };
             };
             /** @description Unauthorized */
@@ -9143,6 +9288,216 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ManagerScope"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    executeInteropDelay: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DelayReleaseExecuteInput"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DelayReleaseOperation"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    previewInteropDelay: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DelayReleasePreviewInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DelayReleasePreview"];
                 };
             };
             /** @description Bad Request */

@@ -308,6 +308,41 @@ func (s *Server) InteropExecuteProfilesSync(ctx context.Context, actor auth.Acto
 	return op, nil
 }
 
+// delayCtx binds no local writer and no remote sender: no canonical
+// delay/release store exists yet (configuration adoption), so pull
+// stops truthfully (stopped/no_local_writer) and push stops
+// truthfully (stopped/no_remote_sender), sends nothing and spends
+// nothing.
+func (s *Server) delayCtx(ctx context.Context) context.Context {
+	return interop.WithDelayReleaseWriters(ctx, nil, nil)
+}
+
+// InteropPreviewDelayReleaseSync seals a delay/release preview; it
+// writes no canonical row and sends nothing.
+func (s *Server) InteropPreviewDelayReleaseSync(ctx context.Context, actor auth.Actor, in interop.DelayReleasePreviewInput) (interop.DelayReleasePreview, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.DelayReleasePreview{}, err
+	}
+	return svc.InteropPreviewDelayReleaseSync(s.delayCtx(ctx), actor, in)
+}
+
+// InteropExecuteDelayReleaseSync executes a sealed delay/release
+// preview and publishes the committed revision hint after the
+// durable outcomes.
+func (s *Server) InteropExecuteDelayReleaseSync(ctx context.Context, actor auth.Actor, in interop.DelayReleaseExecuteInput) (interop.DelayReleaseOperation, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.DelayReleaseOperation{}, err
+	}
+	op, err := svc.InteropExecuteDelayReleaseSync(s.delayCtx(ctx), actor, in)
+	if err != nil {
+		return interop.DelayReleaseOperation{}, err
+	}
+	s.publishInterop(op.ID, "", op.Revision)
+	return op, nil
+}
+
 // publishInterop announces one committed interop change on the installation
 // hub. The payload carries revisions only.
 func (s *Server) publishInterop(operationID, instanceID, revision string) {

@@ -41,6 +41,12 @@ export type InteropProfilesExecuteInput = components['schemas']['ProfilesExecute
 export type InteropProfilesOperation = components['schemas']['ProfilesOperation'];
 export type InteropProfilesDecision = components['schemas']['ProfilesDecision'];
 export type InteropProfilesFieldDiff = components['schemas']['ProfilesFieldDiff'];
+export type InteropDelayPreviewInput = components['schemas']['DelayReleasePreviewInput'];
+export type InteropDelayPreview = components['schemas']['DelayReleasePreview'];
+export type InteropDelayExecuteInput = components['schemas']['DelayReleaseExecuteInput'];
+export type InteropDelayOperation = components['schemas']['DelayReleaseOperation'];
+export type InteropDelayDecision = components['schemas']['DelayReleaseDecision'];
+export type InteropDelayFieldDiff = components['schemas']['DelayReleaseFieldDiff'];
 export type Movie = components['schemas']['Movie'];
 export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
@@ -559,6 +565,32 @@ export async function executeInteropProfiles(
 	let result;
 	try {
 		result = await client.POST('/api/v1/interop/sync/profiles', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function previewInteropDelay(
+	input: InteropDelayPreviewInput
+): Promise<InteropDelayPreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/delay/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function executeInteropDelay(
+	input: InteropDelayExecuteInput
+): Promise<InteropDelayOperation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/delay', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
@@ -1437,6 +1469,7 @@ export type EventsFrame =
 	| { id: string; event: 'indexers'; data: components['schemas']['EventIndexers'] }
 	| { id: string; event: 'connections'; data: components['schemas']['EventConnections'] }
 	| { id: string; event: 'interop'; data: components['schemas']['EventInterop'] }
+	| { id: string; event: 'request'; data: components['schemas']['EventRequest'] }
 	| { id: string; event: 'system'; data: components['schemas']['EventSystem'] };
 
 // The identity a tab confirms its shared stream with: exactly the values its own
@@ -1556,6 +1589,12 @@ function frame(event: string, value: unknown): EventsFrame | undefined {
 			)
 				return undefined;
 			return { id: '', event: 'interop', data: interop };
+		}
+		case 'request': {
+			const request = value as components['schemas']['EventRequest'] | undefined;
+			if (typeof request?.requestId !== 'number' || typeof request.revision !== 'number')
+				return undefined;
+			return { id: '', event: 'request', data: request };
 		}
 	}
 	return undefined;

@@ -1,0 +1,24 @@
+{
+  "baseline": [
+    {"sourceId": "1", "name": "Movies", "path": "/data/movies", "rootId": "media", "relativePath": "movies", "rootRevision": 2, "verified": true},
+    {"sourceId": "2", "name": "Shows", "path": "/data/shows", "rootId": "media", "relativePath": "shows", "rootRevision": 2, "verified": true},
+    {"sourceId": "3", "name": "Both", "path": "/data/both", "rootId": "media", "relativePath": "both", "rootRevision": 2, "verified": true},
+    {"sourceId": "6", "name": "Old", "path": "/data/old", "rootId": "media", "relativePath": "old", "rootRevision": 2, "verified": true},
+    {"sourceId": "7", "name": "Gone", "path": "/data/gone", "rootId": "media", "relativePath": "gone", "rootRevision": 2, "verified": true}
+  ],
+  "local": [
+    {"key": "root:1", "sourceId": "1", "name": "Movies", "revision": 3, "row": {"sourceId": "1", "name": "Movies", "path": "/data/movies", "rootId": "media", "relativePath": "movies", "rootRevision": 2, "verified": true}},
+    {"key": "root:2", "sourceId": "2", "name": "Shows", "revision": 2, "row": {"sourceId": "2", "name": "Shows", "path": "/data/shows", "rootId": "media", "relativePath": "shows2", "rootRevision": 2, "verified": true}},
+    {"key": "root:3", "sourceId": "3", "name": "Both", "revision": 5, "row": {"sourceId": "3", "name": "Both", "path": "/data/both", "rootId": "media", "relativePath": "both-local", "rootRevision": 2, "verified": true}},
+    {"key": "root:6", "sourceId": "6", "name": "Old", "revision": 1, "row": {"sourceId": "6", "name": "Old", "path": "/data/old", "rootId": "media", "relativePath": "old", "rootRevision": 2, "verified": true}},
+    {"key": "root:7", "sourceId": "7", "name": "Gone", "revision": 1, "row": {"sourceId": "7", "name": "Gone", "path": "/data/gone", "rootId": "media", "relativePath": "gone", "rootRevision": 2, "verified": true}},
+    {"key": "local:Mine", "sourceId": "", "name": "Mine", "revision": 1, "row": {"sourceId": "", "name": "Mine", "path": "/data/mine", "rootId": "media", "relativePath": "mine", "rootRevision": 2, "verified": true}}
+  ],
+  "remote": [
+    {"sourceId": "1", "name": "Movies", "path": "/data/movies", "rootId": "media", "relativePath": "movies-renamed", "rootRevision": 2, "verified": true},
+    {"sourceId": "2", "name": "Shows", "path": "/data/shows", "rootId": "media", "relativePath": "shows", "rootRevision": 2, "verified": true},
+    {"sourceId": "3", "name": "Both", "path": "/data/both", "rootId": "media", "relativePath": "both-remote", "rootRevision": 2, "verified": true},
+    {"sourceId": "5", "name": "Ghost", "path": "/data/ghost", "rootId": "media", "relativePath": "ghost", "rootRevision": 2, "verified": true},
+    {"sourceId": "6", "name": "Old", "path": "/data/old", "rootId": "media", "relativePath": "old", "rootRevision": 2, "verified": false}
+  ]
+}

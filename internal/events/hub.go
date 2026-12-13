@@ -44,6 +44,7 @@ const (
 	NameIndexers    = "indexers"
 	NameConnections = "connections"
 	NameInterop     = "interop"
+	NameRequest     = "request"
 )
 
 // The refusal reasons the operation maps to a status.
@@ -53,10 +54,14 @@ const (
 )
 
 // Event is one committed transition: its name decides the right a subscriber
-// needs, and its payload is encoded once, by Publish.
+// needs, and its payload is encoded once, by Publish. RequesterID is the
+// typed private audience of a NameRequest frame: only that requester, or a
+// current admin, may receive it. It is zero for every broadcast name, and a
+// NameRequest without it is refused whole.
 type Event struct {
-	Name    string
-	Payload any
+	Name        string
+	Payload     any
+	RequesterID int64
 }
 
 // Error is one admission refusal: the recorded reason word and how long the
@@ -99,7 +104,11 @@ type Config struct {
 	RestoreEpoch int64
 	Now          func() time.Time
 	Revalidate   func(context.Context, auth.CredentialRef) (auth.Principal, time.Time, error)
-	Log          func(reason string, kv ...any)
+	// RequestAudience, when bound, is the current linked-or-admin decision
+	// for a private request frame, run on the stream's own goroutine at the
+	// final write — never under the hub mutex. Nil keeps the typed audience.
+	RequestAudience func(context.Context, auth.CredentialRef, int64) bool
+	Log             func(reason string, kv ...any)
 	// Heartbeat overrides the recorded 15 s idle proof; a test may shorten it.
 	Heartbeat time.Duration
 }
@@ -125,10 +134,11 @@ type Hub struct {
 }
 
 type ringEntry struct {
-	seq   int64
-	right string
-	frame []byte
-	at    time.Time
+	seq       int64
+	right     string
+	requester int64
+	frame     []byte
+	at        time.Time
 }
 
 // New builds the hub. Revalidate is required: a hub without the one
@@ -159,6 +169,10 @@ func (h *Hub) Publish(e Event) {
 		h.log("event_refused", "reason", "event_unknown", "name", e.Name)
 		return
 	}
+	if e.Name == NameRequest && e.RequesterID <= 0 {
+		h.log("event_refused", "reason", "audience_missing", "name", e.Name)
+		return
+	}
 	payload, err := json.Marshal(e.Payload)
 	// The decision and the fan-out are the only work under the mutex: the log
 	// callback runs after it is released, so a slow log never delays a publisher.
@@ -177,7 +191,7 @@ func (h *Hub) Publish(e Event) {
 		}
 		h.lowerThrough(seq)
 		for s := range h.streams {
-			if s.reaches(right) {
+			if s.delivers(right, e.RequesterID) {
 				s.overflow(seq)
 			}
 		}
@@ -188,10 +202,10 @@ func (h *Hub) Publish(e Event) {
 		return
 	}
 	frame := encodeFrame(h.frameID(seq), e.Name, payload)
-	h.append(ringEntry{seq: seq, right: right, frame: frame, at: h.cfg.Now()})
+	h.append(ringEntry{seq: seq, right: right, requester: e.RequesterID, frame: frame, at: h.cfg.Now()})
 	for s := range h.streams {
-		if s.reaches(right) {
-			s.enqueue(seq, frame)
+		if s.delivers(right, e.RequesterID) {
+			s.enqueue(seq, queuedFrame{frame: frame, requester: e.RequesterID})
 		}
 	}
 	h.mu.Unlock()
@@ -352,10 +366,10 @@ func (h *Hub) replay(s *Stream, lastEventID string) string {
 		return "gap"
 	}
 	for _, entry := range h.ring {
-		if entry.seq <= seq || !s.reaches(entry.right) {
+		if entry.seq <= seq || !s.delivers(entry.right, entry.requester) {
 			continue
 		}
-		s.replay = append(s.replay, entry.frame)
+		s.replay = append(s.replay, queuedFrame{frame: entry.frame, requester: entry.requester})
 	}
 	return ""
 }
@@ -420,6 +434,8 @@ func rightFor(name string) (string, bool) {
 		return auth.RightConnectionsRead, true
 	case NameInterop:
 		return auth.RightProvidersManage, true
+	case NameRequest:
+		return auth.RightRequestsReadOwn, true
 	case NameSystem:
 		return "", true
 	}

@@ -28,9 +28,10 @@ const affected: Record<EventsFrame['event'], readonly string[]> = {
 	indexers: ['settings-indexers'],
 	connections: ['settings-connections'],
 	interop: ['settings-connections'],
+	request: ['requests', 'request'],
 	system: ['access']
 };
-const protectedKeys = new Set(['access', 'library', 'series']);
+const protectedKeys = new Set(['access', 'library', 'series', 'requests', 'request']);
 
 let port: MessagePort | undefined;
 let client: QueryClient | undefined;
