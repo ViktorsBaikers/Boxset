@@ -26,7 +26,7 @@ func ReadSeriesCalendarEvents(ctx context.Context, tx *sql.Tx, w SeriesCalendarW
 	query := `
 		SELECT e.id, e.title_id, t.name, e.season, e.number, e.air_precision,
 			COALESCE(e.air_source_date, ''), e.air_utc, COALESCE(e.air_source_zone, ''),
-			o.premiere, o.finale, o.special
+			o.premiere, o.finale, o.special, COALESCE(e.air_committed_at, 0)
 		FROM episode e
 		JOIN title t ON t.id = e.title_id AND t.kind = 'series'
 		LEFT JOIN episode_metadata_observation o
@@ -56,7 +56,7 @@ func ReadSeriesCalendarEvents(ctx context.Context, tx *sql.Tx, w SeriesCalendarW
 		var utc sql.NullInt64
 		var premiere, finale, special sql.NullInt64
 		if err := rows.Scan(&ev.EpisodeID, &ev.TitleID, &ev.TitleName, &ev.Season, &ev.Number,
-			&ev.Precision, &ev.SourceDate, &utc, &ev.SourceZone, &premiere, &finale, &special); err != nil {
+			&ev.Precision, &ev.SourceDate, &utc, &ev.SourceZone, &premiere, &finale, &special, &ev.CommittedAt); err != nil {
 			return nil, err
 		}
 		ev.Kind = "series"

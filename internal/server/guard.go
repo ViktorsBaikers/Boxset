@@ -66,6 +66,11 @@ func (s *Server) guard(mux *http.ServeMux, routes map[string]api.Route) http.Han
 	// off a stream: its frames and heartbeats keep refreshing the write side.
 	serve := s.admit(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && isCalendarFeedDeliveryPath(r.URL.Path) {
+			s.routeBound(w)
+			s.calendarFeedDelivery(w, r)
+			return
+		}
 		if redact.QueryHasSecret(r.URL.RawQuery) {
 			// The refusal carries the route deadline like every other guarded path, so it
 			// is bounded once the route is classified instead of answering outside the

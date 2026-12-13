@@ -90,6 +90,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "api-key" {
 		return apiKey(args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "calendar-token" {
+		return calendarToken(args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "restore" {
 		return restore(args[1:], stdout, stderr)
 	}

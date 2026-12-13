@@ -263,6 +263,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, approvalOperations(h)...)
 	ops = append(ops, requestPolicyOperations(h)...)
 	ops = append(ops, everydayOperations(h)...)
+	ops = append(ops, calendarFeedOperations(h)...)
 	return ops
 }
 

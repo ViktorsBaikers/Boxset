@@ -515,6 +515,15 @@ func (s *Server) DecideRequest(ctx context.Context, actor auth.Actor, in request
 	return svc.DecideRequest(ctx, actor, in)
 }
 
+// OverlayForSlots is the shared-catalogue request-overlay delegate.
+func (s *Server) OverlayForSlots(ctx context.Context, actor auth.Actor, slotIDs []int64) (map[int64]requests.Detail, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return nil, err
+	}
+	return svc.OverlayForSlots(ctx, actor, slotIDs)
+}
+
 // GetRequestPolicy is the request-policy read operation's delegate.
 func (s *Server) GetRequestPolicy(ctx context.Context, actor auth.Actor) (requests.LimitPolicy, error) {
 	svc, err := s.requests()

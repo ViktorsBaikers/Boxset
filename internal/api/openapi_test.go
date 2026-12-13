@@ -673,6 +673,21 @@ var expected = map[string]struct {
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"409": {"revision_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"POST /api/v1/calendar/feed-previews": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"feed_not_found"}, "422": {"feed_too_large", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "draining", "recovering"},
+	}},
+	"POST /api/v1/calendar/feeds": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"feed_not_found"}, "409": {"feed_revoked", "revision_conflict", "token_conflict"}, "422": {"feed_too_large", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "draining", "recovering"},
+	}},
+	"GET /api/v1/calendar/feeds": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"feed_not_found"}, "422": {"feed_too_large", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "draining", "recovering"},
+	}},
+	"PATCH /api/v1/calendar/feeds/{id}": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"feed_not_found"}, "409": {"feed_revoked", "revision_conflict", "token_conflict"}, "422": {"feed_too_large", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "draining", "recovering"},
+	}},
+	"DELETE /api/v1/calendar/feeds/{id}": {ClassPrincipal, auth.RightLibraryRead, "204", map[string][]string{
+		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"feed_not_found"}, "409": {"feed_revoked", "revision_conflict", "token_conflict"}, "422": {"feed_too_large", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "draining", "recovering"},
+	}},
 	"POST /api/v1/users": {ClassPrincipal, auth.RightAccountsManage, "201", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"account_create_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},

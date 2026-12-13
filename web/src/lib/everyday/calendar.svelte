@@ -19,6 +19,7 @@
 		type CalendarDisplayOptions
 	} from './month.svelte';
 	import WeekView from './week.svelte';
+	import FeedSubscription from './feed.svelte';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
 	import { createCalendarClock, type CalendarClockTimers } from '../series/calendar-clock.svelte';
@@ -336,6 +337,8 @@
 				{m.calendar_option_full_color()}
 			</label>
 		</fieldset>
+
+		<FeedSubscription {zone} {from} to={agendaTo} enabled={canRead} {queryClient} />
 
 		{#if calendarQuery.isError}
 			<Status tone="fault">{m.calendar_error()} ({failure})</Status>

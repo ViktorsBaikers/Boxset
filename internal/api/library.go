@@ -49,6 +49,7 @@ type LibraryTitle struct {
 	NameUnavailable       bool         `json:"nameUnavailable,omitempty"`
 	NameUnavailableReason string       `json:"nameUnavailableReason,omitempty" enum:"source_unavailable,rights_unavailable,identity_conflict"`
 	Spine                 LibrarySpine `json:"spine"`
+	Request               *Request     `json:"request,omitempty" doc:"The caller's own request overlay for this slot, present only for its linked requester or an admin."`
 }
 
 // LibraryPage is one language-ordered page of canonical titles.
@@ -130,6 +131,9 @@ func (h *handlers) listLibraryTitles(ctx context.Context, in *LibraryTitlesInput
 		out.Body.Items = append(out.Body.Items, row)
 	}
 	if err := h.withholdExpiredLibrary(ctx, out.Body.Items); err != nil {
+		return nil, err
+	}
+	if err := h.applyRequestOverlay(ctx, out.Body.Items); err != nil {
 		return nil, err
 	}
 	for i := range out.Body.Items {

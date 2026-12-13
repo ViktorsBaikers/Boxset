@@ -53,6 +53,7 @@ type EverydayEvent struct {
 	FinaleFact   string `json:"finaleFact,omitempty"`
 	PresenceFact string `json:"presenceFact,omitempty"`
 	StatusFact   string `json:"statusFact,omitempty"`
+	CommittedAt  int64  `json:"committedAt,omitempty"`
 }
 
 // EverydayCalendarPage is one bounded page plus the window totals. Total
@@ -157,7 +158,7 @@ func readMovieCalendarEvents(ctx context.Context, tx *sql.Tx, w SeriesCalendarWi
 	query := `
 		SELECT m.title_id, t.name, m.release_type, m.precision, COALESCE(m.source_date, ''),
 			m.utc_seconds, m.presence_fact, COALESCE(m.status_fact, ''),
-			COALESCE(m.premiere_fact, ''), COALESCE(m.finale_fact, ''),
+			COALESCE(m.premiere_fact, ''), COALESCE(m.finale_fact, ''), m.committed_at,
 			COALESCE((SELECT s.id FROM slot s WHERE s.title_id = m.title_id AND s.is_primary = 1), 0)
 		FROM metadata_movie_release_event m
 		JOIN title t ON t.id = m.title_id AND t.kind = 'movie'
@@ -184,7 +185,7 @@ func readMovieCalendarEvents(ctx context.Context, tx *sql.Tx, w SeriesCalendarWi
 		var utc sql.NullInt64
 		var presence, status, premiere, finale string
 		if err := rows.Scan(&ev.TitleID, &ev.TitleName, &ev.ReleaseType, &ev.Precision, &ev.SourceDate,
-			&utc, &presence, &status, &premiere, &finale, &ev.SlotID); err != nil {
+			&utc, &presence, &status, &premiere, &finale, &ev.CommittedAt, &ev.SlotID); err != nil {
 			return nil, err
 		}
 		ev.Kind = "movie"

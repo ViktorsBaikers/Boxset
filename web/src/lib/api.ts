@@ -2271,3 +2271,91 @@ export async function patchCalendarZone(body: {
 	if (result.data) return result.data;
 	throw failure(result.response, result.error);
 }
+
+export type FeedMeta = components['schemas']['FeedMetaDTO'];
+export type FeedPreview = components['schemas']['FeedPreview'];
+export type FeedScopeInput = components['schemas']['FeedScope'];
+export type FeedOptionsInput = components['schemas']['FeedOptions'];
+
+export async function previewCalendarFeed(body: {
+	query: FeedScopeInput;
+	options: FeedOptionsInput;
+	from: string;
+	to: string;
+	limit?: number;
+	cursor?: string;
+}): Promise<FeedPreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/calendar/feed-previews', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function createCalendarFeed(body: {
+	requestId: string;
+	label: string;
+	token: string;
+	query: FeedScopeInput;
+	options: FeedOptionsInput;
+	expectedScopeRevision: string;
+}): Promise<FeedMeta> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/calendar/feeds', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function listCalendarFeeds(): Promise<FeedMeta[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/calendar/feeds', { params: { query: { limit: 500 } } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data.items ?? [];
+	throw failure(result.response, result.error);
+}
+
+export async function patchCalendarFeed(
+	id: string,
+	body: {
+		requestId: string;
+		expectedRevision: string;
+		expectedScopeRevision: string;
+		label?: string;
+		query?: FeedScopeInput;
+		options?: FeedOptionsInput;
+	}
+): Promise<FeedMeta> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/calendar/feeds/{id}', { params: { path: { id } }, body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function revokeCalendarFeed(
+	id: string,
+	body: { requestId: string; expectedRevision: string }
+): Promise<void> {
+	let result;
+	try {
+		result = await client.DELETE('/api/v1/calendar/feeds/{id}', { params: { path: { id } }, body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.response?.status === 204) return;
+	if (result.data === undefined && result.response?.ok) return;
+	throw failure(result.response, result.error);
+}

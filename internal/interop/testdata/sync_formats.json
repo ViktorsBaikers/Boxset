@@ -1,0 +1,24 @@
+{
+  "baseline": [
+    {"sourceId": "1", "name": "HD", "conditions": [{"id": "a", "name": "HDTV", "kind": "ReleaseTitle", "required": true, "pattern": "hdtv"}, {"id": "b", "name": "720p", "kind": "ReleaseTitle", "pattern": "720p"}]},
+    {"sourceId": "2", "name": "SD", "conditions": [{"id": "a", "name": "SDTV", "kind": "ReleaseTitle", "required": true, "pattern": "sdtv"}]},
+    {"sourceId": "3", "name": "Both", "conditions": [{"id": "a", "name": "X", "kind": "ReleaseTitle", "required": true, "pattern": "x"}]},
+    {"sourceId": "6", "name": "Eleven", "conditions": [{"id": "a", "name": "Y", "kind": "Year", "required": true, "min": 2020, "max": 2024}]},
+    {"sourceId": "7", "name": "Gone", "conditions": [{"id": "a", "name": "G", "kind": "ReleaseTitle", "required": true, "pattern": "gone"}]}
+  ],
+  "local": [
+    {"sourceId": "1", "name": "HD", "revision": 3, "row": {"sourceId": "1", "name": "HD", "conditions": [{"id": "a", "name": "HDTV", "kind": "ReleaseTitle", "required": true, "pattern": "hdtv"}, {"id": "b", "name": "720p", "kind": "ReleaseTitle", "pattern": "720p"}]}},
+    {"sourceId": "2", "name": "SD", "revision": 2, "row": {"sourceId": "2", "name": "SD", "conditions": [{"id": "a", "name": "DVD", "kind": "ReleaseTitle", "required": true, "pattern": "dvd"}]}},
+    {"sourceId": "3", "name": "Both", "revision": 5, "row": {"sourceId": "3", "name": "Both", "conditions": [{"id": "a", "name": "Z", "kind": "ReleaseTitle", "required": true, "pattern": "z"}]}},
+    {"sourceId": "6", "name": "Eleven", "revision": 1, "row": {"sourceId": "6", "name": "Eleven", "conditions": [{"id": "a", "name": "Y", "kind": "Year", "required": true, "min": 2020, "max": 2024}]}},
+    {"sourceId": "7", "name": "Gone", "revision": 1, "row": {"sourceId": "7", "name": "Gone", "conditions": [{"id": "a", "name": "G", "kind": "ReleaseTitle", "required": true, "pattern": "gone"}]}},
+    {"sourceId": "local:Mine", "name": "Mine", "revision": 1, "row": {"sourceId": "local:Mine", "name": "Mine", "conditions": [{"id": "a", "name": "M", "kind": "ReleaseTitle", "required": true, "pattern": "mine"}]}}
+  ],
+  "remote": [
+    {"sourceId": "1", "name": "HD", "includeWhenRenaming": true, "conditions": [{"id": "a", "name": "HDTV", "kind": "ReleaseTitle", "required": true, "pattern": "hdtv"}, {"id": "b", "name": "720p", "kind": "ReleaseTitle", "pattern": "720p"}, {"id": "c", "name": "1080p", "kind": "ReleaseTitle", "negate": true, "pattern": "1080p"}]},
+    {"sourceId": "2", "name": "SD", "conditions": [{"id": "a", "name": "SDTV", "kind": "ReleaseTitle", "required": true, "pattern": "sdtv"}]},
+    {"sourceId": "3", "name": "Both", "conditions": [{"id": "a", "name": "Q", "kind": "ReleaseTitle", "required": true, "pattern": "q"}]},
+    {"sourceId": "5", "name": "Ghost", "conditions": [{"id": "a", "name": "G", "kind": "ReleaseTitle", "required": true, "pattern": "ghost"}]},
+    {"sourceId": "6", "name": "Eleven", "conditions": [{"id": "a", "name": "Y", "kind": "Year", "required": true, "min": 2020, "max": 2024}], "unsupported": ["condition_evaluator_unbuilt"]}
+  ]
+}
