@@ -47,6 +47,12 @@ export type InteropDelayExecuteInput = components['schemas']['DelayReleaseExecut
 export type InteropDelayOperation = components['schemas']['DelayReleaseOperation'];
 export type InteropDelayDecision = components['schemas']['DelayReleaseDecision'];
 export type InteropDelayFieldDiff = components['schemas']['DelayReleaseFieldDiff'];
+export type InteropRootsPreviewInput = components['schemas']['RootPreviewInput'];
+export type InteropRootsPreview = components['schemas']['RootPreview'];
+export type InteropRootsExecuteInput = components['schemas']['RootExecuteInput'];
+export type InteropRootsOperation = components['schemas']['RootOperation'];
+export type InteropRootsDecision = components['schemas']['RootDecision'];
+export type InteropRootsFieldDiff = components['schemas']['RootFieldDiff'];
 export type Movie = components['schemas']['Movie'];
 export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
@@ -290,7 +296,7 @@ export async function joinRequest(input: RequestBody): Promise<Request> {
 export async function listRequests(signal?: AbortSignal): Promise<RequestPage> {
 	let result;
 	try {
-		result = await client.GET('/api/v1/requests', { signal });
+		result = await client.GET('/api/v1/requests', { cache: 'no-store', signal });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
@@ -301,7 +307,11 @@ export async function listRequests(signal?: AbortSignal): Promise<RequestPage> {
 export async function getRequest(id: number, signal?: AbortSignal): Promise<Request> {
 	let result;
 	try {
-		result = await client.GET('/api/v1/requests/{id}', { params: { path: { id } }, signal });
+		result = await client.GET('/api/v1/requests/{id}', {
+			params: { path: { id } },
+			cache: 'no-store',
+			signal
+		});
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
@@ -591,6 +601,32 @@ export async function executeInteropDelay(
 	let result;
 	try {
 		result = await client.POST('/api/v1/interop/sync/delay', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function previewInteropRoots(
+	input: InteropRootsPreviewInput
+): Promise<InteropRootsPreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/roots/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function executeInteropRoots(
+	input: InteropRootsExecuteInput
+): Promise<InteropRootsOperation> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/roots', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

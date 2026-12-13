@@ -121,6 +121,12 @@ type DelaySyncService interface {
 	InteropExecuteDelayReleaseSync(ctx context.Context, actor auth.Actor, in interop.DelayReleaseExecuteInput) (interop.DelayReleaseOperation, error)
 }
 
+// RootsSyncService is the root-configuration reconcile capability.
+type RootsSyncService interface {
+	InteropPreviewRootSync(ctx context.Context, actor auth.Actor, in interop.RootPreviewInput) (interop.RootPreview, error)
+	InteropExecuteRootSync(ctx context.Context, actor auth.Actor, in interop.RootExecuteInput) (interop.RootOperation, error)
+}
+
 // operation is the documented contract of one operation: its guard class and
 // right, the error codes each status may carry, whether its response outlives the
 // request read and its typed registration.
@@ -265,6 +271,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, interopSyncTagsOperations(h)...)
 	ops = append(ops, interopSyncProfilesOperations(h)...)
 	ops = append(ops, interopSyncDelayOperations(h)...)
+	ops = append(ops, interopSyncRootsOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
 	ops = append(ops, requestOperations(h)...)
 	ops = append(ops, approvalOperations(h)...)

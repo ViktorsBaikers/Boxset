@@ -1,0 +1,13 @@
+{
+  "baseline": [
+    {"sourceId": "1", "key": "news", "name": "News", "kind": "newznab", "baseUrl": "https://news.example", "apiPath": "/api", "enabled": true, "priority": 5, "apiLimit": 100, "apiWindowSeconds": 3600, "grabLimit": 50, "grabWindowSeconds": 3600, "secretState": "configured"},
+    {"sourceId": "2", "key": "old", "name": "Old", "kind": "torznab", "baseUrl": "https://old.example", "apiPath": "/api", "enabled": false, "priority": 10, "apiLimit": 100, "apiWindowSeconds": 3600, "grabLimit": 50, "grabWindowSeconds": 3600, "secretState": "configured"},
+    {"sourceId": "3", "key": "both", "name": "Both", "kind": "newznab", "baseUrl": "https://both.example", "apiPath": "/api", "enabled": true, "priority": 5, "apiLimit": 100, "apiWindowSeconds": 3600, "grabLimit": 50, "grabWindowSeconds": 3600, "secretState": "configured"}
+  ],
+  "remote": [
+    {"sourceId": "1", "key": "news", "name": "News", "kind": "newznab", "baseUrl": "https://news2.example", "apiPath": "/api", "enabled": true, "priority": 5, "apiLimit": 100, "apiWindowSeconds": 3600, "grabLimit": 50, "grabWindowSeconds": 3600, "secretState": "configured"},
+    {"sourceId": "3", "key": "both", "name": "Both Remote", "kind": "newznab", "baseUrl": "https://both.example", "apiPath": "/api", "enabled": true, "priority": 7, "apiLimit": 100, "apiWindowSeconds": 3600, "grabLimit": 50, "grabWindowSeconds": 3600, "secretState": "configured"},
+    {"sourceId": "4", "key": "fresh", "name": "Fresh", "kind": "filelist", "baseUrl": "https://fresh.example", "apiPath": "/api", "enabled": true, "priority": 5, "apiLimit": 100, "apiWindowSeconds": 3600, "grabLimit": 50, "grabWindowSeconds": 3600, "secretState": "missing"},
+    {"sourceId": "5", "key": "mystery", "name": "Mystery", "kind": "whatwg", "baseUrl": "https://mystery.example", "apiPath": "/api", "enabled": true, "priority": 5, "apiLimit": 100, "apiWindowSeconds": 3600, "grabLimit": 50, "grabWindowSeconds": 3600, "secretState": "configured"}
+  ]
+}

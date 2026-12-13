@@ -7,6 +7,7 @@
 	import Tags from '../../../lib/interop/sync_tags.svelte';
 	import Profiles from '../../../lib/interop/sync_profiles.svelte';
 	import Delay from '../../../lib/interop/sync_delay.svelte';
+	import Roots from '../../../lib/interop/sync_roots.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -45,5 +46,6 @@
 		<Tags editable={canRead} />
 		<Profiles editable={canRead} />
 		<Delay editable={canRead} />
+		<Roots editable={canRead} />
 	{/if}
 </main>

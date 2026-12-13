@@ -3,6 +3,8 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { ApiError, decideRequest, getRequest, session } from '../../../lib/api';
+	import { libraryScope } from '../../../lib/session';
+	import { canPaintRequests, requestsQueryKey } from '../../../lib/requests/cache';
 	import RequestReview from '../../../lib/requests/RequestReview.svelte';
 	import StandingScope from '../../../lib/requests/StandingScope.svelte';
 	import Button from '../../../lib/ui/Button.svelte';
@@ -25,10 +27,13 @@
 			(current.data?.rights.includes('requests:write_own') ?? false)
 	);
 	const canApprove = $derived(current.data?.rights.includes('requests:approve') ?? false);
+	const scope = $derived.by(() => (current.data ? libraryScope(current.data) : undefined));
+	const paint = $derived(canPaintRequests(current.data, scope));
+	const detailKey = $derived(scope ? requestsQueryKey(scope, id) : ['requests', 'pending']);
 	const detail = createQuery(() => ({
-		queryKey: ['request', id],
+		queryKey: detailKey,
 		queryFn: ({ signal }) => getRequest(id, signal),
-		enabled: canRead && validId,
+		enabled: canRead && validId && paint,
 		networkMode: 'always',
 		retry: false,
 		gcTime: 0,
@@ -51,11 +56,11 @@
 		onSuccess: async () => {
 			clientKey = crypto.randomUUID();
 			noteError = undefined;
-			await queryClient.invalidateQueries({ queryKey: ['request', id] });
+			await queryClient.invalidateQueries({ queryKey: detailKey });
 		},
 		onError: async (error: unknown) => {
 			if (error instanceof ApiError && error.status === 409) {
-				await queryClient.invalidateQueries({ queryKey: ['request', id] });
+				await queryClient.invalidateQueries({ queryKey: detailKey });
 			}
 		}
 	}));
@@ -83,6 +88,8 @@
 		<Status tone="fault">{m.requests_not_found()}</Status>
 	{:else if detail.isError}
 		<Status tone="fault">{m.requests_error()}</Status>
+	{:else if !paint}
+		<Status>{m.requests_loading()}</Status>
 	{:else if detail.data}
 		<span class="flex flex-col gap-6">
 			<RequestReview request={detail.data} />

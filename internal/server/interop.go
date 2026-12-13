@@ -343,6 +343,43 @@ func (s *Server) InteropExecuteDelayReleaseSync(ctx context.Context, actor auth.
 	return op, nil
 }
 
+// rootsCtx binds no local writer and no remote sender: no rooted
+// configuration writer or canonical root-config store exists yet
+// (B012 absent), so pull stops truthfully (blocked_unmapped /
+// stopped/no_local_writer) and push stops truthfully
+// (stopped/no_remote_sender), sends nothing, spends nothing and
+// touches no filesystem.
+func (s *Server) rootsCtx(ctx context.Context) context.Context {
+	return interop.WithRootWriters(ctx, nil, nil)
+}
+
+// InteropPreviewRootSync seals a root-configuration preview; it
+// writes no canonical row, sends nothing and performs no
+// filesystem effect.
+func (s *Server) InteropPreviewRootSync(ctx context.Context, actor auth.Actor, in interop.RootPreviewInput) (interop.RootPreview, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.RootPreview{}, err
+	}
+	return svc.InteropPreviewRootSync(s.rootsCtx(ctx), actor, in)
+}
+
+// InteropExecuteRootSync executes a sealed root-configuration
+// preview and publishes the committed revision hint after the
+// durable outcomes.
+func (s *Server) InteropExecuteRootSync(ctx context.Context, actor auth.Actor, in interop.RootExecuteInput) (interop.RootOperation, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.RootOperation{}, err
+	}
+	op, err := svc.InteropExecuteRootSync(s.rootsCtx(ctx), actor, in)
+	if err != nil {
+		return interop.RootOperation{}, err
+	}
+	s.publishInterop(op.ID, "", op.Revision)
+	return op, nil
+}
+
 // publishInterop announces one committed interop change on the installation
 // hub. The payload carries revisions only.
 func (s *Server) publishInterop(operationID, instanceID, revision string) {

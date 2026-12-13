@@ -9,6 +9,8 @@
 		session,
 		type RequestBody
 	} from '../../lib/api';
+	import { libraryScope } from '../../lib/session';
+	import { canPaintRequests, requestsQueryKey } from '../../lib/requests/cache';
 	import Field from '../../lib/ui/Field.svelte';
 	import RequestReview from '../../lib/requests/RequestReview.svelte';
 	import Status from '../../lib/ui/Status.svelte';
@@ -28,11 +30,16 @@
 		(current.data?.rights.includes('requests:write_own') ?? false) &&
 			(current.data?.rights.includes('requests:read_own') ?? false)
 	);
+	const scope = $derived.by(() => (current.data ? libraryScope(current.data) : undefined));
+	const paint = $derived(canPaintRequests(current.data, scope));
 	const mine = createQuery(() => ({
-		queryKey: ['requests'],
+		queryKey: scope ? requestsQueryKey(scope) : ['requests', 'pending'],
 		queryFn: ({ signal }) => listRequests(signal),
-		enabled: canRequest,
-		retry: false
+		enabled: canRequest && paint,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
 	}));
 	const failure = $derived.by(() => {
 		const status = current.error instanceof ApiError ? current.error.status : 0;
@@ -102,7 +109,9 @@
 	{:else if !canRequest}
 		<Status tone="fault">{m.requests_denied()}</Status>
 	{:else}
-		{#if mine.isPending}
+		{#if !paint}
+			<Status>{m.requests_loading()}</Status>
+		{:else if mine.isPending}
 			<Status>{m.requests_loading()}</Status>
 		{:else if mine.isError}
 			<Status tone="fault">{m.requests_error()}</Status>
