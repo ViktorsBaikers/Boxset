@@ -208,3 +208,22 @@ the evidence is missing or the root changed since it was gathered, the
 download waits for fresh evidence rather than guessing. Waiting never
 deletes the download; the same finished folder can be picked up again once
 its evidence is complete.
+
+## Decypharr download client profile
+
+A Decypharr bridge can be configured as its own qBittorrent profile. The
+profile is chosen explicitly when the client is added; Boxset never guesses
+it from the version the bridge reports. Testing the client requires the
+bridge's exact emulated versions, so a native qBittorrent at the same
+address does not pass as a bridge.
+
+The bridge's answers are weaker than a native client's. Adding a download
+returns no item identity, so Boxset accepts the add only when the exact
+torrent hash shows up in the bridge's list afterwards. If it does not, the
+download stays unknown for reconciliation — it is not resent and not
+reported as accepted. Pause, resume and recheck exist on the bridge but do
+nothing, so Boxset refuses them instead of reporting success. There is no
+start-paused or metadata-stop setting for this profile, and completed or
+failed downloads are never removed from the bridge automatically: its
+delete cannot prove the files stay where they are. Removing them remains a
+manual cleanup decision outside Boxset.

@@ -71,7 +71,7 @@ func TestM06FeedDelivery(t *testing.T) {
 	if feedHits.Load() != 1 {
 		t.Fatalf("physical fetches = %d, want 1 shared fetch", feedHits.Load())
 	}
-	if len(result.Releases) != 1 || cap1.Deliveries != 2 || cap1.State != "covered" || cap1.RunID <= 0 {
+	if len(result.Releases) != 1 || cap1.Deliveries != 2 || cap1.State != "initial" || cap1.RunID <= 0 {
 		t.Fatalf("capture = %+v releases=%d", cap1, len(result.Releases))
 	}
 	rel := result.Releases[0]
@@ -95,7 +95,14 @@ func TestM06FeedDelivery(t *testing.T) {
 
 	// Second capture reuses the checkpoint (CAS on its current revision).
 	cap2, err := source.CaptureFeed(t.Context(), saved.ID, result, []FeedConsumer{c1})
-	if err != nil || cap2.CheckpointID != cap1.CheckpointID || cap2.RunID == cap1.RunID {
+	if err != nil || cap2.CheckpointID != cap1.CheckpointID || cap2.RunID == cap1.RunID || cap2.State != "covered" {
 		t.Fatalf("second capture = %+v, %v", cap2, err)
+	}
+
+	// A page that never reaches the previous marker proves a gap, not coverage;
+	// its deliveries still land for their consumer.
+	gapCap, err := source.CaptureFeed(t.Context(), saved.ID, RSSResult{State: "complete", Releases: []Release{{Key: "unrelated-newest", Ref: ReleaseRef{ID: 999001, QueryID: 1}}}}, []FeedConsumer{c1})
+	if err != nil || gapCap.State != "gap" || gapCap.Deliveries != 1 {
+		t.Fatalf("gap capture = %+v, %v", gapCap, err)
 	}
 }

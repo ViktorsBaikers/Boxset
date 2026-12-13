@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "exchanges": [
+    {
+      "family": "series-v3",
+      "method": "GET",
+      "path": "/api",
+      "responseSchema": "api-discovery",
+      "requiredRight": "read",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    },
+    {
+      "family": "movie-v3",
+      "method": "GET",
+      "path": "/api",
+      "responseSchema": "api-discovery",
+      "requiredRight": "read",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    },
+    {
+      "family": "series-v3",
+      "method": "GET",
+      "path": "/api/v3/system/status",
+      "responseSchema": "system-status",
+      "requiredRight": "read",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    },
+    {
+      "family": "movie-v3",
+      "method": "GET",
+      "path": "/api/v3/system/status",
+      "responseSchema": "system-status-movie",
+      "requiredRight": "read",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    },
+    {
+      "family": "series-v3",
+      "method": "GET",
+      "path": "/api/v3/manualimport",
+      "responseSchema": "manualimport-discovery",
+      "requiredRight": "read",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    },
+    {
+      "family": "movie-v3",
+      "method": "GET",
+      "path": "/api/v3/manualimport",
+      "responseSchema": "manualimport-discovery-movie",
+      "requiredRight": "read",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    },
+    {
+      "family": "series-v3",
+      "method": "POST",
+      "path": "/api/v3/manualimport",
+      "requestBody": "[]",
+      "responseSchema": "manualimport-reprocess",
+      "requiredRight": "write",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    },
+    {
+      "family": "movie-v3",
+      "method": "POST",
+      "path": "/api/v3/manualimport",
+      "requestBody": "[]",
+      "responseSchema": "manualimport-reprocess-movie",
+      "requiredRight": "write",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    },
+    {
+      "family": "series-v3",
+      "method": "POST",
+      "path": "/api/v3/command",
+      "requestBody": "{}",
+      "responseSchema": "command-resource",
+      "requiredRight": "write",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    },
+    {
+      "family": "movie-v3",
+      "method": "POST",
+      "path": "/api/v3/command",
+      "requestBody": "{}",
+      "responseSchema": "command-resource",
+      "requiredRight": "write",
+      "expectedStatus": 503,
+      "expectedVersion": "",
+      "expectedError": "compat_wire_blocked"
+    }
+  ]
+}

@@ -1738,6 +1738,28 @@ func TestClientConfigComposition(t *testing.T) {
 	if schema.Implementation != "qbittorrent" || schema.Version == "" || schema.APIVersion == "" {
 		t.Fatalf("schema = %+v", schema)
 	}
+	// The Decypharr qBit profile is an explicit configured triple on the same
+	// kind: its schema carries only the supported subset, never startPaused
+	// or the remove fields the bridge cannot honour.
+	bridgeBody := request(h, "GET", "/api/v1/settings/clients/schema?kind=qbittorrent&implementation=decypharr_qbit&version=2.7&apiVersion=2.7", "", "Cookie", cookieHeader)
+	if bridgeBody.Code != http.StatusOK {
+		t.Fatalf("bridge schema = %d %s", bridgeBody.Code, bridgeBody.Body.String())
+	}
+	var bridgeSchema api.ClientSchema
+	if err := json.Unmarshal(bridgeBody.Body.Bytes(), &bridgeSchema); err != nil {
+		t.Fatal(err)
+	}
+	if bridgeSchema.Implementation != "decypharr_qbit" || bridgeSchema.Version != "2.7" || bridgeSchema.APIVersion != "2.7" {
+		t.Fatalf("bridge schema = %+v", bridgeSchema)
+	}
+	for _, field := range bridgeSchema.Fields {
+		if field.Field == "startPaused" || field.Field == "removeCompletedDownloads" || field.Field == "removeFailedDownloads" {
+			t.Fatalf("bridge schema offers unsupported field %q: %+v", field.Field, bridgeSchema.Fields)
+		}
+	}
+	if len(bridgeSchema.Fields) != 3 {
+		t.Fatalf("bridge schema fields = %+v, want username/password/category", bridgeSchema.Fields)
+	}
 
 	create := func(req, pinValue string) *httptest.ResponseRecorder {
 		body, err := json.Marshal(map[string]any{

@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "horizon": "HZN-005",
+  "sets": [
+    {
+      "id": "series-manager",
+      "status": "blocked",
+      "blockedReason": "HZN-005: no actual captured traffic with provenance and redistribution consent is available",
+      "provenance": {}
+    },
+    {
+      "id": "request-manager",
+      "status": "blocked",
+      "blockedReason": "HZN-005: no actual captured traffic with provenance and redistribution consent is available",
+      "provenance": {}
+    },
+    {
+      "id": "subtitle-manager",
+      "status": "blocked",
+      "blockedReason": "HZN-005: no actual captured traffic with provenance and redistribution consent is available",
+      "provenance": {}
+    },
+    {
+      "id": "config-manager",
+      "status": "blocked",
+      "blockedReason": "HZN-005: no actual captured traffic with provenance and redistribution consent is available",
+      "provenance": {}
+    },
+    {
+      "id": "dashboard-a",
+      "status": "blocked",
+      "blockedReason": "HZN-005: no actual captured traffic with provenance and redistribution consent is available",
+      "provenance": {}
+    },
+    {
+      "id": "dashboard-b",
+      "status": "blocked",
+      "blockedReason": "HZN-005: no actual captured traffic with provenance and redistribution consent is available",
+      "provenance": {}
+    },
+    {
+      "id": "mobile-client",
+      "status": "blocked",
+      "blockedReason": "HZN-005: no actual captured traffic with provenance and redistribution consent is available; no device execution is authorized",
+      "provenance": {}
+    }
+  ]
+}

@@ -276,6 +276,28 @@ func TestM06TorznabBodyRefusal(t *testing.T) {
 	}
 }
 
+// TestM06TorznabNegativeSeedCounts proves a negative seeders/peers wire
+// value is not evidence: it stays unknown, never a known negative count
+// that reaches the query consumer as a real zero-or-worse tally.
+func TestM06TorznabNegativeSeedCounts(t *testing.T) {
+	feed := strings.Replace(torznabFeedVector, `<torznab:attr name="seeders" value="7"/>`, `<torznab:attr name="seeders" value="-1"/>`, 1)
+	feed = strings.Replace(feed, `<torznab:attr name="peers" value="7"/>`, `<torznab:attr name="peers" value="-5"/>`, 1)
+	source, _ := testSource(t)
+	srv, _ := newTorznabProvider(t, torznabCapsVector, feed)
+	saved := enableSource(t, source, saveTorznab(t, source, srv.URL))
+	result, err := source.Search(t.Context(), saved.ID, "torrent episode")
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(result.Releases) == 0 {
+		t.Fatalf("search = %+v", result)
+	}
+	first := result.Releases[0]
+	if first.Seeders.State != FactUnknown || first.Peers.State != FactUnknown {
+		t.Fatalf("negative seed counts became known: %+v %+v", first.Seeders, first.Peers)
+	}
+}
+
 // TestTorznabCapsNameBudget proves a hostile caps answer cannot overflow the
 // stored capability payload: long names become empty aligned placeholders and
 // the whole answer stays a successful Test.

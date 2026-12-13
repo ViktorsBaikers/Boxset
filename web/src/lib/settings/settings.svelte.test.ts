@@ -883,6 +883,44 @@ const sabSchemaFixture = {
 	]
 };
 
+const bridgeSchemaFixture = {
+	id: 'qbittorrent.decypharr_qbit',
+	revision: 1,
+	digest: 'c'.repeat(64),
+	implementation: 'decypharr_qbit',
+	version: '2.7',
+	apiVersion: '2.7',
+	fields: [
+		{
+			field: 'username',
+			type: 'text',
+			required: true,
+			masked: true,
+			readOnly: false,
+			nullable: false,
+			maxLength: 4096
+		},
+		{
+			field: 'password',
+			type: 'text',
+			required: true,
+			masked: true,
+			readOnly: false,
+			nullable: false,
+			maxLength: 4096
+		},
+		{
+			field: 'category',
+			type: 'text',
+			required: false,
+			masked: false,
+			readOnly: false,
+			nullable: false,
+			maxLength: 64
+		}
+	]
+};
+
 test('a client is added with a confirmed pin and then tested', async () => {
 	api.clientSchema.mockResolvedValue(structuredClone(clientSchemaFixture));
 	api.createClientConfig.mockResolvedValue(structuredClone(clientViewFixture));
@@ -945,6 +983,53 @@ test('switching to SABnzbd refetches its schema and creates that kind', async ()
 			implementation: 'sabnzbd',
 			schemaDigest: 'b'.repeat(64),
 			secrets: [{ field: 'apiKey', action: 'replace', value: 'sab-key' }]
+		})
+	);
+});
+
+test('the Decypharr profile refetches its schema without unsupported fields', async () => {
+	api.clientSchema.mockImplementation(async (query: { implementation?: string }) =>
+		structuredClone(
+			query.implementation === 'decypharr_qbit' ? bridgeSchemaFixture : clientSchemaFixture
+		)
+	);
+	api.createClientConfig.mockResolvedValue({
+		...structuredClone(clientViewFixture),
+		id: 'bridge',
+		name: 'Bridge',
+		implementation: 'decypharr_qbit',
+		version: '2.7',
+		apiVersion: '2.7'
+	});
+	await render(Clients, {});
+	await userEvent.selectOptions(
+		page.getByRole('combobox', { name: 'qBittorrent profile' }),
+		'decypharr_qbit'
+	);
+	expect(api.clientSchema).toHaveBeenLastCalledWith({
+		kind: 'qbittorrent',
+		implementation: 'decypharr_qbit',
+		version: '2.7',
+		apiVersion: '2.7'
+	});
+	expect(page.getByLabelText(/Start paused/).query()).toBeNull();
+	expect(page.getByLabelText(/Remove completed/).query()).toBeNull();
+	await userEvent.fill(page.getByRole('textbox', { name: 'Client ID' }), 'bridge');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Name' }), 'Bridge');
+	await userEvent.fill(page.getByRole('textbox', { name: 'Host' }), '127.0.0.1');
+	await userEvent.fill(page.getByRole('spinbutton', { name: 'Port' }), '8080');
+	await userEvent.fill(page.getByLabelText(/Username/), 'owner');
+	await userEvent.fill(page.getByLabelText(/Password/), 'secret-1');
+	await userEvent.click(page.getByRole('button', { name: 'Add client' }));
+	await expect.element(page.getByText('Saved Bridge.')).toBeVisible();
+	expect(api.createClientConfig).toHaveBeenCalledWith(
+		expect.objectContaining({
+			clientId: 'bridge',
+			kind: 'qbittorrent',
+			implementation: 'decypharr_qbit',
+			version: '2.7',
+			apiVersion: '2.7',
+			schemaDigest: 'c'.repeat(64)
 		})
 	);
 });

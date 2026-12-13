@@ -1374,11 +1374,11 @@ func admitItem(item oneItem, channel string) (feedItem, string) {
 				out.Size = n
 			}
 		case "seeders":
-			if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+			if n, err := strconv.ParseInt(value, 10, 64); err == nil && n >= 0 {
 				out.Seeders, out.SeedersKnown = n, true
 			}
 		case "peers":
-			if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+			if n, err := strconv.ParseInt(value, 10, 64); err == nil && n >= 0 {
 				out.Peers, out.PeersKnown = n, true
 			}
 		case "language", "languages":

@@ -27,6 +27,7 @@
 	let schema = $state<ClientSchema | null>(null);
 	let client = $state<ClientView | null>(null);
 	let kind = $state<'qbittorrent' | 'sabnzbd'>('qbittorrent');
+	let profile = $state<'native' | 'decypharr_qbit'>('native');
 	let form = $state<Record<string, string | number | boolean>>({});
 	let secrets = $state<Record<string, string>>({});
 	let pinConfirmed = $state(false);
@@ -127,6 +128,7 @@
 				schema = loadedSchema;
 				client = loaded;
 				kind = loaded.kind === 'sabnzbd' ? 'sabnzbd' : 'qbittorrent';
+				profile = loaded.implementation === 'decypharr_qbit' ? 'decypharr_qbit' : 'native';
 				fill(loaded);
 			} else if (!(await choose(kind))) {
 				phase = denied(switchFailure) ? 'denied' : 'error';
@@ -141,18 +143,28 @@
 		}
 	}
 
-	async function choose(next: 'qbittorrent' | 'sabnzbd'): Promise<boolean> {
+	async function choose(
+		next: 'qbittorrent' | 'sabnzbd',
+		nextProfile: 'native' | 'decypharr_qbit' = 'native'
+	): Promise<boolean> {
 		if (dirty) {
 			status = m.settings_clients_unsaved();
 			return false;
 		}
 		const previous = kind;
+		const previousProfile = profile;
 		kind = next;
+		profile = nextProfile;
 		switching = true;
 		failedKind = null;
 		switchFailure = null;
 		try {
-			const loaded = await clientSchema({ kind: next });
+			const bridge = next === 'qbittorrent' && nextProfile === 'decypharr_qbit';
+			const loaded = await clientSchema(
+				bridge
+					? { kind: next, implementation: 'decypharr_qbit', version: '2.7', apiVersion: '2.7' }
+					: { kind: next }
+			);
 			schema = loaded;
 			client = null;
 			form = {
@@ -173,6 +185,7 @@
 			// The select value already moved: put it back so the shown inventory
 			// and the chosen kind stay one answer.
 			kind = previous;
+			profile = previousProfile;
 			failedKind = next;
 			switchFailure = error;
 			return false;
@@ -458,6 +471,27 @@
 						<option value="sabnzbd">{m.settings_clients_sabnzbd()}</option>
 					</select>
 				</label>
+				{#if kind === 'qbittorrent'}
+					<label class="flex flex-col gap-1 text-label text-ink-muted">
+						{m.settings_clients_profile()}
+						<select
+							data-kind-switch
+							class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
+							value={profile}
+							disabled={switching}
+							onchange={(event) => {
+								const select = event.currentTarget;
+								const next = select.value as 'native' | 'decypharr_qbit';
+								void choose('qbittorrent', next).then((accepted) => {
+									if (!accepted) select.value = profile;
+								});
+							}}
+						>
+							<option value="native">{m.settings_clients_profile_native()}</option>
+							<option value="decypharr_qbit">{m.settings_clients_profile_decypharr()}</option>
+						</select>
+					</label>
+				{/if}
 				<label class="flex flex-col gap-1 text-label text-ink-muted">
 					{m.settings_clients_client_id()}
 					<input

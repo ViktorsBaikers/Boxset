@@ -121,8 +121,10 @@ func (s *Source) CaptureFeed(ctx context.Context, id SourceID, result RSSResult,
 		reprDigest := feedDigest(kind, apiPath)
 		var cpID, expected int64
 		initial := false
-		err := tx.QueryRowContext(ctx, `SELECT id, revision FROM feed_checkpoint WHERE provider_key = ? AND credential_binding_digest = ? AND representation_digest = ?`,
-			providerKey, credDigest, reprDigest).Scan(&cpID, &expected)
+		priorState := ""
+		var priorMarker sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT id, revision, state, marker_key_digest FROM feed_checkpoint WHERE provider_key = ? AND credential_binding_digest = ? AND representation_digest = ?`,
+			providerKey, credDigest, reprDigest).Scan(&cpID, &expected, &priorState, &priorMarker)
 		if errors.Is(err, sql.ErrNoRows) {
 			res, err := tx.ExecContext(ctx, `INSERT INTO feed_checkpoint (revision, provider_key, config_revision, capability_revision, credential_binding_digest, representation_digest, marker_published, state) VALUES (1, ?, ?, ?, ?, ?, '', 'uninitialized')`,
 				providerKey, configRevision, capabilityRevision, credDigest, reprDigest)
@@ -138,9 +140,28 @@ func (s *Source) CaptureFeed(ctx context.Context, id SourceID, result RSSResult,
 			return err
 		}
 
-		stop := "marker"
+		// Coverage is proven only by continuity with the previous marker:
+		// an initial page, or a page that never reaches it, proves no history coverage.
+		cpState, stop, runState := "gap", "bound", "partial"
+		switch {
+		case initial:
+			cpState, stop, runState = "uninitialized", "initial_page", "covered"
+		case len(result.Releases) == 0:
+			cpState, runState = priorState, "partial"
+			if priorState == "covered" {
+				stop, runState = "marker", "covered"
+			}
+		default:
+			for _, rel := range result.Releases {
+				if priorMarker.Valid && feedDigest(rel.Key) == priorMarker.String {
+					cpState, stop, runState = "covered", "marker", "covered"
+					break
+				}
+			}
+		}
+		captureState := cpState
 		if initial {
-			stop = "initial_page"
+			captureState = "initial"
 		}
 		var queryID int64
 		if len(result.Releases) > 0 {
@@ -168,18 +189,18 @@ func (s *Source) CaptureFeed(ctx context.Context, id SourceID, result RSSResult,
 				}
 			}
 		}
-		res, err = tx.ExecContext(ctx, `UPDATE feed_checkpoint SET revision = revision + 1, state = 'covered', marker_key_digest = ?, marker_published = ?, last_run_id = ? WHERE id = ? AND revision = ?`,
-			markerDigest, string(markerJSON), runID, cpID, expected)
+		res, err = tx.ExecContext(ctx, `UPDATE feed_checkpoint SET revision = revision + 1, state = ?, marker_key_digest = ?, marker_published = ?, last_run_id = ? WHERE id = ? AND revision = ?`,
+			cpState, markerDigest, string(markerJSON), runID, cpID, expected)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return ErrFeedStale
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE feed_run SET revision = revision + 1, state = 'covered' WHERE id = ? AND revision = 1 AND checkpoint_id = ?`, runID, cpID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE feed_run SET revision = revision + 1, state = ? WHERE id = ? AND revision = 1 AND checkpoint_id = ?`, runState, runID, cpID); err != nil {
 			return err
 		}
-		out = FeedCapture{CheckpointID: cpID, RunID: runID, Deliveries: len(result.Releases) * len(consumers), State: "covered"}
+		out = FeedCapture{CheckpointID: cpID, RunID: runID, Deliveries: len(result.Releases) * len(consumers), State: captureState}
 		return nil
 	})
 	return out, err

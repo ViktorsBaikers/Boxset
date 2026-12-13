@@ -689,6 +689,9 @@ func NewDriver(ctx context.Context, service *ConfigService, httpClient *outbound
 	}
 	switch cfg.Kind {
 	case ClientQBittorrent:
+		if cfg.Implementation == DecypharrQBitImplementation {
+			return NewDecypharrQBit(cfg, httpClient, creds)
+		}
 		return NewQBittorrent(cfg, httpClient, creds)
 	case ClientSABnzbd:
 		return NewSABnzbd(cfg, httpClient, creds)
@@ -1113,6 +1116,9 @@ func validateConfig(cfg ClientConfig, _ ConfigSchema) error {
 		if cfg.Protocol != ProtocolTorrent {
 			return ErrConfigField
 		}
+		if cfg.Implementation == DecypharrQBitImplementation && cfg.Settings["startPaused"] != "" {
+			return ErrConfigField
+		}
 	case ClientSABnzbd, ClientNZBGet:
 		if cfg.Protocol != ProtocolUsenet {
 			return ErrConfigField
@@ -1381,16 +1387,30 @@ func defaultSchema(kind ClientKind, implementation, version, apiVersion string) 
 	var fields []FieldSchema
 	switch kind {
 	case ClientQBittorrent:
-		if implementation != string(ClientQBittorrent) {
+		switch implementation {
+		case string(ClientQBittorrent):
+			fields = []FieldSchema{
+				{Field: "username", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+				{Field: "password", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+				{Field: "startPaused", Type: "boolean"},
+				{Field: "category", Type: "text", MaxLength: 64},
+				{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
+				{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},
+			}
+		case DecypharrQBitImplementation:
+			// Exact configured profile only: the bridge add handler ignores
+			// paused/stopped and its delete cannot prove record-only
+			// disposal, so neither startPaused nor the remove fields exist.
+			if version != DecypharrQBitVersion || apiVersion != DecypharrQBitAPIVersion {
+				return ConfigSchema{}, ErrConfigSchema
+			}
+			fields = []FieldSchema{
+				{Field: "username", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+				{Field: "password", Type: "text", Required: true, Secret: true, MaxLength: 4096},
+				{Field: "category", Type: "text", MaxLength: 64},
+			}
+		default:
 			return ConfigSchema{}, ErrConfigSchema
-		}
-		fields = []FieldSchema{
-			{Field: "username", Type: "text", Required: true, Secret: true, MaxLength: 4096},
-			{Field: "password", Type: "text", Required: true, Secret: true, MaxLength: 4096},
-			{Field: "startPaused", Type: "boolean"},
-			{Field: "category", Type: "text", MaxLength: 64},
-			{Field: "removeCompletedDownloads", Type: "boolean", Nullable: true},
-			{Field: "removeFailedDownloads", Type: "boolean", Nullable: true},
 		}
 	case ClientSABnzbd:
 		if implementation != string(ClientSABnzbd) {

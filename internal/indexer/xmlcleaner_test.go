@@ -6,9 +6,12 @@ import (
 	"testing"
 )
 
-func TestCleanFeedXMLBounds(t *testing.T) {
+func TestM06XmlCleaner(t *testing.T) {
 	if _, err := CleanFeedXML("<!DOCTYPE rss [<!ENTITY x 'y'>]><rss/>"); !errors.Is(err, ErrFeedXMLDoctype) {
 		t.Fatalf("doctype err = %v", err)
+	}
+	if _, err := CleanFeedXML("<!doctype rss><rss/>"); !errors.Is(err, ErrFeedXMLDoctype) {
+		t.Fatalf("lowercase doctype err = %v", err)
 	}
 	if _, err := CleanFeedXML(strings.Repeat("x", MaxFeedXMLBytes+1)); !errors.Is(err, ErrFeedXMLTooLarge) {
 		t.Fatalf("oversize err = %v", err)

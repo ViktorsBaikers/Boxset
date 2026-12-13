@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "source": "finite-manifest",
+  "basis": "internal/compat/wire/manifest.json finite records; expectations are the current HZN-001 fail-closed dispatch (503 compat_wire_blocked, no advertised version)",
+  "horizon": "HZN-001",
+  "capturedConsumerSets": 0
+}
