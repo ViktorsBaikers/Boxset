@@ -1,0 +1,27 @@
+{
+  "baseline": [
+    {"kind": "delay", "sourceId": "1", "name": "HD", "global": true, "usenetEnabled": true, "torrentEnabled": true, "preferredProtocol": "torrent", "usenetDelayMinutes": 60, "torrentDelayMinutes": 30, "order": 1, "tags": ["10"]},
+    {"kind": "delay", "sourceId": "2", "name": "SD", "usenetEnabled": true, "usenetDelayMinutes": 120, "torrentDelayMinutes": 90, "order": 2},
+    {"kind": "release", "sourceId": "1", "name": "Keep", "enabled": true, "releaseKind": "series", "requiredTerms": [{"text": "x", "match": "substring"}], "indexerSourceIds": ["7", "8"]},
+    {"kind": "release", "sourceId": "3", "name": "Both", "enabled": true, "releaseKind": "movie", "indexerSourceIds": ["5"]},
+    {"kind": "delay", "sourceId": "6", "name": "Old", "usenetEnabled": true, "usenetDelayMinutes": 10},
+    {"kind": "delay", "sourceId": "7", "name": "Gone", "usenetEnabled": true, "usenetDelayMinutes": 15}
+  ],
+  "local": [
+    {"key": "delay:1", "kind": "delay", "sourceId": "1", "name": "HD", "revision": 3, "row": {"kind": "delay", "sourceId": "1", "name": "HD", "global": true, "usenetEnabled": true, "torrentEnabled": true, "preferredProtocol": "torrent", "usenetDelayMinutes": 60, "torrentDelayMinutes": 30, "order": 1, "tags": ["10"]}},
+    {"key": "delay:2", "kind": "delay", "sourceId": "2", "name": "SD", "revision": 2, "row": {"kind": "delay", "sourceId": "2", "name": "SD", "usenetEnabled": true, "usenetDelayMinutes": 180, "torrentDelayMinutes": 90, "order": 2}},
+    {"key": "release:1", "kind": "release", "sourceId": "1", "name": "Keep", "revision": 1, "row": {"kind": "release", "sourceId": "1", "name": "Keep", "enabled": true, "releaseKind": "series", "requiredTerms": [{"text": "x", "match": "substring"}], "indexerSourceIds": ["7", "8"]}},
+    {"key": "release:3", "kind": "release", "sourceId": "3", "name": "Both", "revision": 5, "row": {"kind": "release", "sourceId": "3", "name": "Both", "enabled": true, "releaseKind": "movie", "indexerSourceIds": ["6"]}},
+    {"key": "delay:6", "kind": "delay", "sourceId": "6", "name": "Old", "revision": 1, "row": {"kind": "delay", "sourceId": "6", "name": "Old", "usenetEnabled": true, "usenetDelayMinutes": 10}},
+    {"key": "delay:7", "kind": "delay", "sourceId": "7", "name": "Gone", "revision": 1, "row": {"kind": "delay", "sourceId": "7", "name": "Gone", "usenetEnabled": true, "usenetDelayMinutes": 15}},
+    {"key": "local:release:Mine", "kind": "release", "sourceId": "", "name": "Mine", "revision": 1, "row": {"kind": "release", "sourceId": "", "name": "Mine", "enabled": true, "releaseKind": "series"}}
+  ],
+  "remote": [
+    {"kind": "delay", "sourceId": "1", "name": "HD", "global": true, "usenetEnabled": true, "torrentEnabled": true, "preferredProtocol": "torrent", "usenetDelayMinutes": 60, "torrentDelayMinutes": 45, "order": 1, "tags": ["10"]},
+    {"kind": "delay", "sourceId": "2", "name": "SD", "usenetEnabled": true, "usenetDelayMinutes": 120, "torrentDelayMinutes": 90, "order": 2},
+    {"kind": "release", "sourceId": "1", "name": "Keep", "enabled": true, "releaseKind": "series", "requiredTerms": [{"text": "x", "match": "substring"}], "indexerSourceIds": ["7", "8"]},
+    {"kind": "release", "sourceId": "3", "name": "Both", "enabled": true, "releaseKind": "movie", "indexerSourceIds": ["9"]},
+    {"kind": "delay", "sourceId": "5", "name": "Ghost", "usenetEnabled": true, "usenetDelayMinutes": 20},
+    {"kind": "delay", "sourceId": "6", "name": "Old", "usenetEnabled": true, "usenetDelayMinutes": 25, "unsupported": ["minimum_age_unsupported"]}
+  ]
+}

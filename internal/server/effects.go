@@ -22,14 +22,15 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/grab"
 	"github.com/ViktorsBaikers/Boxset/internal/identify"
 	"github.com/ViktorsBaikers/Boxset/internal/indexer"
+	"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
-"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/media"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
+	"github.com/ViktorsBaikers/Boxset/internal/requests"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -105,6 +106,13 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	publish := cfg.Publish
 	if publish == nil {
 		publish = func(ev jobs.Event) {
+			// Household-private transitions never enter the generic
+			// broadcast: the frame is suppressed before api.JobEvent
+			// encoding, so no request identity, note or reason params
+			// reach any stream. Generic system frames are unchanged.
+			if requests.ClassifyWork(ev.Kind, ev.Params).Marked {
+				return
+			}
 			if hub != nil {
 				hub.Publish(events.Event{Name: events.NameJob, Payload: api.JobEvent(ev)})
 			}

@@ -121,6 +121,9 @@ type Recovery struct {
 
 	ImportedRemovals *ImportedRemovalManifest `json:"imported_removals,omitempty"`
 	ImportedProgress *ImportedRemovalProgress `json:"imported_progress,omitempty"`
+
+	Everyday         *EverydayManifest `json:"everyday,omitempty"`
+	EverydayProgress *EverydayProgress `json:"everyday_progress,omitempty"`
 }
 
 // ImportedRemovalManifest is the bounded generation-fenced capture description.
@@ -500,6 +503,11 @@ type RestoreOptions struct {
 	// imported blocklist evidence from the pinned current copy. Nil is allowed
 	// only for a proven empty capture; retained removed rows refuse the restore.
 	ImportedRemovals ImportedRemovalParticipant
+	// Everyday captures and reconciles the current everyday rows
+	// (preferences, shortcuts, replay requests, calendar feeds and their
+	// children) from the pinned current copy. Nil is allowed only for a
+	// proven empty capture; retained everyday rows refuse the restore.
+	Everyday EverydayParticipant
 	// RestoredFiles adopts unknown bin entries from the restored roots. Nil
 	// leaves the roots untouched; a composed installation supplies the fileplace
 	// owner so recovery never invents a second inventory.
@@ -710,6 +718,12 @@ func Restore(ctx context.Context, l Layout, snapshot string, opts RestoreOptions
 	// and durably published with the reconcile-phase journal before replacement.
 	// A refused or incomplete capture leaves the current database authoritative.
 	if err := captureImportedRemovals(ctx, opts, &out); err != nil {
+		return out, err
+	}
+	// The everyday set is captured from the same pinned copy and published
+	// with the same journal before replacement; a refusal here likewise
+	// leaves the current database authoritative.
+	if err := captureEveryday(ctx, opts, &out); err != nil {
 		return out, err
 	}
 
@@ -1471,6 +1485,12 @@ func finish(ctx context.Context, l Layout, r Recovery, pinned Authority, opts Re
 	// imported blocklist evidence has been completly reconciled from the pinned
 	// current copy. The journal stays as the fence when this refuses.
 	if err := finishImportedRemovals(ctx, opts, r, db); err != nil {
+		return err
+	}
+	// The captured everyday set is reconciled from the pinned copy before
+	// the recovered installation is exposed; the journal stays as the fence
+	// when this refuses.
+	if err := finishEveryday(ctx, opts, r, db); err != nil {
 		return err
 	}
 	// Unknown bin files the restored database never tracked gain durable

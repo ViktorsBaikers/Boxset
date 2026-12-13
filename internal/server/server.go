@@ -381,15 +381,25 @@ func (s *Server) Installation(ctx context.Context) (string, error) {
 	return b.Sessions.Installation(ctx)
 }
 
-// ListJobs is the jobs read model behind GET /api/v1/system/jobs: it reads the
-// rows the runtime owns and decides nothing, because the guard already required
-// the route's right.
+// ListJobs is the jobs read model behind GET /api/v1/system/jobs: the
+// household provenance predicate runs in the scoped read before filter,
+// page and cursor, so foreign private work never shapes a member's page
+// and private reason parameters never leave for own or admin rows. The
+// actor the guard attached decides linkage; no actor degrades to generic.
 func (s *Server) ListJobs(ctx context.Context, q jobs.Query) (jobs.Page, error) {
 	b := s.backend.Load()
 	if b == nil || b.Jobs == nil {
 		return jobs.Page{}, errors.New("server: not attached")
 	}
-	return b.Jobs.List(ctx, q)
+	svc := b.Requests
+	if svc == nil && b.DB != nil {
+		svc = requests.New(b.DB, s)
+	}
+	if svc == nil {
+		return jobs.Page{}, errors.New("server: not attached")
+	}
+	actor, _ := auth.ActorFrom(ctx)
+	return svc.ListVisibleJobs(ctx, actor, q)
 }
 
 // UpdateUser runs one authorized user edit and records its audit event: the

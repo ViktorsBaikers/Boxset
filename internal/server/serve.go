@@ -129,6 +129,7 @@ func RestoreOptions(log *slog.Logger, snapshot func(context.Context, install.Lay
 		Snapshot:         snapshot,
 		SourceCopy:       install.FinishSourceCopy,
 		ImportedRemovals: queue.NewImportedRemovalParticipant(),
+		Everyday:         install.EverydayRecoveryParticipant{},
 		RestoredFiles: func(ctx context.Context, db *store.DB) error {
 			_, err := fileplace.AdoptRestoredBins(ctx, db, time.Now())
 			return err
