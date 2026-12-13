@@ -69,7 +69,9 @@ func TestBlocklistFailedDownload(t *testing.T) {
 
 // TestBlocklistResearchInlineClaimBlocksRuntime proves the inline send claims
 // the durable intent first: a scheduled claim during the send finds no queued
-// row, so the one bounded search is not sent twice.
+// research row, so the one bounded search is not sent twice. The separate
+// failed-cleanup waiting job committed beside it may be claimed; it is not
+// a second search.
 func TestBlocklistResearchInlineClaimBlocksRuntime(t *testing.T) {
 	f := newQueueFixture(t)
 	ctx := t.Context()
@@ -80,11 +82,11 @@ func TestBlocklistResearchInlineClaimBlocksRuntime(t *testing.T) {
 	machine.Search = func(ctx context.Context, sourceID int64, query string) error {
 		searches++
 		// The runtime sweeps while the inline send is in flight.
-		_, claimed, err := f.db.ClaimJob(ctx, store.JobBackground, "runtime", 3500)
+		job, claimed, err := f.db.ClaimJob(ctx, store.JobBackground, "runtime", 3500)
 		if err != nil {
 			return err
 		}
-		if claimed {
+		if claimed && job.Kind == KindResearch {
 			runtimeClaims++
 		}
 		return nil
@@ -583,5 +585,197 @@ func TestUntrackedObservationsSurfaceForReview(t *testing.T) {
 	}
 	if len(page.Observations) != 0 {
 		t.Fatalf("tracked item surfaced as unknown: %+v", page.Observations)
+	}
+}
+
+// TestFailedRelease proves the causal failed-release transaction: one
+// client failure commits the blocklist strike, the native failure history
+// row and the failed-branch waiting cleanup intent (removal NULL) together,
+// and a replay converges on the same rows. Local failures and failures
+// with no tracked work create neither a strike nor a cleanup.
+func TestFailedRelease(t *testing.T) {
+	f := newQueueFixture(t)
+	ctx := t.Context()
+	machine := NewMachine(f.db)
+	machine.Now = func() time.Time { return time.Unix(3000, 0) }
+	machine.Search = func(context.Context, int64, string) error { return nil }
+	machine.Failure = FailurePolicy{ReSearch: true}
+	report, err := machine.Poll(ctx, "cinema", fixedPoller{items: failedObservation("stalledDL")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Failures) != 1 {
+		t.Fatalf("report = %+v", report)
+	}
+	failure := report.Failures[0]
+	if !failure.Strike || failure.FailureHistoryID < 1 || failure.CleanupIntentID < 1 || failure.ProducerDigest == "" {
+		t.Fatalf("failure = %+v", failure)
+	}
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		var branch, state string
+		var removal, completion, failureHistory sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT branch, state, removal_operation_id, completion_id, failure_history_id
+			FROM client_cleanup_intent WHERE id = ?`, failure.CleanupIntentID).
+			Scan(&branch, &state, &removal, &completion, &failureHistory); err != nil {
+			return err
+		}
+		if branch != "failed" || state != "waiting_eligibility" || removal.Valid || completion.Valid ||
+			!failureHistory.Valid || failureHistory.Int64 != failure.FailureHistoryID {
+			t.Fatalf("intent = %s %s removal=%v completion=%v failureHistory=%v", branch, state, removal, completion, failureHistory)
+		}
+		var jobs int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM job WHERE kind = 'client.cleanup' AND class = 'required'`).
+			Scan(&jobs); err != nil {
+			return err
+		}
+		if jobs != 1 {
+			t.Fatalf("required cleanup jobs = %d", jobs)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		entry, err := GetHistory(ctx, tx, failure.FailureHistoryID)
+		if err != nil {
+			return err
+		}
+		if entry.Kind != HistoryNativeOperation || entry.Outcome != HistoryFailed || entry.Reason != "stalledDL" {
+			t.Fatalf("history = kind=%s outcome=%s reason=%q", entry.Kind, entry.Outcome, entry.Reason)
+		}
+		if entry.Detail.Download.Client != "cinema" || entry.Detail.Release.Title != "Dune" {
+			t.Fatalf("history detail = %+v", entry.Detail)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report, err = machine.Poll(ctx, "cinema", fixedPoller{items: failedObservation("stalledDL")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Failures) != 1 || report.Failures[0].CleanupIntentID != failure.CleanupIntentID ||
+		report.Failures[0].FailureHistoryID != failure.FailureHistoryID {
+		t.Fatalf("replay = %+v", report.Failures)
+	}
+	counts := []struct {
+		name  string
+		query string
+		want  int64
+	}{
+		{"blocklist", `SELECT COUNT(*) FROM blocklist`, 1},
+		{"history", `SELECT COUNT(*) FROM download_history WHERE kind = 'native_operation'`, 1},
+		{"intents", `SELECT COUNT(*) FROM client_cleanup_intent WHERE branch = 'failed'`, 1},
+		{"cleanup jobs", `SELECT COUNT(*) FROM job WHERE kind = 'client.cleanup'`, 1},
+	}
+	for _, c := range counts {
+		if got := countRows(t, f, c.query); got != c.want {
+			t.Fatalf("%s after replay = %d, want %d", c.name, got, c.want)
+		}
+	}
+	local := newQueueFixture(t)
+	localMachine := NewMachine(local.db)
+	localMachine.Now = func() time.Time { return time.Unix(3100, 0) }
+	if _, err := localMachine.Poll(ctx, "cinema", fixedPoller{items: []client.ItemObservation{{
+		ItemRef: client.ItemRef{ClientID: "cinema", ItemID: "item-1"}, Name: "Dune 2021 1080p",
+		SizeBytes: 100, State: client.ItemDownloading,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := localMachine.RecordFailure(ctx, "cinema", "item-1", "root_lost", FailurePolicy{ReSearch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Strike || out.CleanupIntentID != 0 {
+		t.Fatalf("local failure = %+v", out)
+	}
+	if got := countRows(t, local, `SELECT COUNT(*) FROM client_cleanup_intent`); got != 0 {
+		t.Fatalf("local failure intents = %d", got)
+	}
+	if got := countRows(t, local, `SELECT COUNT(*) FROM download_history WHERE kind = 'native_operation'`); got != 0 {
+		t.Fatalf("local failure history rows = %d", got)
+	}
+	if err := local.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO download_item
+			(client_id, selected_work_id, item_id, protocol, name, size_bytes, state, reason, revision, created_at, updated_at)
+			VALUES ('cinema', NULL, 'orphan-1', 'torrent', 'Orphan', 10, 'downloading', '', 1, 1, 1)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err = localMachine.RecordFailure(ctx, "cinema", "orphan-1", "stalledDL", FailurePolicy{ReSearch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Strike || out.CleanupIntentID != 0 || out.FailureHistoryID != 0 {
+		t.Fatalf("clientless failure = %+v", out)
+	}
+	if got := countRows(t, local, `SELECT COUNT(*) FROM client_cleanup_intent`); got != 0 {
+		t.Fatalf("clientless failure intents = %d", got)
+	}
+}
+
+// TestFailedReleaseRollback proves the causal transaction is atomic: when
+// the execution already carries a different native history row, the whole
+// failure rolls back instead of leaving a partial strike or intent.
+func TestFailedReleaseRollback(t *testing.T) {
+	f := newQueueFixture(t)
+	ctx := t.Context()
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+		op := int64(1)
+		_, err := ImportHistory(ctx, tx, HistoryEntry{
+			Kind: HistoryNativeOperation, TitleID: 1, NativeOperationID: &op,
+			EventTime: 10, ObservedAt: 10, Outcome: HistoryImported, Reason: "grabbed",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	machine := NewMachine(f.db)
+	machine.Now = func() time.Time { return time.Unix(3000, 0) }
+	machine.Failure = FailurePolicy{ReSearch: true}
+	if _, err := machine.Poll(ctx, "cinema", fixedPoller{items: failedObservation("stalledDL")}); err == nil {
+		t.Fatal("poll succeeded over a conflicting native history row")
+	}
+	if got := countRows(t, f, `SELECT COUNT(*) FROM blocklist`); got != 0 {
+		t.Fatalf("rolled-back strike rows = %d", got)
+	}
+	if got := countRows(t, f, `SELECT COUNT(*) FROM client_cleanup_intent`); got != 0 {
+		t.Fatalf("rolled-back intent rows = %d", got)
+	}
+}
+
+// TestFailureD06 pins the causal failure vocabulary and the NULL-removal
+// waiting producer the later cleanup consumer joins on.
+func TestFailureD06(t *testing.T) {
+	if HygieneStalled != "stalled" || HygieneSlow != "slow" || HygieneMetadataStuck != "metadata_stuck" ||
+		CleanupJobKind != "client.cleanup" {
+		t.Fatalf("vocabulary drifted: %q %q %q %q", HygieneStalled, HygieneSlow, HygieneMetadataStuck, CleanupJobKind)
+	}
+	if !DeliberateWait("paused") || DeliberateWait("stalledDL") {
+		t.Fatal("deliberate-wait vocabulary drifted")
+	}
+	f := newQueueFixture(t)
+	ctx := t.Context()
+	machine := NewMachine(f.db)
+	machine.Now = func() time.Time { return time.Unix(3000, 0) }
+	machine.Failure = FailurePolicy{ReSearch: true}
+	report, err := machine.Poll(ctx, "cinema", fixedPoller{items: failedObservation("stalledDL")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := report.Failures[0]
+	if failure.ProducerDigest == "" || failure.CleanupIntentID < 1 {
+		t.Fatalf("D06 failure = %+v, want waiting intent with producer digest", failure)
+	}
+	var removal sql.NullInt64
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT removal_operation_id FROM client_cleanup_intent WHERE id = ?`,
+			failure.CleanupIntentID).Scan(&removal)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if removal.Valid {
+		t.Fatalf("D06 intent carries a removal before genuine acceptance: %v", removal)
 	}
 }

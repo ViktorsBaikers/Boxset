@@ -69,6 +69,9 @@
 						<p class="text-data text-ink-muted">
 							{origins[row.origin] ?? row.origin} · {states[row.state] ?? row.state}
 						</p>
+						{#if row.state === 'active'}
+							<p class="text-data text-ink-muted">{m.activity_blocklist_current()}</p>
+						{/if}
 					</div>
 					<p class="text-data text-ink-muted">{row.releaseKey} · {row.protocol}</p>
 					{#if row.indexer}

@@ -124,3 +124,28 @@ test('history has empty, loading and denied states', async () => {
 		.element(page.getByText('You do not have permission to read activity.'))
 		.toBeVisible();
 });
+
+test('history exact failure cause and safe next action', async () => {
+	await render(History, {
+		props: {
+			rows: [
+				{
+					id: 9,
+					kind: 'native_operation',
+					titleId: 1,
+					eventTime: 3000,
+					outcome: 'failed',
+					reason: 'stalledDL',
+					detail: { release: { title: 'Dune', protocol: 'torrent' } }
+				}
+			],
+			total: 1
+		}
+	});
+	await expect.element(page.getByText('Dune')).toBeVisible();
+	await expect.element(page.getByText('Failed')).toBeVisible();
+	await expect.element(page.getByText('Reason: stalledDL')).toBeVisible();
+	await expect
+		.element(page.getByText('Release blocked. A new search runs only where configured.'))
+		.toBeVisible();
+});

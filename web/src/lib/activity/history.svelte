@@ -132,6 +132,9 @@
 					{#if row.reason}
 						<p class="text-data text-ink-muted">{m.activity_reason()}: {row.reason}</p>
 					{/if}
+					{#if row.outcome === 'failed' && row.kind === 'native_operation'}
+						<p class="text-data text-ink-muted">{m.activity_history_failed_next_action()}</p>
+					{/if}
 				</li>
 			{/each}
 		</ul>

@@ -7,7 +7,9 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -33,18 +35,21 @@ type SearchFunc func(ctx context.Context, sourceID int64, query string) error
 
 // FailureResult is what one failed observation decided.
 type FailureResult struct {
-	ClientID    string `json:"clientId"`
-	ItemID      string `json:"itemId"`
-	Strike      bool   `json:"strike"`
-	BlocklistID int64  `json:"blocklistId,omitempty"`
-	ReleaseKey  string `json:"releaseKey,omitempty"`
-	Query       string `json:"query,omitempty"`
-	SourceID    int64  `json:"sourceId,omitempty"`
-	ReSearch    bool   `json:"reSearch,omitempty"`
-	Searched    bool   `json:"searched,omitempty"`
-	SearchError string `json:"searchError,omitempty"`
-	Reason      string `json:"reason"`
-	IntentID    int64  `json:"-"`
+	ClientID         string `json:"clientId"`
+	ItemID           string `json:"itemId"`
+	Strike           bool   `json:"strike"`
+	BlocklistID      int64  `json:"blocklistId,omitempty"`
+	ReleaseKey       string `json:"releaseKey,omitempty"`
+	Query            string `json:"query,omitempty"`
+	SourceID         int64  `json:"sourceId,omitempty"`
+	ReSearch         bool   `json:"reSearch,omitempty"`
+	Searched         bool   `json:"searched,omitempty"`
+	SearchError      string `json:"searchError,omitempty"`
+	Reason           string `json:"reason"`
+	IntentID         int64  `json:"-"`
+	FailureHistoryID int64  `json:"failureHistoryId,omitempty"`
+	CleanupIntentID  int64  `json:"cleanupIntentId,omitempty"`
+	ProducerDigest   string `json:"producerDigest,omitempty"`
 }
 
 // ErrFailureInvalid refuses a failure that names no tracked item.
@@ -71,15 +76,26 @@ func strikeFailure(ctx context.Context, tx *sql.Tx, clientID, itemID, reason str
 	}
 	var (
 		workID                 int64
+		executionID            int64
+		itemRecordID           int64
+		itemRevision           int64
+		workState              string
 		releaseKey, protocol   string
 		titleName, indexer     sql.NullString
 		infohashV1, infohashV2 sql.NullString
 		sourceID               sql.NullInt64
+		titleID, slotID        sql.NullInt64
 	)
-	err := tx.QueryRowContext(ctx, `SELECT w.id, w.release_key, w.protocol,
+	err := tx.QueryRowContext(ctx, `SELECT w.id, w.release_key, w.protocol, w.execution_id, w.state,
+			d.id, d.revision,
 			(SELECT t.name FROM selected_member m
 				JOIN slot s ON s.id = m.slot_id
 				JOIN title t ON t.id = s.title_id
+				WHERE m.selected_work_id = w.id ORDER BY m.ordinal LIMIT 1),
+			(SELECT s.title_id FROM selected_member m
+				JOIN slot s ON s.id = m.slot_id
+				WHERE m.selected_work_id = w.id ORDER BY m.ordinal LIMIT 1),
+			(SELECT m.slot_id FROM selected_member m
 				WHERE m.selected_work_id = w.id ORDER BY m.ordinal LIMIT 1),
 			COALESCE(ic.name, CAST(r.source_id AS TEXT)), a.infohash_v1, a.infohash_v2, r.source_id
 		FROM download_item d
@@ -88,7 +104,8 @@ func strikeFailure(ctx context.Context, tx *sql.Tx, clientID, itemID, reason str
 		LEFT JOIN indexer_config ic ON ic.id = r.source_id
 		LEFT JOIN release_artifact a ON a.id = r.artifact_id
 		WHERE d.client_id = ? AND d.item_id = ?`, clientID, itemID).
-		Scan(&workID, &releaseKey, &protocol, &titleName, &indexer, &infohashV1, &infohashV2, &sourceID)
+		Scan(&workID, &releaseKey, &protocol, &executionID, &workState, &itemRecordID, &itemRevision,
+			&titleName, &titleID, &slotID, &indexer, &infohashV1, &infohashV2, &sourceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		// An untracked completion has no accepted release to strike.
 		return out, nil
@@ -139,29 +156,149 @@ func strikeFailure(ctx context.Context, tx *sql.Tx, clientID, itemID, reason str
 	switch {
 	case err == nil:
 		out.BlocklistID = existing
-		out.Strike = true
-		return out, nil
-	case !errors.Is(err, sql.ErrNoRows):
-		return out, err
-	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO blocklist
-		(release_key, title, protocol, indexer, infohash, reason, origin, state, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 'native', 'active', ?)`,
-		releaseKey, title, protocol, indexerName, infohash, out.Reason, now)
-	if err != nil {
-		// A concurrent strike of the same release converges on the one row.
-		if lookup := tx.QueryRowContext(ctx, `SELECT id FROM blocklist WHERE release_key = ?`, releaseKey).Scan(&existing); lookup == nil {
-			out.BlocklistID = existing
-			out.Strike = true
-			return out, nil
+	case errors.Is(err, sql.ErrNoRows):
+		res, ierr := tx.ExecContext(ctx, `INSERT INTO blocklist
+			(release_key, title, protocol, indexer, infohash, reason, origin, state, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, 'native', 'active', ?)`,
+			releaseKey, title, protocol, indexerName, infohash, out.Reason, now)
+		if ierr != nil {
+			// A concurrent strike of the same release converges on the one row.
+			if lookup := tx.QueryRowContext(ctx, `SELECT id FROM blocklist WHERE release_key = ?`, releaseKey).Scan(&existing); lookup == nil {
+				out.BlocklistID = existing
+			} else {
+				return out, ierr
+			}
+		} else if out.BlocklistID, err = res.LastInsertId(); err != nil {
+			return out, err
 		}
-		return out, err
-	}
-	if out.BlocklistID, err = res.LastInsertId(); err != nil {
+	default:
 		return out, err
 	}
 	out.Strike = true
+	// The causal failed-cleanup handoff commits in this same transaction:
+	// history row, waiting intent (removal NULL until genuine acceptance)
+	// and its required job, or none of it. Client-backed work only: this
+	// join already proved a tracked item over accepted work, and a
+	// completed work keeps its own completion cleanup instead.
+	if workState != "completed" && workState != "removed" && titleID.Valid {
+		if err := recordFailedCleanup(ctx, tx, failedCleanupInput{
+			clientID: clientID, itemID: itemID, workID: workID, executionID: executionID,
+			itemRecordID: itemRecordID, itemRevision: itemRevision,
+			titleID: titleID.Int64, slotID: slotID, title: title, protocol: protocol,
+			indexerName: indexerName, releaseKey: releaseKey, reason: out.Reason, now: now,
+		}, &out); err != nil {
+			return out, err
+		}
+	}
 	return out, nil
+}
+
+type failedCleanupInput struct {
+	clientID     string
+	itemID       string
+	workID       int64
+	executionID  int64
+	itemRecordID int64
+	itemRevision int64
+	titleID      int64
+	slotID       sql.NullInt64
+	title        string
+	protocol     string
+	indexerName  string
+	releaseKey   string
+	reason       string
+	now          int64
+}
+
+// recordFailedCleanup writes the causal failure history row for the grab
+// execution, then the failed-branch waiting cleanup intent tied to it with
+// removal_operation_id NULL and its required job, all in the caller's
+// transaction. A replay of the same failure converges on the one history
+// row and the one intent; neither a second search nor a fake completion is
+// created here.
+func recordFailedCleanup(ctx context.Context, tx *sql.Tx, in failedCleanupInput, out *FailureResult) error {
+	historyID, err := ImportHistory(ctx, tx, HistoryEntry{
+		Kind: HistoryNativeOperation, TitleID: in.titleID, SlotID: intPtr(in.slotID),
+		NativeOperationID: &in.executionID, EventTime: in.now, ObservedAt: in.now,
+		Outcome: HistoryFailed, Reason: in.reason,
+		Detail: ImportedDetail{
+			Release:  ImportedReleaseFacts{Title: in.title, Protocol: in.protocol, IndexerName: in.indexerName},
+			Download: ImportedDownloadFacts{Client: in.clientID, ClientItemID: in.itemID},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("queue: failed history: %w", err)
+	}
+	out.FailureHistoryID = historyID
+	var existingID int64
+	var existingDigest string
+	err = tx.QueryRowContext(ctx, `SELECT id, producer_digest FROM client_cleanup_intent
+		WHERE branch = 'failed' AND failure_history_id = ? AND item_record_id = ?`,
+		historyID, in.itemRecordID).Scan(&existingID, &existingDigest)
+	if err == nil {
+		out.CleanupIntentID = existingID
+		out.ProducerDigest = existingDigest
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var configRevision int64
+	var removeFailed sql.NullInt64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT revision, remove_failed_downloads FROM client_config WHERE id = ?`, in.clientID).
+		Scan(&configRevision, &removeFailed); err != nil {
+		return err
+	}
+	policyState := "unconfigured"
+	var policyConfigRevision, policyRevision, policyEpoch sql.NullInt64
+	var effect sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT revision, config_revision, restore_epoch, effect
+		FROM client_config_saved_policy WHERE client_id = ? AND branch = 'failed'`, in.clientID).
+		Scan(&policyRevision, &policyConfigRevision, &policyEpoch, &effect); err == nil {
+		policyState = "configured"
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	} else if removeFailed.Valid && removeFailed.Int64 == 0 {
+		policyState = "disabled"
+	}
+	causal := sha256.Sum256([]byte(fmt.Sprintf("failed|%s|%s|%s|%s|%d",
+		in.clientID, in.itemID, in.reason, in.releaseKey, historyID)))
+	digest := sha256.Sum256([]byte(fmt.Sprintf("failed-cleanup|%d|%d|%s|%d|%s",
+		in.workID, in.itemRecordID, in.clientID, configRevision, hex.EncodeToString(causal[:]))))
+	producerDigest := hex.EncodeToString(digest[:])
+	var intentID int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO client_cleanup_intent (
+		revision, removal_operation_id, item_record_id, item_revision, branch,
+		completion_id, failure_history_id, producer_digest, effect, config_revision,
+		policy_state, policy_config_revision, policy_revision, policy_restore_epoch,
+		seeding_revision, dependency_namespace, dependency_id, dependency_revision,
+		dependency_digest, state, reason)
+		VALUES (1, NULL, ?, ?, 'failed', NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL,
+		'waiting_eligibility', 'waiting_cleanup')
+		RETURNING id`, in.itemRecordID, in.itemRevision, historyID, producerDigest, effect,
+		configRevision, policyState, policyConfigRevision, policyRevision, policyEpoch).Scan(&intentID); err != nil {
+		return err
+	}
+	if _, _, err := store.EnqueueJob(ctx, tx, store.JobIntent{
+		Kind: CleanupJobKind, Class: store.JobRequired, Lane: store.JobBackground,
+		DedupeKey:      fmt.Sprintf("cleanup-failed:%d:%d", historyID, in.itemRecordID),
+		ConcurrencyKey: fmt.Sprintf("cleanup-failed:%d:%d", historyID, in.itemRecordID),
+		Params: map[string]string{
+			"branch":           "failed",
+			"cleanupIntentId":  fmt.Sprint(intentID),
+			"failureHistoryId": fmt.Sprint(historyID),
+			"selectedWorkId":   fmt.Sprint(in.workID),
+			"itemRecordId":     fmt.Sprint(in.itemRecordID),
+			"producerDigest":   producerDigest,
+		},
+		MaxAttempts: 5, DueAt: in.now,
+	}); err != nil {
+		return err
+	}
+	out.CleanupIntentID = intentID
+	out.ProducerDigest = producerDigest
+	return nil
 }
 
 // KindResearch is the durable one-shot re-search a failed download requested.

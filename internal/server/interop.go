@@ -485,6 +485,43 @@ func (s *Server) InteropExecuteFormatsSync(ctx context.Context, actor auth.Actor
 	return op, nil
 }
 
+// clientsCtx binds no local writer, no remote sender, no remote
+// reader and no category checker: the canonical client store,
+// writer, translation and checker are absent (SLICE-014 / B014), so
+// preview refuses ErrUnsupported and pull/push stop truthfully
+// (blocked category_unknown / stopped/no_local_writer /
+// stopped/no_remote_sender), sends nothing, spends nothing and
+// touches no client configuration. No fake writer is bound.
+func (s *Server) clientsCtx(ctx context.Context) context.Context {
+	return interop.WithClientWriters(ctx, nil, nil, nil, nil)
+}
+
+// InteropPreviewClientsSync seals a download-client preview; it
+// writes no canonical row and sends nothing.
+func (s *Server) InteropPreviewClientsSync(ctx context.Context, actor auth.Actor, in interop.ClientPreviewInput) (interop.ClientPreview, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.ClientPreview{}, err
+	}
+	return svc.InteropPreviewClientsSync(s.clientsCtx(ctx), actor, in)
+}
+
+// InteropExecuteClientsSync executes a sealed download-client
+// preview and publishes the committed revision hint after the
+// durable outcomes.
+func (s *Server) InteropExecuteClientsSync(ctx context.Context, actor auth.Actor, in interop.ClientExecuteInput) (interop.ClientOperation, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.ClientOperation{}, err
+	}
+	op, err := svc.InteropExecuteClientsSync(s.clientsCtx(ctx), actor, in)
+	if err != nil {
+		return interop.ClientOperation{}, err
+	}
+	s.publishInterop(op.ID, "", op.Revision)
+	return op, nil
+}
+
 // publishInterop announces one committed interop change on the installation
 // hub. The payload carries revisions only.
 func (s *Server) publishInterop(operationID, instanceID, revision string) {

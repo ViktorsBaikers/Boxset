@@ -642,6 +642,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/interop/sync/clients": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Execute download-client sync */
+        post: operations["executeInteropClients"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/interop/sync/clients/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview download-client sync */
+        post: operations["previewInteropClients"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/interop/sync/delay": {
         parameters: {
             query?: never;
@@ -2281,6 +2315,21 @@ export interface components {
             values: components["schemas"]["ClientValues"];
             version: string;
         };
+        ClientDecision: {
+            choice: string;
+            secrets?: {
+                [key: string]: string;
+            };
+            sourceId: string;
+        };
+        ClientExecuteInput: {
+            clientSourceIds?: string[] | null;
+            decisions?: components["schemas"]["ClientDecision"][] | null;
+            expectedPreviewRevision: string;
+            mode: string;
+            previewId: string;
+            requestId: string;
+        };
         ClientField: {
             field: string;
             masked: boolean;
@@ -2290,6 +2339,29 @@ export interface components {
             readOnly: boolean;
             required: boolean;
             type: string;
+        };
+        ClientFieldChange: {
+            field: string;
+            local?: string;
+            remote?: string;
+        };
+        ClientFieldOutcome: {
+            action: string;
+            clientKey: string;
+            name: string;
+            outcome: string;
+            reason?: string;
+            sourceId: string;
+        };
+        ClientOperation: {
+            /** Format: int64 */
+            applied: number;
+            id: string;
+            outcomes: components["schemas"]["ClientFieldOutcome"][] | null;
+            revision: string;
+            state: string;
+            /** Format: int64 */
+            total: number;
         };
         ClientPatchBody: {
             /** Format: int64 */
@@ -2301,6 +2373,11 @@ export interface components {
             schemaRevision: number;
             secrets: components["schemas"]["ClientSecret"][] | null;
             values: components["schemas"]["ClientValues"];
+        };
+        ClientPreviewInput: {
+            clientSourceIds?: string[] | null;
+            instanceId: string;
+            mode: string;
         };
         ClientRef: {
             clientId: string;
@@ -2321,6 +2398,10 @@ export interface components {
             action: "keep" | "replace" | "clear";
             field: string;
             value?: string;
+        };
+        ClientSecretState: {
+            field: string;
+            state: string;
         };
         ClientTest: {
             /** @enum {string} */
@@ -2368,6 +2449,39 @@ export interface components {
                 [key: string]: string;
             };
             version: string;
+        };
+        ClientsDiffDTO: {
+            action: string;
+            baseline: string | null;
+            categoryBearing?: boolean;
+            categoryBlock?: string;
+            change: string;
+            clientKey: string;
+            credentialRequired?: boolean;
+            fields?: components["schemas"]["ClientFieldChange"][] | null;
+            local: string | null;
+            localCredentials?: components["schemas"]["ClientSecretState"][] | null;
+            localId?: string;
+            /** Format: int64 */
+            localRevision?: number;
+            mapped: boolean;
+            name: string;
+            policyKey: string;
+            remote: string | null;
+            remoteCredentials?: components["schemas"]["ClientSecretState"][] | null;
+            sourceId: string;
+            unmanaged: boolean;
+            unsupported?: string[] | null;
+        };
+        ClientsPreviewDTO: {
+            complete: boolean;
+            diffs: components["schemas"]["ClientsDiffDTO"][] | null;
+            expiresAt: string;
+            id: string;
+            instanceId: string;
+            mode: string;
+            revision: string;
+            snapshotDigest: string;
         };
         ConfigureRequestPolicyBody: {
             enabled: boolean;
@@ -9663,6 +9777,216 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ManagerScope"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    executeInteropClients: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClientExecuteInput"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientOperation"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    previewInteropClients: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClientPreviewInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientsPreviewDTO"];
                 };
             };
             /** @description Bad Request */

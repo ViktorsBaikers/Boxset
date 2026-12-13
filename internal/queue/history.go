@@ -811,7 +811,15 @@ func scanHistory(row interface{ Scan(...any) error }) (HistoryEntry, error) {
 		e.Outcome = e.Detail.Outcome
 		e.Reason = e.Detail.Reason
 	default:
-		e.Outcome = HistoryImported
+		e.Outcome = e.Detail.Outcome
+		e.Reason = e.Detail.Reason
+		// Native rows carry their outcome in the stored detail (a failed
+		// execution is not an import); rows written before the detail
+		// carried one keep the imported default.
+		e.Outcome = e.Detail.Outcome
+		if e.Outcome == "" {
+			e.Outcome = HistoryImported
+		}
 	}
 	return e, nil
 }

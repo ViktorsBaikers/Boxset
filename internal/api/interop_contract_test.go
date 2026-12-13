@@ -42,6 +42,8 @@ func TestInteropContract(t *testing.T) {
 		"/api/v1/interop/sync/roots":              {"post"},
 		"/api/v1/interop/sync/indexers/preview":   {"post"},
 		"/api/v1/interop/sync/indexers":           {"post"},
+		"/api/v1/interop/sync/clients/preview":    {"post"},
+		"/api/v1/interop/sync/clients":            {"post"},
 		"/api/v1/interop/sync/formats/preview":    {"post"},
 		"/api/v1/interop/sync/formats":            {"post"},
 	}
@@ -69,7 +71,7 @@ func TestInteropContract(t *testing.T) {
 			}
 		}
 	}
-	for _, schema := range []string{"EventInterop", "ConnectionMeta", "ConnectionPage", "ImportReport", "SelectionInput", "ProfileRef", "SyncPreview", "ManagerScope", "ManagerReassignment", "SyncConfigPatch", "MembershipPreview", "MembershipOperation", "MembershipFieldDiff", "TagsPreview", "TagsOperation", "TagsFieldDiff", "TagsPreviewInput", "TagsExecuteInput", "TagsDecision", "ProfilesPreview", "ProfilesOperation", "ProfilesFieldDiff", "ProfilesPreviewInput", "ProfilesExecuteInput", "ProfilesDecision", "DelayReleasePreview", "DelayReleaseOperation", "DelayReleaseFieldDiff", "DelayReleasePreviewInput", "DelayReleaseExecuteInput", "DelayReleaseDecision", "RootPreview", "RootOperation", "RootFieldDiff", "RootPreviewInput", "RootExecuteInput", "RootDecision", "IndexersPreviewDTO", "IndexersDiffDTO", "IndexerOperation", "IndexerFieldChange", "IndexerPreviewInput", "IndexerExecuteInput", "IndexerDecision", "FormatsPreview", "FormatsOperation", "FormatsFieldDiff", "FormatsFieldOutcome", "FormatsPreviewInput", "FormatsExecuteInput", "FormatsDecision", "FormatConditionRow", "FormatsFieldChange"} {
+	for _, schema := range []string{"EventInterop", "ConnectionMeta", "ConnectionPage", "ImportReport", "SelectionInput", "ProfileRef", "SyncPreview", "ManagerScope", "ManagerReassignment", "SyncConfigPatch", "MembershipPreview", "MembershipOperation", "MembershipFieldDiff", "TagsPreview", "TagsOperation", "TagsFieldDiff", "TagsPreviewInput", "TagsExecuteInput", "TagsDecision", "ProfilesPreview", "ProfilesOperation", "ProfilesFieldDiff", "ProfilesPreviewInput", "ProfilesExecuteInput", "ProfilesDecision", "DelayReleasePreview", "DelayReleaseOperation", "DelayReleaseFieldDiff", "DelayReleasePreviewInput", "DelayReleaseExecuteInput", "DelayReleaseDecision", "RootPreview", "RootOperation", "RootFieldDiff", "RootPreviewInput", "RootExecuteInput", "RootDecision", "IndexersPreviewDTO", "IndexersDiffDTO", "IndexerOperation", "IndexerFieldChange", "IndexerPreviewInput", "IndexerExecuteInput", "IndexerDecision", "ClientsPreviewDTO", "ClientsDiffDTO", "ClientOperation", "ClientFieldOutcome", "ClientFieldChange", "ClientSecretState", "ClientPreviewInput", "ClientExecuteInput", "ClientDecision", "FormatsPreview", "FormatsOperation", "FormatsFieldDiff", "FormatsFieldOutcome", "FormatsPreviewInput", "FormatsExecuteInput", "FormatsDecision", "FormatConditionRow", "FormatsFieldChange"} {
 		if _, ok := parsed.Components.Schemas[schema]; !ok {
 			t.Fatalf("document missing schema %s", schema)
 		}
@@ -197,5 +199,16 @@ func TestInteropContract(t *testing.T) {
 	mux.ServeHTTP(w, r)
 	if w.Code != 503 {
 		t.Fatalf("formats preview without service = %d %s, want 503", w.Code, w.Body.String())
+	}
+	// Clients routes answer 503 recovering when no client sync
+	// service is attached, never a fabricated success.
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/interop/sync/clients/preview", strings.NewReader(`{"instanceId":"x","mode":"pull"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: []string{auth.RightLibraryManage}}))
+	r = r.WithContext(auth.WithActor(r.Context(), auth.BypassActor(1, auth.BypassConfig{})))
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != 503 {
+		t.Fatalf("clients preview without service = %d %s, want 503", w.Code, w.Body.String())
 	}
 }

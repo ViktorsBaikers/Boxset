@@ -133,6 +133,12 @@ type IndexersSyncService interface {
 	InteropExecuteIndexersSync(ctx context.Context, actor auth.Actor, in interop.IndexerExecuteInput) (interop.IndexerOperation, error)
 }
 
+// ClientsSyncService is the download-client reconcile capability.
+type ClientsSyncService interface {
+	InteropPreviewClientsSync(ctx context.Context, actor auth.Actor, in interop.ClientPreviewInput) (interop.ClientPreview, error)
+	InteropExecuteClientsSync(ctx context.Context, actor auth.Actor, in interop.ClientExecuteInput) (interop.ClientOperation, error)
+}
+
 // FormatsSyncService is the custom-format reconcile capability.
 type FormatsSyncService interface {
 	InteropPreviewFormatsSync(ctx context.Context, actor auth.Actor, in interop.FormatsPreviewInput) (interop.FormatsPreview, error)
@@ -285,6 +291,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, interopSyncDelayOperations(h)...)
 	ops = append(ops, interopSyncRootsOperations(h)...)
 	ops = append(ops, interopSyncIndexersOperations(h)...)
+	ops = append(ops, interopSyncClientsOperations(h)...)
 	ops = append(ops, interopSyncFormatsOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
 	ops = append(ops, requestOperations(h)...)

@@ -71,3 +71,27 @@ test('blocklist tags an Arabic title with its language', async () => {
 	});
 	expect(page.getByText('فيلم').element().getAttribute('lang')).toBe('ar');
 });
+
+test('blocklist current revision and unmapped provenance', async () => {
+	await render(Blocklist, {
+		props: {
+			rows: [
+				{
+					id: 7,
+					releaseKey: 'rel-9',
+					title: 'Imported Release',
+					protocol: 'torrent',
+					reason: 'rejected',
+					origin: 'imported',
+					state: 'active',
+					createdAt: 5
+				}
+			],
+			total: 1
+		}
+	});
+	await expect.element(page.getByText('Imported Release')).toBeVisible();
+	await expect.element(page.getByText('Imported · Active')).toBeVisible();
+	await expect.element(page.getByText('Current entry')).toBeVisible();
+	await expect.element(page.getByText('Reason: rejected')).toBeVisible();
+});
