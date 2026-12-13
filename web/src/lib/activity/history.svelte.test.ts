@@ -44,14 +44,14 @@ test('history tags a Thai release title, preferring its carried language', async
 					...row,
 					detail: {
 						...row.detail,
-						release: { ...row.detail.release, title: 'ภาพยนตร์', language: 'th' }
+						release: { ...row.detail.release, title: 'ภาพยนตร์', language: 'lo' }
 					}
 				}
 			],
 			total: 1
 		}
 	});
-	expect(page.getByText('ภาพยนตร์').element().getAttribute('lang')).toBe('th');
+	expect(page.getByText('ภาพยนตร์').element().getAttribute('lang')).toBe('lo');
 });
 
 test('history shows a plural series mapping with every member', async () => {

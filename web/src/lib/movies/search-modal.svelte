@@ -9,6 +9,7 @@
 		type ReleaseSearchResult
 	} from '../api';
 	import Button from '../ui/Button.svelte';
+	import { languageOf } from '../title-language';
 
 	type Indexer = { id: number; name: string };
 	type SourceState = {
@@ -318,7 +319,12 @@
 					{#each results as release (release.ref.id)}
 						<li class="flex flex-wrap items-center justify-between gap-2 border-b border-rule pb-2">
 							<div class="min-w-0">
-								<p class="text-control text-ink [overflow-wrap:anywhere]">{release.title}</p>
+								<p
+									class="text-control text-ink [overflow-wrap:anywhere]"
+									lang={languageOf(release.title)}
+								>
+									{release.title}
+								</p>
 								<p class="text-data text-ink-muted">
 									{m.search_release_meta({
 										protocol: release.protocol,

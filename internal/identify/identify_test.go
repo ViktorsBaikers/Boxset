@@ -332,6 +332,10 @@ func TestCompletionToImportingCohort(t *testing.T) {
 	if len(delays) != works {
 		t.Fatalf("healthy cohort = %d, want %d", len(delays), works)
 	}
+	// Wiring/placement only: this cohort uses authored clocks (Importer.Now
+	// fixed above), so its p95 asserts the import starts and stamps, not
+	// real elapsed time. Production timing is carried by the production
+	// composition cohort (queue cohort test, AC-010).
 	if p95 := nearestRankP95(delays); p95 > 5 {
 		t.Fatalf("completion to importing p95 = %ds, want <=5s", p95)
 	}

@@ -224,7 +224,10 @@ func TestCompletionToImportingCohortProductionComposition(t *testing.T) {
 	}
 	slices.Sort(delays)
 	rank := (95*len(delays) + 99) / 100
-	if p95 := delays[rank-1]; p95 > 5 {
-		t.Fatalf("completion to importing p95 = %ds, want <=5s", p95)
+	// DB stamps are unix seconds (machine.go Now().Unix()), so the recorded
+	// delay = trunc(start)-trunc(observed) carries <1s truncation error vs
+	// the true delay: recorded p95 <= 4s implies true delay < 5s.
+	if p95 := delays[rank-1]; p95 > 4 {
+		t.Fatalf("completion to importing p95 = %ds, want <=4s (recorded; true <5s by the <1s truncation bound)", p95)
 	}
 }
