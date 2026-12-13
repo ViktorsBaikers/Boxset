@@ -628,11 +628,47 @@ var expected = map[string]struct {
 	"POST /api/v1/interop/imports/preview": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
 		"400": {"body_invalid", "query_invalid", "secret_in_url"}, "401": {"credential_invalid", "source_auth_required", "unauthenticated"}, "403": {"cross_origin_denied", "forbidden"}, "404": {"connection_not_found"}, "409": {"idempotency_conflict", "revision_conflict"}, "413": {"body_too_large"}, "422": {"source_too_large", "source_unsupported", "validation_failed"}, "500": {"internal_error"}, "502": {"source_unavailable"}, "503": {"draining", "recovering"},
 	}},
+	"POST /api/v1/interop/sync/preview": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "query_invalid"}, "401": {"credential_invalid", "unauthenticated"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"manager_conflict", "preview_stale", "revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/interop/managers/{id}/reassign": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "query_invalid"}, "401": {"credential_invalid", "unauthenticated"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"manager_conflict", "preview_stale", "revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"PATCH /api/v1/interop/sync/{id}": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "query_invalid"}, "401": {"credential_invalid", "unauthenticated"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"manager_conflict", "preview_stale", "revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"GET /api/v1/system/updates": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"POST /api/v1/system/updates/check": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"}, "409": {"revision_conflict", "idempotency_conflict"}, "410": {"request_retired"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "429": {"update_busy"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/calendar": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/calendar/zone": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"PATCH /api/v1/calendar/zone": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"409": {"revision_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/users": {ClassPrincipal, auth.RightAccountsManage, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"account_create_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/requests": {ClassPrincipal, auth.RightRequestsWriteOwn, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"request_conflict", "request_already_exists"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/requests/join": {ClassPrincipal, auth.RightRequestsWriteOwn, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_no_candidate"}, "409": {"request_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/requests": {ClassPrincipal, auth.RightRequestsReadOwn, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/requests/{id}": {ClassPrincipal, auth.RightRequestsReadOwn, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 }
 
@@ -806,6 +842,9 @@ func (f fakeService) ListUsers(_ context.Context, _ auth.UserQuery, visit func(a
 }
 func (f fakeService) UpdateUser(context.Context, auth.Actor, int64, auth.UserPatch) (auth.User, error) {
 	return auth.User{}, f.err
+}
+func (f fakeService) CreateAccount(context.Context, auth.Actor, auth.AccountCreate) (auth.AccountCreateResult, error) {
+	return auth.AccountCreateResult{}, f.err
 }
 
 func (f fakeService) Login(context.Context, string, string) (auth.Session, string, error) {

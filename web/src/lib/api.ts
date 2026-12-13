@@ -20,6 +20,11 @@ export type InteropConnectionMeta = components['schemas']['ConnectionMeta'];
 export type InteropConnectionPage = components['schemas']['ConnectionPage'];
 export type InteropSelectionInput = components['schemas']['SelectionInput'];
 export type InteropImportReport = components['schemas']['ImportReport'];
+export type InteropSyncInput = components['schemas']['SyncInput'];
+export type InteropSyncPreview = components['schemas']['SyncPreview'];
+export type InteropManagerScope = components['schemas']['ManagerScope'];
+export type InteropManagerReassignment = components['schemas']['ManagerReassignment'];
+export type InteropManagerFieldInput = components['schemas']['ManagerFieldInput'];
 export type Movie = components['schemas']['Movie'];
 export type MovieRefreshResult = components['schemas']['MovieRefreshResult'];
 export type MovieDetail = components['schemas']['MovieDetail'];
@@ -211,6 +216,77 @@ export async function session(signal?: AbortSignal): Promise<Session> {
 	throw failure(result.response, result.error);
 }
 
+export type UserCreate = components['schemas']['UserCreate'];
+export type RequestBody = components['schemas']['RequestBody'];
+export type Request = components['schemas']['Request'];
+export type RequestPage = components['schemas']['RequestPage'];
+
+export async function listUsers(signal?: AbortSignal): Promise<{ items: User[] }> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/users', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function createAccount(input: UserCreate): Promise<User> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/users', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function createRequest(input: RequestBody): Promise<Request> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/requests', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function joinRequest(input: RequestBody): Promise<Request> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/requests/join', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function listRequests(signal?: AbortSignal): Promise<RequestPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/requests', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function getRequest(id: number, signal?: AbortSignal): Promise<Request> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/requests/{id}', { params: { path: { id } }, signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export async function logout(): Promise<void> {
 	let result;
 	try {
@@ -335,6 +411,34 @@ export async function previewInterop(input: InteropSelectionInput): Promise<Inte
 	let result;
 	try {
 		result = await client.POST('/api/v1/interop/imports/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function previewInteropSync(input: InteropSyncInput): Promise<InteropSyncPreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/sync/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function reassignInteropManager(
+	scopeId: string,
+	input: InteropManagerReassignment
+): Promise<InteropManagerScope> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/interop/managers/{id}/reassign', {
+			params: { path: { id: scopeId } },
+			body: input
+		});
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
@@ -1978,3 +2082,55 @@ export type VersionPatchItemInput = {
 	slotId: number;
 	patch: Omit<VersionPatch, 'requestId'>;
 };
+
+export type CalendarPage = components['schemas']['EverydayCalendarPage'];
+export type CalendarEvent = NonNullable<CalendarPage['events']>[number];
+export type CalendarZone = components['schemas']['CalendarZonePreference'];
+
+export type CalendarQuery = {
+	from: string;
+	to: string;
+	zone: string;
+	kind?: 'all' | 'movie' | 'series';
+	libraryId?: number;
+	slotId?: number;
+	limit?: number;
+	cursor?: string;
+};
+
+export async function listCalendar(query: CalendarQuery): Promise<CalendarPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/calendar', { params: { query } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function getCalendarZone(): Promise<CalendarZone> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/calendar/zone');
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function patchCalendarZone(body: {
+	zone: string;
+	expectedRevision: string | null;
+	requestId: string;
+}): Promise<CalendarZone> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/calendar/zone', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}

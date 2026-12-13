@@ -55,6 +55,53 @@ type UserPatchInput struct {
 }
 type UserPatchOutput struct{ Body User }
 
+// UserCreate is the create-account body. RequestId is the idempotency
+// key; the password is never echoed or stored by the API layer.
+type UserCreate struct {
+	RequestID string `json:"requestId" minLength:"1" maxLength:"128"`
+	Username  string `json:"username" minLength:"1" maxLength:"64"`
+	Password  string `json:"password" minLength:"1" maxLength:"1024"`
+	Role      string `json:"role" enum:"admin,member,viewer"`
+}
+
+type UserCreateInput struct{ Body UserCreate }
+
+type UserCreateOutput struct {
+	Status int
+	Body   User
+}
+
+func (h *handlers) createUser(ctx context.Context, in *UserCreateInput) (*UserCreateOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(401, "unauthenticated")
+	}
+	if !p.Has(auth.RightAccountsManage) {
+		return nil, NewProblem(403, "forbidden")
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return nil, NewProblem(401, "credential_invalid")
+	}
+	res, err := h.svc.CreateAccount(ctx, actor, auth.AccountCreate{
+		RequestID: in.Body.RequestID, Username: in.Body.Username, Password: in.Body.Password, Role: in.Body.Role,
+	})
+	if err == nil {
+		return &UserCreateOutput{Status: 201, Body: userOf(res.User)}, nil
+	}
+	switch {
+	case errors.Is(err, auth.ErrAccountCreateConflict):
+		return nil, NewProblem(409, "account_create_conflict")
+	case errors.Is(err, auth.ErrUsernameInvalid):
+		return nil, NewProblem(422, "validation_failed")
+	case errors.Is(err, auth.ErrForbidden):
+		return nil, NewProblem(403, "forbidden")
+	case errors.Is(err, auth.ErrSessionInvalid):
+		return nil, NewProblem(401, "credential_invalid")
+	}
+	return nil, NewProblem(500, "internal_error")
+}
+
 type userCursor struct {
 	V                  int                `json:"v"`
 	InstallID          string             `json:"installId"`

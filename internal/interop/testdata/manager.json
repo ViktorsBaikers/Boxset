@@ -1,0 +1,9 @@
+{
+  "groupCode": "quality_profiles_definitions",
+  "declaredManager": "fixture-manager",
+  "editLocation": "Settings > Profiles > HD",
+  "fields": [
+    {"fieldId": "cutoff", "desiredValue": "HD-1080p"},
+    {"fieldId": "sizeMinMiB", "desiredValue": "0"}
+  ]
+}

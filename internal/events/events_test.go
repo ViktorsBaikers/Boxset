@@ -328,6 +328,9 @@ func (s *eventService) ListUsers(context.Context, auth.UserQuery, func(auth.User
 func (s *eventService) UpdateUser(context.Context, auth.Actor, int64, auth.UserPatch) (auth.User, error) {
 	return auth.User{}, errors.New("unused")
 }
+func (s *eventService) CreateAccount(context.Context, auth.Actor, auth.AccountCreate) (auth.AccountCreateResult, error) {
+	return auth.AccountCreateResult{}, errors.New("unused")
+}
 func (s *eventService) Login(context.Context, string, string) (auth.Session, string, error) {
 	return auth.Session{}, "", errors.New("unused")
 }

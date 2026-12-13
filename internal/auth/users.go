@@ -2,7 +2,11 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -288,4 +292,138 @@ func (s *Sessions) UpdateUser(ctx context.Context, actor Actor, id int64, patch 
 		_, err := actor.Recheck(ctx, q, RightAccountsManage, now().UTC(), current)
 		return err
 	})
+}
+
+// AccountCreate is one HTTP account creation. RequestID is the client's
+// idempotency key; Password travels only into the outside-writer PHC hash
+// and the payload HMAC, never into storage.
+type AccountCreate struct {
+	RequestID string
+	Username  string
+	Password  string
+	Role      string
+}
+
+// AccountCreateResult is the immutable acceptance of one account_create.
+type AccountCreateResult struct {
+	User        User
+	OperationID int64
+	Replayed    bool
+}
+
+var ErrAccountCreateConflict = errors.New("account_create_conflict")
+
+func accountCreateDigest(installation, username, role, requestID, password string) (digest, keyID string) {
+	key := sha256.Sum256([]byte("household.account_create.payload.1\x00" + installation))
+	keySum := sha256.Sum256(key[:])
+	keyID = hex.EncodeToString(keySum[:])
+	mac := hmac.New(sha256.New, key[:])
+	for _, part := range []string{username, role, requestID, password} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(part)))
+		mac.Write(n[:])
+		mac.Write([]byte(part))
+	}
+	return hex.EncodeToString(mac.Sum(nil)), keyID
+}
+
+// CreateAccount creates one account under the actor's current
+// accounts:manage authority. The argon2id hash is prepared outside the
+// writer; inside one transaction the actor is rechecked, the
+// pre-allocation replay is resolved by installation, subject variant,
+// operation and RequestId, and user, operation and audit commit together.
+func (s *Sessions) CreateAccount(ctx context.Context, actor Actor, in AccountCreate, current CurrentAuthority) (AccountCreateResult, error) {
+	if in.Role != RoleAdmin && in.Role != RoleMember && in.Role != RoleViewer {
+		return AccountCreateResult{}, errors.New("role_invalid")
+	}
+	if len(in.RequestID) == 0 || len(in.RequestID) > 128 || in.Password == "" {
+		return AccountCreateResult{}, errors.New("account_create_invalid")
+	}
+	if _, _, err := UsernameIdentity(in.Username); err != nil {
+		return AccountCreateResult{}, err
+	}
+	phc, err := s.hasher.Hash(ctx, in.Password)
+	if err != nil {
+		return AccountCreateResult{}, err
+	}
+	var installation string
+	if err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		i, e := storedb.New(tx).GetInstallation(ctx)
+		installation = i.InstallID
+		return e
+	}); err != nil {
+		return AccountCreateResult{}, err
+	}
+	digest, keyID := accountCreateDigest(installation, in.Username, in.Role, in.RequestID, in.Password)
+	var result AccountCreateResult
+	err = s.db.Write(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		p, err := actor.Recheck(ctx, q, RightAccountsManage, s.now().UTC(), current)
+		if err != nil {
+			return err
+		}
+		var subjectUserID int64
+		var bypassScope string
+		if p.credential == CredentialLocalBypass {
+			bypassScope = bypassScopeDigest(installation)
+		} else {
+			subj, err := PersistentSubjectFor(p)
+			if err != nil {
+				return err
+			}
+			subjectUserID = subj.UserID
+		}
+		op, err := q.FindHouseholdAccountCreateOperation(ctx, storedb.FindHouseholdAccountCreateOperationParams{
+			InstallationRef: installation, RequestID: in.RequestID, SubjectUserID: subjectUserID, QualifiedBypassScope: bypassScope,
+		})
+		if err == nil {
+			if op.PayloadDigest != digest {
+				return ErrAccountCreateConflict
+			}
+			if !op.ResultID.Valid {
+				return ErrAccountCreateConflict
+			}
+			u, err := q.GetUser(ctx, op.ResultID.Int64)
+			if err != nil {
+				return err
+			}
+			result = AccountCreateResult{User: User{ID: u.ID, Username: u.Username, Role: u.Role, Disabled: u.Disabled != 0, Revision: u.Revision, CreatedAt: time.Unix(u.CreatedAt, 0).UTC()}, OperationID: op.ID, Replayed: true}
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		now := s.now().UTC()
+		user, err := createUser(ctx, tx, in.Username, phc, in.Role, now)
+		if err != nil {
+			return err
+		}
+		var nextID int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0)+1 FROM household_operation`).Scan(&nextID); err != nil {
+			return err
+		}
+		kind := "user"
+		subj := sql.NullInt64{Int64: subjectUserID, Valid: subjectUserID > 0}
+		scope := sql.NullString{String: bypassScope, Valid: bypassScope != ""}
+		if bypassScope != "" {
+			kind = CredentialLocalBypass
+			subj = sql.NullInt64{}
+		}
+		inserted, err := q.InsertHouseholdOperation(ctx, storedb.InsertHouseholdOperationParams{
+			ID: nextID, Revision: 1, InstallationRef: installation, SubjectKind: kind, SubjectUserID: subj, QualifiedBypassScope: scope,
+			OperationCode: "account_create", ResourceNamespace: "user", ResourceID: user.ID, RequestID: in.RequestID,
+			PayloadDigest: digest, DigestKeyID: sql.NullString{String: keyID, Valid: true}, State: "completed",
+			ResultNamespace: sql.NullString{String: "user", Valid: true}, ResultID: sql.NullInt64{Int64: user.ID, Valid: true},
+			ResultRevision: sql.NullInt64{Int64: user.Revision, Valid: true}, ResultDigest: sql.NullString{String: digest, Valid: true}, CreatedAt: now.Unix(),
+		})
+		if err != nil {
+			return err
+		}
+		result = AccountCreateResult{User: user, OperationID: inserted.ID}
+		return nil
+	})
+	if err != nil {
+		return AccountCreateResult{}, err
+	}
+	return result, nil
 }

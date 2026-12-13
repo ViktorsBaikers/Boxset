@@ -665,6 +665,76 @@ func ensureSlot(ctx context.Context, tx *sql.Tx, titleID int64, kind, key string
 	return slotRef{id: SlotID(id), created: true}, nil, nil
 }
 
+// RequestSelection is one member's public, source-qualified selection:
+// a metadata title, its kind and display name, and the slot key it asks
+// for. It carries no canonical title or slot identity.
+type RequestSelection struct {
+	MetadataID string
+	Kind       string
+	Name       string
+	SlotKey    string
+}
+
+// RequestIdentity is the canonical identity enrolled for one selection.
+type RequestIdentity struct {
+	TitleID TitleID
+	SlotID  SlotID
+	Created bool
+}
+
+// ResolveRequestIdentityTx enrolls (or reuses) the canonical title and
+// slot for sel inside the caller's transaction, under request-only
+// authority: slot defaults come from the primary library when one is
+// configured, otherwise passive defaults seed a new slot. No library
+// membership, monitoring grant or owner transfer is implied; a kind
+// mismatch is ErrIdentityConflict with no write by this participant.
+func ResolveRequestIdentityTx(ctx context.Context, tx *sql.Tx, sel RequestSelection) (RequestIdentity, error) {
+	if err := checkTitle(sel.MetadataID, sel.Kind, sel.Name); err != nil {
+		return RequestIdentity{}, err
+	}
+	if err := checkKey("slot_key", sel.SlotKey); err != nil {
+		return RequestIdentity{}, err
+	}
+	def := LibraryDefaults{Monitored: false, NamingLanguage: "en", SearchLanguage: "en", Profile: "default"}
+	var libID int64
+	err := tx.QueryRowContext(ctx, `SELECT id FROM library ORDER BY id LIMIT 1`).Scan(&libID)
+	if err == nil {
+		def, err = loadDefaults(ctx, tx, LibraryID(libID))
+		if err != nil {
+			return RequestIdentity{}, err
+		}
+		// Request-only enrollment never grants monitoring by itself.
+		def.Monitored = false
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return RequestIdentity{}, err
+	}
+	var tid int64
+	var have string
+	created := false
+	err = tx.QueryRowContext(ctx, `SELECT id, kind FROM title WHERE metadata_id = ?`, sel.MetadataID).Scan(&tid, &have)
+	if err == nil {
+		if have != sel.Kind {
+			return RequestIdentity{}, fmt.Errorf("%w: %s is a %s, not a %s", ErrIdentityConflict, sel.MetadataID, have, sel.Kind)
+		}
+	} else if errors.Is(err, sql.ErrNoRows) {
+		r, err := tx.ExecContext(ctx, `INSERT INTO title (metadata_id, kind, name) VALUES (?, ?, ?)`, sel.MetadataID, sel.Kind, sel.Name)
+		if err != nil {
+			return RequestIdentity{}, err
+		}
+		if tid, err = r.LastInsertId(); err != nil {
+			return RequestIdentity{}, err
+		}
+		created = true
+	} else {
+		return RequestIdentity{}, err
+	}
+	ref, _, err := ensureSlot(ctx, tx, tid, sel.Kind, sel.SlotKey, def, "local")
+	if err != nil {
+		return RequestIdentity{}, err
+	}
+	return RequestIdentity{TitleID: TitleID(tid), SlotID: ref.id, Created: created || ref.created}, nil
+}
+
 func addMembership(ctx context.Context, tx *sql.Tx, lib LibraryID, titleID int64) (bool, error) {
 	res, err := tx.ExecContext(ctx, `INSERT INTO library_title (library_id, title_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, int64(lib), titleID)
 	if err != nil {

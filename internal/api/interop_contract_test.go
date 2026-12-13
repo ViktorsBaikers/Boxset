@@ -16,7 +16,7 @@ import (
 func TestInteropContract(t *testing.T) {
 	doc := committed(t)
 	var parsed struct {
-		Paths map[string]map[string]json.RawMessage `json:"paths"`
+		Paths      map[string]map[string]json.RawMessage `json:"paths"`
 		Components struct {
 			Schemas map[string]json.RawMessage `json:"schemas"`
 		} `json:"components"`
@@ -25,8 +25,11 @@ func TestInteropContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantPaths := map[string][]string{
-		"/api/v1/interop/connections":      {"post", "get"},
-		"/api/v1/interop/imports/preview": {"post"},
+		"/api/v1/interop/connections":            {"post", "get"},
+		"/api/v1/interop/imports/preview":        {"post"},
+		"/api/v1/interop/sync/preview":           {"post"},
+		"/api/v1/interop/managers/{id}/reassign": {"post"},
+		"/api/v1/interop/sync/{id}":              {"patch"},
 	}
 	for path, methods := range wantPaths {
 		item, ok := parsed.Paths[path]
@@ -52,7 +55,7 @@ func TestInteropContract(t *testing.T) {
 			}
 		}
 	}
-	for _, schema := range []string{"EventInterop", "ConnectionMeta", "ConnectionPage", "ImportReport", "SelectionInput", "ProfileRef"} {
+	for _, schema := range []string{"EventInterop", "ConnectionMeta", "ConnectionPage", "ImportReport", "SelectionInput", "ProfileRef", "SyncPreview", "ManagerScope", "ManagerReassignment", "SyncConfigPatch"} {
 		if _, ok := parsed.Components.Schemas[schema]; !ok {
 			t.Fatalf("document missing schema %s", schema)
 		}
@@ -92,5 +95,16 @@ func TestInteropContract(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), `"redactedOrigin":"http://127.0.0.1:8989"`) || !strings.Contains(w.Body.String(), `"state":"supported"`) {
 		t.Fatalf("live connect body = %s", w.Body.String())
+	}
+	// Manager routes answer 503 recovering when no ManagerService is
+	// attached, never a fabricated success.
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/interop/sync/preview", strings.NewReader(`{"instanceId":"x","groupCode":"tags","declaredManager":"m","editLocation":"Settings","fields":[]}`))
+	r.Header.Set("Content-Type", "application/json")
+	r = r.WithContext(auth.WithPrincipal(r.Context(), auth.Principal{Rights: []string{auth.RightProvidersManage}}))
+	r = r.WithContext(auth.WithActor(r.Context(), auth.BypassActor(1, auth.BypassConfig{})))
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != 503 {
+		t.Fatalf("manager preview without service = %d %s, want 503", w.Code, w.Body.String())
 	}
 }

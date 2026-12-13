@@ -155,11 +155,17 @@ func TestListLimits(t *testing.T) {
 	}
 }
 
-func TestNoUserCreateRoute(t *testing.T) {
+func TestUserCreateRoute(t *testing.T) {
 	_, h := usersFixture(t)
-	w := usersRequest(t, h, "POST", "/users", `{}`, "", userRights, "cookie")
-	if w.Code != 405 {
-		t.Fatalf("create route status=%d", w.Code)
+	body := `{"requestId":"req-1","username":"new-member","password":"synthetic-valid-password","role":"member"}`
+	w := usersRequest(t, h, "POST", "/users", body, "", userRights, "cookie")
+	if w.Code != 201 {
+		t.Fatalf("create route status=%d body=%s", w.Code, w.Body.String())
+	}
+	// Without accounts:manage the guard's principal check refuses first.
+	w = usersRequest(t, h, "POST", "/users", body, "", []string{auth.RightUsersRead}, "cookie")
+	if w.Code != 403 {
+		t.Fatalf("create without right status=%d, want 403", w.Code)
 	}
 }
 

@@ -39,7 +39,7 @@ var (
 
 // shellRoutes are the only paths (below the base) that answer with the shell. The SPA's
 // +page.svelte routes must equal this list (TestShellRoutesMatchSPA).
-var shellRoutes = []string{"/", "/setup", "/sign-in", "/settings", "/settings/acquisition", "/settings/connections", "/settings/files", "/settings/interop", "/settings/system", "/library", "/wanted", "/activity", "/movies/{id}", "/series"}
+var shellRoutes = []string{"/", "/setup", "/sign-in", "/settings", "/settings/accounts", "/settings/acquisition", "/settings/connections", "/settings/files", "/settings/interop", "/settings/system", "/library", "/wanted", "/activity", "/calendar", "/movies/{id}", "/series", "/requests", "/requests/{id}"}
 
 // serviceWorkerPattern is the public worker row, registered only when dist ships
 // service-worker.js. It is not a shellRoutes entry: it is not an SPA page route.

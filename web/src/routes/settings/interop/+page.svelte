@@ -2,6 +2,7 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { ApiError, session } from '../../../lib/api';
 	import Source from '../../../lib/interop/source.svelte';
+	import Manager from '../../../lib/interop/manager.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -35,5 +36,6 @@
 		<Status tone="fault">{m.interop_denied()}</Status>
 	{:else}
 		<Source editable={canRead} {canPreview} />
+		<Manager editable={canRead} />
 	{/if}
 </main>

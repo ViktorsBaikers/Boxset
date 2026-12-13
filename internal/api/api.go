@@ -62,6 +62,7 @@ type Route struct {
 type Service interface {
 	ListUsers(context.Context, auth.UserQuery, func(auth.UserCollection) error) error
 	UpdateUser(context.Context, auth.Actor, int64, auth.UserPatch) (auth.User, error)
+	CreateAccount(context.Context, auth.Actor, auth.AccountCreate) (auth.AccountCreateResult, error)
 	Login(context.Context, string, string) (auth.Session, string, error)
 	Logout(context.Context) (string, error)
 	// CreateFirstAdmin creates the first admin for the setup principal p.
@@ -85,6 +86,15 @@ type Service interface {
 type ProfileService interface {
 	ListProfiles(ctx context.Context) ([]Profile, error)
 	UpdateProfile(ctx context.Context, name string, patch ProfilePatch) (Profile, error)
+}
+
+// ManagerService is the declared-manager capability. The composition supplies
+// it when the manager owner is attached; a service without it answers 503
+// recovering on manager routes instead of a fabricated success.
+type ManagerService interface {
+	InteropPreviewSync(ctx context.Context, actor auth.Actor, in interop.SyncInput) (interop.SyncPreview, error)
+	InteropReassignManager(ctx context.Context, actor auth.Actor, in interop.ManagerReassignment) (interop.ManagerScope, error)
+	InteropSyncConfig(ctx context.Context, actor auth.Actor, id string, patch interop.SyncConfigPatch) (interop.ManagerScope, error)
 }
 
 // operation is the documented contract of one operation: its guard class and
@@ -226,7 +236,10 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, filesOperations(h)...)
 	ops = append(ops, connectionsOperations(h)...)
 	ops = append(ops, interopSourceOperations(h)...)
+	ops = append(ops, interopManagerOperations(h)...)
 	ops = append(ops, updateOperations(h)...)
+	ops = append(ops, requestOperations(h)...)
+	ops = append(ops, everydayOperations(h)...)
 	return ops
 }
 
@@ -340,6 +353,11 @@ func (h *handlers) operationsBase() []operation {
 			op:       huma.Operation{OperationID: "listUsers", Method: http.MethodGet, Path: Prefix + "/users", Summary: "List users", Tags: []string{"users"}, Responses: map[string]*huma.Response{"304": {Description: "Representation unchanged"}}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listUsers) }, class: ClassPrincipal, right: auth.RightUsersRead,
 			errors: map[int][]string{400: {"cursor_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 409: {"cursor_stale"}, 422: {"validation_failed"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "createUser", Method: http.MethodPost, Path: Prefix + "/users", Summary: "Create user", Tags: []string{"users"}, DefaultStatus: 201, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.createUser) }, class: ClassPrincipal, right: auth.RightAccountsManage,
+			errors: map[int][]string{400: {"body_invalid", "secret_in_url"}, 401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 409: {"account_create_conflict"}, 413: {"body_too_large"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
 		},
 		{
 			op:       huma.Operation{OperationID: "updateUser", Method: http.MethodPatch, Path: Prefix + "/users/{id}", Summary: "Edit user", Tags: []string{"users"}, MaxBodyBytes: nativeJSONBodyBytes},

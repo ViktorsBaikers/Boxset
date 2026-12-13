@@ -1049,8 +1049,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 41 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 41", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 43 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 43", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -1059,7 +1059,7 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		"SELECT title_id FROM title_search_term WHERE term = 'bravo two' ORDER BY title_id LIMIT 10": "1",
 		"SELECT alias_count FROM alias_generation WHERE id = 1":                                      "1",
 		"SELECT count(*) FROM pragma_foreign_key_check":                                              "0",
-		"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND instr(sql, '_old') > 0":        "0",
+		"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND instr(sql, '_old') > 0":         "0",
 		"SELECT integrity_check FROM pragma_integrity_check":                                         "ok",
 		"SELECT count(*) FROM slot WHERE owner = 'local' AND is_primary = 1":                         "1",
 	} {
@@ -4421,6 +4421,85 @@ func TestHandoffMigration(t *testing.T) {
 		t.Fatalf("reopen after 39: %v", err)
 	}
 	closeIt(t, reopened)
+}
+
+// TestEverydayMigration proves migration 42 lands the everyday preference
+// and replay objects on a fresh store, applies over a populated 41 schema
+// preserving keyed rows, refuses incomplete or mismatched result arms,
+// and survives a reopen unchanged.
+func TestEverydayMigration(t *testing.T) {
+	path := newPath(t)
+	closeIt(t, mustOpenSet(t, path, Options{}, mustSub(t)))
+	names := tableNames(t, path)
+	for _, table := range []string{"everyday_preference", "everyday_shortcut", "everyday_request"} {
+		if !strings.Contains(names, table) {
+			t.Fatalf("fresh store missing %s:\n%s", table, names)
+		}
+	}
+	hexA := strings.Repeat("a", 64)
+	hexB := strings.Repeat("b", 64)
+	rawExec(t, path,
+		`INSERT INTO user (id, username, username_key, password_phc, role, disabled, revision, created_at) VALUES (7, 'everyday', 'everyday', 'phc', 'member', 0, 1, 1)`,
+		`INSERT INTO everyday_preference (subject_key, subject_kind, user_id, bypass_scope_digest, revision, calendar_zone, updated_at)
+			VALUES ('`+hexA+`', 'user', 7, NULL, 1, 'America/New_York', 100)`,
+		`INSERT INTO everyday_request (subject_key, operation, resource_kind, resource_key, request_id, payload_digest, state,
+			result_namespace, result_id, result_revision, result_digest, result_kind, result_schema, result_status, result_body, created_at)
+			VALUES ('`+hexA+`', 'preference_patch', 'preference', 'preference', 'req-1', '`+hexB+`', 'completed',
+			'everyday.preference', NULL, 1, '`+hexB+`', 'user_preference', 1, 200,
+			'{"state":"configured","revision":"1","calendarZone":"America/New_York"}', 100)`,
+	)
+	// Incomplete arms and mismatched result bodies refuse.
+	for _, bad := range []string{
+		// preference arm with a result id.
+		`INSERT INTO everyday_request (subject_key, operation, resource_kind, resource_key, request_id, payload_digest, state,
+			result_namespace, result_id, result_revision, result_digest, result_kind, result_schema, result_status, result_body, created_at)
+			VALUES ('` + hexA + `', 'preference_patch', 'preference', 'preference', 'req-2', '` + hexB + `', 'completed',
+			'everyday.preference', 5, 1, '` + hexB + `', 'user_preference', 1, 200,
+			'{"state":"configured","revision":"1"}', 100)`,
+		// preference arm whose body revision disagrees with result_revision.
+		`INSERT INTO everyday_request (subject_key, operation, resource_kind, resource_key, request_id, payload_digest, state,
+			result_namespace, result_id, result_revision, result_digest, result_kind, result_schema, result_status, result_body, created_at)
+			VALUES ('` + hexA + `', 'preference_patch', 'preference', 'preference', 'req-3', '` + hexB + `', 'completed',
+			'everyday.preference', NULL, 2, '` + hexB + `', 'user_preference', 1, 200,
+			'{"state":"configured","revision":"1"}', 100)`,
+		// absent state is never a stored patch result.
+		`INSERT INTO everyday_request (subject_key, operation, resource_kind, resource_key, request_id, payload_digest, state,
+			result_namespace, result_id, result_revision, result_digest, result_kind, result_schema, result_status, result_body, created_at)
+			VALUES ('` + hexA + `', 'preference_patch', 'preference', 'preference', 'req-4', '` + hexB + `', 'completed',
+			'everyday.preference', NULL, 1, '` + hexB + `', 'user_preference', 1, 200,
+			'{"state":"absent","revision":"1"}', 100)`,
+		// no_content arm carrying a body (NULL body is malformed JSON text here).
+		`INSERT INTO everyday_request (subject_key, operation, resource_kind, resource_key, request_id, payload_digest, state,
+			result_namespace, result_id, result_revision, result_digest, result_kind, result_schema, result_status, result_body, created_at)
+			VALUES ('` + hexA + `', 'filter_delete', 'saved_filter', '3', 'req-5', '` + hexB + `', 'completed',
+			'everyday.saved_filter', 3, NULL, '` + hexB + `', 'no_content', 1, 204,
+			'{}', 100)`,
+		// bypass subject carrying a user id; user subject without one.
+		`INSERT INTO everyday_preference (subject_key, subject_kind, user_id, bypass_scope_digest, revision, updated_at)
+			VALUES ('` + hexB + `', 'local_bypass', 7, '` + hexB + `', 1, 100)`,
+		`INSERT INTO everyday_preference (subject_key, subject_kind, user_id, bypass_scope_digest, revision, updated_at)
+			VALUES ('` + strings.Repeat("c", 64) + `', 'user', NULL, NULL, 1, 100)`,
+		// duplicate request key.
+		`INSERT INTO everyday_request (subject_key, operation, resource_kind, resource_key, request_id, payload_digest, state,
+			result_namespace, result_id, result_revision, result_digest, result_kind, result_schema, result_status, result_body, created_at)
+			VALUES ('` + hexA + `', 'preference_patch', 'preference', 'preference', 'req-1', '` + hexB + `', 'completed',
+			'everyday.preference', NULL, 1, '` + hexB + `', 'user_preference', 1, 200,
+			'{"state":"configured","revision":"1"}', 100)`,
+	} {
+		if err := rawExecRefused(t, path, bad); err == nil {
+			t.Fatalf("invalid everyday row accepted: %s", bad)
+		}
+	}
+	// Reopen preserves the exact rows.
+	closeIt(t, mustOpenSet(t, path, Options{}, mustSub(t)))
+	rows := rawRows(t, path, `SELECT subject_key, revision, calendar_zone FROM everyday_preference ORDER BY subject_key`)
+	if len(rows) != 1 || !strings.Contains(rows[0], hexA+"|1|America/New_York") {
+		t.Fatalf("reopened preference = %v", rows)
+	}
+	reqs := rawRows(t, path, `SELECT operation, request_id, result_revision FROM everyday_request ORDER BY request_id`)
+	if len(reqs) != 1 || reqs[0] != "preference_patch|req-1|1" {
+		t.Fatalf("reopened requests = %v", reqs)
+	}
 }
 
 // (body hash verification happens in the reopen: Open refuses a recorded

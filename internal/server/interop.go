@@ -87,6 +87,53 @@ func (s *Server) InteropPreview(ctx context.Context, actor auth.Actor, in intero
 	return report, nil
 }
 
+// managerCtx binds the attached corrective writer, if any, for one call.
+func (s *Server) managerCtx(ctx context.Context) context.Context {
+	b := s.backend.Load()
+	if b == nil || b.ManagerSender == nil {
+		return ctx
+	}
+	return interop.WithCorrectionSender(ctx, b.ManagerSender)
+}
+
+// InteropPreviewSync seals a manager preview; it spends nothing.
+func (s *Server) InteropPreviewSync(ctx context.Context, actor auth.Actor, in interop.SyncInput) (interop.SyncPreview, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.SyncPreview{}, err
+	}
+	return svc.InteropPreviewSync(s.managerCtx(ctx), actor, in)
+}
+
+// InteropReassignManager assigns/reassigns/unmanages and publishes the
+// committed revision hint after the durable assignment.
+func (s *Server) InteropReassignManager(ctx context.Context, actor auth.Actor, in interop.ManagerReassignment) (interop.ManagerScope, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.ManagerScope{}, err
+	}
+	scope, err := svc.InteropReassignManager(s.managerCtx(ctx), actor, in)
+	if err != nil {
+		return interop.ManagerScope{}, err
+	}
+	s.publishInterop(scope.ID, scope.InstanceID, scope.Revision)
+	return scope, nil
+}
+
+// InteropSyncConfig patches mode/managed fields of one scope.
+func (s *Server) InteropSyncConfig(ctx context.Context, actor auth.Actor, id string, patch interop.SyncConfigPatch) (interop.ManagerScope, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.ManagerScope{}, err
+	}
+	scope, err := svc.InteropSyncConfig(s.managerCtx(ctx), actor, id, patch)
+	if err != nil {
+		return interop.ManagerScope{}, err
+	}
+	s.publishInterop(scope.ID, scope.InstanceID, scope.Revision)
+	return scope, nil
+}
+
 // publishInterop announces one committed interop change on the installation
 // hub. The payload carries revisions only.
 func (s *Server) publishInterop(operationID, instanceID, revision string) {

@@ -49,6 +49,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/parse"
 	"github.com/ViktorsBaikers/Boxset/internal/profile"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
+	"github.com/ViktorsBaikers/Boxset/internal/requests"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -98,6 +99,8 @@ type Backend struct {
 	Hub *events.Hub
 	// Library is the canonical title/slot owner the movie operations call.
 	Library *library.Library
+	// Requests is the private-request owner. Nil builds it from DB on Attach.
+	Requests *requests.Service
 	// Metadata is the installation's one provider client.
 	Metadata *metadata.Client
 	// Posters is the one bounded same-origin poster cache the image route
@@ -135,8 +138,11 @@ type Backend struct {
 	Decision *decision.Engine
 	// Connections is the destination registry the connections operations
 	// call. Nil builds it from DB and Secrets on Attach.
-	Connections *connections.Service
-	Interop     *interop.Service
+	// ManagerSender is the bound declared-manager corrective writer. Nil
+	// means no writer is bound: manager correction stops truthfully.
+	ManagerSender interop.CorrectionSender
+	Connections   *connections.Service
+	Interop       *interop.Service
 	// Outbound is the shared outbound client the update checker spends.
 	// Nil means honest unavailable, never a direct fetch.
 	Outbound *outbound.Client
@@ -264,6 +270,9 @@ func (s *Server) Attach(b Backend) {
 	}
 	if b.Files == nil && b.DB != nil {
 		b.Files = files.New(b.DB, files.Config{})
+	}
+	if b.Requests == nil && b.DB != nil {
+		b.Requests = requests.New(b.DB, s)
 	}
 	if b.Refresh == nil && b.Artwork != nil {
 		b.Refresh = media.NewRefreshService(b.Artwork)
@@ -433,6 +442,65 @@ func (b *Backend) collectionRevision(ctx context.Context) (int64, error) {
 		return err
 	})
 	return revision, err
+}
+
+// CreateAccount is the create-user operation's service delegate.
+func (s *Server) CreateAccount(ctx context.Context, actor auth.Actor, in auth.AccountCreate) (auth.AccountCreateResult, error) {
+	b := s.backend.Load()
+	if b == nil || b.Sessions == nil {
+		return auth.AccountCreateResult{}, errors.New("server: not attached")
+	}
+	res, err := b.Sessions.CreateAccount(ctx, actor, in, s)
+	if err == nil && b.Hub != nil {
+		if revision, err := b.collectionRevision(ctx); err == nil {
+			b.Hub.Publish(events.Event{Name: events.NameUsers, Payload: api.EventUsers{CollectionRevision: revision}})
+		}
+	}
+	return res, err
+}
+
+func (s *Server) requests() (*requests.Service, error) {
+	b := s.backend.Load()
+	if b == nil || b.Requests == nil {
+		return nil, errors.New("server: not attached")
+	}
+	return b.Requests, nil
+}
+
+// CreateRequest is the create-request operation's service delegate.
+func (s *Server) CreateRequest(ctx context.Context, actor auth.Actor, in requests.CreateInput) (requests.Detail, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Detail{}, err
+	}
+	return svc.Create(ctx, actor, in)
+}
+
+// JoinRequest is the join-request operation's service delegate.
+func (s *Server) JoinRequest(ctx context.Context, actor auth.Actor, in requests.CreateInput) (requests.Detail, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Detail{}, err
+	}
+	return svc.Join(ctx, actor, in)
+}
+
+// GetRequest is the get-request operation's service delegate.
+func (s *Server) GetRequest(ctx context.Context, actor auth.Actor, id int64) (requests.Detail, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Detail{}, err
+	}
+	return svc.Get(ctx, actor, id)
+}
+
+// ListRequests is the list-requests operation's service delegate.
+func (s *Server) ListRequests(ctx context.Context, actor auth.Actor, limit int64) ([]requests.Detail, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return nil, err
+	}
+	return svc.List(ctx, actor, limit)
 }
 
 // ping is public: 200 "ok" with the lifecycle enum, never cached, in every state.
