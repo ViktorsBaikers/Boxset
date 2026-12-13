@@ -9,11 +9,82 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/indexer"
 	"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/profile"
 )
+
+// indexersLocalWriter applies whole-indexer pulls through the
+// canonical indexer source owner. A supplied secret reaches Save in
+// memory only (apiKey, or username/passkey for pair kinds); it is
+// never persisted in plaintext here, returned or logged.
+type indexersLocalWriter struct{ src *indexer.Source }
+
+func (w *indexersLocalWriter) ApplyLocalIndexer(ctx context.Context, iw interop.IndexerLocalWrite) error {
+	if iw.Delete {
+		return w.src.Delete(ctx, indexer.SourceID(iw.LocalID))
+	}
+	in := indexer.SaveInput{
+		ID: indexer.SourceID(iw.LocalID), Key: iw.Row.Key, Name: iw.Row.Name,
+		Kind: iw.Row.Kind, BaseURL: iw.Row.BaseURL, APIPath: iw.Row.APIPath,
+		Enabled: iw.Row.Enabled, APILimit: iw.Row.APILimit,
+		APIWindowSeconds: iw.Row.APIWindowSeconds, GrabLimit: iw.Row.GrabLimit,
+		GrabWindowSeconds:    iw.Row.GrabWindowSeconds,
+		SizeUnit:             iw.Row.SizeUnit,
+		SourceContractDigest: iw.Row.SourceContractDigest,
+		ExpectedRevision:     iw.ExpectedRevision,
+	}
+	if iw.SecretAction == "set" {
+		switch iw.Row.Kind {
+		case "filelist", "hdbit", "ptp", "torrentpotato":
+			in.Username, in.Passkey = iw.Secret, iw.Secret2
+		default:
+			in.APIKey = iw.Secret
+		}
+	}
+	_, err := w.src.Save(ctx, in)
+	return err
+}
+
+// indexersCtx binds the canonical local indexer writer when an
+// indexer source owner is attached. No remote indexer sender or
+// canonical remote reader exists yet (SLICE-013 absent), so push
+// stops truthfully (stopped/no_remote_sender), sends nothing and
+// spends nothing, and preview refuses ErrUnsupported.
+func (s *Server) indexersCtx(ctx context.Context) context.Context {
+	var local interop.IndexerLocalWriter
+	if b := s.backend.Load(); b != nil && b.Indexer != nil {
+		local = &indexersLocalWriter{src: b.Indexer}
+	}
+	return interop.WithIndexerWriters(ctx, local, nil, nil)
+}
+
+// InteropPreviewIndexersSync seals an indexer preview; it writes no
+// canonical row and sends nothing.
+func (s *Server) InteropPreviewIndexersSync(ctx context.Context, actor auth.Actor, in interop.IndexerPreviewInput) (interop.IndexerPreview, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.IndexerPreview{}, err
+	}
+	return svc.InteropPreviewIndexersSync(s.indexersCtx(ctx), actor, in)
+}
+
+// InteropExecuteIndexersSync executes a sealed indexer preview and
+// publishes the committed revision hint after the durable outcomes.
+func (s *Server) InteropExecuteIndexersSync(ctx context.Context, actor auth.Actor, in interop.IndexerExecuteInput) (interop.IndexerOperation, error) {
+	svc, err := s.interopOrRefuse()
+	if err != nil {
+		return interop.IndexerOperation{}, err
+	}
+	op, err := svc.InteropExecuteIndexersSync(s.indexersCtx(ctx), actor, in)
+	if err != nil {
+		return interop.IndexerOperation{}, err
+	}
+	s.publishInterop(op.ID, "", op.Revision)
+	return op, nil
+}
 
 // interopServiceOf is the attached source-inspection service, or nil until
 // the composition supplies one.

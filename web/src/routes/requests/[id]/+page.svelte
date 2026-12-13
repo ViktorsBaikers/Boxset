@@ -6,6 +6,7 @@
 	import { libraryScope } from '../../../lib/session';
 	import { canPaintRequests, requestsQueryKey } from '../../../lib/requests/cache';
 	import RequestReview from '../../../lib/requests/RequestReview.svelte';
+	import RequestStatus from '../../../lib/requests/RequestStatus.svelte';
 	import StandingScope from '../../../lib/requests/StandingScope.svelte';
 	import Button from '../../../lib/ui/Button.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
@@ -93,6 +94,7 @@
 	{:else if detail.data}
 		<span class="flex flex-col gap-6">
 			<RequestReview request={detail.data} />
+			<RequestStatus request={detail.data} />
 			<StandingScope request={detail.data} />
 			{#if canApprove && open}
 				<section class="flex flex-col gap-3" aria-label={m.request_approvals_title()}>

@@ -683,3 +683,52 @@ func validateAutomationBinding(binding ExecutionBinding) error {
 	}
 	return nil
 }
+
+// RequestRootNamespace is the sole namespace a request root names.
+const RequestRootNamespace = "requests.household_request"
+
+// RequestRootRef is the durable identity of one accepted private
+// request need: the request, its revision, the linked member and
+// need, the canonical title/slot, the approving decision and the
+// restore epoch the acceptance was captured under. It carries no
+// credential; current authority is rechecked from these facts at use.
+type RequestRootRef struct {
+	ScopeNamespace  string
+	RequestID       int64
+	RequestRevision int64
+	UserID          int64
+	NeedID          int64
+	NeedRevision    int64
+	TitleID         int64
+	SlotID          int64
+	DecisionID      int64
+	RestoreEpoch    int64
+}
+
+// Validate checks the exact request-root shape without reading the
+// database. The fixed namespace is the only one this capability admits.
+func (r RequestRootRef) Validate() error {
+	if r.ScopeNamespace != RequestRootNamespace || r.RequestID <= 0 || r.RequestRevision <= 0 ||
+		r.UserID <= 0 || r.NeedID <= 0 || r.NeedRevision <= 0 ||
+		r.TitleID <= 0 || r.SlotID <= 0 || r.DecisionID <= 0 || r.RestoreEpoch <= 0 {
+		return ErrAutomationDenied
+	}
+	return nil
+}
+
+var (
+	// ErrRequestRootUnavailable: no current request-root delegate is attached.
+	ErrRequestRootUnavailable = errors.New("auth: request-root delegate unavailable")
+	// ErrRequestRootDenied: the request root or current policy refused.
+	ErrRequestRootDenied = errors.New("auth: request root denied")
+)
+
+// RequestRootAuthority is the current-authority delegate for one
+// accepted request root. The concrete Server implements it by
+// delegating to the requests owner's validator in the caller's
+// transaction. It is deliberately separate from CurrentAuthority
+// until every explicit double of that interface migrates; merging
+// the method there is recorded as follow-up, not assumed.
+type RequestRootAuthority interface {
+	RecheckRequestRoot(context.Context, *sql.Tx, RequestRootRef, ExecutionBinding, time.Time) error
+}

@@ -676,6 +676,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/interop/sync/indexers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Execute indexer sync */
+        post: operations["executeInteropIndexers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/interop/sync/indexers/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview indexer sync */
+        post: operations["previewInteropIndexers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/interop/sync/membership": {
         parameters: {
             query?: never;
@@ -2296,6 +2330,7 @@ export interface components {
             expectedRevision: number;
             /** Format: int64 */
             maxAdmissions: number;
+            rules?: components["schemas"]["RequestPolicyDimensionRule"][] | null;
             /** Format: int64 */
             windowSeconds: number;
         };
@@ -3156,6 +3191,20 @@ export interface components {
             unsupportedModes?: string[] | null;
             version?: string;
         };
+        IndexerDecision: {
+            choice: string;
+            secret?: string;
+            secret2?: string;
+            sourceId: string;
+        };
+        IndexerExecuteInput: {
+            decisions?: components["schemas"]["IndexerDecision"][] | null;
+            expectedPreviewRevision: string;
+            indexerSourceIds?: string[] | null;
+            mode: string;
+            previewId: string;
+            requestId: string;
+        };
         IndexerField: {
             /** @enum {string} */
             kind: "text" | "secret" | "number" | "boolean";
@@ -3163,6 +3212,19 @@ export interface components {
             name: string;
             options?: string[] | null;
             required: boolean;
+        };
+        IndexerFieldChange: {
+            field: string;
+            local?: string;
+            remote?: string;
+        };
+        IndexerFieldOutcome: {
+            action: string;
+            indexerKey: string;
+            name: string;
+            outcome: string;
+            reason?: string;
+            sourceId: string;
         };
         IndexerInput: {
             apiKey?: string;
@@ -3188,6 +3250,21 @@ export interface components {
             sizeUnit?: "decimal_megabytes" | "binary_mebibytes";
             sourceContractDigest?: string;
             username?: string;
+        };
+        IndexerOperation: {
+            /** Format: int64 */
+            applied: number;
+            id: string;
+            outcomes: components["schemas"]["IndexerFieldOutcome"][] | null;
+            revision: string;
+            state: string;
+            /** Format: int64 */
+            total: number;
+        };
+        IndexerPreviewInput: {
+            indexerSourceIds?: string[] | null;
+            instanceId: string;
+            mode: string;
         };
         IndexerPull: {
             apiKey?: string;
@@ -3284,6 +3361,38 @@ export interface components {
         IndexerTest: {
             capabilities: components["schemas"]["IndexerCapability"];
             status: components["schemas"]["IndexerStatus"];
+        };
+        IndexersDiffDTO: {
+            action: string;
+            baseline: string | null;
+            change: string;
+            credentialRequired?: boolean;
+            fields?: components["schemas"]["IndexerFieldChange"][] | null;
+            indexerKey: string;
+            local: string | null;
+            localCredentialState?: string;
+            /** Format: int64 */
+            localId?: number;
+            /** Format: int64 */
+            localRevision?: number;
+            mapped: boolean;
+            name: string;
+            policyKey: string;
+            remote: string | null;
+            remoteCredentialState?: string;
+            sourceId: string;
+            unmanaged: boolean;
+            unsupported?: string[] | null;
+        };
+        IndexersPreviewDTO: {
+            complete: boolean;
+            diffs: components["schemas"]["IndexersDiffDTO"][] | null;
+            expiresAt: string;
+            id: string;
+            instanceId: string;
+            mode: string;
+            revision: string;
+            snapshotDigest: string;
         };
         InspectInputBody: {
             relativePath: string;
@@ -4317,6 +4426,7 @@ export interface components {
         };
         Request: {
             audioLanguage?: string;
+            available: boolean;
             /** Format: int64 */
             createdAt: number;
             /** @enum {string} */
@@ -4325,6 +4435,8 @@ export interface components {
             edition?: string;
             /** Format: int64 */
             episode?: number;
+            /** @enum {string} */
+            fulfillment?: "requested" | "awaiting_approval" | "approved" | "denied" | "available";
             /** Format: int64 */
             id: number;
             /** @enum {string} */
@@ -4368,11 +4480,22 @@ export interface components {
             maxAdmissions?: number;
             /** Format: int64 */
             revision?: number;
+            rules?: components["schemas"]["RequestPolicyDimensionRule"][] | null;
             /** Format: int64 */
             windowSeconds?: number;
         };
         RequestPage: {
             items: components["schemas"]["Request"][];
+        };
+        RequestPolicyDimensionRule: {
+            /** @enum {string} */
+            dimension: "user" | "library" | "quality";
+            enabled: boolean;
+            /** Format: int64 */
+            maxAdmissions: number;
+            members?: string[] | null;
+            /** Format: int64 */
+            windowSeconds: number;
         };
         RootDecision: {
             choice: string;
@@ -9622,6 +9745,216 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DelayReleasePreview"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    executeInteropIndexers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerExecuteInput"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerOperation"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    previewInteropIndexers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerPreviewInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexersPreviewDTO"];
                 };
             };
             /** @description Bad Request */

@@ -525,6 +525,28 @@ func (s *Server) DecideRequest(ctx context.Context, actor auth.Actor, in request
 	return svc.DecideRequest(ctx, actor, in)
 }
 
+// FulfillmentFor is the fulfillment-view delegate behind the
+// request detail overlay.
+func (s *Server) FulfillmentFor(ctx context.Context, actor auth.Actor, id int64) (requests.FulfillmentView, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.FulfillmentView{}, err
+	}
+	return svc.FulfillmentFor(ctx, actor, id)
+}
+
+// RecheckRequestRoot is the concrete current-authority delegate for
+// one retained request root. It runs the requests owner's validator
+// in the caller's transaction; a server without an attached
+// requests service refuses dependency_unavailable.
+func (s *Server) RecheckRequestRoot(ctx context.Context, tx *sql.Tx, ref auth.RequestRootRef, binding auth.ExecutionBinding, now time.Time) error {
+	svc, err := s.requests()
+	if err != nil {
+		return fmt.Errorf("dependency_unavailable: %w", auth.ErrRequestRootUnavailable)
+	}
+	return svc.RecheckRequestAuthority(ctx, tx, ref, binding, now)
+}
+
 // OverlayForSlots is the shared-catalogue request-overlay delegate.
 func (s *Server) OverlayForSlots(ctx context.Context, actor auth.Actor, slotIDs []int64) (map[int64]requests.Detail, error) {
 	svc, err := s.requests()

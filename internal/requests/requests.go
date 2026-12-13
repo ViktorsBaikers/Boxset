@@ -247,6 +247,14 @@ func (s *Service) accept(ctx context.Context, actor auth.Actor, in CreateInput, 
 		}); err != nil {
 			return err
 		}
+		if op == "request_create" && scope.Season != nil && scope.Episode == nil {
+			if _, err := q.InsertRequestExpansionCursor(ctx, storedb.InsertRequestExpansionCursorParams{
+				RequestID: req.ID, Revision: 1, PinnedSeason: int64(*scope.Season),
+				CursorEpisodeID: 0, SpentCalls: 0, UpdatedAt: now.Unix(),
+			}); err != nil {
+				return err
+			}
+		}
 		var opID int64
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0)+1 FROM household_operation`).Scan(&opID); err != nil {
 			return err

@@ -97,6 +97,8 @@ type Request struct {
 	NeedID           int64  `json:"needId,omitempty"`
 	Linked           string `json:"linked,omitempty" enum:"created,joined"`
 	Decision         string `json:"decision,omitempty" enum:"approved,denied"`
+	Available        bool   `json:"available"`
+	Fulfillment      string `json:"fulfillment,omitempty" enum:"requested,awaiting_approval,approved,denied,available"`
 	DecisionNote     string `json:"decisionNote,omitempty"`
 	CreatedAt        int64  `json:"createdAt"`
 }
@@ -259,5 +261,16 @@ func (h *handlers) getRequest(ctx context.Context, in *RequestGetInput) (*Reques
 	if err != nil {
 		return nil, requestProblem(err)
 	}
-	return &RequestGetOutput{Body: requestOf(d)}, nil
+	body := requestOf(d)
+	if viewer, ok := svc.(interface {
+		FulfillmentFor(context.Context, auth.Actor, int64) (requests.FulfillmentView, error)
+	}); ok {
+		view, err := viewer.FulfillmentFor(ctx, actor, in.ID)
+		if err != nil {
+			return nil, requestProblem(err)
+		}
+		body.Available = view.State == "available"
+		body.Fulfillment = view.State
+	}
+	return &RequestGetOutput{Body: body}, nil
 }

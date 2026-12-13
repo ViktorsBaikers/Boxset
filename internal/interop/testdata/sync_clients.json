@@ -1,0 +1,14 @@
+{
+  "baseline": [
+    {"sourceId": "1", "kind": "qbittorrent", "name": "QBit", "implementation": "qbittorrent", "version": "5.0.0", "apiVersion": "2", "enabled": true, "priority": 5, "originScheme": "http", "originHost": "127.0.0.1", "originPort": 8080, "settings": {"startPaused": "false"}, "secrets": [{"field": "username", "state": "configured"}, {"field": "password", "state": "configured"}]},
+    {"sourceId": "2", "kind": "sabnzbd", "name": "SAB", "implementation": "sabnzbd", "version": "4.0.0", "apiVersion": "3", "enabled": true, "priority": 5, "originScheme": "http", "originHost": "127.0.0.1", "originPort": 8081, "secrets": [{"field": "apiKey", "state": "configured"}]},
+    {"sourceId": "3", "kind": "qbittorrent", "name": "Both", "implementation": "qbittorrent", "version": "5.0.0", "apiVersion": "2", "enabled": true, "priority": 5, "originScheme": "http", "originHost": "127.0.0.1", "originPort": 8082, "secrets": [{"field": "username", "state": "configured"}, {"field": "password", "state": "configured"}]}
+  ],
+  "remote": [
+    {"sourceId": "1", "kind": "qbittorrent", "name": "QBit", "implementation": "qbittorrent", "version": "5.0.0", "apiVersion": "2", "enabled": true, "priority": 5, "originScheme": "http", "originHost": "10.0.0.9", "originPort": 8080, "settings": {"startPaused": "false"}, "secrets": [{"field": "username", "state": "configured"}, {"field": "password", "state": "configured"}]},
+    {"sourceId": "3", "kind": "qbittorrent", "name": "Both Remote", "implementation": "qbittorrent", "version": "5.0.0", "apiVersion": "2", "enabled": true, "priority": 7, "originScheme": "http", "originHost": "127.0.0.1", "originPort": 8082, "secrets": [{"field": "username", "state": "configured"}, {"field": "password", "state": "configured"}]},
+    {"sourceId": "4", "kind": "sabnzbd", "name": "Fresh", "implementation": "sabnzbd", "version": "4.0.0", "apiVersion": "3", "enabled": true, "priority": 5, "originScheme": "http", "originHost": "127.0.0.1", "originPort": 8085, "secrets": [{"field": "apiKey", "state": "missing"}]},
+    {"sourceId": "5", "kind": "whatwg", "name": "Mystery", "implementation": "whatwg", "version": "1", "apiVersion": "1", "enabled": true, "priority": 5, "originScheme": "http", "originHost": "127.0.0.1", "originPort": 9000},
+    {"sourceId": "6", "kind": "torrent_blackhole", "name": "Watch", "implementation": "torrent_blackhole", "version": "1", "apiVersion": "1", "enabled": true, "priority": 5, "originScheme": "http", "originHost": "127.0.0.1", "originPort": 1, "settings": {"watchDirectory": "/watch"}}
+  ]
+}

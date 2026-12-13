@@ -160,3 +160,227 @@ func (q *Queries) RecordRequestLimitCharge(ctx context.Context, arg RecordReques
 	return scanLimitCharge(q.db.QueryRowContext(ctx, recordRequestLimitCharge,
 		arg.ID, arg.Revision, arg.UserID, arg.RequestID, arg.CreatedAt))
 }
+
+// RequestPolicyRule is one per-dimension rule (00046).
+type RequestPolicyRule struct {
+	Dimension     string
+	Revision      int64
+	Enabled       int64
+	MaxAdmissions int64
+	WindowSeconds int64
+}
+
+// RequestPolicyMember is one value in a dimension rule's set.
+type RequestPolicyMember struct {
+	Dimension string
+	Value     string
+	Ordinal   int64
+}
+
+// PolicyDimensionCharge is one charged (request, dimension, value).
+type PolicyDimensionCharge struct {
+	ID        int64
+	Revision  int64
+	Dimension string
+	Value     string
+	RequestID int64
+	CreatedAt int64
+}
+
+// RequestExpansionCursor pins the future rule and expansion ledger.
+type RequestExpansionCursor struct {
+	RequestID       int64
+	Revision        int64
+	PinnedSeason    int64
+	CursorEpisodeID int64
+	SpentCalls      int64
+	UpdatedAt       int64
+}
+
+const listRequestPolicyRules = `-- name: ListRequestPolicyRules :many
+SELECT dimension, revision, enabled, max_admissions, window_seconds FROM request_policy_rule ORDER BY dimension
+`
+
+func scanRequestPolicyRule(row interface{ Scan(...any) error }) (RequestPolicyRule, error) {
+	var r RequestPolicyRule
+	err := row.Scan(&r.Dimension, &r.Revision, &r.Enabled, &r.MaxAdmissions, &r.WindowSeconds)
+	return r, err
+}
+
+func (q *Queries) ListRequestPolicyRules(ctx context.Context) ([]RequestPolicyRule, error) {
+	rows, err := q.db.QueryContext(ctx, listRequestPolicyRules)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []RequestPolicyRule
+	for rows.Next() {
+		r, err := scanRequestPolicyRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+const listRequestPolicyMembers = `-- name: ListRequestPolicyMembers :many
+SELECT dimension, value, ordinal FROM request_policy_member ORDER BY dimension, ordinal
+`
+
+func (q *Queries) ListRequestPolicyMembers(ctx context.Context) ([]RequestPolicyMember, error) {
+	rows, err := q.db.QueryContext(ctx, listRequestPolicyMembers)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []RequestPolicyMember
+	for rows.Next() {
+		var m RequestPolicyMember
+		if err := rows.Scan(&m.Dimension, &m.Value, &m.Ordinal); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+type InsertRequestPolicyRuleParams struct {
+	Dimension     string
+	Revision      int64
+	Enabled       int64
+	MaxAdmissions int64
+	WindowSeconds int64
+}
+
+func (q *Queries) InsertRequestPolicyRule(ctx context.Context, arg InsertRequestPolicyRuleParams) (RequestPolicyRule, error) {
+	return scanRequestPolicyRule(q.db.QueryRowContext(ctx, `-- name: InsertRequestPolicyRule :one
+INSERT INTO request_policy_rule (dimension, revision, enabled, max_admissions, window_seconds) VALUES (?, ?, ?, ?, ?) RETURNING dimension, revision, enabled, max_admissions, window_seconds
+`, arg.Dimension, arg.Revision, arg.Enabled, arg.MaxAdmissions, arg.WindowSeconds))
+}
+
+type InsertRequestPolicyMemberParams struct {
+	Dimension string
+	Value     string
+	Ordinal   int64
+}
+
+func (q *Queries) InsertRequestPolicyMember(ctx context.Context, arg InsertRequestPolicyMemberParams) (RequestPolicyMember, error) {
+	var m RequestPolicyMember
+	err := q.db.QueryRowContext(ctx, `-- name: InsertRequestPolicyMember :one
+INSERT INTO request_policy_member (dimension, value, ordinal) VALUES (?, ?, ?) RETURNING dimension, value, ordinal
+`, arg.Dimension, arg.Value, arg.Ordinal).Scan(&m.Dimension, &m.Value, &m.Ordinal)
+	return m, err
+}
+
+func (q *Queries) DeleteRequestPolicyMembers(ctx context.Context) error {
+	_, err := q.db.ExecContext(ctx, `DELETE FROM request_policy_member`)
+	return err
+}
+
+func (q *Queries) DeleteRequestPolicyRules(ctx context.Context) error {
+	_, err := q.db.ExecContext(ctx, `DELETE FROM request_policy_rule`)
+	return err
+}
+
+type CountPolicyDimensionChargesParams struct {
+	Dimension string
+	Value     string
+	CreatedAt int64
+}
+
+func (q *Queries) CountPolicyDimensionCharges(ctx context.Context, arg CountPolicyDimensionChargesParams) (int64, error) {
+	var n int64
+	err := q.db.QueryRowContext(ctx, `-- name: CountPolicyDimensionCharges :one
+SELECT count(*) FROM policy_dimension_charge WHERE dimension = ? AND value = ? AND created_at > ?
+`, arg.Dimension, arg.Value, arg.CreatedAt).Scan(&n)
+	return n, err
+}
+
+func (q *Queries) CountPolicyDimensionChargesForRequest(ctx context.Context, requestID int64) (int64, error) {
+	var n int64
+	err := q.db.QueryRowContext(ctx, `-- name: CountPolicyDimensionChargesForRequest :one
+SELECT count(*) FROM policy_dimension_charge WHERE request_id = ?
+`, requestID).Scan(&n)
+	return n, err
+}
+
+type RecordPolicyDimensionChargeParams struct {
+	ID        int64
+	Revision  int64
+	Dimension string
+	Value     string
+	RequestID int64
+	CreatedAt int64
+}
+
+func (q *Queries) RecordPolicyDimensionCharge(ctx context.Context, arg RecordPolicyDimensionChargeParams) (PolicyDimensionCharge, error) {
+	var c PolicyDimensionCharge
+	err := q.db.QueryRowContext(ctx, `-- name: RecordPolicyDimensionCharge :one
+INSERT INTO policy_dimension_charge (id, revision, dimension, value, request_id, created_at) VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(request_id, dimension, value) DO NOTHING RETURNING id, revision, dimension, value, request_id, created_at
+`, arg.ID, arg.Revision, arg.Dimension, arg.Value, arg.RequestID, arg.CreatedAt).Scan(&c.ID, &c.Revision, &c.Dimension, &c.Value, &c.RequestID, &c.CreatedAt)
+	return c, err
+}
+
+func scanExpansionCursor(row interface{ Scan(...any) error }) (RequestExpansionCursor, error) {
+	var c RequestExpansionCursor
+	err := row.Scan(&c.RequestID, &c.Revision, &c.PinnedSeason, &c.CursorEpisodeID, &c.SpentCalls, &c.UpdatedAt)
+	return c, err
+}
+
+func (q *Queries) GetRequestExpansionCursor(ctx context.Context, requestID int64) (RequestExpansionCursor, error) {
+	return scanExpansionCursor(q.db.QueryRowContext(ctx, `-- name: GetRequestExpansionCursor :one
+SELECT request_id, revision, pinned_season, cursor_episode_id, spent_calls, updated_at FROM request_expansion_cursor WHERE request_id = ?
+`, requestID))
+}
+
+type InsertRequestExpansionCursorParams struct {
+	RequestID       int64
+	Revision        int64
+	PinnedSeason    int64
+	CursorEpisodeID int64
+	SpentCalls      int64
+	UpdatedAt       int64
+}
+
+func (q *Queries) InsertRequestExpansionCursor(ctx context.Context, arg InsertRequestExpansionCursorParams) (RequestExpansionCursor, error) {
+	return scanExpansionCursor(q.db.QueryRowContext(ctx, `-- name: InsertRequestExpansionCursor :one
+INSERT INTO request_expansion_cursor (request_id, revision, pinned_season, cursor_episode_id, spent_calls, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING request_id, revision, pinned_season, cursor_episode_id, spent_calls, updated_at
+`, arg.RequestID, arg.Revision, arg.PinnedSeason, arg.CursorEpisodeID, arg.SpentCalls, arg.UpdatedAt))
+}
+
+type AdvanceRequestExpansionCursorParams struct {
+	CursorEpisodeID  int64
+	UpdatedAt        int64
+	RequestID        int64
+	ExpectedRevision int64
+}
+
+func (q *Queries) AdvanceRequestExpansionCursor(ctx context.Context, arg AdvanceRequestExpansionCursorParams) (RequestExpansionCursor, error) {
+	return scanExpansionCursor(q.db.QueryRowContext(ctx, `-- name: AdvanceRequestExpansionCursor :one
+UPDATE request_expansion_cursor SET revision = revision + 1, cursor_episode_id = ?, spent_calls = spent_calls + 1, updated_at = ?
+WHERE request_id = ? AND revision = ? RETURNING request_id, revision, pinned_season, cursor_episode_id, spent_calls, updated_at
+`, arg.CursorEpisodeID, arg.UpdatedAt, arg.RequestID, arg.ExpectedRevision))
+}
+
+type InsertRequestExpansionTargetParams struct {
+	RequestID int64
+	EpisodeID int64
+	CreatedAt int64
+}
+
+func (q *Queries) InsertRequestExpansionTarget(ctx context.Context, arg InsertRequestExpansionTargetParams) error {
+	_, err := q.db.ExecContext(ctx, `-- name: InsertRequestExpansionTarget :exec
+INSERT INTO request_expansion_target (request_id, episode_id, created_at) VALUES (?, ?, ?) ON CONFLICT(request_id, episode_id) DO NOTHING
+`, arg.RequestID, arg.EpisodeID, arg.CreatedAt)
+	return err
+}
+
+func (q *Queries) CountRequestExpansionTargets(ctx context.Context, requestID int64) (int64, error) {
+	var n int64
+	err := q.db.QueryRowContext(ctx, `-- name: CountRequestExpansionTargets :one
+SELECT count(*) FROM request_expansion_target WHERE request_id = ?
+`, requestID).Scan(&n)
+	return n, err
+}

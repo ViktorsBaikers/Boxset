@@ -1,0 +1,14 @@
+[
+  {"name": "movie_any_satisfied", "scope": {}, "structured": true, "editionState": "any", "facts": {"known": true, "languages": ["en"], "episodes": []}, "want": true, "reason": "verified_available"},
+  {"name": "audio_match", "scope": {"audio": "en"}, "structured": true, "editionState": "any", "facts": {"known": true, "languages": ["en", "fr"], "episodes": []}, "want": true, "reason": "verified_available"},
+  {"name": "audio_mismatch", "scope": {"audio": "fr"}, "structured": true, "editionState": "any", "facts": {"known": true, "languages": ["en"], "episodes": []}, "want": false, "reason": "incompatible_language"},
+  {"name": "subtitle_mismatch", "scope": {"subtitle": "de"}, "structured": true, "editionState": "any", "facts": {"known": true, "languages": ["en"], "episodes": []}, "want": false, "reason": "incompatible_language"},
+  {"name": "language_unknown_facts", "scope": {"audio": "en"}, "structured": true, "editionState": "any", "facts": {"known": false, "languages": [], "episodes": []}, "want": false, "reason": "publication_facts_unknown"},
+  {"name": "edition_exact_unknown", "scope": {"edition": "Director"}, "structured": true, "editionState": "exact", "facts": {"known": true, "languages": ["en"], "episodes": []}, "want": false, "reason": "publication_facts_unknown"},
+  {"name": "episode_match", "scope": {"season": 1, "episode": 2}, "structured": true, "editionState": "any", "facts": {"known": true, "languages": [], "episodes": [{"season": 1, "number": 2}]}, "want": true, "reason": "verified_available"},
+  {"name": "episode_mismatch", "scope": {"season": 1, "episode": 3}, "structured": true, "editionState": "any", "facts": {"known": true, "languages": [], "episodes": [{"season": 1, "number": 2}]}, "want": false, "reason": "incompatible_episode"},
+  {"name": "season_pack_partial", "scope": {"season": 1}, "structured": true, "editionState": "any", "facts": {"known": true, "languages": [], "episodes": [{"season": 1, "number": 1}]}, "want": true, "reason": "verified_available"},
+  {"name": "season_wrong", "scope": {"season": 2}, "structured": true, "editionState": "any", "facts": {"known": true, "languages": [], "episodes": [{"season": 1, "number": 1}]}, "want": false, "reason": "incompatible_episode"},
+  {"name": "episode_unknown_facts", "scope": {"season": 1, "episode": 1}, "structured": true, "editionState": "any", "facts": {"known": false, "languages": [], "episodes": []}, "want": false, "reason": "publication_facts_unknown"},
+  {"name": "legacy_scope_unstructured", "scope": {}, "structured": false, "editionState": "any", "facts": {"known": true, "languages": ["en"], "episodes": []}, "want": false, "reason": "scope_unstructured"}
+]

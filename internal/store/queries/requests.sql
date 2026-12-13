@@ -55,3 +55,53 @@ INSERT INTO request_policy (id, revision, enabled, max_admissions, window_second
 VALUES (1, 1, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET revision = revision + 1, enabled = excluded.enabled, max_admissions = excluded.max_admissions, window_seconds = excluded.window_seconds
 RETURNING *;
+
+-- name: ListRequestPolicyRules :many
+SELECT * FROM request_policy_rule ORDER BY dimension;
+
+-- name: ListRequestPolicyMembers :many
+SELECT * FROM request_policy_member ORDER BY dimension, ordinal;
+
+-- name: InsertRequestPolicyRule :one
+INSERT INTO request_policy_rule (dimension, revision, enabled, max_admissions, window_seconds)
+VALUES (?, ?, ?, ?, ?) RETURNING *;
+
+-- name: InsertRequestPolicyMember :one
+INSERT INTO request_policy_member (dimension, value, ordinal)
+VALUES (?, ?, ?) RETURNING *;
+
+-- name: DeleteRequestPolicyMembers :exec
+DELETE FROM request_policy_member;
+
+-- name: DeleteRequestPolicyRules :exec
+DELETE FROM request_policy_rule;
+
+-- name: CountPolicyDimensionCharges :one
+SELECT count(*) FROM policy_dimension_charge WHERE dimension = ? AND value = ? AND created_at > ?;
+
+-- name: CountPolicyDimensionChargesForRequest :one
+SELECT count(*) FROM policy_dimension_charge WHERE request_id = ?;
+
+-- name: RecordPolicyDimensionCharge :one
+INSERT INTO policy_dimension_charge (id, revision, dimension, value, request_id, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(request_id, dimension, value) DO NOTHING RETURNING *;
+
+-- name: GetRequestExpansionCursor :one
+SELECT * FROM request_expansion_cursor WHERE request_id = ?;
+
+-- name: InsertRequestExpansionCursor :one
+INSERT INTO request_expansion_cursor (request_id, revision, pinned_season, cursor_episode_id, spent_calls, updated_at)
+VALUES (?, ?, ?, ?, ?, ?) RETURNING *;
+
+-- name: AdvanceRequestExpansionCursor :one
+UPDATE request_expansion_cursor
+SET revision = revision + 1, cursor_episode_id = ?, spent_calls = spent_calls + 1, updated_at = ?
+WHERE request_id = ? AND revision = ? RETURNING *;
+
+-- name: InsertRequestExpansionTarget :exec
+INSERT INTO request_expansion_target (request_id, episode_id, created_at)
+VALUES (?, ?, ?) ON CONFLICT(request_id, episode_id) DO NOTHING;
+
+-- name: CountRequestExpansionTargets :one
+SELECT count(*) FROM request_expansion_target WHERE request_id = ?;

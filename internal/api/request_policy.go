@@ -36,20 +36,32 @@ func requestPolicyOperations(h *handlers) []operation {
 // Configured=false is the unknown state (no row), distinct from an
 // explicitly disabled policy.
 type RequestLimitPolicy struct {
-	Configured    bool  `json:"configured"`
-	Revision      int64 `json:"revision,omitempty"`
-	Enabled       bool  `json:"enabled"`
-	MaxAdmissions int64 `json:"maxAdmissions,omitempty"`
-	WindowSeconds int64 `json:"windowSeconds,omitempty"`
+	Configured    bool                         `json:"configured"`
+	Revision      int64                        `json:"revision,omitempty"`
+	Enabled       bool                         `json:"enabled"`
+	MaxAdmissions int64                        `json:"maxAdmissions,omitempty"`
+	WindowSeconds int64                        `json:"windowSeconds,omitempty"`
+	Rules         []RequestPolicyDimensionRule `json:"rules,omitempty"`
+}
+
+// RequestPolicyDimensionRule is one per-dimension rule as an Admin
+// reads or writes it; Members is the value set the rule limits.
+type RequestPolicyDimensionRule struct {
+	Dimension     string   `json:"dimension" enum:"user,library,quality"`
+	Enabled       bool     `json:"enabled"`
+	MaxAdmissions int64    `json:"maxAdmissions" minimum:"0"`
+	WindowSeconds int64    `json:"windowSeconds" minimum:"1"`
+	Members       []string `json:"members,omitempty"`
 }
 
 // ConfigureRequestPolicyBody replaces the singleton; ExpectedRevision
 // is the revision read (0 only when none exists yet).
 type ConfigureRequestPolicyBody struct {
-	ExpectedRevision int64 `json:"expectedRevision" minimum:"0"`
-	Enabled          bool  `json:"enabled"`
-	MaxAdmissions    int64 `json:"maxAdmissions" minimum:"0"`
-	WindowSeconds    int64 `json:"windowSeconds" minimum:"1"`
+	ExpectedRevision int64                        `json:"expectedRevision" minimum:"0"`
+	Enabled          bool                         `json:"enabled"`
+	MaxAdmissions    int64                        `json:"maxAdmissions" minimum:"0"`
+	WindowSeconds    int64                        `json:"windowSeconds" minimum:"1"`
+	Rules            []RequestPolicyDimensionRule `json:"rules,omitempty"`
 }
 
 type GetRequestPolicyOutput struct{ Body RequestLimitPolicy }
@@ -57,10 +69,28 @@ type ConfigureRequestPolicyInput struct{ Body ConfigureRequestPolicyBody }
 type ConfigureRequestPolicyOutput struct{ Body RequestLimitPolicy }
 
 func requestPolicyOf(p requests.LimitPolicy) RequestLimitPolicy {
-	return RequestLimitPolicy{
+	out := RequestLimitPolicy{
 		Configured: p.Configured, Revision: p.Revision, Enabled: p.Enabled,
 		MaxAdmissions: p.MaxAdmissions, WindowSeconds: p.WindowSeconds,
 	}
+	for _, r := range p.Rules {
+		out.Rules = append(out.Rules, RequestPolicyDimensionRule{
+			Dimension: r.Dimension, Enabled: r.Enabled, MaxAdmissions: r.MaxAdmissions,
+			WindowSeconds: r.WindowSeconds, Members: r.Members,
+		})
+	}
+	return out
+}
+
+func dimensionRulesOf(in []RequestPolicyDimensionRule) []requests.DimensionRule {
+	out := make([]requests.DimensionRule, 0, len(in))
+	for _, r := range in {
+		out = append(out, requests.DimensionRule{
+			Dimension: r.Dimension, Enabled: r.Enabled, MaxAdmissions: r.MaxAdmissions,
+			WindowSeconds: r.WindowSeconds, Members: r.Members,
+		})
+	}
+	return out
 }
 
 func policyProblem(err error) error {
@@ -123,6 +153,7 @@ func (h *handlers) configureRequestPolicy(ctx context.Context, in *ConfigureRequ
 	pol, err := svc.ConfigurePolicy(ctx, actor, requests.ConfigurePolicyInput{
 		ExpectedRevision: in.Body.ExpectedRevision, Enabled: in.Body.Enabled,
 		MaxAdmissions: in.Body.MaxAdmissions, WindowSeconds: in.Body.WindowSeconds,
+		Rules: dimensionRulesOf(in.Body.Rules),
 	})
 	if err != nil {
 		return nil, policyProblem(err)

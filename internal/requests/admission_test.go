@@ -1,8 +1,10 @@
 package requests
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
@@ -187,5 +189,222 @@ func TestHouseholdConfiguredAdmission(t *testing.T) {
 	}
 	if charges != 1 {
 		t.Fatalf("charges after later policy change = %d, want 1 (preserved)", charges)
+	}
+}
+
+func userIDByName(t *testing.T, ctx context.Context, f fixture, name string) int64 {
+	t.Helper()
+	var id int64
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT id FROM "user" WHERE username = ?`, name).Scan(&id)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func dimChargeCount(t *testing.T, ctx context.Context, f fixture, requestID int64) int {
+	t.Helper()
+	var n int
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM policy_dimension_charge WHERE request_id = ?`, requestID).Scan(&n)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func configureWithRules(t *testing.T, ctx context.Context, f fixture, revision int64, rules []DimensionRule) LimitPolicy {
+	t.Helper()
+	p, err := f.svc.ConfigurePolicy(ctx, f.admin, ConfigurePolicyInput{
+		ExpectedRevision: revision, Enabled: true, MaxAdmissions: 100, WindowSeconds: 3600, Rules: rules,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestHouseholdDimensionAdmission proves per-dimension auto
+// admission on the real store: missing policy refuses unknown,
+// disabled singleton refuses auto (manual only), an enabled user
+// rule charges only its member once and limits the next admission,
+// non-members are unrestricted on that dimension, an enabled rule
+// with an empty member set is unrestricted for its dimension, a
+// disabled rule limits nothing, over-256 members refuse, and later
+// policy changes preserve recorded dimension charges.
+func TestHouseholdDimensionAdmission(t *testing.T) {
+	ctx := t.Context()
+
+	// Missing vs disabled singleton for auto admission.
+	f := newFixture(t)
+	created, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-dim-0", Selection: selection(), ScopeText: "movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return EvaluateAutoAdmission(ctx, tx, created.ID) }); !errors.Is(err, ErrLimitPolicyMissing) {
+		t.Fatalf("auto evaluate without policy = %v, want ErrLimitPolicyMissing", err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeAutoAdmission(ctx, tx, created.ID) }); !errors.Is(err, ErrLimitPolicyMissing) {
+		t.Fatalf("auto charge without policy = %v, want ErrLimitPolicyMissing", err)
+	}
+	if _, err := f.svc.ConfigurePolicy(ctx, f.admin, ConfigurePolicyInput{Enabled: false, WindowSeconds: 3600}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return EvaluateAutoAdmission(ctx, tx, created.ID) }); !errors.Is(err, ErrAutoAdmissionDisabled) {
+		t.Fatalf("auto evaluate disabled = %v, want ErrAutoAdmissionDisabled", err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return EvaluateLimit(ctx, tx, created.ID) }); err != nil {
+		t.Fatalf("manual evaluate disabled singleton = %v, want nil (manual only)", err)
+	}
+
+	// Enabled user rule, member scoped.
+	f = newFixture(t)
+	aliceID := userIDByName(t, ctx, f, "alice")
+	p := configureWithRules(t, ctx, f, 0, []DimensionRule{{
+		Dimension: PolicyDimensionUser, Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600,
+		Members: []string{fmt.Sprint(aliceID)},
+	}})
+	if len(p.Rules) != 1 || p.Rules[0].Members[0] != fmt.Sprint(aliceID) {
+		t.Fatalf("configured rules = %+v", p.Rules)
+	}
+	first, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-dim-1", Selection: selection(), ScopeText: "movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeAutoAdmission(ctx, tx, first.ID) }); err != nil {
+			t.Fatalf("auto charge member = %v", err)
+		}
+	}
+	if n := dimChargeCount(t, ctx, f, first.ID); n != 1 {
+		t.Fatalf("member dimension charges = %d, want exactly 1 across replay", n)
+	}
+	second, err := f.svc.Create(ctx, f.alice, CreateInput{
+		RequestID: "alice-dim-2", ScopeText: "movie",
+		Selection: library.RequestSelection{MetadataID: "tmdb:605", Kind: "movie", Name: "Dim Two", SlotKey: "default"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return EvaluateAutoAdmission(ctx, tx, second.ID) }); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("auto evaluate over user dimension = %v, want ErrLimitExceeded", err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeAutoAdmission(ctx, tx, second.ID) }); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("auto charge over user dimension = %v, want ErrLimitExceeded", err)
+	}
+	if n := dimChargeCount(t, ctx, f, second.ID); n != 0 {
+		t.Fatalf("over-dimension charges = %d, want 0", n)
+	}
+	// Non-member bob is unrestricted on the user dimension.
+	bobReq, err := f.svc.Create(ctx, f.bob, CreateInput{
+		RequestID: "bob-dim-1", ScopeText: "movie",
+		Selection: library.RequestSelection{MetadataID: "tmdb:606", Kind: "movie", Name: "Dim Bob", SlotKey: "default"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeAutoAdmission(ctx, tx, bobReq.ID) }); err != nil {
+		t.Fatalf("auto charge non-member = %v", err)
+	}
+	if n := dimChargeCount(t, ctx, f, bobReq.ID); n != 0 {
+		t.Fatalf("non-member dimension charges = %d, want 0", n)
+	}
+	// Later policy change preserves the recorded dimension charge.
+	configureWithRules(t, ctx, f, p.Revision, nil)
+	if n := dimChargeCount(t, ctx, f, first.ID); n != 1 {
+		t.Fatalf("dimension charges after later policy = %d, want 1 preserved", n)
+	}
+
+	// Enabled empty-member quality rule and disabled user rule:
+	// both unrestricted on their dimension.
+	f = newFixture(t)
+	aliceID = userIDByName(t, ctx, f, "alice")
+	configureWithRules(t, ctx, f, 0, []DimensionRule{
+		{Dimension: PolicyDimensionQuality, Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600},
+		{Dimension: PolicyDimensionUser, Enabled: false, MaxAdmissions: 0, WindowSeconds: 3600, Members: []string{fmt.Sprint(aliceID)}},
+	})
+	for i, meta := range []string{"tmdb:607", "tmdb:608"} {
+		req, err := f.svc.Create(ctx, f.alice, CreateInput{
+			RequestID: fmt.Sprintf("alice-dim-empty-%d", i), ScopeText: "movie",
+			Selection: library.RequestSelection{MetadataID: meta, Kind: "movie", Name: "Dim Empty", SlotKey: "default"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeAutoAdmission(ctx, tx, req.ID) }); err != nil {
+			t.Fatalf("auto charge unrestricted dimension %d = %v", i, err)
+		}
+		if n := dimChargeCount(t, ctx, f, req.ID); n != 0 {
+			t.Fatalf("unrestricted dimension charges = %d, want 0", n)
+		}
+	}
+
+	// Library dimension: only titles in the listed library count.
+	f = newFixture(t)
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO library (id, name, default_monitored, default_naming_language, default_search_language, default_profile) VALUES (901, 'dimlib', 1, 'en', 'en', 'any')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	configureWithRules(t, ctx, f, 0, []DimensionRule{{
+		Dimension: PolicyDimensionLibrary, Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600, Members: []string{"901"},
+	}})
+	linkLibrary := func(titleID int64) {
+		if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO library_title (library_id, title_id) VALUES (901, ?)`, titleID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	libFirst, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-dim-lib-1", Selection: selection(), ScopeText: "movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkLibrary(libFirst.TitleID)
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeAutoAdmission(ctx, tx, libFirst.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	if n := dimChargeCount(t, ctx, f, libFirst.ID); n != 1 {
+		t.Fatalf("library dimension charges = %d, want 1", n)
+	}
+	libSecond, err := f.svc.Create(ctx, f.alice, CreateInput{
+		RequestID: "alice-dim-lib-2", ScopeText: "movie",
+		Selection: library.RequestSelection{MetadataID: "tmdb:609", Kind: "movie", Name: "Dim Lib Two", SlotKey: "default"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkLibrary(libSecond.TitleID)
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return EvaluateAutoAdmission(ctx, tx, libSecond.ID) }); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("auto evaluate over library dimension = %v, want ErrLimitExceeded", err)
+	}
+
+	// Malformed rules refuse before any write.
+	f = newFixture(t)
+	many := make([]string, MaxPolicyMembers+1)
+	for i := range many {
+		many[i] = fmt.Sprint(i + 1)
+	}
+	if _, err := f.svc.ConfigurePolicy(ctx, f.admin, ConfigurePolicyInput{
+		Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600,
+		Rules: []DimensionRule{{Dimension: PolicyDimensionUser, Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600, Members: many}},
+	}); !errors.Is(err, ErrPolicyInvalid) {
+		t.Fatalf("257 members = %v, want ErrPolicyInvalid", err)
+	}
+	if _, err := f.svc.ConfigurePolicy(ctx, f.admin, ConfigurePolicyInput{
+		Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600,
+		Rules: []DimensionRule{{Dimension: "bogus", Enabled: true, MaxAdmissions: 1, WindowSeconds: 3600}},
+	}); !errors.Is(err, ErrPolicyInvalid) {
+		t.Fatalf("bogus dimension = %v, want ErrPolicyInvalid", err)
+	}
+	pol, err := f.svc.GetRequestPolicy(ctx, f.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pol.Configured {
+		t.Fatalf("invalid configure wrote a policy: %+v", pol)
 	}
 }

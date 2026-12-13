@@ -107,6 +107,63 @@ func (l *Library) RequestAcquisition(ctx context.Context, req AcquisitionRequest
 	return out, nil
 }
 
+// RequestAcquisitionAttachmentRef is the result of attaching one
+// accepted request scope to its shared acquisition: the one durable
+// acquisition both requesters converged on, and whether this call
+// newly attached the slot. A replay reports the same acquisition and
+// attaches nothing twice.
+type RequestAcquisitionAttachmentRef struct {
+	AcquisitionID int64
+	ClientID      string
+	ReleaseKey    string
+	SlotID        SlotID
+	Attached      bool
+	Created       bool
+}
+
+// AttachRequestAcquisition attaches slots to the one acquisition of
+// (ClientID, ReleaseKey) inside the caller's transaction and reports
+// the attachment for req's single slot scope. It is the transactional
+// form of RequestAcquisition: a fulfillment that attaches a second
+// compatible requester converges on the first requester's acquisition
+// row instead of minting a second one. Eligibility and pause rules
+// are exactly RequestAcquisition's.
+func (l *Library) AttachRequestAcquisition(ctx context.Context, tx *sql.Tx, req AcquisitionRequest) (RequestAcquisitionAttachmentRef, error) {
+	if tx == nil {
+		return RequestAcquisitionAttachmentRef{}, fmt.Errorf("%w: transaction", ErrInvalidInput)
+	}
+	if err := req.validate(); err != nil {
+		return RequestAcquisitionAttachmentRef{}, err
+	}
+	out, err := requestAcquisition(ctx, tx, req)
+	if err != nil {
+		return RequestAcquisitionAttachmentRef{}, err
+	}
+	ref := RequestAcquisitionAttachmentRef{
+		AcquisitionID: out.AcquisitionID, ClientID: req.ClientID,
+		ReleaseKey: req.ReleaseKey, Created: out.Created,
+	}
+	if len(req.Slots) > 0 {
+		ref.SlotID = req.Slots[0]
+		for _, id := range out.Attached {
+			if containsSlot(req.Slots, id) {
+				ref.Attached = true
+				break
+			}
+		}
+	}
+	return ref, nil
+}
+
+func containsSlot(slots []SlotID, id SlotID) bool {
+	for _, s := range slots {
+		if s == id {
+			return true
+		}
+	}
+	return false
+}
+
 // requestAcquisition is RequestAcquisition inside the caller's transaction.
 // Every slot is loaded before the first write; each is then evaluated for a
 // pause. Only eligible slots attach, and no acquisition row is made when none is.
