@@ -28,7 +28,7 @@ func TestInteropMigrationApplyReopen(t *testing.T) {
 	}
 	hashes := storedHashes(t, path)
 	last := hashes[len(hashes)-1]
-	if want := "50|" + fileSHA(t, "migrations/00050_compat_indexer_membership.sql"); last != want {
+	if want := "51|" + fileSHA(t, "migrations/00051_recovery_choice.sql"); last != want {
 		t.Fatalf("last stored hash = %q, want %q (all: %v)", last, want, hashes)
 	}
 	if got := gooseVersions(t, path); !strings.Contains(got, ",40") && !strings.HasPrefix(got, "40,") && got != "40" {
@@ -58,7 +58,7 @@ func TestInteropMigrationPreservation(t *testing.T) {
 	}
 	prior := fstest.MapFS{}
 	for _, name := range all {
-		if name == "00040_interop.sql" || name == "00041_handoff_fk_fixup.sql" || name == "00042_everyday.sql" || name == "00043_household.sql" || name == "00044_request_decision.sql" || name == "00045_calendar_feed.sql" || name == "00046_policy_dimensions.sql" || name == "00047_compat_contract.sql" || name == "00048_request_cancel.sql" || name == "00049_request_symptom.sql" || name == "00050_compat_indexer_membership.sql" {
+		if name == "00040_interop.sql" || name == "00041_handoff_fk_fixup.sql" || name == "00042_everyday.sql" || name == "00043_household.sql" || name == "00044_request_decision.sql" || name == "00045_calendar_feed.sql" || name == "00046_policy_dimensions.sql" || name == "00047_compat_contract.sql" || name == "00048_request_cancel.sql" || name == "00049_request_symptom.sql" || name == "00050_compat_indexer_membership.sql" || name == "00051_recovery_choice.sql" {
 			continue
 		}
 		body, err := fs.ReadFile(src, name)
@@ -76,14 +76,14 @@ func TestInteropMigrationPreservation(t *testing.T) {
 		`INSERT INTO title (id, metadata_id, kind, name) VALUES (1, 'tmdb:1', 'movie', 'Kept Title')`,
 	)
 	before := rawRows(t, path, `SELECT id, metadata_id, kind, name FROM title ORDER BY id`)
-	// Apply 00040 through 00050 behind the backup hook shape production uses.
+	// Apply 00040 through 00051 behind the backup hook shape production uses.
 	var pending []Pending
 	closeIt(t, mustOpenSet(t, path, Options{BeforeMigrate: func(_ context.Context, p Pending) error {
 		pending = append(pending, p)
 		return nil
 	}}, mustSub(t)))
-	if len(pending) != 1 || pending[0].To != 50 {
-		t.Fatalf("preservation pending = %+v, want one apply to 50", pending)
+	if len(pending) != 1 || pending[0].To != 51 {
+		t.Fatalf("preservation pending = %+v, want one apply to 51", pending)
 	}
 	after := rawRows(t, path, `SELECT id, metadata_id, kind, name FROM title ORDER BY id`)
 	if !slices.Equal(before, after) {

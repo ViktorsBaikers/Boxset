@@ -165,14 +165,37 @@ func TestHouseholdHistoricalScope(t *testing.T) {
 	}
 	// Choosing changed no request row: the open request is still open
 	// and readable by its owner, exactly its original accepted scope.
+	// The choice itself is durable, though: a fresh Service over the
+	// same store presents the persisted effective scope, with the open
+	// request excluded by the owner's choice.
 	again, err := f.svc.GetHouseholdRecovery(ctx, adminNow, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bucketIDs(again.Checked)[open.ID] {
-		t.Fatalf("after choice checked = %v, want open request still checked", bucketIDs(again.Checked))
+	if !bucketIDs(again.Excluded)[open.ID] || bucketIDs(again.Checked)[open.ID] {
+		t.Fatalf("after choice excluded = %v, want open request excluded by persisted choice", bucketIDs(again.Excluded))
 	}
-	if _, err := f.svc.Get(ctx, aliceNow, open.ID); err != nil {
+	reloaded, err := New(f.db, authority{}).GetHouseholdRecovery(ctx, adminNow, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.RestoreEpoch != 2 || !bucketIDs(reloaded.Excluded)[open.ID] || !bucketIDs(reloaded.Unknown)[orphan.ID] {
+		t.Fatalf("reloaded scope = epoch %d checked=%v excluded=%v unknown=%v, want persisted epoch-2 choice",
+			reloaded.RestoreEpoch, bucketIDs(reloaded.Checked), bucketIDs(reloaded.Excluded), bucketIDs(reloaded.Unknown))
+	}
+	// The persisted choice is fenced by its epoch: after the epoch
+	// advances, the epoch-2 choice no longer applies and the plain
+	// current-world classification returns.
+	bumpEpoch(3)
+	adminLater := relogin("owner", "correct horse battery")
+	later, err := f.svc.GetHouseholdRecovery(ctx, adminLater, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bucketIDs(later.Checked)[open.ID] {
+		t.Fatalf("epoch-3 checked = %v, want open request checked again (epoch-2 choice fenced out)", bucketIDs(later.Checked))
+	}
+	if _, err := f.svc.Get(ctx, relogin("alice", "alice-password-1"), open.ID); err != nil {
 		t.Fatalf("open request after choice: %v", err)
 	}
 }

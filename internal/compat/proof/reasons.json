@@ -18,6 +18,10 @@
     {"code": "compat_config_invalid", "boundary": "config scope or durable location empty or oversize, no declared managed fields, unbounded reapply bound, or fields not a JSON object; refusal creates nothing"},
     {"code": "compat_config_unknown", "boundary": "no compat_config_scope row owns the scope; a read or preview never invents one"},
     {"code": "compat_config_conflict", "boundary": "identical reapplies of the accepted managed baseline spent the finite configured bound; visible conflict retains accepted intent, no guessed external winner"},
-    {"code": "compat_config_stopped", "boundary": "further reapply after conflict stops affected new writes for the scope; retained accepted intent stays until a genuinely changed managed baseline"}
+    {"code": "compat_config_stopped", "boundary": "further reapply after conflict stops affected new writes for the scope; retained accepted intent stays until a genuinely changed managed baseline"},
+    {"code": "compat_import_invalid", "boundary": "import scope/operation/file identity empty or oversize, path not canonical relative, root or size malformed, duplicate file, or provenance presented at the wrong level; refusal creates nothing and has no file effect"},
+    {"code": "compat_import_slot_unknown", "boundary": "no slot row carries the per-file slot identity; refusal creates nothing and has no file effect"},
+    {"code": "compat_import_confirmation_missing", "boundary": "explicitly untracked import presented without its preview confirmation; no client identity or acquisition is invented"},
+    {"code": "compat_import_failed", "boundary": "canonical import refused one file after its operation row was accepted; earlier per-file receipts stay, the failed file and operation record the reason"}
   ]
 }

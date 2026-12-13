@@ -2,8 +2,12 @@ package requests
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
@@ -137,11 +141,107 @@ func recoveryLimit(limit int64) int64 {
 	return limit
 }
 
+// recoveryPartition is the persisted effective partition of one
+// durable choice: the request ids in each bucket, in scope order.
+type recoveryPartition struct {
+	Checked  []int64 `json:"checked"`
+	Excluded []int64 `json:"excluded"`
+	Unknown  []int64 `json:"unknown"`
+}
+
+func recoveryPartitionDigest(epoch, actorID int64, partitionJSON string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%d\x00%s", epoch, actorID, partitionJSON)))
+	return hex.EncodeToString(sum[:])
+}
+
+func recoveryItemIDs(items []RecoveryItem) []int64 {
+	ids := make([]int64, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
+	}
+	return ids
+}
+
+func recoveryPartitionOf(scope RecoveryScope) recoveryPartition {
+	return recoveryPartition{
+		Checked:  recoveryItemIDs(scope.Checked),
+		Excluded: recoveryItemIDs(scope.Excluded),
+		Unknown:  recoveryItemIDs(scope.Unknown),
+	}
+}
+
+// applyRecoveryPartition overlays a persisted choice on the
+// current-world classification. Facts of the current world still
+// bind: an unknown item is never promoted and a terminal decision
+// is never revived, whatever the stored partition says, and ids the
+// partition does not cover (created after the choice, or beyond the
+// presented limit) keep their current bucket.
+func applyRecoveryPartition(scope RecoveryScope, p recoveryPartition) RecoveryScope {
+	chosen := make(map[int64]string, len(p.Checked)+len(p.Excluded)+len(p.Unknown))
+	for _, id := range p.Checked {
+		chosen[id] = RecoveryChecked
+	}
+	for _, id := range p.Excluded {
+		chosen[id] = RecoveryExcluded
+	}
+	for _, id := range p.Unknown {
+		chosen[id] = RecoveryUnknown
+	}
+	out := RecoveryScope{
+		RestoreEpoch: scope.RestoreEpoch, Mode: scope.Mode,
+		Checked: []RecoveryItem{}, Excluded: []RecoveryItem{}, Unknown: []RecoveryItem{},
+	}
+	for _, items := range [][]RecoveryItem{scope.Checked, scope.Excluded, scope.Unknown} {
+		for _, item := range items {
+			bucket := item.Bucket
+			if picked, ok := chosen[item.ID]; ok &&
+				(item.Bucket != RecoveryUnknown || picked == RecoveryUnknown) &&
+				(item.Bucket != RecoveryExcluded || picked == RecoveryExcluded) {
+				bucket = picked
+			}
+			item.Bucket = bucket
+			switch bucket {
+			case RecoveryChecked:
+				out.Checked = append(out.Checked, item)
+			case RecoveryExcluded:
+				out.Excluded = append(out.Excluded, item)
+			default:
+				out.Unknown = append(out.Unknown, item)
+			}
+		}
+	}
+	return out
+}
+
+// persistedScope returns scope overlaid with the latest durable
+// choice for its epoch, when one exists and its digest still
+// verifies. A missing or unverifiable choice leaves the plain
+// current-world classification untouched.
+func persistedScope(ctx context.Context, q *storedb.Queries, scope RecoveryScope) (RecoveryScope, error) {
+	row, err := q.GetLatestRecoveryChoice(ctx, scope.RestoreEpoch)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return scope, nil
+		}
+		return RecoveryScope{}, err
+	}
+	if row.PartitionDigest != recoveryPartitionDigest(row.RestoreEpoch, row.ActorID, row.PartitionJSON) {
+		return scope, nil
+	}
+	var p recoveryPartition
+	if err := json.Unmarshal([]byte(row.PartitionJSON), &p); err != nil {
+		return scope, nil
+	}
+	return applyRecoveryPartition(scope, p), nil
+}
+
 // GetHouseholdRecovery returns the current dated recovery scope to a
 // caller holding system:recover, rechecked against current authority.
 // Reading it changes nothing: an ordinary restart reconciles the same
 // accepted work with no repeated grant, and a historical restore
 // presents this scope for owner choice instead of resuming silently.
+// When the owner has already chosen under the current epoch, the
+// durable choice is the effective scope presented here.
 func (s *Service) GetHouseholdRecovery(ctx context.Context, actor auth.Actor, limit int64) (RecoveryScope, error) {
 	var out RecoveryScope
 	err := s.db.Read(ctx, func(tx *sql.Tx) error {
@@ -149,8 +249,11 @@ func (s *Service) GetHouseholdRecovery(ctx context.Context, actor auth.Actor, li
 		if _, _, err := userIDOf(ctx, actor, q, auth.RightSystemRecover, s.now().UTC(), s.current); err != nil {
 			return err
 		}
-		var err error
-		out, err = recoveryScope(ctx, tx, recoveryLimit(limit))
+		scope, err := recoveryScope(ctx, tx, recoveryLimit(limit))
+		if err != nil {
+			return err
+		}
+		out, err = persistedScope(ctx, q, scope)
 		return err
 	})
 	if err != nil {
@@ -160,21 +263,24 @@ func (s *Service) GetHouseholdRecovery(ctx context.Context, actor auth.Actor, li
 }
 
 // ChooseHouseholdRecovery validates the owner's dated choice against
-// the current epoch and current-world classification, and returns the
-// effective scope. The choice is fenced: a stale epoch conflicts, the
-// partition must cover the presented scope exactly once, an unknown
-// item may not be promoted to checked, and a terminal decision may
-// not be revived. Choosing persists no grant and resumes no work —
-// checked needs keep exactly their original accepted scope, and no
-// new acquisition follows from this call.
+// the current epoch and current-world classification, persists it as
+// one append-only durable row, and returns the effective scope. The
+// latest choice under an epoch wins. The choice is fenced: a stale
+// epoch conflicts, the partition must cover the presented scope
+// exactly once, an unknown item may not be promoted to checked, and
+// a terminal decision may not be revived. Choosing persists no grant
+// and resumes no work — checked needs keep exactly their original
+// accepted scope, and no new acquisition follows from this call.
 func (s *Service) ChooseHouseholdRecovery(ctx context.Context, actor auth.Actor, in RecoveryChoice) (RecoveryScope, error) {
 	if in.RestoreEpoch < 1 || len(in.CheckedIDs) > 500 || len(in.ExcludedIDs) > 500 || len(in.UnknownIDs) > 500 {
 		return RecoveryScope{}, ErrRecoveryInvalid
 	}
 	var out RecoveryScope
-	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+	err := s.db.Write(ctx, func(tx *sql.Tx) error {
 		q := storedb.New(tx)
-		if _, _, err := userIDOf(ctx, actor, q, auth.RightSystemRecover, s.now().UTC(), s.current); err != nil {
+		now := s.now().UTC()
+		actorID, _, err := userIDOf(ctx, actor, q, auth.RightSystemRecover, now, s.current)
+		if err != nil {
 			return err
 		}
 		scope, err := recoveryScope(ctx, tx, 500)
@@ -242,7 +348,21 @@ func (s *Service) ChooseHouseholdRecovery(ctx context.Context, actor auth.Actor,
 		if len(chosen) != 0 {
 			return ErrRecoveryInvalid
 		}
-		return nil
+		partitionJSON, err := json.Marshal(recoveryPartitionOf(out))
+		if err != nil {
+			return err
+		}
+		var choiceID int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0)+1 FROM recovery_choice`).Scan(&choiceID); err != nil {
+			return err
+		}
+		_, err = q.InsertRecoveryChoice(ctx, storedb.InsertRecoveryChoiceParams{
+			ID: choiceID, Revision: 1, RestoreEpoch: out.RestoreEpoch, ActorID: actorID,
+			PartitionJSON:   string(partitionJSON),
+			PartitionDigest: recoveryPartitionDigest(out.RestoreEpoch, actorID, string(partitionJSON)),
+			CreatedAt:       now.Unix(),
+		})
+		return err
 	})
 	if err != nil {
 		return RecoveryScope{}, err

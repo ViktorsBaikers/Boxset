@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import {
 		ApiError,
@@ -121,9 +122,12 @@
 			<span class="text-title">{m.household_recovery_checked()}</span>
 			{#each data.checked as item (item.id)}
 				<div class="flex flex-wrap items-center gap-2">
-					<p class="text-data text-ink-muted">
+					<a
+						class="text-data text-ink-muted underline"
+						href={resolve('/requests/[id]', { id: String(item.id) })}
+					>
 						#{item.id} · {item.status} · {day(item.createdAt)}
-					</p>
+					</a>
 					<Button onclick={() => toggle(item.id)} disabled={save.isPending}>
 						{isMoved(item.id)
 							? m.household_recovery_include_action()
@@ -136,23 +140,32 @@
 		<section class="flex flex-col gap-3" aria-label={m.household_recovery_excluded()}>
 			<span class="text-title">{m.household_recovery_excluded()}</span>
 			{#each data.excluded as item (item.id)}
-				<p class="text-data text-ink-muted">
+				<a
+					class="text-data text-ink-muted underline"
+					href={resolve('/requests/[id]', { id: String(item.id) })}
+				>
 					#{item.id} · {item.status} · {day(item.createdAt)}
-				</p>
+				</a>
 			{/each}
 			{#each data.checked.filter((i: RecoveryItem) => isMoved(i.id)) as item (item.id)}
-				<p class="text-data text-ink-muted">
+				<a
+					class="text-data text-ink-muted underline"
+					href={resolve('/requests/[id]', { id: String(item.id) })}
+				>
 					#{item.id} · {item.status} · {day(item.createdAt)}
-				</p>
+				</a>
 			{/each}
 		</section>
 
 		<section class="flex flex-col gap-3" aria-label={m.household_recovery_unknown()}>
 			<span class="text-title">{m.household_recovery_unknown()}</span>
 			{#each data.unknown as item (item.id)}
-				<p class="text-data text-ink-muted">
+				<a
+					class="text-data text-ink-muted underline"
+					href={resolve('/requests/[id]', { id: String(item.id) })}
+				>
 					#{item.id} · {item.status} · {day(item.createdAt)}
-				</p>
+				</a>
 			{/each}
 		</section>
 

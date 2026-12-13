@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
 	import {
@@ -60,6 +61,30 @@
 		return m.requests_error();
 	});
 
+	// Detail return: the clicked request id (never private content) is
+	// remembered for this tab only, and focus lands back on that row's
+	// link once the same list repaint proves it still exists.
+	const returnKey = 'household-request-return';
+	$effect(() => {
+		if (!mine.data || mine.data.items.length === 0) return;
+		let saved: string | null = null;
+		try {
+			saved = sessionStorage.getItem(returnKey);
+		} catch {
+			return;
+		}
+		if (!saved || !/^\d+$/.test(saved)) return;
+		void (async () => {
+			await tick();
+			try {
+				sessionStorage.removeItem(returnKey);
+			} catch {
+				/* storage unavailable: focus simply stays put */
+			}
+			if (document.activeElement && document.activeElement !== document.body) return;
+			document.querySelector<HTMLAnchorElement>(`a[data-request-id="${saved}"]`)?.focus();
+		})();
+	});
 	let metadataId = $state('');
 	let name = $state('');
 	let kind = $state<'movie' | 'series'>('movie');
@@ -138,6 +163,14 @@
 					<li class="flex flex-col gap-1">
 						<a
 							class="text-control text-ink underline"
+							data-request-id={request.id}
+							onclick={() => {
+								try {
+									sessionStorage.setItem(returnKey, String(request.id));
+								} catch {
+									/* return focus is best-effort */
+								}
+							}}
 							href={resolve('/requests/[id]', { id: String(request.id) })}
 						>
 							<RequestReview {request} />

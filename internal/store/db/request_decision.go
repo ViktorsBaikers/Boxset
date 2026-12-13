@@ -401,3 +401,50 @@ SELECT count(*) FROM request_expansion_target WHERE request_id = ?
 `, requestID).Scan(&n)
 	return n, err
 }
+
+// HouseholdRecoveryChoice is one append-only durable recovery
+// choice (00051): the effective partition the owner picked under
+// one restore epoch, digested over epoch, actor and partition.
+type HouseholdRecoveryChoice struct {
+	ID              int64
+	Revision        int64
+	RestoreEpoch    int64
+	ActorID         int64
+	PartitionJSON   string
+	PartitionDigest string
+	CreatedAt       int64
+}
+
+const insertRecoveryChoice = `-- name: InsertRecoveryChoice :one
+INSERT INTO recovery_choice (id, revision, restore_epoch, actor_id, partition_json, partition_digest, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id, revision, restore_epoch, actor_id, partition_json, partition_digest, created_at
+`
+
+type InsertRecoveryChoiceParams struct {
+	ID              int64
+	Revision        int64
+	RestoreEpoch    int64
+	ActorID         int64
+	PartitionJSON   string
+	PartitionDigest string
+	CreatedAt       int64
+}
+
+func scanHouseholdRecoveryChoice(row interface{ Scan(...any) error }) (HouseholdRecoveryChoice, error) {
+	var c HouseholdRecoveryChoice
+	err := row.Scan(&c.ID, &c.Revision, &c.RestoreEpoch, &c.ActorID, &c.PartitionJSON, &c.PartitionDigest, &c.CreatedAt)
+	return c, err
+}
+
+func (q *Queries) InsertRecoveryChoice(ctx context.Context, arg InsertRecoveryChoiceParams) (HouseholdRecoveryChoice, error) {
+	return scanHouseholdRecoveryChoice(q.db.QueryRowContext(ctx, insertRecoveryChoice,
+		arg.ID, arg.Revision, arg.RestoreEpoch, arg.ActorID, arg.PartitionJSON, arg.PartitionDigest, arg.CreatedAt))
+}
+
+const getLatestRecoveryChoice = `-- name: GetLatestRecoveryChoice :one
+SELECT id, revision, restore_epoch, actor_id, partition_json, partition_digest, created_at FROM recovery_choice WHERE restore_epoch = ? ORDER BY id DESC LIMIT 1
+`
+
+func (q *Queries) GetLatestRecoveryChoice(ctx context.Context, restoreEpoch int64) (HouseholdRecoveryChoice, error) {
+	return scanHouseholdRecoveryChoice(q.db.QueryRowContext(ctx, getLatestRecoveryChoice, restoreEpoch))
+}

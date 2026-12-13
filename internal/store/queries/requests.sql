@@ -147,3 +147,10 @@ SELECT * FROM request_symptom_history WHERE symptom_id = ? ORDER BY id;
 
 -- name: GetRequestSymptomHistoryByClient :one
 SELECT * FROM request_symptom_history WHERE actor_id = ? AND client_request_id = ?;
+
+-- name: InsertRecoveryChoice :one
+INSERT INTO recovery_choice (id, revision, restore_epoch, actor_id, partition_json, partition_digest, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *;
+
+-- name: GetLatestRecoveryChoice :one
+SELECT * FROM recovery_choice WHERE restore_epoch = ? ORDER BY id DESC LIMIT 1;
