@@ -353,6 +353,19 @@ export async function decideRequest(id: number, input: DecisionBody): Promise<Re
 	throw failure(result.response, result.error);
 }
 
+export async function cancelRequest(id: number): Promise<Request> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/requests/{id}/cancel', {
+			params: { path: { id } }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type RequestLimitPolicy = components['schemas']['RequestLimitPolicy'];
 export type ConfigureRequestPolicyBody = components['schemas']['ConfigureRequestPolicyBody'];
 

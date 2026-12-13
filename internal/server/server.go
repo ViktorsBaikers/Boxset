@@ -526,6 +526,15 @@ func (s *Server) ListRequests(ctx context.Context, actor auth.Actor, limit int64
 	return svc.List(ctx, actor, limit)
 }
 
+// CancelRequest is the cancel-request operation's service delegate.
+func (s *Server) CancelRequest(ctx context.Context, actor auth.Actor, id int64) (requests.Detail, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.Detail{}, err
+	}
+	return svc.Cancel(ctx, actor, id)
+}
+
 // DecideRequest is the manual-decision operation's service delegate.
 func (s *Server) DecideRequest(ctx context.Context, actor auth.Actor, in requests.DecideInput) (requests.Detail, error) {
 	svc, err := s.requests()

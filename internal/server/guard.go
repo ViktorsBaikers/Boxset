@@ -12,6 +12,7 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/compat"
 	"github.com/ViktorsBaikers/Boxset/internal/redact"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
 )
@@ -174,7 +175,8 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, mux *http.ServeMux
 	r = next
 
 	identity, authenticated := auth.SessionFrom(r.Context())
-	keyAuthorized := authenticated && identity.Credential == "key" && (route.Right == "" || p.Has(route.Right))
+	_, compatExplicit := compat.AuthorityFrom(r.Context())
+	keyAuthorized := authenticated && (identity.Credential == "key" || compatExplicit) && (route.Right == "" || p.Has(route.Right))
 	if unsafeMethod(r.Method) {
 		if keyAuthorized && r.Method == http.MethodDelete && route.Pattern == "DELETE /api/v1/session" {
 			api.WriteProblem(w, api.NewProblem(403, "cookie_required"), nil)
@@ -301,7 +303,13 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, b *Backend
 		}
 		defer release()
 		r = lookup
-		if values, explicitKey := r.Header["X-Api-Key"]; explicitKey {
+		if records := s.compatRecords(r); len(records) > 0 {
+			var ok bool
+			p, r, ref, ok = s.authenticateCompat(w, r, b, records)
+			if !ok {
+				return p, r, false
+			}
+		} else if values, explicitKey := r.Header["X-Api-Key"]; explicitKey {
 			if len(values) != 1 {
 				api.WriteProblem(w, api.NewProblem(401, "credential_invalid"), nil)
 				return p, r, false
@@ -431,7 +439,11 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, b *Backend
 		// The lookup is over: the route is served on the context the request arrived
 		// with, carrying the identity and the provenance one of the three branches
 		// above just resolved.
+		compatAuth, hasCompat := compat.AuthorityFrom(r.Context())
 		r = identityOn(arrived, r)
+		if hasCompat {
+			r = r.WithContext(compat.WithAuthority(r.Context(), compatAuth))
+		}
 		r = r.WithContext(auth.WithCredentialRef(r.Context(), ref))
 	}
 	return p, r, true

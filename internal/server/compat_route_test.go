@@ -45,16 +45,17 @@ func TestCompatAC005BaseAndRouteBoundary(t *testing.T) {
 		notShell(t, "recorded compat route", w)
 		_ = in
 	}
-	// With current authority the recorded route answers the blocked
-	// refusal (HZN-001), and the native refusal still protects
-	// native routes carrying a query secret.
+	// An invalid explicit compatibility key with a valid cookie is a
+	// terminal 401 credential_invalid (AC-004): no cookie fallback,
+	// so dispatch is never reached. The native refusal still
+	// protects native routes carrying a query secret.
 	for _, base := range []string{"", "/media"} {
 		in, cookie := signedIn(t, base)
 		w := request(in.h, "GET", base+"/api/v3/system/status?apikey=x", "", "Cookie", cookie.Name+"="+cookie.Value)
-		if w.Code != http.StatusServiceUnavailable || code(t, w) != "compat_wire_blocked" {
-			t.Errorf("base %q authorized recorded route = %d %q, want 503 compat_wire_blocked", base, w.Code, w.Body.String())
+		if w.Code != http.StatusUnauthorized || code(t, w) != "credential_invalid" {
+			t.Errorf("base %q invalid compat key with valid cookie = %d %q, want 401 credential_invalid (no cookie fallback)", base, w.Code, w.Body.String())
 		}
-		notShell(t, "blocked compat route", w)
+		notShell(t, "invalid compat key with cookie", w)
 		if got := w.Header().Get("X-Application-Version"); got != "" {
 			t.Errorf("base %q blocked route advertised version %q before HZN-001 closes", base, got)
 		}

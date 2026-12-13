@@ -23,7 +23,9 @@
 				? m.request_status_approved()
 				: request.status === 'denied'
 					? m.request_status_denied()
-					: m.request_status_requested()
+					: request.status === 'cancelled'
+						? m.request_status_cancelled()
+						: m.request_status_requested()
 	);
 	const decided = $derived(request.decision === 'approved' || request.decision === 'denied');
 </script>
@@ -34,6 +36,8 @@
 		{#if decided}
 			{statusLine}{#if request.decisionNote}
 				· {request.decisionNote}{/if}
+		{:else if request.status === 'cancelled'}
+			{statusLine}
 		{:else}
 			{statusLine} · {m.request_reason_awaiting()}
 		{/if}

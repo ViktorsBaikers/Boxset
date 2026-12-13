@@ -17,6 +17,8 @@
 				return { mark: '●', text: m.request_fulfillment_approved() };
 			case 'denied':
 				return { mark: '✕', text: m.request_status_denied() };
+			case 'cancelled':
+				return { mark: '⊘', text: m.request_status_cancelled() };
 			case 'awaiting_approval':
 				return { mark: '◐', text: m.request_status_awaiting() };
 			default:

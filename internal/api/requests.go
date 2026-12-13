@@ -20,6 +20,7 @@ type RequestService interface {
 	GetRequest(context.Context, auth.Actor, int64) (requests.Detail, error)
 	ListRequests(context.Context, auth.Actor, int64) ([]requests.Detail, error)
 	DecideRequest(context.Context, auth.Actor, requests.DecideInput) (requests.Detail, error)
+	CancelRequest(context.Context, auth.Actor, int64) (requests.Detail, error)
 }
 
 func requestOperations(h *handlers) []operation {
@@ -43,6 +44,11 @@ func requestOperations(h *handlers) []operation {
 			op:       huma.Operation{OperationID: "getRequest", Method: http.MethodGet, Path: Prefix + "/requests/{id}", Summary: "Read one own request", Tags: []string{"requests"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getRequest) }, class: ClassPrincipal, right: auth.RightRequestsReadOwn,
 			errors: map[int][]string{401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"request_not_found"}, 503: {"draining", "recovering"}},
+		},
+		{
+			op:       huma.Operation{OperationID: "cancelRequest", Method: http.MethodPost, Path: Prefix + "/requests/{id}/cancel", Summary: "Cancel own request", Tags: []string{"requests"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.cancelRequest) }, class: ClassPrincipal, right: auth.RightRequestsWriteOwn,
+			errors: map[int][]string{401: {"unauthenticated", "credential_invalid"}, 403: {"forbidden"}, 404: {"request_not_found"}, 409: {"request_conflict"}, 422: {"validation_failed"}, 503: {"draining", "recovering"}},
 		},
 	}
 }
@@ -81,12 +87,17 @@ type RequestGetInput struct {
 }
 type RequestGetOutput struct{ Body Request }
 
+type RequestCancelInput struct {
+	ID int64 `path:"id" minimum:"1"`
+}
+type RequestCancelOutput struct{ Body Request }
+
 type Request struct {
 	ID               int64  `json:"id"`
 	Revision         int64  `json:"revision"`
 	TitleID          int64  `json:"titleId"`
 	SlotID           int64  `json:"slotId"`
-	Status           string `json:"status" enum:"requested,awaiting_approval,approved,denied"`
+	Status           string `json:"status" enum:"requested,awaiting_approval,approved,denied,cancelled"`
 	Reason           string `json:"reason"`
 	ScopeText        string `json:"scopeText"`
 	Season           *int   `json:"season,omitempty"`
@@ -98,7 +109,7 @@ type Request struct {
 	Linked           string `json:"linked,omitempty" enum:"created,joined"`
 	Decision         string `json:"decision,omitempty" enum:"approved,denied"`
 	Available        bool   `json:"available"`
-	Fulfillment      string `json:"fulfillment,omitempty" enum:"requested,awaiting_approval,approved,denied,available"`
+	Fulfillment      string `json:"fulfillment,omitempty" enum:"requested,awaiting_approval,approved,denied,cancelled,available"`
 	DecisionNote     string `json:"decisionNote,omitempty"`
 	Notification     string `json:"notification,omitempty" enum:"pending,uncertain,exhausted,withheld,delivered"`
 	CreatedAt        int64  `json:"createdAt"`
@@ -283,4 +294,27 @@ func (h *handlers) getRequest(ctx context.Context, in *RequestGetInput) (*Reques
 		body.Notification = outcome
 	}
 	return &RequestGetOutput{Body: body}, nil
+}
+
+func (h *handlers) cancelRequest(ctx context.Context, in *RequestCancelInput) (*RequestCancelOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(401, "unauthenticated")
+	}
+	if !p.Has(auth.RightRequestsWriteOwn) {
+		return nil, NewProblem(403, "forbidden")
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return nil, NewProblem(401, "credential_invalid")
+	}
+	svc, err := h.requestSvc()
+	if err != nil {
+		return nil, err
+	}
+	d, err := svc.CancelRequest(ctx, actor, in.ID)
+	if err != nil {
+		return nil, requestProblem(err)
+	}
+	return &RequestCancelOutput{Body: requestOf(d)}, nil
 }

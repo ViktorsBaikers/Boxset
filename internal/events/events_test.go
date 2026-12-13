@@ -355,6 +355,12 @@ func (s *eventService) InteropConnections(context.Context, auth.Actor, interop.P
 func (s *eventService) InteropPreview(context.Context, auth.Actor, interop.SelectionInput) (interop.ImportReport, error) {
 	return interop.ImportReport{}, errors.New("unused")
 }
+func (s *eventService) CreateCompatKey(context.Context, string, string) (api.CompatKeyCreated, error) {
+	return api.CompatKeyCreated{}, errors.New("unused")
+}
+func (s *eventService) RevokeCompatKey(context.Context, int64) (bool, error) {
+	return false, errors.New("unused")
+}
 
 // frame is one decoded server-sent frame.
 type frame struct {

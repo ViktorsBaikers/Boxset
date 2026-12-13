@@ -51,7 +51,7 @@ func (s *Service) Resolve(method, path string) []Record {
 // by exact route/method happens before the native query-secret
 // refusal; unknown paths never qualify.
 func (s *Service) QuerySecretAllowed(method, path string) bool {
-	for _, rec := range s.Resolve(method, path) {
+	for _, rec := range s.ResolveRequest(method, path) {
 		if rec.QuerySecret {
 			return true
 		}

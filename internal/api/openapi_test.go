@@ -737,6 +737,9 @@ var expected = map[string]struct {
 	"GET /api/v1/requests/{id}": {ClassPrincipal, auth.RightRequestsReadOwn, "200", map[string][]string{
 		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"POST /api/v1/requests/{id}/cancel": {ClassPrincipal, auth.RightRequestsWriteOwn, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "409": {"request_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"POST /api/v1/requests/{id}/decision": {ClassPrincipal, auth.RightRequestsApprove, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"request_not_found"}, "409": {"request_decision_conflict", "request_limit_policy_missing", "request_limit_exceeded"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
@@ -745,6 +748,12 @@ var expected = map[string]struct {
 	}},
 	"PATCH /api/v1/settings/request-policy": {ClassPrincipal, auth.RightRequestsApprove, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"request_policy_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/compat-keys": {ClassPrincipal, auth.RightKeysManage, "201", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"DELETE /api/v1/compat-keys/{id}": {ClassPrincipal, auth.RightKeysManage, "204", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"}, "404": {"compat_key_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 }
 
@@ -950,6 +959,13 @@ func (f fakeService) InteropConnections(context.Context, auth.Actor, interop.Pag
 }
 func (f fakeService) InteropPreview(context.Context, auth.Actor, interop.SelectionInput) (interop.ImportReport, error) {
 	return interop.ImportReport{ID: "1", Revision: "2", Phase: "preview", Completeness: "complete", Issues: []interop.ImportIssue{}}, f.err
+}
+
+func (f fakeService) CreateCompatKey(context.Context, string, string) (CompatKeyCreated, error) {
+	return CompatKeyCreated{ID: 1, Username: "owner", Scope: "read", Key: "0123456789abcdef0123456789abcdef"}, f.err
+}
+func (f fakeService) RevokeCompatKey(context.Context, int64) (bool, error) {
+	return true, f.err
 }
 
 // Huma's own errors and the domain errors map to their documented problems,

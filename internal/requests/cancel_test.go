@@ -226,3 +226,120 @@ func TestCancelSameTransactionRollback(t *testing.T) {
 		t.Fatalf("charges after committed refund = %d, want 0", charges)
 	}
 }
+
+// TestServiceCancel proves the durable path: the sole linked member's
+// cancel unlinks, refunds the exact charge and marks the shared
+// request cancelled in one transaction, the creator still reads it
+// as cancelled through Get and List, a foreign member cannot cancel,
+// a repeat refuses, and a multi-member cancel leaves the shared
+// request and the remaining member untouched.
+func TestServiceCancel(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	created, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-cancel-3", Selection: selection(), ScopeText: "movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setPolicy(t, ctx, f, 1, 100)
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error { return ChargeLimit(ctx, tx, created.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := func() error {
+		_, err := f.svc.Cancel(ctx, f.bob, created.ID)
+		return err
+	}(); !errors.Is(err, ErrRequestNotFound) {
+		t.Fatalf("foreign service cancel = %v, want ErrRequestNotFound", err)
+	}
+	if linkCount(t, ctx, f, created.ID, userIDByName(t, ctx, f, "alice")) != 1 {
+		t.Fatal("foreign cancel unlinked alice")
+	}
+	cancelled, err := f.svc.Cancel(ctx, f.alice, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Status != StatusCancelled || cancelled.Reason != ReasonCancelled || cancelled.Revision != created.Revision+1 {
+		t.Fatalf("cancelled = %+v, want cancelled rev %d", cancelled, created.Revision+1)
+	}
+	if got := needState(t, ctx, f, created.NeedID); got != "active" {
+		t.Fatalf("need state after cancel = %q, want active", got)
+	}
+	var charges int
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM limit_charge WHERE request_id = ?`, created.ID).Scan(&charges)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if charges != 0 {
+		t.Fatalf("charges after service cancel = %d, want refunded 0", charges)
+	}
+	var ops int
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM household_operation WHERE operation_code = 'request_cancel' AND resource_id = ?`, created.ID).Scan(&ops)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ops != 1 {
+		t.Fatalf("request_cancel operations = %d, want 1", ops)
+	}
+	got, err := f.svc.Get(ctx, f.alice, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusCancelled {
+		t.Fatalf("creator get after cancel = %+v, want cancelled", got)
+	}
+	list, err := f.svc.List(ctx, f.alice, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, d := range list {
+		if d.ID == created.ID && d.Status == StatusCancelled {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("creator list after cancel = %+v, want cancelled row", list)
+	}
+	if _, err := f.svc.Get(ctx, f.bob, created.ID); !errors.Is(err, ErrRequestNotFound) {
+		t.Fatalf("foreign get of cancelled = %v, want ErrRequestNotFound", err)
+	}
+	if _, err := f.svc.Cancel(ctx, f.alice, created.ID); !errors.Is(err, ErrRequestNotFound) {
+		t.Fatalf("repeat service cancel = %v, want ErrRequestNotFound", err)
+	}
+
+	// Multi-member: creator cancels, joiner and shared request stand.
+	second, err := f.svc.Create(ctx, f.alice, CreateInput{RequestID: "alice-cancel-4", Selection: selection(), ScopeText: "movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Join(ctx, f.bob, CreateInput{RequestID: "bob-cancel-4", Selection: selection(), ScopeText: "movie"}); err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := f.svc.Cancel(ctx, f.alice, second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scoped.Status != StatusRequested {
+		t.Fatalf("scoped cancel status = %q, want %q", scoped.Status, StatusRequested)
+	}
+	bobGot, err := f.svc.Get(ctx, f.bob, second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bobGot.Status != StatusRequested || bobGot.NeedID == 0 {
+		t.Fatalf("remaining member get = %+v, want open with own need", bobGot)
+	}
+	if _, err := f.svc.Get(ctx, f.alice, second.ID); !errors.Is(err, ErrRequestNotFound) {
+		t.Fatalf("cancelled creator get of live shared request = %v, want ErrRequestNotFound", err)
+	}
+	list, err = f.svc.List(ctx, f.alice, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range list {
+		if d.ID == second.ID {
+			t.Fatalf("cancelled creator list still shows live shared request %+v", d)
+		}
+	}
+}

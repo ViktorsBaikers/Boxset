@@ -35,6 +35,8 @@ const (
 	LinkedJoined           = "joined"
 	StatusApproved         = "approved"
 	StatusDenied           = "denied"
+	StatusCancelled        = "cancelled"
+	ReasonCancelled        = "cancelled_by_requester"
 )
 
 var (
@@ -143,6 +145,9 @@ func loadOwnDetail(ctx context.Context, q *storedb.Queries, requestID, userID in
 	link, err := q.GetRequestLinkForUser(ctx, storedb.GetRequestLinkForUserParams{RequestID: requestID, UserID: userID})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if r.Status == StatusCancelled && r.CreatedBy == userID {
+				return withDecision(ctx, q, detailOf(r, 0, "")), nil
+			}
 			return Detail{}, ErrRequestNotFound
 		}
 		return Detail{}, err
@@ -322,6 +327,10 @@ func (s *Service) Get(ctx context.Context, actor auth.Actor, id int64) (Detail, 
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		if r.Status == StatusCancelled && r.CreatedBy == userID {
+			result = withDecision(ctx, q, detailOf(r, 0, ""))
+			return nil
+		}
 		var role string
 		if err := tx.QueryRowContext(ctx, `SELECT role FROM "user" WHERE id = ? AND disabled = 0`, userID).Scan(&role); err != nil {
 			return err
@@ -357,7 +366,13 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, limit int64) ([]De
 		for _, r := range rows {
 			link, err := q.GetRequestLinkForUser(ctx, storedb.GetRequestLinkForUserParams{RequestID: r.ID, UserID: userID})
 			if err != nil {
-				return err
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				if r.Status == StatusCancelled && r.CreatedBy == userID {
+					out = append(out, withDecision(ctx, q, detailOf(r, 0, "")))
+				}
+				continue
 			}
 			out = append(out, withDecision(ctx, q, detailOf(r, link.NeedID, link.Linked)))
 		}

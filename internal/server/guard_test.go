@@ -1320,8 +1320,15 @@ func TestUnauthenticatedMatrixAllStates(t *testing.T) {
 		for _, row := range principal {
 			method, path, _ := strings.Cut(row, " ")
 			w := request(in.h, method, "/media"+path, "", "Accept", "text/html")
-			if w.Code != http.StatusUnauthorized || code(t, w) != "unauthenticated" {
-				t.Errorf("%s: %s = %d %q, want 401 unauthenticated", state.name, row, w.Code, w.Body.String())
+			wantCode, wantReason := http.StatusUnauthorized, "unauthenticated"
+			if row == "POST /api/v3/command" && (current == Ready || current == Draining || state.name == "recovering/key_missing") {
+				// Compat effectful row: authority without an explicit
+				// key is refused for want of one once the guard
+				// authenticates; untrusted states keep 401.
+				wantCode, wantReason = http.StatusForbidden, "compat_explicit_key_required"
+			}
+			if w.Code != wantCode || code(t, w) != wantReason {
+				t.Errorf("%s: %s = %d %q, want %d %s", state.name, row, w.Code, w.Body.String(), wantCode, wantReason)
 			}
 			notShell(t, row, w)
 			rows++

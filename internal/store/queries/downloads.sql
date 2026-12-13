@@ -339,3 +339,33 @@ SELECT operation_namespace, operation_id, blocker_kind, evidence_revision,
 FROM client_recovery_attempt
 ORDER BY operation_namespace, operation_id, blocker_kind, evidence_revision,
     environment_revision, ordinal LIMIT ?;
+
+-- name: GetClientCleanupIntentByID :one
+SELECT
+    id, revision, removal_operation_id, item_record_id, item_revision, branch,
+    completion_id, failure_history_id, producer_digest, effect, config_revision,
+    policy_state, policy_config_revision, policy_revision, policy_restore_epoch,
+    seeding_revision, dependency_namespace, dependency_id, dependency_revision,
+    dependency_digest, state, reason
+FROM client_cleanup_intent WHERE id = ?;
+
+-- name: LinkClientCleanupRemoval :exec
+UPDATE client_cleanup_intent
+SET removal_operation_id = ?, effect = ?, state = 'pending', reason = 'removal_admitted',
+    revision = revision + 1
+WHERE id = ? AND removal_operation_id IS NULL AND revision = ? AND state = 'waiting_eligibility';
+
+-- name: RecordClientCleanupRemoval :exec
+UPDATE client_cleanup_intent
+SET state = ?, reason = ?, revision = revision + 1
+WHERE id = ? AND revision = ? AND removal_operation_id = ?;
+
+-- name: InsertClientPolicyRemovalExecution :one
+INSERT INTO auth_execution
+    (installation_id, origin, parent_execution_id, operation_kind, operation_id, resource_kind, resource_id,
+     subject_kind, subject_key, subject_user_id, subject_bypass_digest, credential_kind, credential_revision,
+     permission_revision, identity_config_revision, restore_epoch, accepted_rights, payload_sha256, binding_sha256,
+     expires_at, created_at, client_policy_client_id, client_policy_config_revision, client_policy_revision, client_policy_branch)
+VALUES (?, 'client_policy', NULL, 'client_remove', ?, 'client_item', ?, 'client_policy', ?, NULL, NULL, NULL, NULL,
+     NULL, NULL, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id;

@@ -78,6 +78,12 @@ type Service interface {
 	InteropConnect(ctx context.Context, actor auth.Actor, in interop.InteropConnectionCreate) (interop.ConnectionMeta, error)
 	InteropConnections(ctx context.Context, actor auth.Actor, q interop.PageQuery) (interop.ConnectionPage, error)
 	InteropPreview(ctx context.Context, actor auth.Actor, in interop.SelectionInput) (interop.ImportReport, error)
+	// CreateCompatKey issues one 32-hex compatibility key for username
+	// at scope; the raw key is returned once and only its verifier stored.
+	CreateCompatKey(ctx context.Context, username, scope string) (CompatKeyCreated, error)
+	// RevokeCompatKey revokes one issued compatibility key by id;
+	// false means no live key carried that id.
+	RevokeCompatKey(ctx context.Context, id int64) (bool, error)
 }
 
 // ProfileService is the settings-profile capability. The composition supplies it
@@ -298,6 +304,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, approvalOperations(h)...)
 	ops = append(ops, requestPolicyOperations(h)...)
 	ops = append(ops, everydayOperations(h)...)
+	ops = append(ops, compatKeyOperations(h)...)
 	ops = append(ops, calendarFeedOperations(h)...)
 	return ops
 }

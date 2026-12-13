@@ -27,6 +27,10 @@ SELECT * FROM request_need_link WHERE request_id = ? ORDER BY created_at, need_i
 UPDATE household_request SET status = ?, reason_code = ?, revision = revision + 1, updated_at = ?
 WHERE id = ? AND revision = ? RETURNING *;
 
+-- name: CancelHouseholdRequest :one
+UPDATE household_request SET status = ?, reason_code = ?, revision = revision + 1, updated_at = ?
+WHERE id = ? AND status <> 'cancelled' RETURNING *;
+
 -- name: InsertRequestDecision :one
 INSERT INTO request_decision (id, revision, request_id, decider_id, decision, note, client_request_id, request_digest, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *;

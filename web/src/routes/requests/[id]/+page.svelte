@@ -2,10 +2,11 @@
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { ApiError, decideRequest, getRequest, session } from '../../../lib/api';
+	import { ApiError, cancelRequest, decideRequest, getRequest, session } from '../../../lib/api';
 	import { libraryScope } from '../../../lib/session';
 	import { canPaintRequests, requestsQueryKey } from '../../../lib/requests/cache';
 	import RequestReview from '../../../lib/requests/RequestReview.svelte';
+	import CancelReview from '../../../lib/requests/CancelReview.svelte';
 	import RequestStatus from '../../../lib/requests/RequestStatus.svelte';
 	import StandingScope from '../../../lib/requests/StandingScope.svelte';
 	import Button from '../../../lib/ui/Button.svelte';
@@ -41,7 +42,11 @@
 		staleTime: 0
 	}));
 	const notFound = $derived(detail.error instanceof ApiError && detail.error.status === 404);
-	const open = $derived(detail.data?.decision !== 'approved' && detail.data?.decision !== 'denied');
+	const open = $derived(
+		detail.data?.decision !== 'approved' &&
+			detail.data?.decision !== 'denied' &&
+			detail.data?.status !== 'cancelled'
+	);
 
 	let note = $state('');
 	let clientKey = $state(crypto.randomUUID());
@@ -66,6 +71,12 @@
 		}
 	}));
 	const stale = $derived(decision.error instanceof ApiError && decision.error.status === 409);
+	const cancel = createMutation(() => ({
+		mutationFn: () => cancelRequest(id),
+		onSuccess: async () => {
+			await queryClient.invalidateQueries({ queryKey: detailKey });
+		}
+	}));
 
 	function submit(word: 'approved' | 'denied') {
 		if (word === 'denied' && note.trim() === '') {
@@ -96,6 +107,13 @@
 			<RequestReview request={detail.data} />
 			<RequestStatus request={detail.data} />
 			<StandingScope request={detail.data} />
+			{#if detail.data.status !== 'cancelled'}
+				<CancelReview
+					pending={cancel.isPending}
+					failed={cancel.isError}
+					oncancel={() => cancel.mutate()}
+				/>
+			{/if}
 			{#if canApprove && open}
 				<section class="flex flex-col gap-3" aria-label={m.request_approvals_title()}>
 					<span class="text-title">{m.request_approvals_title()}</span>

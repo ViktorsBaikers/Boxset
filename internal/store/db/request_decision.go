@@ -55,6 +55,23 @@ func (q *Queries) DecideHouseholdRequest(ctx context.Context, arg DecideHousehol
 		arg.Status, arg.ReasonCode, arg.UpdatedAt, arg.ID, arg.ExpectedRevision))
 }
 
+const cancelHouseholdRequest = `-- name: CancelHouseholdRequest :one
+UPDATE household_request SET status = ?, reason_code = ?, revision = revision + 1, updated_at = ?
+WHERE id = ? AND status <> 'cancelled' RETURNING id, revision, title_id, slot_id, status, reason_code, scope_text, created_by, created_at, updated_at
+`
+
+type CancelHouseholdRequestParams struct {
+	Status     string
+	ReasonCode string
+	UpdatedAt  int64
+	ID         int64
+}
+
+func (q *Queries) CancelHouseholdRequest(ctx context.Context, arg CancelHouseholdRequestParams) (HouseholdRequest, error) {
+	return scanHouseholdRequest(q.db.QueryRowContext(ctx, cancelHouseholdRequest,
+		arg.Status, arg.ReasonCode, arg.UpdatedAt, arg.ID))
+}
+
 const insertRequestDecision = `-- name: InsertRequestDecision :one
 INSERT INTO request_decision (id, revision, request_id, decider_id, decision, note, client_request_id, request_digest, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, revision, request_id, decider_id, decision, note, client_request_id, request_digest, created_at

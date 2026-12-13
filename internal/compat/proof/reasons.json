@@ -4,6 +4,10 @@
     {"code": "compat_route_unknown", "boundary": "no exact method/path record in the finite manifest"},
     {"code": "compat_operation_conflict", "boundary": "operation scope key reused with a changed payload hash"},
     {"code": "compat_import_provenance_missing", "boundary": "tracked import file lacks client/download/slot association"},
-    {"code": "compat_wire_id_missing", "boundary": "no stable wire ID mapping for a canonical identity; reconcile, never allocate from row order"}
+    {"code": "compat_wire_id_missing", "boundary": "no stable wire ID mapping for a canonical identity; reconcile, never allocate from row order"},
+    {"code": "compat_key_invalid", "boundary": "explicit compatibility credential failed format, hash, revocation or current-user verification; no cookie fallback"},
+    {"code": "compat_credential_conflict", "boundary": "more than one explicit transport, malformed explicit credential, Basic auth, or access_token outside SignalR scope"},
+    {"code": "compat_explicit_key_required", "boundary": "effectful compatibility operation presented cookie-only authority"},
+    {"code": "compat_forbidden", "boundary": "current role and key scope intersection lacks the resolved route required right"}
   ]
 }
