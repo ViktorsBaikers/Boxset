@@ -17,6 +17,7 @@
 		groupDayEvents,
 		type CalendarDisplayOptions
 	} from './month.svelte';
+	import WeekView from './week.svelte';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
@@ -80,7 +81,7 @@
 
 	// Shared layout/presentation state is owned here; Month consumes the
 	// same options object and never keeps a second display-state copy.
-	let layout = $state<'agenda' | 'month'>('agenda');
+	let layout = $state<'agenda' | 'month' | 'week'>('agenda');
 	let options = $state<CalendarDisplayOptions>({
 		collapseMultipleEpisodes: false,
 		showCoverArt: true,
@@ -101,8 +102,28 @@
 		return { from: start.toISOString().slice(0, 10), to: end.toISOString().slice(0, 10) };
 	}
 	const month = $derived(monthRange(monthAnchor));
-	const rangeFrom = $derived(layout === 'month' ? month.from : from);
-	const rangeTo = $derived(layout === 'month' ? month.to : agendaTo);
+	let weekAnchor = $state('');
+	// Sunday-start week of civil dates containing the anchor. Stepping is
+	// civil (date strings), so a 23h/25h DST day or a skipped date-line
+	// day still counts as exactly one calendar day, never 7x24h.
+	function weekRange(anchor: string): { from: string; to: string } {
+		const base = anchor || from;
+		const d = new SvelteDate(`${base}T12:00:00Z`);
+		d.setUTCDate(d.getUTCDate() - d.getUTCDay());
+		const start = d.toISOString().slice(0, 10);
+		return { from: start, to: plusDays(start, 6) };
+	}
+	const week = $derived(weekRange(weekAnchor));
+	function shiftWeek(delta: number) {
+		weekAnchor = plusDays(week.from, delta * 7);
+		cursor = '';
+	}
+	const rangeFrom = $derived(
+		layout === 'month' ? month.from : layout === 'week' ? weekRange(weekAnchor).from : from
+	);
+	const rangeTo = $derived(
+		layout === 'month' ? month.to : layout === 'week' ? weekRange(weekAnchor).to : agendaTo
+	);
 	function shiftMonth(delta: number) {
 		const d = new SvelteDate(`${month.from}T12:00:00Z`);
 		d.setUTCMonth(d.getUTCMonth() + delta, 1);
@@ -252,6 +273,14 @@
 					cursor = '';
 				}}>{m.calendar_layout_month()}</Button
 			>
+			<Button
+				variant="ghost"
+				aria-pressed={layout === 'week'}
+				onclick={() => {
+					layout = 'week';
+					cursor = '';
+				}}>{m.calendar_layout_week()}</Button
+			>
 		</div>
 		<fieldset class="flex flex-wrap gap-3">
 			<label class="flex items-center gap-1 text-label text-ink-muted">
@@ -310,6 +339,28 @@
 				onNext={() => shiftMonth(1)}
 				onToday={() => {
 					monthAnchor = from;
+					cursor = '';
+				}}
+				onMore={() => {
+					cursor = calendarQuery.data?.nextCursor ?? '';
+				}}
+			/>
+		{:else if layout === 'week'}
+			{#if calendarQuery.isPending}<Status>{m.calendar_loading()}</Status>{/if}
+			<WeekView
+				queryClient={clientOf()}
+				weekFrom={week.from}
+				weekTo={week.to}
+				today={from}
+				events={dated}
+				{unknown}
+				unknownTotal={calendarQuery.data?.unknownTotal ?? unknown.length}
+				nextCursor={calendarQuery.data?.nextCursor}
+				{options}
+				onPrev={() => shiftWeek(-1)}
+				onNext={() => shiftWeek(1)}
+				onToday={() => {
+					weekAnchor = from;
 					cursor = '';
 				}}
 				onMore={() => {

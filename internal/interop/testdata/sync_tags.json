@@ -1,0 +1,25 @@
+{
+  "baseline": [
+    {"sourceId": "21", "tagSourceId": "1", "tagName": "fav"},
+    {"sourceId": "21", "tagSourceId": "2", "tagName": "gone"},
+    {"sourceId": "22", "tagSourceId": "1", "tagName": "fav"}
+  ],
+  "baseTitles": ["21", "22"],
+  "localTitles": [
+    {"sourceId": "21", "mapped": true, "titleId": 1},
+    {"sourceId": "22", "mapped": true, "titleId": 2},
+    {"sourceId": "23", "mapped": false, "titleId": 0}
+  ],
+  "local": [
+    {"sourceId": "21", "tagSourceId": "1", "tagName": "fav"},
+    {"sourceId": "21", "tagSourceId": "2", "tagName": "gone"},
+    {"sourceId": "21", "tagSourceId": "5", "tagName": "edited"},
+    {"sourceId": "21", "tagSourceId": "local:mine", "tagName": "mine"}
+  ],
+  "remote": [
+    {"sourceId": "21", "tagSourceId": "1", "tagName": "fav"},
+    {"sourceId": "21", "tagSourceId": "4", "tagName": "new"},
+    {"sourceId": "23", "tagSourceId": "1", "tagName": "fav"}
+  ],
+  "remoteTitles": ["21", "23"]
+}

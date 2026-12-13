@@ -1,0 +1,116 @@
+{
+  "unknownTotal": 1,
+  "cases": [
+    {
+      "name": "fallback_repeat",
+      "zone": "America/New_York",
+      "from": "2024-11-03",
+      "to": "2024-11-09",
+      "total": 3,
+      "dayCounts": {
+        "2024-11-03": 2,
+        "2024-11-04": 1
+      },
+      "events": [
+        {
+          "key": "series/911",
+          "civilDate": "2024-11-03",
+          "precision": "instant",
+          "utcSeconds": 1730611800
+        },
+        {
+          "key": "series/912",
+          "civilDate": "2024-11-03",
+          "precision": "instant",
+          "utcSeconds": 1730615400
+        },
+        {
+          "key": "series/913",
+          "civilDate": "2024-11-04",
+          "precision": "date",
+          "utcSeconds": 0
+        },
+        {
+          "key": "series/903",
+          "civilDate": "",
+          "precision": "unknown",
+          "utcSeconds": 0
+        }
+      ]
+    },
+    {
+      "name": "spring_gap",
+      "zone": "America/New_York",
+      "from": "2024-03-10",
+      "to": "2024-03-16",
+      "total": 3,
+      "dayCounts": {
+        "2024-03-10": 2,
+        "2024-03-11": 1
+      },
+      "events": [
+        {
+          "key": "series/921",
+          "civilDate": "2024-03-10",
+          "precision": "instant",
+          "utcSeconds": 1710052200
+        },
+        {
+          "key": "series/922",
+          "civilDate": "2024-03-10",
+          "precision": "instant",
+          "utcSeconds": 1710055800
+        },
+        {
+          "key": "series/923",
+          "civilDate": "2024-03-11",
+          "precision": "date",
+          "utcSeconds": 0
+        },
+        {
+          "key": "series/903",
+          "civilDate": "",
+          "precision": "unknown",
+          "utcSeconds": 0
+        }
+      ]
+    },
+    {
+      "name": "date_line_skipped_day",
+      "zone": "Pacific/Apia",
+      "from": "2011-12-25",
+      "to": "2011-12-31",
+      "total": 3,
+      "dayCounts": {
+        "2011-12-29": 1,
+        "2011-12-31": 2
+      },
+      "events": [
+        {
+          "key": "series/931",
+          "civilDate": "2011-12-29",
+          "precision": "instant",
+          "utcSeconds": 1325221200
+        },
+        {
+          "key": "series/933",
+          "civilDate": "2011-12-31",
+          "precision": "date",
+          "utcSeconds": 0
+        },
+        {
+          "key": "series/932",
+          "civilDate": "2011-12-31",
+          "precision": "instant",
+          "utcSeconds": 1325241000
+        },
+        {
+          "key": "series/903",
+          "civilDate": "",
+          "precision": "unknown",
+          "utcSeconds": 0
+        }
+      ]
+    }
+  ]
+}
