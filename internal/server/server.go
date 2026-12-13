@@ -598,6 +598,24 @@ func (s *Server) ReopenSymptom(ctx context.Context, actor auth.Actor, in request
 	return svc.ReopenSymptom(ctx, actor, in)
 }
 
+// GetHouseholdRecovery is the household-recovery read delegate.
+func (s *Server) GetHouseholdRecovery(ctx context.Context, actor auth.Actor, limit int64) (requests.RecoveryScope, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.RecoveryScope{}, err
+	}
+	return svc.GetHouseholdRecovery(ctx, actor, limit)
+}
+
+// ChooseHouseholdRecovery is the household-recovery choice delegate.
+func (s *Server) ChooseHouseholdRecovery(ctx context.Context, actor auth.Actor, in requests.RecoveryChoice) (requests.RecoveryScope, error) {
+	svc, err := s.requests()
+	if err != nil {
+		return requests.RecoveryScope{}, err
+	}
+	return svc.ChooseHouseholdRecovery(ctx, actor, in)
+}
+
 // DecideRequest is the manual-decision operation's service delegate.
 func (s *Server) DecideRequest(ctx context.Context, actor auth.Actor, in requests.DecideInput) (requests.Detail, error) {
 	svc, err := s.requests()
@@ -944,6 +962,23 @@ func (s *Server) Recoveries(ctx context.Context, limit int) (queue.RecoveryPage,
 		return queue.RecoveryPage{}, api.NewProblem(503, "recovering")
 	}
 	return b.Queue.Recoveries(ctx, limit)
+}
+
+// SuggestMapping shapes one claimed remote prefix/path into a relative path.
+// It performs no I/O and can never authorize a transfer.
+func (s *Server) SuggestMapping(req queue.MappingRequest) queue.MappingDecision {
+	return queue.SuggestMapping(req)
+}
+
+// VerifyMapping probes both roots through the registry behind Backend.Roots
+// and prices the transfer against observed headroom. Without the registry
+// it refuses recovering instead of answering an empty success.
+func (s *Server) VerifyMapping(ctx context.Context, req queue.MappingRequest) (queue.MappingDecision, error) {
+	b := s.backend.Load()
+	if b == nil || b.Roots == nil {
+		return queue.MappingDecision{}, api.NewProblem(503, "recovering")
+	}
+	return queue.VerifyMapping(ctx, b.Roots, req)
 }
 
 // Queue reads one tracked activity page plus one cursor page of the restored

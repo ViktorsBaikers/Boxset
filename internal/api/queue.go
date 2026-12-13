@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
 )
 
@@ -27,6 +29,111 @@ type ActivityService interface {
 // the ledger keep answering the activity reads.
 type RecoveryService interface {
 	Recoveries(context.Context, int) (queue.RecoveryPage, error)
+}
+
+// MappingService is the optional path-mapping capability. It rides beside
+// ActivityService like RecoveryService, so compositions without the rooted
+// registry keep answering the activity reads.
+type MappingService interface {
+	SuggestMapping(queue.MappingRequest) queue.MappingDecision
+	VerifyMapping(context.Context, queue.MappingRequest) (queue.MappingDecision, error)
+}
+
+// PathMappingRequest claims one remote file renders under one local root and
+// publishes into another (or the same) root. An empty clientId means the
+// source is rooted-local output already inside sourceRoot.
+type PathMappingRequest struct {
+	ClientID                    string `json:"clientId,omitempty" maxLength:"128"`
+	RemotePrefix                string `json:"remotePrefix" minLength:"1" maxLength:"1024"`
+	RemotePath                  string `json:"remotePath" minLength:"1" maxLength:"2048"`
+	SourceRoot                  string `json:"sourceRoot" minLength:"1" maxLength:"128"`
+	DestinationRoot             string `json:"destinationRoot" minLength:"1" maxLength:"128"`
+	DestinationPath             string `json:"destinationPath" maxLength:"2048"`
+	SizeBytes                   int64  `json:"sizeBytes,omitempty" minimum:"0"`
+	ExpectedSourceRevision      int64  `json:"expectedSourceRevision,omitempty" minimum:"0"`
+	ExpectedDestinationRevision int64  `json:"expectedDestinationRevision,omitempty" minimum:"0"`
+}
+
+func (r PathMappingRequest) queueRequest() queue.MappingRequest {
+	return queue.MappingRequest{
+		ClientID: r.ClientID, RemotePrefix: r.RemotePrefix, RemotePath: r.RemotePath,
+		SourceRoot: fileplace.RootID(r.SourceRoot), DestinationRoot: fileplace.RootID(r.DestinationRoot),
+		DestinationPath: r.DestinationPath, SizeBytes: r.SizeBytes,
+		ExpectedSourceRevision:      r.ExpectedSourceRevision,
+		ExpectedDestinationRevision: r.ExpectedDestinationRevision,
+	}
+}
+
+// PathMappingDecision is the published mapping truth. Transferable is the
+// queue decision's own verdict: a verified cross-root mapping is truthful
+// but not yet executable by the same-root placer, and says so.
+type PathMappingDecision struct {
+	State            string                `json:"state"`
+	Verified         bool                  `json:"verified"`
+	Transferable     bool                  `json:"transferable"`
+	ClientID         string                `json:"clientId,omitempty"`
+	RemotePrefix     string                `json:"remotePrefix"`
+	RemotePath       string                `json:"remotePath"`
+	RelativePath     string                `json:"relativePath,omitempty"`
+	Source           PathMappingRef        `json:"source"`
+	Destination      PathMappingRef        `json:"destination"`
+	SourceIdentity   PathMappingIdentity   `json:"sourceIdentity"`
+	Mode             string                `json:"mode,omitempty"`
+	RequiredBytes    int64                 `json:"requiredBytes"`
+	FreeBytes        int64                 `json:"freeBytes"`
+	DatabaseHeadroom string                `json:"databaseHeadroom"`
+	ObservedAt       time.Time             `json:"observedAt"`
+	Reasons          []queue.MappingReason `json:"reasons,omitempty"`
+}
+
+func pathMappingDecision(d queue.MappingDecision) PathMappingDecision {
+	id := d.SourceIdentity
+	return PathMappingDecision{
+		State: d.State, Verified: d.Verified(), Transferable: d.Transferable(),
+		ClientID: d.ClientID, RemotePrefix: d.RemotePrefix, RemotePath: d.RemotePath,
+		RelativePath: d.RelativePath, Source: pathMappingRef(d.Source),
+		Destination: pathMappingRef(d.Destination),
+		SourceIdentity: PathMappingIdentity{
+			Root: string(id.Root), Relative: id.Relative, SizeBytes: id.SizeBytes,
+			MTimeNS: id.MTimeNS, Device: id.Device, Inode: id.Inode,
+			InodeStable: id.InodeStable, SHA256: id.SHA256,
+		},
+		Mode:          d.Mode,
+		RequiredBytes: d.RequiredBytes, FreeBytes: d.FreeBytes,
+		DatabaseHeadroom: d.DatabaseHeadroom, ObservedAt: d.ObservedAt, Reasons: d.Reasons,
+	}
+}
+
+// PathMappingRef is one rooted path with its observed root revision.
+type PathMappingRef struct {
+	RootID       string `json:"rootId"`
+	RootRevision int64  `json:"rootRevision"`
+	RelativePath string `json:"relativePath"`
+}
+
+// PathMappingIdentity is the rooted source file identity the decision took.
+type PathMappingIdentity struct {
+	Root        string `json:"root"`
+	Relative    string `json:"relative"`
+	SizeBytes   int64  `json:"sizeBytes"`
+	MTimeNS     int64  `json:"mtimeNs"`
+	Device      uint64 `json:"device,omitempty"`
+	Inode       uint64 `json:"inode,omitempty"`
+	InodeStable bool   `json:"inodeStable"`
+	SHA256      string `json:"sha256,omitempty"`
+}
+
+func pathMappingRef(r fileplace.PathRef) PathMappingRef {
+	return PathMappingRef{RootID: string(r.RootID), RootRevision: r.RootRevision, RelativePath: r.RelativePath}
+}
+
+type PathMappingPreviewInput struct {
+	Body PathMappingRequest
+}
+
+type PathMappingDecisionOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         PathMappingDecision
 }
 
 type QueueListInput struct {
@@ -94,6 +201,36 @@ func (h *handlers) listRecoveries(ctx context.Context, in *RecoveryListInput) (*
 		return nil, err
 	}
 	return &RecoveryListOutput{CacheControl: "no-store", Body: page}, nil
+}
+
+func (h *handlers) previewPathMapping(ctx context.Context, in *PathMappingPreviewInput) (*PathMappingDecisionOutput, error) {
+	if err := activityManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MappingService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	decision := svc.SuggestMapping(in.Body.queueRequest())
+	return &PathMappingDecisionOutput{CacheControl: "no-store", Body: pathMappingDecision(decision)}, nil
+}
+
+func (h *handlers) verifyPathMapping(ctx context.Context, in *PathMappingPreviewInput) (*PathMappingDecisionOutput, error) {
+	if err := activityManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(MappingService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	decision, err := svc.VerifyMapping(ctx, in.Body.queueRequest())
+	if err != nil {
+		if problem := queueProblem(err); problem != nil {
+			return nil, problem
+		}
+		return nil, err
+	}
+	return &PathMappingDecisionOutput{CacheControl: "no-store", Body: pathMappingDecision(decision)}, nil
 }
 
 func (h *handlers) listQueue(ctx context.Context, in *QueueListInput) (*QueueListOutput, error) {
@@ -204,6 +341,28 @@ func activityOperations(h *handlers) []operation {
 			op:       huma.Operation{OperationID: "listRecoveries", Method: http.MethodGet, Path: Prefix + "/activity/recoveries", Summary: "List affected-recovery attempts", Tags: []string{"activity"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listRecoveries) }, class: ClassPrincipal, right: auth.RightLibraryManage,
 			errors: read,
+		},
+		{
+			op:       huma.Operation{OperationID: "previewPathMapping", Method: http.MethodPost, Path: Prefix + "/activity/mapping/preview", Summary: "Suggest one download path mapping without I/O", Tags: []string{"activity"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.previewPathMapping) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{
+				http.StatusBadRequest:          {"body_invalid", "secret_in_url"},
+				http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+				http.StatusForbidden:           {"forbidden"},
+				http.StatusUnprocessableEntity: {"validation_failed"},
+				http.StatusServiceUnavailable:  {"draining", "recovering"},
+			},
+		},
+		{
+			op:       huma.Operation{OperationID: "verifyPathMapping", Method: http.MethodPost, Path: Prefix + "/activity/mapping/verify", Summary: "Verify one download path mapping against current roots", Tags: []string{"activity"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.verifyPathMapping) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: map[int][]string{
+				http.StatusBadRequest:          {"body_invalid", "secret_in_url"},
+				http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+				http.StatusForbidden:           {"forbidden"},
+				http.StatusUnprocessableEntity: {"validation_failed"},
+				http.StatusServiceUnavailable:  {"draining", "recovering"},
+			},
 		},
 	}
 }

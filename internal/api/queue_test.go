@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
 )
 
@@ -55,5 +56,110 @@ func TestListRecoveries(t *testing.T) {
 	var problem *Problem
 	if !errors.As(err, &problem) || problem.Status != http.StatusServiceUnavailable || problem.Code != "recovering" {
 		t.Fatalf("missing ledger err = %v, want 503 recovering", err)
+	}
+}
+
+type mappingService struct {
+	fakeService
+	suggest   queue.MappingDecision
+	verify    queue.MappingDecision
+	gotSugg   queue.MappingRequest
+	gotVerify queue.MappingRequest
+}
+
+func (s *mappingService) SuggestMapping(req queue.MappingRequest) queue.MappingDecision {
+	s.gotSugg = req
+	return s.suggest
+}
+
+func (s *mappingService) VerifyMapping(_ context.Context, req queue.MappingRequest) (queue.MappingDecision, error) {
+	s.gotVerify = req
+	return s.verify, nil
+}
+
+func mappingInput() *PathMappingPreviewInput {
+	return &PathMappingPreviewInput{Body: PathMappingRequest{
+		RemotePrefix: "/downloads", RemotePath: "/downloads/incoming/Dune.mkv",
+		SourceRoot: "downloads", DestinationRoot: "library", DestinationPath: "Library/Dune.mkv",
+	}}
+}
+
+func TestPathMappingPreviewVerify(t *testing.T) {
+	svc := &mappingService{
+		suggest: queue.SuggestMapping(queue.MappingRequest{
+			RemotePrefix: "/downloads", RemotePath: "/downloads/incoming/Dune.mkv",
+			SourceRoot: "downloads", DestinationRoot: "library", DestinationPath: "Library/Dune.mkv",
+		}),
+		verify: queue.MappingDecision{
+			State: queue.MappingVerified, RemotePrefix: "/downloads",
+			RemotePath: "/downloads/incoming/Dune.mkv", RelativePath: "incoming/Dune.mkv",
+			Source:        fileplace.PathRef{RootID: "downloads", RelativePath: "incoming/Dune.mkv"},
+			Destination:   fileplace.PathRef{RootID: "library", RelativePath: "Library/Dune.mkv"},
+			Mode:          "copy",
+			RequiredBytes: 9, FreeBytes: 100, DatabaseHeadroom: "unverified",
+		},
+	}
+	h := &handlers{svc: svc}
+
+	if _, err := h.previewPathMapping(t.Context(), mappingInput()); err == nil {
+		t.Fatal("unauthenticated previewPathMapping answered")
+	}
+	ctx := auth.WithPrincipal(t.Context(), auth.Principal{Rights: []string{auth.RightLibraryRead}})
+	if _, err := h.previewPathMapping(ctx, mappingInput()); err == nil {
+		t.Fatal("read-only principal previewed a mapping")
+	}
+	if _, err := h.verifyPathMapping(ctx, mappingInput()); err == nil {
+		t.Fatal("read-only principal verified a mapping")
+	}
+
+	ctx = auth.WithPrincipal(t.Context(), auth.Principal{Rights: []string{auth.RightLibraryManage}})
+	out, err := h.previewPathMapping(ctx, mappingInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.CacheControl != "no-store" || out.Body.State != queue.MappingSuggested ||
+		out.Body.Verified || out.Body.Transferable ||
+		out.Body.RelativePath != "incoming/Dune.mkv" ||
+		out.Body.DatabaseHeadroom != "unverified" || svc.gotSugg.SourceRoot != "downloads" {
+		t.Fatalf("preview = %+v (request %+v)", out.Body, svc.gotSugg)
+	}
+
+	// A verified cross-root mapping is truthful but not transferable: the
+	// placer publishes inside one root, and the API must say so.
+	vout, err := h.verifyPathMapping(ctx, mappingInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vout.Body.Verified || vout.Body.Transferable || vout.Body.Mode != "copy" ||
+		vout.Body.DatabaseHeadroom != "unverified" || vout.Body.RequiredBytes != 9 {
+		t.Fatalf("verify = %+v", vout.Body)
+	}
+
+	// A remote custody claim surfaces as held, never as verified.
+	svc.verify = queue.MappingDecision{
+		State: queue.MappingUnavailable, ClientID: "cinema",
+		DatabaseHeadroom: "unverified",
+		Reasons:          []queue.MappingReason{{Code: "custody_unavailable", Field: "clientId"}},
+	}
+	cout, err := h.verifyPathMapping(ctx, mappingInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cout.Body.Verified || cout.Body.Transferable || len(cout.Body.Reasons) != 1 ||
+		cout.Body.Reasons[0].Code != "custody_unavailable" {
+		t.Fatalf("custody verify = %+v", cout.Body)
+	}
+
+	// A service without mapping reports recovering, never an empty success.
+	h = &handlers{svc: fakeService{}}
+	for _, call := range []func() error{
+		func() error { _, err := h.previewPathMapping(ctx, mappingInput()); return err },
+		func() error { _, err := h.verifyPathMapping(ctx, mappingInput()); return err },
+	} {
+		err := call()
+		var problem *Problem
+		if !errors.As(err, &problem) || problem.Status != http.StatusServiceUnavailable || problem.Code != "recovering" {
+			t.Fatalf("missing mapping err = %v, want 503 recovering", err)
+		}
 	}
 }

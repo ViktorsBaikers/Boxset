@@ -7,6 +7,7 @@
 	import Metadata from '../../lib/settings/metadata.svelte';
 	import Naming from '../../lib/settings/naming.svelte';
 	import Profiles from '../../lib/settings/profiles.svelte';
+	import MappingPreview from '../../lib/settings/MappingPreview.svelte';
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
@@ -80,5 +81,6 @@
 			denied={namingDenied}
 			error={namingError}
 		/>
+		<MappingPreview editable={canManage} />
 	{/if}
 </main>

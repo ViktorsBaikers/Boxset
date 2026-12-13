@@ -11,6 +11,9 @@
     {"code": "compat_forbidden", "boundary": "current role and key scope intersection lacks the resolved route required right"},
     {"code": "compat_persona_invalid", "boundary": "persona key is not 1-32 bytes of [a-z0-9-] after case folding"},
     {"code": "compat_persona_unknown", "boundary": "no immutable persona row maps the folded persona key to a slot key"},
-    {"code": "compat_persona_slot_missing", "boundary": "the persona's slot key has no slot on the named title; refusal creates nothing"}
+    {"code": "compat_persona_slot_missing", "boundary": "the persona's slot key has no slot on the named title; refusal creates nothing"},
+    {"code": "compat_indexer_invalid", "boundary": "shared indexer identity empty or oversize, fields not a JSON object, or a category field not an integer array"},
+    {"code": "compat_indexer_unknown", "boundary": "no compat_indexer row carries the pushed sourceURL/externalID identity; a pull never invents one"},
+    {"code": "compat_indexer_membership_unavailable", "boundary": "no durable persona-indexer membership table in the landed schema; persona delete refuses and leaves the shared row intact"}
   ]
 }

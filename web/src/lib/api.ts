@@ -416,6 +416,34 @@ async function symptomTransition(
 	throw failure(result.response, result.error);
 }
 
+export type RecoveryScope = components['schemas']['RecoveryScope'];
+export type RecoveryItem = components['schemas']['RecoveryItem'];
+export type RecoveryChoiceBody = components['schemas']['RecoveryChoiceBody'];
+
+export async function getHouseholdRecovery(signal?: AbortSignal): Promise<RecoveryScope> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/household-recovery', {
+			signal,
+			params: { query: { limit: 500 } }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function chooseHouseholdRecovery(input: RecoveryChoiceBody): Promise<RecoveryScope> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/system/household-recovery/choice', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
 export async function resolveSymptom(id: number, input: SymptomTransitionBody): Promise<Symptom> {
 	return symptomTransition(id, 'resolve', input);
 }
@@ -2205,6 +2233,35 @@ export async function activityBlocklist(
 			cache: 'no-store',
 			signal
 		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type PathMappingRequest = components['schemas']['PathMappingRequest'];
+export type PathMappingDecision = components['schemas']['PathMappingDecision'];
+
+// Suggests how one claimed remote path maps under a local root. The preview
+// performs no I/O and authorizes no transfer.
+export async function previewPathMapping(input: PathMappingRequest): Promise<PathMappingDecision> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/activity/mapping/preview', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Verifies one mapping against the current rooted roots and observed
+// headroom. A held decision (for example a remote custody claim) stays held.
+export async function verifyPathMapping(input: PathMappingRequest): Promise<PathMappingDecision> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/activity/mapping/verify', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
