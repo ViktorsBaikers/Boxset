@@ -1137,6 +1137,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/anchors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List bounded anchors of one filtered library order */
+        get: operations["getLibraryAnchors"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/library/titles": {
         parameters: {
             query?: never;
@@ -1146,6 +1163,23 @@ export interface paths {
         };
         /** List language-ordered library titles */
         get: operations["listLibraryTitles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/library/window": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Land one filtered library window at an id, rank or letter */
+        get: operations["getLibraryWindow"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4132,6 +4166,22 @@ export interface components {
             id: number;
             name: string;
         };
+        LibraryAnchor: {
+            /** Format: int64 */
+            rank: number;
+            seek: string;
+            /** Format: int64 */
+            titleId: number;
+        };
+        LibraryAnchorPage: {
+            anchors: components["schemas"]["LibraryAnchor"][];
+            /** Format: int64 */
+            collectionRevision: number;
+            queryFingerprint: string;
+            resolvedLanguage: string;
+            /** Format: int64 */
+            total: number;
+        };
         LibraryChanges: {
             defaults?: components["schemas"]["CreationDefaults"];
             name?: string;
@@ -4213,6 +4263,15 @@ export interface components {
             /** Format: int64 */
             expectedRevision: number;
             requestId: string;
+        };
+        LibraryWindowPage: {
+            page: components["schemas"]["LibraryPage"];
+            /** Format: int64 */
+            startRank: number;
+            /** Format: int64 */
+            targetId?: number;
+            /** @enum {string} */
+            targetStatus: "found" | "absent";
         };
         ManagerField: {
             baselineDigest: string;
@@ -4611,6 +4670,7 @@ export interface components {
             movie: components["schemas"]["MovieConfig"];
             /** Format: int64 */
             revision: number;
+            wait_for_title: boolean;
         };
         NamingExample: {
             /** @enum {string} */
@@ -13606,6 +13666,99 @@ export interface operations {
             };
         };
     };
+    getLibraryAnchors: {
+        parameters: {
+            query: {
+                libraryId?: number;
+                kind?: "movie" | "series";
+                language: string;
+                sort?: "monitored" | "title" | "studio" | "quality-profile" | "added" | "year" | "cinemas" | "digital" | "physical" | "release-date" | "tmdb-rating" | "imdb-rating" | "rotten-tomatoes-rating" | "trakt-rating" | "popularity" | "path" | "size" | "certification" | "original-title" | "original-language" | "tags" | "collection" | "runtime" | "minimum-availability" | "status-bar" | "release-groups";
+                direction?: "asc" | "desc";
+                /** @description Literal title or alias search. One or two codepoints after normalization use exact/prefix matching. */
+                q?: string;
+                /** @description Bounded JSON predicate document over the closed 33-property movie matrix. */
+                filter?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryAnchorPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listLibraryTitles: {
         parameters: {
             query: {
@@ -13634,6 +13787,108 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LibraryPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getLibraryWindow: {
+        parameters: {
+            query: {
+                limit?: number;
+                libraryId?: number;
+                kind?: "movie" | "series";
+                language: string;
+                sort?: "monitored" | "title" | "studio" | "quality-profile" | "added" | "year" | "cinemas" | "digital" | "physical" | "release-date" | "tmdb-rating" | "imdb-rating" | "rotten-tomatoes-rating" | "trakt-rating" | "popularity" | "path" | "size" | "certification" | "original-title" | "original-language" | "tags" | "collection" | "runtime" | "minimum-availability" | "status-bar" | "release-groups";
+                direction?: "asc" | "desc";
+                /** @description Literal title or alias search. One or two codepoints after normalization use exact/prefix matching. */
+                q?: string;
+                /** @description Bounded JSON predicate document over the closed 33-property movie matrix. */
+                filter?: string;
+                /** @description The collection revision the caller's target was computed from; a mismatch is stale. */
+                expectedCollectionRevision: number;
+                mode: "id" | "rank" | "letter";
+                /** @description Stable title target; 0 means absent (valid ids start at 1). */
+                titleId?: number;
+                /** @description Zero-based rank target; -1 (default) means absent, so rank 0 stays valid. */
+                rank?: number;
+                letter?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryWindowPage"];
                 };
             };
             /** @description Bad Request */

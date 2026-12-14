@@ -24,6 +24,10 @@ type NamingConfig struct {
 	ID       int64       `json:"id"`
 	Revision int64       `json:"revision"`
 	Movie    MovieConfig `json:"movie"`
+	// WaitForTitle is the revision flag on this same row: when set, a
+	// series import whose episode has no truthful descriptive title is
+	// retained waiting instead of publishing under the safe fallback.
+	WaitForTitle bool `json:"wait_for_title"`
 }
 
 // MovieConfig is the movie naming policy. Rename stays off until a later owner
@@ -99,6 +103,10 @@ func ReadConfig(ctx context.Context, tx *sql.Tx) (NamingConfig, error) {
 	if err != nil {
 		return NamingConfig{}, err
 	}
+	wait, err := storedb.New(tx).GetNamingWaitForTitle(ctx)
+	if err != nil {
+		return NamingConfig{}, err
+	}
 	return NamingConfig{
 		ID:       row.ID,
 		Revision: row.Revision,
@@ -107,6 +115,7 @@ func ReadConfig(ctx context.Context, tx *sql.Tx) (NamingConfig, error) {
 			File:   row.MovieFile,
 			Folder: row.MovieFolder,
 		},
+		WaitForTitle: wait == 1,
 	}, nil
 }
 

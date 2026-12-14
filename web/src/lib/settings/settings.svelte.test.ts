@@ -1393,7 +1393,8 @@ const namingView = {
 			rename: false,
 			file: '{Movie Title} ({Release Year}) {Quality Full}',
 			folder: '{Movie Title} ({Release Year})'
-		}
+		},
+		wait_for_title: false
 	},
 	readOnly: true,
 	examples: [

@@ -1338,6 +1338,26 @@ func (s *Server) Browse(ctx context.Context, q library.BrowseQuery) (library.Bro
 	return b.Library.Browse(ctx, q)
 }
 
+// Anchors is the filtered random-access anchor set over the canonical
+// library; unattached refuses recovering, never a fabricated position.
+func (s *Server) Anchors(ctx context.Context, q library.BrowseQuery) (library.AnchorPage, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.AnchorPage{}, api.NewProblem(503, "recovering")
+	}
+	return b.Library.Anchors(ctx, q)
+}
+
+// Window lands one filtered window by id, rank, or letter over the
+// canonical library; unattached refuses recovering.
+func (s *Server) Window(ctx context.Context, q library.WindowQuery) (library.WindowPage, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.WindowPage{}, api.NewProblem(503, "recovering")
+	}
+	return b.Library.Window(ctx, q)
+}
+
 // ListWantedMovies pages one wanted kind from the canonical lower reader. An
 // unattached database refuses instead of answering an empty page.
 func (s *Server) ListWantedMovies(ctx context.Context, _ auth.Actor, q api.MovieWantedQuery) (api.MoviePage, error) {
