@@ -148,9 +148,9 @@ func TestInteropAC001Source(t *testing.T) {
 			Count  string `json:"count"`
 		} `json:"checked"`
 		Counts struct {
-			MissingPaths    string `json:"missingPaths"`
+			MissingPaths     string `json:"missingPaths"`
 			UnmappedProfiles string `json:"unmappedProfiles"`
-			Conflict        string `json:"conflict"`
+			Conflict         string `json:"conflict"`
 		} `json:"counts"`
 		Issues []struct {
 			Kind string `json:"kind"`

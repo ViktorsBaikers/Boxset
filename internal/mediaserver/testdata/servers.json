@@ -1,0 +1,23 @@
+{
+  "plex": {
+    "observed": "{\"MediaContainer\":{\"Video\":[{\"ratingKey\":\"101\",\"title\":\"Film (Director's Cut)\",\"grandparentKey\":\"900\",\"updatedAt\":1767268860,\"viewCount\":7,\"Media\":[{\"Part\":[{\"file\":\"/media/movies/Film - Director.mkv\"}]}]},{\"ratingKey\":\"102\",\"title\":\"Film (Theatrical)\",\"grandparentKey\":\"900\",\"updatedAt\":1767268860,\"Media\":[{\"Part\":[{\"file\":\"/media/movies/Film.mkv\"}]}]}]}}",
+    "stale": "{\"MediaContainer\":{\"Video\":[{\"ratingKey\":\"101\",\"title\":\"Film (Director's Cut)\",\"grandparentKey\":\"900\",\"updatedAt\":1767265200,\"Media\":[{\"Part\":[{\"file\":\"/media/movies/Film - Director.mkv\"}]}]}]}}",
+    "basename_only": "{\"MediaContainer\":{\"Video\":[{\"ratingKey\":\"101\",\"title\":\"Film - Director.mkv\",\"grandparentKey\":\"900\",\"updatedAt\":1767268860,\"Media\":[{\"Part\":[{\"file\":\"/media/other/Film - Director.mkv\"}]}]}]}}",
+    "no_timestamp": "{\"MediaContainer\":{\"Video\":[{\"ratingKey\":\"101\",\"title\":\"Film (Director's Cut)\",\"grandparentKey\":\"900\",\"Media\":[{\"Part\":[{\"file\":\"/media/movies/Film - Director.mkv\"}]}]}]}}",
+    "empty": "{\"MediaContainer\":{\"Video\":[]}}"
+  },
+  "jellyfin": {
+    "observed": "{\"Items\":[{\"Id\":\"a1\",\"Name\":\"Film (Director's Cut)\",\"Path\":\"/media/movies/Film - Director.mkv\",\"SeriesId\":\"g1\",\"DateModified\":\"2026-01-01T12:01:00.000Z\",\"MediaSources\":[{\"Path\":\"/media/movies/Film - Director.mkv\"}],\"UserData\":{\"PlaybackPositionTicks\":123,\"Played\":true}},{\"Id\":\"a2\",\"Name\":\"Film (Theatrical)\",\"Path\":\"/media/movies/Film.mkv\",\"SeriesId\":\"g1\",\"DateModified\":\"2026-01-01T12:01:00.000Z\",\"MediaSources\":[{\"Path\":\"/media/movies/Film.mkv\"}]}],\"TotalRecordCount\":2}",
+    "stale": "{\"Items\":[{\"Id\":\"a1\",\"Name\":\"Film (Director's Cut)\",\"Path\":\"/media/movies/Film - Director.mkv\",\"SeriesId\":\"g1\",\"DateModified\":\"2026-01-01T11:00:00.000Z\",\"MediaSources\":[{\"Path\":\"/media/movies/Film - Director.mkv\"}]}],\"TotalRecordCount\":1}",
+    "basename_only": "{\"Items\":[{\"Id\":\"a1\",\"Name\":\"Film - Director.mkv\",\"Path\":\"/media/other/Film - Director.mkv\",\"SeriesId\":\"g1\",\"DateModified\":\"2026-01-01T12:01:00.000Z\",\"MediaSources\":[{\"Path\":\"/media/other/Film - Director.mkv\"}]}],\"TotalRecordCount\":1}",
+    "no_timestamp": "{\"Items\":[{\"Id\":\"a1\",\"Name\":\"Film (Director's Cut)\",\"Path\":\"/media/movies/Film - Director.mkv\",\"SeriesId\":\"g1\",\"MediaSources\":[{\"Path\":\"/media/movies/Film - Director.mkv\"}]}],\"TotalRecordCount\":1}",
+    "empty": "{\"Items\":[],\"TotalRecordCount\":0}"
+  },
+  "emby": {
+    "observed": "{\"Items\":[{\"Id\":\"e1\",\"Name\":\"Film (Director's Cut)\",\"Path\":\"/media/movies/Film - Director.mkv\",\"SeriesId\":\"g1\",\"DateModified\":\"2026-01-01T12:01:00.000Z\",\"MediaSources\":[{\"Path\":\"/media/movies/Film - Director.mkv\"}],\"UserData\":{\"Played\":true}},{\"Id\":\"e2\",\"Name\":\"Film (Theatrical)\",\"Path\":\"/media/movies/Film.mkv\",\"SeriesId\":\"g1\",\"DateModified\":\"2026-01-01T12:01:00.000Z\",\"MediaSources\":[{\"Path\":\"/media/movies/Film.mkv\"}]}],\"TotalRecordCount\":2}",
+    "stale": "{\"Items\":[{\"Id\":\"e1\",\"Name\":\"Film (Director's Cut)\",\"Path\":\"/media/movies/Film - Director.mkv\",\"SeriesId\":\"g1\",\"DateModified\":\"2026-01-01T11:00:00.000Z\",\"MediaSources\":[{\"Path\":\"/media/movies/Film - Director.mkv\"}]}],\"TotalRecordCount\":1}",
+    "basename_only": "{\"Items\":[{\"Id\":\"e1\",\"Name\":\"Film - Director.mkv\",\"Path\":\"/media/other/Film - Director.mkv\",\"SeriesId\":\"g1\",\"DateModified\":\"2026-01-01T12:01:00.000Z\",\"MediaSources\":[{\"Path\":\"/media/other/Film - Director.mkv\"}]}],\"TotalRecordCount\":1}",
+    "no_timestamp": "{\"Items\":[{\"Id\":\"e1\",\"Name\":\"Film (Director's Cut)\",\"Path\":\"/media/movies/Film - Director.mkv\",\"SeriesId\":\"g1\",\"MediaSources\":[{\"Path\":\"/media/movies/Film - Director.mkv\"}]}],\"TotalRecordCount\":1}",
+    "empty": "{\"Items\":[],\"TotalRecordCount\":0}"
+  }
+}

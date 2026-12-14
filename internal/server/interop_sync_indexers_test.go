@@ -13,7 +13,7 @@ import (
 )
 
 type indexersLocalFake struct {
-	db    interface {
+	db interface {
 		Write(context.Context, func(*sql.Tx) error) error
 	}
 	calls []interop.IndexerLocalWrite
@@ -69,6 +69,7 @@ func boolToInt(b bool) int {
 	}
 	return 0
 }
+
 type indexersRemoteFake struct{ calls []interop.IndexerRemoteWrite }
 
 func (f *indexersRemoteFake) SendIndexer(_ context.Context, w interop.IndexerRemoteWrite) error {

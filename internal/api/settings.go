@@ -12,6 +12,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/ingest"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/profile"
+	"github.com/ViktorsBaikers/Boxset/internal/settings"
 )
 
 // Profile is one editable quality profile. customFormatScore is present on every
@@ -400,6 +401,12 @@ func clientProblem(err error) error {
 		return NewProblem(http.StatusUnprocessableEntity, "client_secret_required")
 	case errors.Is(err, client.ErrPinRequired), errors.Is(err, client.ErrPinMismatch):
 		return NewProblem(http.StatusConflict, "client_pin_mismatch")
+	case errors.Is(err, settings.ErrUnsupported):
+		return NewProblem(http.StatusUnprocessableEntity, "schema_unsupported")
+	case errors.Is(err, settings.ErrFieldInvalid):
+		return NewProblem(http.StatusUnprocessableEntity, "field_invalid")
+	case errors.Is(err, settings.ErrNotFound):
+		return NewProblem(http.StatusNotFound, "resource_not_found")
 	case errors.Is(err, client.ErrConfigField):
 		return NewProblem(http.StatusUnprocessableEntity, "validation_failed")
 	case errors.Is(err, client.ErrItemNotFound):
@@ -482,6 +489,401 @@ func clientOperations(h *handlers) []operation {
 			op:       huma.Operation{OperationID: "testClientConfig", Method: http.MethodPost, Path: Prefix + "/settings/clients/{id}/test", Summary: "Test a download client", Tags: []string{"settings"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.testClientConfig) }, class: ClassPrincipal, right: auth.RightProvidersManage,
 			errors: write,
+		},
+	}
+}
+
+// SettingsSubject is the current delivery subject projected onto every
+// authorized settings response. It is minted per delivery from the current
+// principal; historical operations never rewrite it.
+type SettingsSubject struct {
+	Kind          string `json:"kind" enum:"user,local_bypass"`
+	PermissionKey string `json:"permissionKey" pattern:"^[0-9a-f]{64}$"`
+	InstallID     string `json:"installId" pattern:"^[0-9a-f]{12}$"`
+	URLBase       string `json:"urlBase" maxLength:"1024"`
+	RestoreEpoch  string `json:"restoreEpoch" pattern:"^[1-9][0-9]*$"`
+	SubjectID     string `json:"subjectId,omitempty" pattern:"^[1-9][0-9]*$"`
+	UserRevision  string `json:"userRevision,omitempty" pattern:"^[1-9][0-9]*$"`
+	Role          string `json:"role,omitempty" enum:"admin,member,viewer"`
+}
+
+// SettingsField is one admitted field in the generic settings grammar.
+type SettingsField struct {
+	ID       string   `json:"id" maxLength:"128"`
+	Kind     string   `json:"kind" enum:"boolean,string,integer,enum,secret"`
+	Required bool     `json:"required"`
+	Nullable bool     `json:"nullable"`
+	ReadOnly bool     `json:"readOnly"`
+	Masked   bool     `json:"masked"`
+	MaxBytes int      `json:"maxBytes,omitempty" maximum:"65536"`
+	Unit     string   `json:"unit" enum:"none,count,port"`
+	Minimum  string   `json:"minimum,omitempty" maxLength:"32"`
+	Maximum  string   `json:"maximum,omitempty" maxLength:"32"`
+	Options  []string `json:"options,omitempty" maxItems:"256"`
+}
+
+// SettingsSchema is the admitted field inventory of one settings resource.
+type SettingsSchema struct {
+	Subject      SettingsSubject `json:"subject"`
+	ID           string          `json:"id" maxLength:"256"`
+	Revision     string          `json:"revision" pattern:"^[1-9][0-9]{0,18}$"`
+	ProviderKind string          `json:"providerKind" maxLength:"256"`
+	ResourceKind string          `json:"resourceKind" maxLength:"64"`
+	Group        string          `json:"group" maxLength:"64"`
+	Digest       string          `json:"schemaDigest" pattern:"^[0-9a-f]{64}$"`
+	Fields       []SettingsField `json:"fields" maxItems:"128" nullable:"false"`
+}
+
+// SettingsSafeValue is one projected non-secret value.
+type SettingsSafeValue struct {
+	FieldID string `json:"fieldId" maxLength:"128"`
+	Kind    string `json:"kind" maxLength:"32"`
+	Value   string `json:"value,omitempty" maxLength:"4096"`
+	Bool    *bool  `json:"bool,omitempty"`
+	Null    bool   `json:"null,omitempty"`
+}
+
+// SettingsSecretState reports only credential presence.
+type SettingsSecretState struct {
+	FieldID      string `json:"fieldId" maxLength:"128"`
+	Configured   bool   `json:"configured"`
+	NeedsReentry bool   `json:"needsReentry"`
+}
+
+// SettingsSnapshot is the current authorized projection of one resource.
+type SettingsSnapshot struct {
+	Subject        SettingsSubject       `json:"subject"`
+	Kind           string                `json:"kind" maxLength:"64"`
+	ID             string                `json:"id" maxLength:"128"`
+	Revision       string                `json:"revision" pattern:"^[1-9][0-9]{0,18}$"`
+	SchemaID       string                `json:"schemaId" maxLength:"256"`
+	SchemaRevision string                `json:"schemaRevision" pattern:"^[1-9][0-9]{0,18}$"`
+	Values         []SettingsSafeValue   `json:"values" maxItems:"128" nullable:"false"`
+	SecretStates   []SettingsSecretState `json:"credentialStates" maxItems:"128" nullable:"false"`
+}
+
+// SettingsResourceSummary is one catalog resource entry.
+type SettingsResourceSummary struct {
+	Kind     string `json:"kind" maxLength:"64"`
+	ID       string `json:"id" maxLength:"128"`
+	SchemaID string `json:"schemaId" maxLength:"256"`
+	Revision string `json:"revision" pattern:"^[1-9][0-9]{0,18}$"`
+	State    string `json:"state" enum:"configured,empty,denied,unavailable,partial"`
+}
+
+// SettingsGroupDescriptor is one settings group in the catalog.
+type SettingsGroupDescriptor struct {
+	ID        string                    `json:"id" maxLength:"64"`
+	Resources []SettingsResourceSummary `json:"resources" maxItems:"500" nullable:"false"`
+}
+
+// SettingsCatalog is the eight-group settings catalog.
+type SettingsCatalog struct {
+	Subject  SettingsSubject           `json:"subject"`
+	Contract string                    `json:"contract" enum:"settings.1"`
+	Revision string                    `json:"revision" pattern:"^[1-9][0-9]{0,18}$"`
+	Groups   []SettingsGroupDescriptor `json:"groups" minItems:"8" maxItems:"8" nullable:"false"`
+}
+
+// SettingsResourcePage is one keyset page of resources.
+type SettingsResourcePage struct {
+	Subject            SettingsSubject           `json:"subject"`
+	Items              []SettingsResourceSummary `json:"items" maxItems:"500" nullable:"false"`
+	Total              int                       `json:"total" maximum:"1000000"`
+	CollectionRevision string                    `json:"collectionRevision" pattern:"^[1-9][0-9]{0,18}$"`
+	NextCursor         string                    `json:"nextCursor,omitempty" maxLength:"8192"`
+	Changed            bool                      `json:"changed"`
+}
+
+// SettingsValueInput is one submitted field value. A secret replacement
+// value is write-only and never appears in any response.
+type SettingsValueInput struct {
+	FieldID string `json:"fieldId" minLength:"1" maxLength:"128"`
+	Kind    string `json:"kind" enum:"boolean,string,integer,enum,secret,null"`
+	Value   string `json:"value,omitempty" maxLength:"4096"`
+	Bool    *bool  `json:"bool,omitempty"`
+	Action  string `json:"action,omitempty" enum:"keep,replace,clear"`
+}
+
+// SettingsSaveBody is one CAS patch proposal against a read snapshot.
+type SettingsSaveBody struct {
+	RequestID        string               `json:"requestId" pattern:"^[0-9a-f]{32}$"`
+	ExpectedRevision string               `json:"expectedRevision" pattern:"^[1-9][0-9]{0,18}$"`
+	SchemaRevision   string               `json:"schemaRevision" pattern:"^[1-9][0-9]{0,18}$"`
+	SchemaDigest     string               `json:"schemaDigest" pattern:"^[0-9a-f]{64}$"`
+	Values           []SettingsValueInput `json:"values" minItems:"1" maxItems:"128"`
+	Origin           string               `json:"origin" enum:"settings.downloaders,wizard.downloader"`
+}
+
+// SettingsDecision is one bounded diagnostic step. It carries no values.
+type SettingsDecision struct {
+	Sequence   int    `json:"sequence" minimum:"1" maximum:"32"`
+	Origin     string `json:"origin" maxLength:"64"`
+	Phase      string `json:"phase" enum:"validate,refuse,commit,reconcile"`
+	ReasonCode string `json:"reasonCode" maxLength:"64"`
+	Outcome    string `json:"outcome" enum:"committed,refused,unknown,reconciled"`
+	ObservedAt int64  `json:"observedAt"`
+	JobID      int64  `json:"jobId,omitempty" minimum:"1"`
+	BoundaryID string `json:"boundaryId" maxLength:"128"`
+}
+
+// SettingsOperation is the reconstructed outcome of one save request.
+type SettingsOperation struct {
+	Subject        SettingsSubject    `json:"subject"`
+	ID             string             `json:"id" maxLength:"128"`
+	Revision       string             `json:"revision" pattern:"^[1-9][0-9]{0,18}$"`
+	ResourceKind   string             `json:"resourceKind" maxLength:"64"`
+	ResourceID     string             `json:"resourceId" maxLength:"128"`
+	RequestID      string             `json:"requestId" pattern:"^[0-9a-f]{32}$"`
+	State          string             `json:"state" enum:"pending,committed,reconciling,refused,failed"`
+	Effect         string             `json:"effect" enum:"not_started,accepted,unknown,reconciled"`
+	ConfigRevision string             `json:"configRevision,omitempty" pattern:"^[1-9][0-9]{0,18}$"`
+	JobID          int64              `json:"jobId,omitempty" minimum:"1"`
+	Origin         string             `json:"origin" maxLength:"64"`
+	Replayed       bool               `json:"replayed,omitempty"`
+	Decisions      []SettingsDecision `json:"decisions" maxItems:"32" nullable:"false"`
+	CreatedAt      int64              `json:"createdAt"`
+	UpdatedAt      int64              `json:"updatedAt"`
+}
+
+// SettingsResult is a committed or replayed save.
+type SettingsResult struct {
+	Subject   SettingsSubject   `json:"subject"`
+	Snapshot  SettingsSnapshot  `json:"snapshot"`
+	Operation SettingsOperation `json:"operation"`
+}
+
+// SettingsOperationPage is one keyset page of diagnostic history.
+type SettingsOperationPage struct {
+	Subject    SettingsSubject     `json:"subject"`
+	Items      []SettingsOperation `json:"items" maxItems:"50" nullable:"false"`
+	Total      int                 `json:"total" maximum:"1000000"`
+	NextCursor string              `json:"nextCursor,omitempty" maxLength:"8192"`
+}
+
+// SettingsService is the backend-schema settings capability the composition
+// attaches. Implementations project the current delivery subject onto every
+// response; a service without it answers 503 recovering.
+type SettingsService interface {
+	SettingsCatalog(ctx context.Context) (SettingsCatalog, error)
+	SettingsResources(ctx context.Context, group, cursor string, limit int) (SettingsResourcePage, error)
+	SettingsSchema(ctx context.Context, kind, id string) (SettingsSchema, error)
+	SettingsRead(ctx context.Context, kind, id string) (SettingsSnapshot, error)
+	SettingsSave(ctx context.Context, kind, id string, in SettingsSaveBody) (SettingsResult, error)
+	SettingsOperation(ctx context.Context, kind, id, operationID string) (SettingsOperation, error)
+	SettingsOperations(ctx context.Context, kind, id, cursor string, limit int) (SettingsOperationPage, error)
+}
+
+func settingsSvc(h *handlers) (SettingsService, error) {
+	svc, ok := h.svc.(SettingsService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return svc, nil
+}
+
+// settingsProblem is the one settings error translation.
+func settingsProblem(err error) error {
+	var problem *Problem
+	if errors.As(err, &problem) {
+		return err
+	}
+	switch {
+	case errors.Is(err, auth.ErrSessionInvalid):
+		return NewProblem(http.StatusUnauthorized, "credential_invalid")
+	case errors.Is(err, auth.ErrForbidden):
+		return NewProblem(http.StatusForbidden, "forbidden")
+	case errors.Is(err, client.ErrConfigNotFound):
+		return NewProblem(http.StatusNotFound, "resource_not_found")
+	case errors.Is(err, client.ErrConfigConflict):
+		return NewProblem(http.StatusConflict, "revision_conflict")
+	case errors.Is(err, client.ErrConfigSchema):
+		return NewProblem(http.StatusConflict, "schema_changed")
+	case errors.Is(err, client.ErrConfigRequest), errors.Is(err, client.ErrConfigKey):
+		if errors.Is(err, client.ErrConfigKey) {
+			return NewProblem(http.StatusConflict, "client_key_unavailable")
+		}
+		return NewProblem(http.StatusBadRequest, "body_invalid")
+	case errors.Is(err, client.ErrConfigEmptyPatch):
+		return NewProblem(http.StatusUnprocessableEntity, "patch_empty")
+	case errors.Is(err, client.ErrConfigRequired):
+		return NewProblem(http.StatusUnprocessableEntity, "secret_required")
+	case errors.Is(err, settings.ErrUnsupported):
+		return NewProblem(http.StatusUnprocessableEntity, "schema_unsupported")
+	case errors.Is(err, settings.ErrFieldInvalid):
+		return NewProblem(http.StatusUnprocessableEntity, "field_invalid")
+	case errors.Is(err, settings.ErrNotFound):
+		return NewProblem(http.StatusNotFound, "resource_not_found")
+	case errors.Is(err, client.ErrConfigField):
+		return NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	return NewProblem(http.StatusInternalServerError, "internal_error")
+}
+
+type settingsResourceInput struct {
+	Kind string `path:"kind" pattern:"^[a-z_]{1,64}$"`
+	ID   string `path:"id" pattern:"^[A-Za-z0-9._:-]{1,128}$"`
+}
+
+func (h *handlers) settingsCatalog(ctx context.Context, _ *struct{}) (*struct{ Body SettingsCatalog }, error) {
+	svc, err := settingsSvc(h)
+	if err != nil {
+		return nil, err
+	}
+	body, err := svc.SettingsCatalog(ctx)
+	if err != nil {
+		return nil, settingsProblem(err)
+	}
+	return &struct{ Body SettingsCatalog }{Body: body}, nil
+}
+
+func (h *handlers) settingsResources(ctx context.Context, in *struct {
+	Group  string `query:"group" maxLength:"64"`
+	Cursor string `query:"cursor" maxLength:"8192"`
+	Limit  int    `query:"limit" minimum:"0" maximum:"500"`
+}) (*struct{ Body SettingsResourcePage }, error) {
+	svc, err := settingsSvc(h)
+	if err != nil {
+		return nil, err
+	}
+	body, err := svc.SettingsResources(ctx, in.Group, in.Cursor, in.Limit)
+	if err != nil {
+		return nil, settingsProblem(err)
+	}
+	return &struct{ Body SettingsResourcePage }{Body: body}, nil
+}
+
+func (h *handlers) settingsSchema(ctx context.Context, in *settingsResourceInput) (*struct{ Body SettingsSchema }, error) {
+	svc, err := settingsSvc(h)
+	if err != nil {
+		return nil, err
+	}
+	body, err := svc.SettingsSchema(ctx, in.Kind, in.ID)
+	if err != nil {
+		return nil, settingsProblem(err)
+	}
+	return &struct{ Body SettingsSchema }{Body: body}, nil
+}
+
+func (h *handlers) settingsRead(ctx context.Context, in *settingsResourceInput) (*struct{ Body SettingsSnapshot }, error) {
+	svc, err := settingsSvc(h)
+	if err != nil {
+		return nil, err
+	}
+	body, err := svc.SettingsRead(ctx, in.Kind, in.ID)
+	if err != nil {
+		return nil, settingsProblem(err)
+	}
+	return &struct{ Body SettingsSnapshot }{Body: body}, nil
+}
+
+func (h *handlers) settingsSave(ctx context.Context, in *struct {
+	Kind string `path:"kind" pattern:"^[a-z_]{1,64}$"`
+	ID   string `path:"id" pattern:"^[A-Za-z0-9._:-]{1,128}$"`
+	Body SettingsSaveBody
+}) (*struct{ Body SettingsResult }, error) {
+	svc, err := settingsSvc(h)
+	if err != nil {
+		return nil, err
+	}
+	body, err := svc.SettingsSave(ctx, in.Kind, in.ID, in.Body)
+	if err != nil {
+		return nil, settingsProblem(err)
+	}
+	return &struct{ Body SettingsResult }{Body: body}, nil
+}
+
+func (h *handlers) settingsOperation(ctx context.Context, in *struct {
+	OperationID string `path:"operationId" pattern:"^[A-Za-z0-9._:-]{1,128}$"`
+	Kind        string `query:"kind" pattern:"^[a-z_]{1,64}$"`
+	ID          string `query:"id" pattern:"^[A-Za-z0-9._:-]{1,128}$"`
+}) (*struct{ Body SettingsOperation }, error) {
+	svc, err := settingsSvc(h)
+	if err != nil {
+		return nil, err
+	}
+	body, err := svc.SettingsOperation(ctx, in.Kind, in.ID, in.OperationID)
+	if err != nil {
+		return nil, settingsProblem(err)
+	}
+	return &struct{ Body SettingsOperation }{Body: body}, nil
+}
+
+func (h *handlers) settingsOperations(ctx context.Context, in *struct {
+	Kind   string `path:"kind" pattern:"^[a-z_]{1,64}$"`
+	ID     string `path:"id" pattern:"^[A-Za-z0-9._:-]{1,128}$"`
+	Cursor string `query:"cursor" maxLength:"8192"`
+	Limit  int    `query:"limit" minimum:"0" maximum:"50"`
+}) (*struct{ Body SettingsOperationPage }, error) {
+	svc, err := settingsSvc(h)
+	if err != nil {
+		return nil, err
+	}
+	body, err := svc.SettingsOperations(ctx, in.Kind, in.ID, in.Cursor, in.Limit)
+	if err != nil {
+		return nil, settingsProblem(err)
+	}
+	return &struct{ Body SettingsOperationPage }{Body: body}, nil
+}
+
+// Register the backend-schema settings operations in the shared table.
+func settingsGenericOperations(h *handlers) []operation {
+	unavailable := map[int][]string{http.StatusServiceUnavailable: {"draining", "recovering"}}
+	read := map[int][]string{
+		http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+		http.StatusForbidden:           {"forbidden"},
+		http.StatusNotFound:            {"resource_not_found"},
+		http.StatusConflict:            {"schema_changed", "client_key_unavailable"},
+		http.StatusUnprocessableEntity: {"validation_failed", "schema_unsupported", "field_invalid", "secret_required", "patch_empty"},
+	}
+	for status, codes := range unavailable {
+		read[status] = codes
+	}
+	write := map[int][]string{
+		http.StatusBadRequest:            {"body_invalid", "secret_in_url"},
+		http.StatusUnauthorized:          {"unauthenticated", "credential_invalid"},
+		http.StatusForbidden:             {"forbidden", "cross_origin_denied"},
+		http.StatusNotFound:              {"resource_not_found"},
+		http.StatusConflict:              {"revision_conflict", "schema_changed", "client_key_unavailable", "request_conflict"},
+		http.StatusRequestEntityTooLarge: {"body_too_large"},
+		http.StatusUnprocessableEntity:   {"validation_failed", "schema_unsupported", "field_invalid", "secret_required", "patch_empty"},
+		http.StatusServiceUnavailable:    {"draining", "recovering"},
+	}
+	return []operation{
+		{
+			op:       huma.Operation{OperationID: "getSettingsCatalog", Method: http.MethodGet, Path: Prefix + "/settings/catalog", Summary: "Read the settings catalog", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.settingsCatalog) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: read,
+		},
+		{
+			op:       huma.Operation{OperationID: "listSettingsResources", Method: http.MethodGet, Path: Prefix + "/settings/resources", Summary: "List settings resources", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.settingsResources) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: read,
+		},
+		{
+			op:       huma.Operation{OperationID: "getSettingsSchema", Method: http.MethodGet, Path: Prefix + "/settings/schemas/{kind}/{id}", Summary: "Read a settings resource schema", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.settingsSchema) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: read,
+		},
+		{
+			op:       huma.Operation{OperationID: "getSettingsResource", Method: http.MethodGet, Path: Prefix + "/settings/resources/{kind}/{id}", Summary: "Read a settings resource", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.settingsRead) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: read,
+		},
+		{
+			op:       huma.Operation{OperationID: "saveSettingsResource", Method: http.MethodPost, Path: Prefix + "/settings/resources/{kind}/{id}/save", Summary: "Save a settings resource", Tags: []string{"settings"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.settingsSave) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: write,
+		},
+		{
+			op:       huma.Operation{OperationID: "getSettingsOperation", Method: http.MethodGet, Path: Prefix + "/settings/operations/{operationId}", Summary: "Read a settings operation", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.settingsOperation) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: read,
+		},
+		{
+			op:       huma.Operation{OperationID: "listSettingsOperations", Method: http.MethodGet, Path: Prefix + "/settings/resources/{kind}/{id}/operations", Summary: "List settings operation history", Tags: []string{"settings"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.settingsOperations) }, class: ClassPrincipal, right: auth.RightProvidersManage,
+			errors: read,
 		},
 	}
 }

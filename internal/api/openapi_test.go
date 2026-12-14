@@ -955,6 +955,27 @@ var expected = map[string]struct {
 	"POST /api/v1/onboarding/steps/{step}/transition": {ClassPrincipal, auth.RightSystemRecover, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"progress_conflict", "request_conflict", "operation_pending"}, "422": {"validation_failed", "step_receipt_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering", "owner_unavailable"},
 	}},
+	"GET /api/v1/settings/catalog": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"schema_changed", "client_key_unavailable"}, "422": {"validation_failed", "schema_unsupported", "field_invalid", "secret_required", "patch_empty"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/settings/resources": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"schema_changed", "client_key_unavailable"}, "422": {"validation_failed", "schema_unsupported", "field_invalid", "secret_required", "patch_empty"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/settings/schemas/{kind}/{id}": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"schema_changed", "client_key_unavailable"}, "422": {"validation_failed", "schema_unsupported", "field_invalid", "secret_required", "patch_empty"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/settings/resources/{kind}/{id}": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"schema_changed", "client_key_unavailable"}, "422": {"validation_failed", "schema_unsupported", "field_invalid", "secret_required", "patch_empty"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"POST /api/v1/settings/resources/{kind}/{id}/save": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"}, "404": {"resource_not_found"}, "409": {"revision_conflict", "schema_changed", "client_key_unavailable", "request_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed", "schema_unsupported", "field_invalid", "secret_required", "patch_empty"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/settings/operations/{operationId}": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"schema_changed", "client_key_unavailable"}, "422": {"validation_failed", "schema_unsupported", "field_invalid", "secret_required", "patch_empty"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/settings/resources/{kind}/{id}/operations": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"resource_not_found"}, "409": {"schema_changed", "client_key_unavailable"}, "422": {"validation_failed", "schema_unsupported", "field_invalid", "secret_required", "patch_empty"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 }
 
 func TestOpenAPISemantics(t *testing.T) {

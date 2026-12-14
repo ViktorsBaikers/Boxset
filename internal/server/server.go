@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -53,6 +54,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/requests"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
+	"github.com/ViktorsBaikers/Boxset/internal/settings"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
@@ -189,6 +191,11 @@ type Server struct {
 	retainedCache   *bounded.Cache
 	retainedReplay  *bounded.Ring
 	householdModule atomic.Pointer[requests.Lifecycle]
+	// settingsMu guards settingsSvc, the one backend-schema settings service
+	// bound to settingsBackend (its refused-decision ledger is process state).
+	settingsMu      sync.Mutex
+	settingsSvc     *settings.Service
+	settingsBackend *Backend
 }
 
 // benchSlowHooks is the slow control's seam: the benchslow build defines the

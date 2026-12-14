@@ -1,0 +1,17 @@
+{
+	"fields": {
+		"name": "string",
+		"enabled": "boolean",
+		"priority": "integer",
+		"originScheme": "enum",
+		"originHost": "string",
+		"originPort": "integer",
+		"tlsPinSPKI": "secret",
+		"username": "secret",
+		"password": "secret",
+		"startPaused": "boolean",
+		"category": "string",
+		"removeCompletedDownloads": "boolean",
+		"removeFailedDownloads": "boolean"
+	}
+}

@@ -74,8 +74,8 @@ type LibraryWindowInput struct {
 	Filter                     string `query:"filter" maxLength:"16384" doc:"Bounded JSON predicate document over the closed 33-property movie matrix."`
 	ExpectedCollectionRevision int64  `query:"expectedCollectionRevision" minimum:"0" required:"true" doc:"The collection revision the caller's target was computed from; a mismatch is stale."`
 	Mode                       string `query:"mode" enum:"id,rank,letter" required:"true"`
-	TitleID                    int64 `query:"titleId" minimum:"0" doc:"Stable title target; 0 means absent (valid ids start at 1)."`
-	Rank                       int64 `query:"rank" minimum:"-1" default:"-1" doc:"Zero-based rank target; -1 (default) means absent, so rank 0 stays valid."`
+	TitleID                    int64  `query:"titleId" minimum:"0" doc:"Stable title target; 0 means absent (valid ids start at 1)."`
+	Rank                       int64  `query:"rank" minimum:"-1" default:"-1" doc:"Zero-based rank target; -1 (default) means absent, so rank 0 stays valid."`
 	Letter                     string `query:"letter" maxLength:"1"`
 }
 

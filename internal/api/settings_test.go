@@ -279,3 +279,165 @@ func TestClientConfigHTTP(t *testing.T) {
 		t.Fatalf("denied = %d %s", w.Code, w.Body.String())
 	}
 }
+
+type settingsFake struct {
+	fakeService
+	err error
+}
+
+func testSubject() SettingsSubject {
+	return SettingsSubject{
+		Kind: "user", PermissionKey: strings.Repeat("a", 64), InstallID: "123456abcdef",
+		URLBase: "", RestoreEpoch: "1", SubjectID: "7", UserRevision: "2", Role: "admin",
+	}
+}
+
+func (f *settingsFake) SettingsCatalog(context.Context) (SettingsCatalog, error) {
+	if f.err != nil {
+		return SettingsCatalog{}, f.err
+	}
+	groups := make([]SettingsGroupDescriptor, 0, 8)
+	for _, id := range []string{"libraries", "quality", "sources", "downloaders", "lists", "connections", "users_access", "general"} {
+		groups = append(groups, SettingsGroupDescriptor{ID: id, Resources: []SettingsResourceSummary{}})
+	}
+	groups[3].Resources = []SettingsResourceSummary{{Kind: "client", ID: "cinema", SchemaID: "s1", Revision: "3", State: "configured"}}
+	return SettingsCatalog{Subject: testSubject(), Contract: "settings.1", Revision: "1", Groups: groups}, nil
+}
+
+func (f *settingsFake) SettingsResources(context.Context, string, string, int) (SettingsResourcePage, error) {
+	if f.err != nil {
+		return SettingsResourcePage{}, f.err
+	}
+	return SettingsResourcePage{Subject: testSubject(), Items: []SettingsResourceSummary{{Kind: "client", ID: "cinema", SchemaID: "s1", Revision: "3", State: "configured"}}, Total: 1, CollectionRevision: "1", Changed: true}, nil
+}
+
+func (f *settingsFake) SettingsSchema(context.Context, string, string) (SettingsSchema, error) {
+	if f.err != nil {
+		return SettingsSchema{}, f.err
+	}
+	return SettingsSchema{Subject: testSubject(), ID: "s1", Revision: "1", ProviderKind: "qbittorrent.qbittorrent", ResourceKind: "client", Group: "downloaders", Digest: strings.Repeat("a", 64), Fields: []SettingsField{{ID: "password", Kind: "secret", Masked: true}}}, nil
+}
+
+func (f *settingsFake) SettingsRead(context.Context, string, string) (SettingsSnapshot, error) {
+	if f.err != nil {
+		return SettingsSnapshot{}, f.err
+	}
+	return SettingsSnapshot{Subject: testSubject(), Kind: "client", ID: "cinema", Revision: "3", SchemaID: "s1", SchemaRevision: "1", Values: []SettingsSafeValue{}, SecretStates: []SettingsSecretState{{FieldID: "password", Configured: true}}}, nil
+}
+
+func (f *settingsFake) SettingsSave(_ context.Context, _, _ string, in SettingsSaveBody) (SettingsResult, error) {
+	if f.err != nil {
+		return SettingsResult{}, f.err
+	}
+	op := SettingsOperation{Subject: testSubject(), ID: "9", Revision: "1", ResourceKind: "client", ResourceID: "cinema", RequestID: in.RequestID, State: "committed", Effect: "accepted", ConfigRevision: "4", Decisions: []SettingsDecision{{Sequence: 1, Origin: in.Origin, Phase: "commit", ReasonCode: "config_committed", Outcome: "committed", BoundaryID: "settings.client_save"}}}
+	snap, _ := f.SettingsRead(context.Background(), "client", "cinema")
+	return SettingsResult{Subject: testSubject(), Snapshot: snap, Operation: op}, nil
+}
+
+func (f *settingsFake) SettingsOperation(context.Context, string, string, string) (SettingsOperation, error) {
+	if f.err != nil {
+		return SettingsOperation{}, f.err
+	}
+	return SettingsOperation{Subject: testSubject(), ID: "9", Revision: "1", ResourceKind: "client", ResourceID: "cinema", RequestID: strings.Repeat("b", 32), State: "committed", Effect: "accepted", Decisions: []SettingsDecision{}}, nil
+}
+
+func (f *settingsFake) SettingsOperations(context.Context, string, string, string, int) (SettingsOperationPage, error) {
+	if f.err != nil {
+		return SettingsOperationPage{}, f.err
+	}
+	return SettingsOperationPage{Subject: testSubject(), Items: []SettingsOperation{}, Total: 0}, nil
+}
+
+// TestM14Settings proves the generic settings operations ride the same guard,
+// subject carrier and problem model as the client operations.
+func TestM14Settings(t *testing.T) {
+	svc := &settingsFake{}
+	mux := http.NewServeMux()
+	New(mux, svc)
+	manage := []string{auth.RightProvidersManage}
+
+	w := settingsRequest(t, mux, "GET", "/settings/catalog", "", manage, "cookie")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"contract":"settings.1"`) || !strings.Contains(w.Body.String(), `"permissionKey"`) {
+		t.Fatalf("catalog = %d %s", w.Code, w.Body.String())
+	}
+	w = settingsRequest(t, mux, "GET", "/settings/resources/client/cinema", "", manage, "cookie")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"configured":true`) {
+		t.Fatalf("read = %d %s", w.Code, w.Body.String())
+	}
+	body := `{"requestId":"` + strings.Repeat("b", 32) + `","expectedRevision":"3","schemaRevision":"1","schemaDigest":"` + strings.Repeat("a", 64) + `","values":[{"fieldId":"password","kind":"secret","action":"replace","value":"never-echo-this"}],"origin":"settings.downloaders"}`
+	w = settingsRequest(t, mux, "POST", "/settings/resources/client/cinema/save", body, manage, "cookie")
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "never-echo-this") {
+		t.Fatalf("save = %d %s", w.Code, w.Body.String())
+	}
+	w = settingsRequest(t, mux, "GET", "/settings/resources/client/cinema/operations", "", manage, "cookie")
+	if w.Code != http.StatusOK {
+		t.Fatalf("operations = %d %s", w.Code, w.Body.String())
+	}
+	w = settingsRequest(t, mux, "GET", "/settings/operations/9?kind=client&id=cinema", "", manage, "cookie")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"committed"`) {
+		t.Fatalf("operation = %d %s", w.Code, w.Body.String())
+	}
+
+	svc.err = client.ErrConfigConflict
+	w = settingsRequest(t, mux, "POST", "/settings/resources/client/cinema/save", body, manage, "cookie")
+	if w.Code != http.StatusConflict || problemCode(t, w) != "revision_conflict" {
+		t.Fatalf("conflict = %d %s", w.Code, w.Body.String())
+	}
+
+	// A service without the settings capability refuses honestly.
+	bare := http.NewServeMux()
+	New(bare, fakeService{})
+	w = settingsRequest(t, bare, "GET", "/settings/catalog", "", manage, "cookie")
+	if w.Code != http.StatusServiceUnavailable || problemCode(t, w) != "recovering" {
+		t.Fatalf("unavailable = %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestSettingsContract proves the generated document carries every
+// settings operation with its required subject carrier.
+func TestSettingsContract(t *testing.T) {
+	raw, err := Document()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Paths      map[string]json.RawMessage `json:"paths"`
+		Components struct {
+			Schemas map[string]json.RawMessage `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		"/api/v1/settings/catalog",
+		"/api/v1/settings/resources",
+		"/api/v1/settings/schemas/{kind}/{id}",
+		"/api/v1/settings/resources/{kind}/{id}",
+		"/api/v1/settings/resources/{kind}/{id}/save",
+		"/api/v1/settings/resources/{kind}/{id}/operations",
+		"/api/v1/settings/operations/{operationId}",
+	} {
+		if _, ok := doc.Paths[path]; !ok {
+			t.Fatalf("document missing %s: %v", path, keysOf(doc.Paths))
+		}
+	}
+	for _, name := range []string{"SettingsCatalog", "SettingsSchema", "SettingsSnapshot", "SettingsResult", "SettingsOperation", "SettingsOperationPage", "SettingsSubject"} {
+		if _, ok := doc.Components.Schemas[name]; !ok {
+			t.Fatalf("document missing schema %s", name)
+		}
+	}
+	subject := doc.Components.Schemas["SettingsSnapshot"]
+	if !strings.Contains(string(subject), "\"subject\"") {
+		t.Fatalf("snapshot schema lacks subject: %s", subject)
+	}
+}
+
+func keysOf(m map[string]json.RawMessage) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}

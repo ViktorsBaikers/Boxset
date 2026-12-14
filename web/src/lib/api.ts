@@ -106,6 +106,22 @@ export type ClientView = components['schemas']['ClientView'];
 export type ClientTest = components['schemas']['ClientTest'];
 export type ClientCreateBody = components['schemas']['ClientCreateBody'];
 export type ClientPatchBody = components['schemas']['ClientPatchBody'];
+export type SettingsSubject = components['schemas']['SettingsSubject'];
+export type SettingsField = components['schemas']['SettingsField'];
+export type SettingsSchema = components['schemas']['SettingsSchema'];
+export type SettingsSafeValue = components['schemas']['SettingsSafeValue'];
+export type SettingsSecretState = components['schemas']['SettingsSecretState'];
+export type SettingsSnapshot = components['schemas']['SettingsSnapshot'];
+export type SettingsResourceSummary = components['schemas']['SettingsResourceSummary'];
+export type SettingsGroupDescriptor = components['schemas']['SettingsGroupDescriptor'];
+export type SettingsCatalog = components['schemas']['SettingsCatalog'];
+export type SettingsResourcePage = components['schemas']['SettingsResourcePage'];
+export type SettingsValueInput = components['schemas']['SettingsValueInput'];
+export type SettingsSaveBody = components['schemas']['SettingsSaveBody'];
+export type SettingsDecision = components['schemas']['SettingsDecision'];
+export type SettingsOperation = components['schemas']['SettingsOperation'];
+export type SettingsResult = components['schemas']['SettingsResult'];
+export type SettingsOperationPage = components['schemas']['SettingsOperationPage'];
 export type Release = components['schemas']['Release'];
 export type ReleaseSearchInput = components['schemas']['ReleaseSearchInput'];
 export type ReleaseSearchResult = components['schemas']['ReleaseSearchResult'];
@@ -2588,6 +2604,131 @@ export async function updateClientConfig(id: string, body: ClientPatchBody): Pro
 		result = await client.PATCH('/api/v1/settings/clients/{id}', {
 			params: { path: { id } },
 			body
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function settingsCatalog(signal?: AbortSignal): Promise<SettingsCatalog> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/catalog', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function settingsResources(
+	input: { group?: string; cursor?: string; limit?: number } = {},
+	signal?: AbortSignal
+): Promise<SettingsResourcePage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/resources', {
+			params: { query: input },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function settingsSchema(
+	kind: string,
+	id: string,
+	signal?: AbortSignal
+): Promise<SettingsSchema> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/schemas/{kind}/{id}', {
+			params: { path: { kind, id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function settingsResource(
+	kind: string,
+	id: string,
+	signal?: AbortSignal
+): Promise<SettingsSnapshot> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/resources/{kind}/{id}', {
+			params: { path: { kind, id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function saveSettingsResource(
+	kind: string,
+	id: string,
+	body: SettingsSaveBody
+): Promise<SettingsResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/settings/resources/{kind}/{id}/save', {
+			params: { path: { kind, id } },
+			body
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function settingsOperation(
+	operationId: string,
+	kind: string,
+	id: string,
+	signal?: AbortSignal
+): Promise<SettingsOperation> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/operations/{operationId}', {
+			params: { path: { operationId }, query: { kind, id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function settingsOperations(
+	kind: string,
+	id: string,
+	input: { cursor?: string; limit?: number } = {},
+	signal?: AbortSignal
+): Promise<SettingsOperationPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/settings/resources/{kind}/{id}/operations', {
+			params: { path: { kind, id }, query: input },
+			cache: 'no-store',
+			signal
 		});
 	} catch {
 		throw new ApiError(0, 'offline');
