@@ -96,7 +96,12 @@ for (const accepted of [true, false, 'transport'] as const) {
 		if (accepted === true) await expect.poll(() => vi.mocked(goto).mock.calls).toEqual([['/']]);
 		else {
 			await expect
-				.element(page.getByRole('alert'))
+				.element(
+					page.getByRole('alert').filter({
+						hasText:
+							accepted === 'transport' ? 'Boxset cannot be reached' : 'The username or password is'
+					})
+				)
 				.toHaveTextContent(
 					accepted === 'transport'
 						? 'Boxset cannot be reached from this device. Check the connection, then try again.'

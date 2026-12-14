@@ -224,7 +224,7 @@
 			configurations={libraries.data ?? []}
 			{comparison}
 			loading={libraries.isPending}
-			error={libraries.isError ? m.library_error() : undefined}
+			error={libraries.isError ? m.libraries_config_error() : undefined}
 			{canManage}
 			onCreate={async (name, profileName, templateKey) => {
 				await createLibrary({

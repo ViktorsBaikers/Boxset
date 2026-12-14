@@ -65,14 +65,20 @@ afterEach(() => {
 
 afterAll(http.restore);
 
-test('first access names the token command for the detected environment and labels every field', async () => {
+test('first access labels every field and shows manual container resolution, never a guessed command', async () => {
 	await renderPage();
 	await expect
 		.element(page.getByRole('heading', { level: 1, name: 'Create the first admin' }))
 		.toBeVisible();
 	await expect
-		.element(page.getByText('docker exec -it <container> /boxset setup-token'))
+		.element(
+			page.getByText(
+				"This server runs in a container. Boxset cannot name its own container from inside, so no exact command is shown here. On the host, find this container's actual name or ID in your deployment, then run docker exec with a terminal attached (-it), that actual name or ID, and /boxset setup-token. Paste the token it prints below:"
+			)
+		)
 		.toBeVisible();
+	expect(document.body.textContent).not.toContain('docker exec -it <container>');
+	expect(document.querySelector('code')).toBeNull();
 	const token = page.getByLabelText('Setup token');
 	expect(token.element().getAttribute('type')).toBe('password');
 	expect(token.element().getAttribute('autocomplete')).toBe('off');
@@ -103,6 +109,25 @@ test('a native install names the plain command', async () => {
 	document.documentElement.dataset.boxsetEnv = 'native';
 	await renderPage();
 	await expect.element(page.getByText('boxset setup-token', { exact: true })).toBeVisible();
+});
+
+test('unknown and malformed deployments show safe unavailable and no command', async () => {
+	for (const env of ['unknown', 'container" onclick="alert(1)', 'CONTAINER', '']) {
+		document.documentElement.dataset.boxsetEnv = env;
+		const { unmount } = await render(Layout, {
+			props: { children: Page as unknown as Snippet }
+		});
+		await expect
+			.element(
+				page.getByText(
+					'Boxset could not verify how this server is deployed, so no command is shown here. Check the recovery guide for this deployment on the server host, print the setup token there with a terminal attached, and paste it below:'
+				)
+			)
+			.toBeVisible();
+		expect(document.querySelector('code')).toBeNull();
+		expect(document.body.textContent).not.toContain('boxset setup-token');
+		unmount();
+	}
 });
 
 test('invalid input is reported per field, linked to it, and focuses the first invalid field', async () => {

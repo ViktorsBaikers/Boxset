@@ -1,0 +1,56 @@
+{
+  "Attempts": [
+    {
+      "Intent": {
+        "Identity": "restart-a",
+        "Message": {
+          "Kind": "event",
+          "Destination": {"ID": 7, "Kind": "webhook"},
+          "Identities": ["ev-a"]
+        }
+      },
+      "State": "in_flight",
+      "Attempts": 1,
+      "Reason": ""
+    },
+    {
+      "Intent": {
+        "Identity": "restart-b",
+        "Message": {
+          "Kind": "event",
+          "Destination": {"ID": 7, "Kind": "webhook"},
+          "Identities": ["ev-b"]
+        }
+      },
+      "State": "pending",
+      "Attempts": 2,
+      "Reason": "send_failed"
+    },
+    {
+      "Intent": {
+        "Identity": "restart-c",
+        "Message": {
+          "Kind": "event",
+          "Destination": {"ID": 8, "Kind": "webhook"},
+          "Identities": ["ev-c"]
+        }
+      },
+      "State": "exhausted",
+      "Attempts": 3,
+      "Reason": "attempts_exhausted"
+    },
+    {
+      "Intent": {
+        "Identity": "restart-d",
+        "Message": {
+          "Kind": "event",
+          "Destination": {"ID": 8, "Kind": "webhook"},
+          "Identities": ["ev-d"]
+        }
+      },
+      "State": "unknown",
+      "Attempts": 1,
+      "Reason": "lost_ack"
+    }
+  ]
+}

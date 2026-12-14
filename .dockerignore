@@ -84,6 +84,7 @@ scripts/dev-run-smoke.sh
 scripts/dev-run-hardening.sh
 scripts/dev-run-test.sh
 scripts/movie-proof.sh
+scripts/onboarding-deployment-test.sh
 !web
 web/node_modules
 web/.svelte-kit

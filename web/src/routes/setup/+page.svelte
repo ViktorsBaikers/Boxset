@@ -17,12 +17,13 @@
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
-	// The server writes which command prints the token where it runs; the token itself never
-	// reaches this page except as the operator types or pastes it.
-	const command =
-		document.documentElement.dataset.boxsetEnv === 'container'
-			? 'docker exec -it <container> /boxset setup-token'
-			: 'boxset setup-token';
+	// The server writes which deployment this is; only native has an exact
+	// command from inside the process. A container marker proves mode only,
+	// never the container's identity, and any other value stays unavailable:
+	// no guessed command is ever shown. The token itself never reaches this
+	// page except as the operator types or pastes it.
+	const env = document.documentElement.dataset.boxsetEnv;
+	const command = env === 'native' ? 'boxset setup-token' : undefined;
 
 	// Only the public username is retained for field-specific retry validation.
 	let rejectedUsername: string | undefined;
@@ -148,11 +149,17 @@
 				<h1 id="setup-title" class="text-headline">{m.setup_title()}</h1>
 				<p class="text-ink-muted">{m.setup_intro()}</p>
 				<p class="text-ink-muted">{m.account_policy_disclosure()}</p>
-				<p class="text-ink-muted">{m.setup_token_help()}</p>
-				<code
-					class="rounded-control border border-rule bg-board px-3 py-2 text-data wrap-anywhere text-ink"
-					>{command}</code
-				>
+				{#if env === 'native'}
+					<p class="text-ink-muted">{m.setup_token_help()}</p>
+					<code
+						class="rounded-control border border-rule bg-board px-3 py-2 text-data wrap-anywhere text-ink"
+						>{command}</code
+					>
+				{:else if env === 'container'}
+					<p class="text-ink-muted">{m.setup_token_container_help()}</p>
+				{:else}
+					<p class="text-ink-muted">{m.setup_token_unknown_help()}</p>
+				{/if}
 			</div>
 
 			<Form of={form} onsubmit={submit} class="flex flex-col gap-4">

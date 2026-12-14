@@ -212,14 +212,50 @@ func setupToken(stdout, stderr io.Writer) int {
 	return 0
 }
 
-// setupHint is the command that fetches the setup token here.
-func setupHint() string {
-	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
-		if _, err := os.Stat(marker); err == nil {
-			return "docker exec -it <container> /boxset setup-token"
+// Deployment kinds the setup hint distinguishes. A container marker proves
+// container mode only; it never identifies the container, so the container
+// hint stays a manual-resolution instruction for the host operator rather
+// than an executable guess with a placeholder name.
+const (
+	deploymentNative    = "native"
+	deploymentContainer = "container"
+	deploymentUnknown   = "unknown"
+)
+
+var containerMarkers = []string{"/.dockerenv", "/run/.containerenv"}
+
+// deploymentKind classifies this process from its marker files: a present
+// marker is a container, both absent is native, and any other stat failure
+// is unknown (never guessed into native).
+func deploymentKind(stat func(string) (os.FileInfo, error)) string {
+	for _, marker := range containerMarkers {
+		if _, err := stat(marker); err == nil {
+			return deploymentContainer
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return deploymentUnknown
 		}
 	}
-	return "boxset setup-token"
+	return deploymentNative
+}
+
+// setupHintFor is the exact token-retrieval instruction for a deployment
+// kind. Only native has an exact command from inside the process; the
+// container name belongs to the host deployment, and unknown stays
+// unavailable. No hint ever carries the token itself.
+func setupHintFor(kind string) string {
+	switch kind {
+	case deploymentNative:
+		return "boxset setup-token"
+	case deploymentContainer:
+		return "unavailable inside the container: on the host, run docker exec -it <actual container name or ID from your deployment> /boxset setup-token"
+	default:
+		return "unavailable: deployment could not be verified; see docs/user/first-access-recovery.md"
+	}
+}
+
+// setupHint is the command that fetches the setup token here.
+func setupHint() string {
+	return setupHintFor(deploymentKind(os.Stat))
 }
 
 func version() string {

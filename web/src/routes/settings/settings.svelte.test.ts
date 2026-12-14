@@ -660,7 +660,8 @@ test('a manager sees the read-only naming surface and its rendered examples', as
 		.toBeVisible();
 	await expect.element(page.getByText('Example Movie (2026) webdl-1080p')).toBeVisible();
 	expect(calls).toContain('/api/v1/settings/naming');
-	expect(page.getByRole('textbox').query()).toBeNull();
+	const namingHeading = await page.getByRole('heading', { name: 'Naming' }).element();
+	expect(namingHeading.closest('section')?.querySelector('input') ?? null).toBeNull();
 });
 
 test('a reader is told naming is denied and no naming request is made', async () => {

@@ -157,6 +157,11 @@ func loadShell(fsys fs.FS, rawBase, env string) (*shell, error) {
 	if !held {
 		return nil, fmt.Errorf("%w: 200.html does not hold %s, so it was not built under the base placeholder", ErrShellInconsistent, placeholder)
 	}
+	switch env {
+	case "native", "container":
+	default:
+		env = "unknown"
+	}
 	html = envAttr.ReplaceAll(html, []byte(`${1}data-boxset-env="`+env+`"`))
 	sh := &shell{base: base, html: html, csp: contentSecurityPolicy(html), assets: map[string]*asset{}}
 	if raw, ok := files["service-worker.js"]; ok {
@@ -205,14 +210,25 @@ func isSibling(name string, files map[string][]byte) bool {
 // command fetches the setup token. It is an attribute, not a script, so no hash changes.
 var envAttr = regexp.MustCompile(`(<html\b[^>]*?\s)data-boxset-env(?:="[^"]*")?`)
 
-// hostEnv is "container" inside a Docker or Podman container, else "native".
-func hostEnv() string {
+// hostEnvKind classifies this process from its marker files: a present
+// marker is a container, both absent is native, and any other stat failure
+// is unknown (never guessed into native). A marker proves container mode
+// only; it never identifies the container.
+func hostEnvKind(stat func(string) (os.FileInfo, error)) string {
 	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
-		if _, err := os.Stat(marker); err == nil {
+		if _, err := stat(marker); err == nil {
 			return "container"
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return "unknown"
 		}
 	}
 	return "native"
+}
+
+// hostEnv is "container" inside a Docker or Podman container, "native" on a
+// native install, else "unknown".
+func hostEnv() string {
+	return hostEnvKind(os.Stat)
 }
 
 var inlineScript = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script\s*>`)

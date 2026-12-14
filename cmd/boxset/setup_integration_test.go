@@ -63,6 +63,52 @@ func TestSetupTokenPTY(t *testing.T) {
 	t.Log("PTY-SETUP-TOKEN-PASS stdin=true stdout=true credential_not_logged=true")
 }
 
+// TestM14DeploymentInstruction pins the offline deployment projection: native
+// is exact, a container marker proves mode only (never a guessed container
+// identity), and a stat failure is safe unavailable. No hint carries a token.
+func TestM14DeploymentInstruction(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "onboarding", "deployment-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Cases []struct {
+			Name         string `json:"name"`
+			DockerMarker bool   `json:"dockerMarker"`
+			PodmanMarker bool   `json:"podmanMarker"`
+			StatError    string `json:"statError"`
+			ExpectedKind string `json:"expectedKind"`
+			ExpectedHint string `json:"expectedHint"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if len(fixture.Cases) != 4 {
+		t.Fatalf("deployment cases: got %d, want 4", len(fixture.Cases))
+	}
+	for _, tc := range fixture.Cases {
+		stat := func(path string) (os.FileInfo, error) {
+			if tc.StatError != "" {
+				return nil, os.ErrPermission
+			}
+			present := (path == "/.dockerenv" && tc.DockerMarker) || (path == "/run/.containerenv" && tc.PodmanMarker)
+			if !present {
+				return nil, os.ErrNotExist
+			}
+			return nil, nil
+		}
+		kind := deploymentKind(stat)
+		hint := setupHintFor(kind)
+		if kind != tc.ExpectedKind || hint != tc.ExpectedHint {
+			t.Errorf("%s: kind=%q hint=%q, want kind=%q hint=%q", tc.Name, kind, hint, tc.ExpectedKind, tc.ExpectedHint)
+		}
+		if tc.ExpectedKind == deploymentContainer && strings.Contains(hint, "<container>") {
+			t.Errorf("%s: container hint guessed a placeholder identity: %q", tc.Name, hint)
+		}
+	}
+}
+
 func TestSetupOverHTTP(t *testing.T) {
 	dir := t.TempDir()
 	s := start(t, dir)

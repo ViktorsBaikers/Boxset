@@ -621,7 +621,7 @@ console.log("SHELL-CODECS-PASS representations=" + rows.length);
 // The root element carries the detected environment as an attribute, so the setup page can
 // show the command that prints the token; no script and no hash change with it.
 func TestShellEnvAttribute(t *testing.T) {
-	for _, env := range []string{"container", "native"} {
+	for _, env := range []string{"container", "native", "unknown"} {
 		dist := fakeDist(t)
 		dist["200.html"] = &fstest.MapFile{Data: []byte(strings.Replace(fakePage, "<html>", `<html lang="en" data-boxset-env>`, 1))}
 		sh, err := loadShell(dist, "/media", env)
@@ -638,6 +638,41 @@ func TestShellEnvAttribute(t *testing.T) {
 	page := serve(realServer(t, ""), "GET", "/")
 	if !strings.Contains(page.Body.String(), `data-boxset-env="`+hostEnv()+`"`) {
 		t.Errorf("the real shell does not name the environment %q", hostEnv())
+	}
+}
+
+// A malformed environment value never reaches the attribute verbatim: it
+// becomes unknown, so the setup page shows safe unavailable, not a guess.
+func TestShellEnvAttributeRejectsMalformed(t *testing.T) {
+	for _, env := range []string{`container" onclick="alert(1)`, "CONTAINER", "native ", "${1}x"} {
+		dist := fakeDist(t)
+		dist["200.html"] = &fstest.MapFile{Data: []byte(strings.Replace(fakePage, "<html>", `<html lang="en" data-boxset-env>`, 1))}
+		sh, err := loadShell(dist, "", env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(sh.html, []byte(`data-boxset-env="unknown"`)) || bytes.Contains(sh.html, []byte("onclick")) {
+			t.Errorf("env %q: page %q", env, sh.html)
+		}
+	}
+	cases := []struct {
+		name string
+		stat func(string) (os.FileInfo, error)
+		want string
+	}{
+		{"native", func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }, "native"},
+		{"container", func(p string) (os.FileInfo, error) {
+			if p == "/.dockerenv" {
+				return nil, nil
+			}
+			return nil, os.ErrNotExist
+		}, "container"},
+		{"unknown", func(string) (os.FileInfo, error) { return nil, os.ErrPermission }, "unknown"},
+	}
+	for _, tc := range cases {
+		if got := hostEnvKind(tc.stat); got != tc.want {
+			t.Errorf("%s: hostEnvKind=%q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 

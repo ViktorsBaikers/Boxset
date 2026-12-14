@@ -26,18 +26,28 @@ appears in the startup log, an API response or a diagnostic:
 boxset setup-token
 ```
 
-In a container the same command needs a terminal:
+In a container, Boxset can tell from inside that it is in a container, but it
+cannot name its own container. No exact command is shown from inside. On the
+host, find the container's actual name or ID in your deployment (for example
+its Compose service or `docker ps`), then run the same command with a
+terminal attached, substituting that actual name or ID:
 
 ```sh
-docker exec -it <container> /boxset setup-token
+docker exec -it <actual-container-name-or-ID> /boxset setup-token
 ```
+
+The `-it` terminal attachment is required: `setup-token` refuses a pipe or
+any other non-interactive caller.
 
 Open `http://127.0.0.1:8484/setup` and enter the token with the first
 administrator's name and password. A deployment that cannot read a terminal may set
 `BOXSET_SETUP_TOKEN` (at least 16 characters) in its template; it is consumed once
 and ignored after the first administrator exists. The setup route closes atomically
-once an administrator exists and answers `setup_completed` after that. The token
-file is removed with the first administrator.
+once an administrator exists and answers `setup_completed` after that. Creating
+the first administrator consumes the setup verifier in the database, so the
+token stops working even though its owner-only file may remain in the data
+directory. A closed installation never rewrites or re-arms that file on
+restart, and printing it again cannot reopen setup.
 
 Confirm the service reports a usable state:
 

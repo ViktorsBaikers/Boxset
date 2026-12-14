@@ -1,0 +1,36 @@
+{
+	"cases": [
+		{
+			"name": "native",
+			"dockerMarker": false,
+			"podmanMarker": false,
+			"statError": "",
+			"expectedKind": "native",
+			"expectedHint": "boxset setup-token"
+		},
+		{
+			"name": "container-docker-marker",
+			"dockerMarker": true,
+			"podmanMarker": false,
+			"statError": "",
+			"expectedKind": "container",
+			"expectedHint": "unavailable inside the container: on the host, run docker exec -it <actual container name or ID from your deployment> /boxset setup-token"
+		},
+		{
+			"name": "container-podman-marker",
+			"dockerMarker": false,
+			"podmanMarker": true,
+			"statError": "",
+			"expectedKind": "container",
+			"expectedHint": "unavailable inside the container: on the host, run docker exec -it <actual container name or ID from your deployment> /boxset setup-token"
+		},
+		{
+			"name": "unknown-stat-error",
+			"dockerMarker": false,
+			"podmanMarker": false,
+			"statError": "permission",
+			"expectedKind": "unknown",
+			"expectedHint": "unavailable: deployment could not be verified; see docs/user/first-access-recovery.md"
+		}
+	]
+}
