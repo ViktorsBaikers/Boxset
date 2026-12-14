@@ -183,6 +183,12 @@ func TestM14RoutePolicyDiagnostics(t *testing.T) {
 		"M14.route_policy.capacity_stale_projection",
 		"M14.route_policy.capacity_projection ",
 		"M14.route_policy.capacity_projectioncapacity_stale",
+		"M14.route_policy.indexer_schema",
+		"M14.route_policy.indexer_preview",
+		"M14.route_policy.indexer_schemapreview",
+		"M14.route_policy.indexer_preview_schema",
+		"M14.route_policy.indexer_schema ",
+		"M14.route_policy.indexer_previewindexer_schema",
 	} {
 		if _, ok := RouteDiagnostic(id); ok {
 			t.Fatalf("RouteDiagnostic(%q) accepted, want reject", id)

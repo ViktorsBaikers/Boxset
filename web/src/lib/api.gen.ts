@@ -450,6 +450,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/connections/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read connection degradation health */
+        get: operations["getConnectionsHealth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/connections/outcomes": {
         parameters: {
             query?: never;
@@ -3882,6 +3899,26 @@ export interface components {
             private: boolean;
             secret?: string;
             url: string;
+        };
+        ConnectionDependency: {
+            /** Format: date-time */
+            at?: string;
+            key: string;
+            /** @enum {string} */
+            kind: "destination" | "local-inventory";
+            name?: string;
+            reason?: string;
+            /** @enum {string} */
+            state: "available" | "failed" | "unknown" | "untested" | "disabled";
+        };
+        ConnectionHealth: {
+            dependencies: components["schemas"]["ConnectionDependency"][];
+            /** Format: int64 */
+            failedDestinations: number;
+            independentWorkAdvances: boolean;
+            localInventoryUsable: boolean;
+            /** @enum {string} */
+            overall: "operational" | "degraded" | "unconfigured";
         };
         ConnectionMeta: {
             credentialConfigured: boolean;
@@ -10834,6 +10871,62 @@ export interface operations {
             };
             /** @description Unprocessable Entity */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getConnectionsHealth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionHealth"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

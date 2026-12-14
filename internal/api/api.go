@@ -331,6 +331,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, animeOperations(h)...)
 	ops = append(ops, discoverOperations(h)...)
 	ops = append(ops, outcomeOperations(h)...)
+	ops = append(ops, healthOperations(h)...)
 	return ops
 }
 

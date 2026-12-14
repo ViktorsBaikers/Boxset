@@ -387,6 +387,22 @@ export async function getOutcome(id: number, signal?: AbortSignal): Promise<Outc
 	throw failure(result.response, result.error);
 }
 
+export type ConnectionHealth = components['schemas']['ConnectionHealth'];
+export type ConnectionDependency = components['schemas']['ConnectionDependency'];
+
+// Reads the degradation health snapshot. A read only: it sends
+// nothing to any destination or provider.
+export async function connectionsHealth(signal?: AbortSignal): Promise<ConnectionHealth> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/connections/health', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type UserCreate = components['schemas']['UserCreate'];
 export type RequestBody = components['schemas']['RequestBody'];
 export type Request = components['schemas']['Request'];

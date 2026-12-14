@@ -1,0 +1,7 @@
+[
+  {"id": 1, "name": "Front desk", "enabled": true, "lastTest": {"status": "delivered", "at": "2026-12-14T12:00:00Z"}},
+  {"id": 2, "name": "Cellar hook", "enabled": true, "lastTest": {"status": "failed", "reason": "http_500", "at": "2026-12-14T12:01:00Z"}},
+  {"id": 3, "name": "Quiet hook", "enabled": true, "lastTest": {"status": "outcome_unknown", "reason": "timeout", "at": "2026-12-14T12:02:00Z"}},
+  {"id": 4, "name": "New hook", "enabled": true, "lastTest": null},
+  {"id": 5, "name": "Old hook", "enabled": false, "lastTest": {"status": "failed", "reason": "http_500", "at": "2026-12-14T11:00:00Z"}}
+]

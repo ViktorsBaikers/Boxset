@@ -60,3 +60,14 @@ test('the connections page fits a phone viewport', async ({ page }) => {
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 	await inspect(page);
 });
+
+test('the health panel labels dependency state honestly', async ({ page }) => {
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await signIn(page);
+	await expect(page.getByRole('heading', { name: 'Connection health' })).toBeVisible();
+	await expect(page.getByText(/Local inventory usable/)).toBeVisible();
+	await expect(
+		page.getByText(/No independent delivery recorded|Independent work advancing/)
+	).toBeVisible();
+	await inspect(page);
+});

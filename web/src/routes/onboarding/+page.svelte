@@ -5,6 +5,7 @@
 	import Routes from '../../lib/onboarding/routes.svelte';
 	import Downloader from '../../lib/onboarding/downloader.svelte';
 	import Capacity from '../../lib/onboarding/capacity.svelte';
+	import Indexers from '../../lib/onboarding/indexers.svelte';
 	import { ApiError, onboardingProgress, onboardingTransition, session } from '../../lib/api';
 	import Progress from '../../lib/onboarding/progress.svelte';
 	import Button from '../../lib/ui/Button.svelte';
@@ -44,6 +45,7 @@
 			?.find((step) => step.step === 'downloader')
 			?.bindings?.find((binding) => binding.kind === 'client')?.id
 	);
+	const canProviders = $derived((current.data?.rights ?? []).includes('providers:manage'));
 	const routeScope = $derived(current.data ? libraryScope(current.data) : undefined);
 	const route = createQuery(() => ({
 		...(routeScope && foldersRootId
@@ -133,4 +135,5 @@
 	{/if}
 	<Downloader clientId={downloaderClientId} routeCapability={route.data?.capability} />
 	<Capacity />
+	<Indexers editable={canProviders} />
 {/if}
