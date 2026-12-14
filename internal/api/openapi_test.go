@@ -580,6 +580,12 @@ var expected = map[string]struct {
 		"422": {"validation_failed"}, "500": {"internal_error"},
 		"503": {"draining", "recovering", "dependency_unavailable"},
 	}},
+	"PATCH /api/v1/series/{id}/anime/display": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"title_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"},
+		"422": {"validation_failed"}, "500": {"internal_error"},
+		"503": {"draining", "recovering", "dependency_unavailable"},
+	}},
 	"GET /api/v1/series/{id}/wanted": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"404": {"series_not_found", "preview_not_found", "operation_not_found"},

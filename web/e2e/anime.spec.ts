@@ -30,6 +30,16 @@ test('recorded alias, cross-reference and attribution are visible', async ({ pag
 	expect(failures).toEqual([]);
 });
 
+test('numbering choice persists for this title across reopen', async ({ page }) => {
+	await openAnime(page);
+	await page.getByLabel(/Absolute numbering/).click();
+	await expect(page.getByText('Absolute numbering preferred')).toBeVisible();
+	await page.reload();
+	await expect(page.getByText('Absolute numbering preferred')).toBeVisible();
+	const checked = page.getByLabel(/Absolute numbering/);
+	await expect(checked).toBeChecked();
+});
+
 test('anime scope stays accessible at phone width', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await openAnime(page);

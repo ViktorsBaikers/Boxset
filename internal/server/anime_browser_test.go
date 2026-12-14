@@ -144,7 +144,7 @@ func TestAnimeBrowser(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("playwright: %v\n%s", runErr, output.String())
 	}
-	if got.Stats.Expected != 2 || got.Stats.Unexpected != 0 || got.Stats.Skipped != 0 || got.Stats.Flaky != 0 {
+	if got.Stats.Expected != 3 || got.Stats.Unexpected != 0 || got.Stats.Skipped != 0 || got.Stats.Flaky != 0 {
 		t.Fatalf("playwright stats %+v", got.Stats)
 	}
 	t.Logf("ANIME-BROWSER passed=%d csp=production", got.Stats.Expected)

@@ -20,6 +20,7 @@ type AnimeService interface {
 	AnimeView(ctx context.Context, titleID, slotID int64) (library.AnimeFacts, error)
 	AnimeSources(ctx context.Context, after *library.SourceKey, limit int) (library.AnimeSourcePage, error)
 	SetAnimeDefaults(ctx context.Context, lib library.LibraryID, d library.AnimeDefaults, expectedRevision int64) (library.AnimeDefaults, error)
+	SetAnimeDisplay(ctx context.Context, titleID int64, order string, expectedRevision int64) (library.AnimeDisplay, error)
 }
 
 // AnimeSourceRef is one admitted source revision as the API exposes it.
@@ -136,6 +137,24 @@ type AnimeDefaultsView struct {
 	IndexerIDs      []string `json:"indexerIds" nullable:"false" maxItems:"256"`
 	Revision        string   `json:"revision" pattern:"^[1-9][0-9]{0,18}$"`
 }
+
+// AnimeDisplayView is one title's persisted numbering display.
+type AnimeDisplayView struct {
+	TitleID        string `json:"titleId" pattern:"^[1-9][0-9]{0,18}$"`
+	PreferredOrder string `json:"preferredOrder" enum:"absolute,seasonal"`
+	Revision       string `json:"revision" pattern:"^[1-9][0-9]{0,18}$"`
+}
+
+type animeDisplayPayload struct {
+	PreferredOrder   string `json:"preferredOrder" enum:"absolute,seasonal"`
+	ExpectedRevision int64  `json:"expectedRevision" minimum:"0"`
+}
+
+type animeDisplayBody struct {
+	ID   string `path:"id" pattern:"^[1-9][0-9]{0,18}$"`
+	Body animeDisplayPayload
+}
+type animeDisplayOutput struct{ Body AnimeDisplayView }
 
 type animeViewInput struct {
 	ID     string `path:"id" pattern:"^[1-9][0-9]{0,18}$" doc:"Canonical series title ID as a decimal string."`
@@ -389,6 +408,29 @@ func (h *handlers) putAnimeDefaults(ctx context.Context, in *animeDefaultsBody) 
 	}}, nil
 }
 
+func (h *handlers) patchAnimeDisplay(ctx context.Context, in *animeDisplayBody) (*animeDisplayOutput, error) {
+	if err := movieManager(ctx); err != nil {
+		return nil, err
+	}
+	svc, err := animeServiceFor(h)
+	if err != nil {
+		return nil, err
+	}
+	titleID, ok := parseDecimal(in.ID)
+	if !ok {
+		return nil, NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	got, err := svc.SetAnimeDisplay(ctx, titleID, in.Body.PreferredOrder, in.Body.ExpectedRevision)
+	if err != nil {
+		return nil, animeProblem(err)
+	}
+	return &animeDisplayOutput{Body: AnimeDisplayView{
+		TitleID:        strconv.FormatInt(int64(got.TitleID), 10),
+		PreferredOrder: got.PreferredOrder,
+		Revision:       strconv.FormatInt(got.Revision, 10),
+	}}, nil
+}
+
 func animeOperations(h *handlers) []operation {
 	readErr := map[int][]string{
 		400: {"cursor_invalid", "secret_in_url"},
@@ -423,6 +465,11 @@ func animeOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "patchAnimeDefaults", Method: http.MethodPatch, Path: Prefix + "/libraries/{id}/anime-defaults", Summary: "Set one library's explicit anime defaults", Tags: []string{"anime"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.putAnimeDefaults) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: writeErr,
+		},
+		{
+			op:       huma.Operation{OperationID: "patchAnimeDisplay", Method: http.MethodPatch, Path: Prefix + "/series/{id}/anime/display", Summary: "Persist one title's absolute/seasonal numbering display", Tags: []string{"anime"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.patchAnimeDisplay) }, class: ClassPrincipal, right: auth.RightLibraryManage,
 			errors: writeErr,
 		},
 	}

@@ -54,6 +54,20 @@ export function animeSourcesKey(
 	);
 }
 
+/** The fingerprint of one display write: title, chosen order and the
+ * revision it builds on. Two titles, orders or revisions never share a key,
+ * so a stale write can never be mistaken for the current choice. */
+export function animeDisplayKey(
+	scope: LibraryQueryScope,
+	request: { id: string; preferredOrder: string; expectedRevision: number }
+): readonly unknown[] {
+	return scopeKey(
+		scope,
+		'anime-display',
+		JSON.stringify([request.id, request.preferredOrder, request.expectedRevision])
+	);
+}
+
 export function animeViewOptions(scope: LibraryQueryScope, request: AnimeViewRequest) {
 	return {
 		queryKey: animeViewKey(scope, request),

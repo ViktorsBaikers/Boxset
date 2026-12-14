@@ -14,11 +14,15 @@ import (
 
 type animeFake struct {
 	fakeService
-	facts   library.AnimeFacts
-	sources library.AnimeSourcePage
-	setErr  error
-	lastDef library.AnimeDefaults
-	lastExp int64
+	facts          library.AnimeFacts
+	sources        library.AnimeSourcePage
+	setErr         error
+	lastDef        library.AnimeDefaults
+	lastExp        int64
+	lastTitle      int64
+	lastOrder      string
+	lastDisplayExp int64
+	displayErr     error
 }
 
 func (f *animeFake) AnimeView(_ context.Context, titleID, slotID int64) (library.AnimeFacts, error) {
@@ -33,6 +37,11 @@ func (f *animeFake) SetAnimeDefaults(_ context.Context, _ library.LibraryID, d l
 	f.lastDef, f.lastExp = d, expected
 	d.Revision = expected + 1
 	return d, f.setErr
+}
+
+func (f *animeFake) SetAnimeDisplay(_ context.Context, titleID int64, order string, expected int64) (library.AnimeDisplay, error) {
+	f.lastTitle, f.lastOrder, f.lastDisplayExp = titleID, order, expected
+	return library.AnimeDisplay{TitleID: library.TitleID(titleID), PreferredOrder: order, Revision: expected + 1}, f.displayErr
 }
 
 func animeServer(t *testing.T, svc *animeFake, rights ...string) *httptest.Server {
@@ -137,5 +146,60 @@ func TestAnimeDefaultsAPI(t *testing.T) {
 	}
 	if f.lastDef.PreferredOrder != "absolute" || len(f.lastDef.IndexerIDs) != 1 || f.lastExp != 0 {
 		t.Fatalf("service saw %+v exp=%d", f.lastDef, f.lastExp)
+	}
+}
+
+func TestAnimeDisplayAPI(t *testing.T) {
+	f := &animeFake{}
+	ts := animeServer(t, f, auth.RightLibraryRead, auth.RightLibraryManage)
+	do := func(body string) *http.Response {
+		req, err := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/series/7/anime/display", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		out, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	out := do(`{"preferredOrder":"absolute","expectedRevision":1}`)
+	defer func() { _ = out.Body.Close() }()
+	if out.StatusCode != http.StatusOK {
+		t.Fatalf("patch display status = %d, want 200", out.StatusCode)
+	}
+	var got AnimeDisplayView
+	if err := json.NewDecoder(out.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.TitleID != "7" || got.PreferredOrder != "absolute" || got.Revision != "2" {
+		t.Fatalf("display view = %+v", got)
+	}
+	if f.lastTitle != 7 || f.lastOrder != "absolute" || f.lastDisplayExp != 1 {
+		t.Fatalf("service saw title=%d order=%q exp=%d", f.lastTitle, f.lastOrder, f.lastDisplayExp)
+	}
+	// A revived reader without manage right is refused before the service.
+	f2 := &animeFake{}
+	ts2 := animeServer(t, f2, auth.RightLibraryRead)
+	req, _ := http.NewRequest(http.MethodPatch, ts2.URL+"/api/v1/series/7/anime/display", strings.NewReader(`{"preferredOrder":"seasonal","expectedRevision":2}`))
+	req.Header.Set("Content-Type", "application/json")
+	denied, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = denied.Body.Close() }()
+	if denied.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only display status = %d, want 403", denied.StatusCode)
+	}
+	if f2.lastTitle != 0 {
+		t.Fatal("denied write reached the service")
+	}
+	// Stale CAS surfaces as a revision conflict.
+	f.displayErr = library.ErrIdentityConflict
+	conflict := do(`{"preferredOrder":"seasonal","expectedRevision":1}`)
+	defer func() { _ = conflict.Body.Close() }()
+	if conflict.StatusCode != http.StatusConflict {
+		t.Fatalf("stale display status = %d, want 409", conflict.StatusCode)
 	}
 }

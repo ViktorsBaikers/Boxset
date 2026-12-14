@@ -1406,6 +1406,27 @@ export async function animeSources(
 	throw failure(result.response, result.error);
 }
 
+export type AnimeDisplayView = components['schemas']['AnimeDisplayView'];
+export type AnimeDisplayPayload = components['schemas']['AnimeDisplayPayload'];
+
+export async function patchAnimeDisplay(
+	id: string,
+	body: AnimeDisplayPayload
+): Promise<AnimeDisplayView> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/series/{id}/anime/display', {
+			params: { path: { id } },
+			body,
+			cache: 'no-store'
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 // The next Wanted continuation: the first page's cursor until an extra page
 // is fetched, then that page's own cursor. A fetched extra page with no
 // cursor means the catalogue is exhausted — the first page's cursor must

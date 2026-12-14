@@ -1,0 +1,22 @@
+# Boxset for TrueNAS custom apps.
+# The optional setup token ships empty: leave it blank and retrieve the
+# token with docker exec -it on a terminal, or set your own value (at least
+# 16 characters) before first start. A configured token is consumed once
+# and ignored after the first administrator exists; clear it after setup.
+# It never appears in the startup log, an API response or a child process
+# environment.
+services:
+  boxset:
+    image: ghcr.io/viktorsbaikers/boxset:latest
+    container_name: boxset
+    restart: unless-stopped
+    ports:
+      - "8484:8484"
+    volumes:
+      - boxset_config:/config
+    environment:
+      # Optional first-admin setup token: leave empty, or set at least 16
+      # characters of your own choosing before the first start.
+      - BOXSET_SETUP_TOKEN=
+volumes:
+  boxset_config:

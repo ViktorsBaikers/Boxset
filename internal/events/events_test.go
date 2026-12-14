@@ -35,6 +35,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -323,6 +324,9 @@ type eventService struct {
 func (s *eventService) Events() *events.Hub { return s.hub }
 func (s *eventService) Installation(context.Context) (string, error) {
 	return testInstallID, nil
+}
+func (s *eventService) SetAnimeDisplay(context.Context, int64, string, int64) (library.AnimeDisplay, error) {
+	return library.AnimeDisplay{}, errors.New("unused")
 }
 func (s *eventService) ListUsers(context.Context, auth.UserQuery, func(auth.UserCollection) error) error {
 	return nil

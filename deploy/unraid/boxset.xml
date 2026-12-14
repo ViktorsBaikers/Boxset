@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<!-- Boxset for Unraid. The optional setup token ships empty: leave it blank
+     and retrieve the token with docker exec -it on a terminal, or set your
+     own value (at least 16 characters) before first start. A configured
+     token is consumed once and ignored after the first administrator
+     exists; clear the field after setup. It never appears in the startup
+     log, an API response or a child process environment. -->
+<Container version="2">
+  <Name>boxset</Name>
+  <Repository>ghcr.io/viktorsbaikers/boxset:latest</Repository>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/ViktorsBaikers/Boxset</Support>
+  <Project>https://github.com/ViktorsBaikers/Boxset</Project>
+  <Overview>Self-hosted movie, TV and anime library manager.</Overview>
+  <Category>MediaServer:</Category>
+  <Registry>https://ghcr.io/viktorsbaikers/boxset</Registry>
+  <Config Name="Web UI port" Target="8484" Default="" Mode="tcp" Description="HTTP port of the Boxset web UI." Type="Port" Display="always" Required="true" Mask="false"/>
+  <Config Name="Config path" Target="/config" Default="/mnt/user/appdata/boxset" Description="Host path for the Boxset data directory." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Optional setup token" Target="BOXSET_SETUP_TOKEN" Default="" Description="Optional: your own first-admin setup token, at least 16 characters. Leave empty to retrieve the generated token with docker exec -it boxset /boxset setup-token instead. Consumed once; clear it after creating the first administrator." Type="Variable" Display="always" Required="false" Mask="true"/>
+</Container>

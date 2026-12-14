@@ -1,0 +1,17 @@
+{
+  "Valid": {
+    "Source": "{{.Title}}: {{.Completed}}/{{.Selected}} done",
+    "Data": {"Title": "Film", "Completed": 2, "Selected": 3},
+    "Want": "Film: 2/3 done"
+  },
+  "RefusedAtSave": [
+    {"Source": "{{.Token}} x", "Reason": "secret_field:Token"},
+    {"Source": "{{.ApiKey}} x", "Reason": "secret_field:ApiKey"},
+    {"Source": "{{.Unknown}} x", "Reason": "unknown_field:Unknown"},
+    {"Source": "{{.Title.Method}} x", "Reason": "method_not_allowed:Title.Method"},
+    {"Source": "{{.Title | call}} x", "Reason": "unsupported_function:call"},
+    {"Source": "{{template \"hook\" .}} x", "Reason": "unsupported_template_hook"},
+    {"Source": "{{range .Identities}}{{.}}{{end}}", "Reason": "unsupported_syntax:range"},
+    {"Source": "{{.Title", "Reason": "invalid_template"}
+  ]
+}

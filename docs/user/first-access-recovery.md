@@ -49,6 +49,23 @@ token stops working even though its owner-only file may remain in the data
 directory. A closed installation never rewrites or re-arms that file on
 restart, and printing it again cannot reopen setup.
 
+On Unraid (`deploy/unraid/boxset.xml`) and TrueNAS
+(`deploy/truenas/boxset.yaml`) the `BOXSET_SETUP_TOKEN` field is optional and
+ships empty. Leave it empty and retrieve the generated token with a terminal
+attached, substituting the actual container name from your deployment:
+
+```sh
+docker exec -it <actual-container-name-or-ID> /boxset setup-token
+```
+
+Or set your own token of at least 16 characters in the template field before
+the first start and use that value at `/setup`. Either way the verifier is
+consumed exactly once: replaying the token, or restarting a closed
+installation with the same or a new value in the field, cannot create another
+administrator and never rewrites the token file. Clear the field after the
+first administrator exists; the token never appears in the startup log, an API
+response, or a child process environment.
+
 Confirm the service reports a usable state:
 
 ```sh closure-example

@@ -1,8 +1,17 @@
 <script lang="ts">
-	import { createQuery } from '@tanstack/svelte-query';
+	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { ApiError, animeSources, animeView, seriesAuthority, session } from '../../../../lib/api';
+	import {
+		ApiError,
+		animeSources,
+		animeView,
+		patchAnimeDisplay,
+		seriesAuthority,
+		session
+	} from '../../../../lib/api';
+	import AnimeEvidence from '../../../../lib/anime/AnimeEvidence.svelte';
+	import AnimeNumbering from '../../../../lib/anime/AnimeNumbering.svelte';
 	import AnimeSources from '../../../../lib/anime/AnimeSources.svelte';
 	import Button from '../../../../lib/ui/Button.svelte';
 	import Status from '../../../../lib/ui/Status.svelte';
@@ -64,6 +73,30 @@
 		gcTime: 0,
 		staleTime: 0
 	}));
+
+	const canManage = $derived(rights.includes('library:manage'));
+	const queryClient = useQueryClient();
+	const display = createMutation(() => ({
+		mutationFn: (order: 'absolute' | 'seasonal') =>
+			patchAnimeDisplay(titleId, {
+				preferredOrder: order,
+				expectedRevision: Number(pageQuery.data?.view?.revision ?? 0)
+			}),
+		onSettled: async () => {
+			await queryClient.invalidateQueries({ queryKey: ['anime-view'] });
+		}
+	}));
+	const displayError = $derived.by(() => {
+		if (!display.isError) return undefined;
+		const status = display.error instanceof ApiError ? display.error.status : 0;
+		if (status === 409) return m.anime_numbering_conflict();
+		if (status === 401 || status === 403) return m.anime_numbering_denied();
+		return m.anime_numbering_error();
+	});
+	function saveDisplay(order: 'absolute' | 'seasonal') {
+		if (!canManage || !pageQuery.data?.view?.anime) return;
+		display.mutate(order);
+	}
 </script>
 
 <svelte:head><title>{m.anime_title()} · {m.app_name()}</title></svelte:head>
@@ -107,6 +140,13 @@
 
 		{#if pageQuery.data?.view}
 			<AnimeSources view={pageQuery.data.view} />
+			<AnimeNumbering
+				view={pageQuery.data.view}
+				busy={display.isPending}
+				error={displayError}
+				onSave={saveDisplay}
+			/>
+			<AnimeEvidence view={pageQuery.data.view} />
 		{/if}
 
 		{#if sources.data && sources.data.items.length > 0}

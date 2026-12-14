@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { LibraryQueryScope } from '../library/query';
-import { animeSourcesKey, animeViewKey } from './query';
+import { animeDisplayKey, animeSourcesKey, animeViewKey } from './query';
 
 const scope: LibraryQueryScope = {
 	installId: 'abcdef123456',
@@ -47,4 +47,42 @@ test('view and sources namespaces never collide and scope changes rebind', () =>
 		{ path: { id: '1' }, query: { slotId: '2' } }
 	);
 	expect(resigned).not.toEqual(view);
+});
+
+test('the display key binds title, order and expected revision independently', () => {
+	const base = animeDisplayKey(scope, {
+		id: '9007199254740993',
+		preferredOrder: 'absolute',
+		expectedRevision: 1
+	});
+	expect(
+		animeDisplayKey(scope, {
+			id: '9007199254740994',
+			preferredOrder: 'absolute',
+			expectedRevision: 1
+		})
+	).not.toEqual(base);
+	expect(
+		animeDisplayKey(scope, {
+			id: '9007199254740993',
+			preferredOrder: 'seasonal',
+			expectedRevision: 1
+		})
+	).not.toEqual(base);
+	expect(
+		animeDisplayKey(scope, {
+			id: '9007199254740993',
+			preferredOrder: 'absolute',
+			expectedRevision: 2
+		})
+	).not.toEqual(base);
+	expect(
+		JSON.stringify(
+			animeDisplayKey(scope, {
+				id: '9007199254740994',
+				preferredOrder: 'absolute',
+				expectedRevision: 1
+			})
+		)
+	).not.toContain('9007199254740993');
 });

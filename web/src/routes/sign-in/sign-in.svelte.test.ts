@@ -128,7 +128,7 @@ test('wrong credentials clear the password, retain username and allow retry', as
 	await fill();
 	await userEvent.click(page.getByRole('button', { name: 'Sign in' }));
 	await expect
-		.element(page.getByRole('alert'))
+		.element(page.getByRole('alert').filter({ hasText: 'The username or password is' }))
 		.toHaveTextContent('The username or password is incorrect. Try again.');
 	await expect.element(page.getByLabelText('Username')).toHaveValue('owner');
 	await expect.element(page.getByLabelText('Password', { exact: true })).toHaveValue('');
@@ -154,7 +154,7 @@ test('pending sign-in prevents duplicate submission and announces progress', asy
 	expect(loginMock).toHaveBeenCalledTimes(1);
 	reject(new ApiError(0, 'offline'));
 	await expect
-		.element(page.getByRole('alert'))
+		.element(page.getByRole('alert').filter({ hasText: 'Boxset cannot be reached' }))
 		.toHaveTextContent(
 			'Boxset cannot be reached from this device. Check the connection, then try again.'
 		);
@@ -178,7 +178,9 @@ for (const [code, message] of [
 		await renderPage();
 		await fill();
 		await userEvent.click(page.getByRole('button', { name: 'Sign in' }));
-		await expect.element(page.getByRole('alert')).toHaveTextContent(message);
+		await expect
+			.element(page.getByRole('alert').filter({ hasText: message }))
+			.toHaveTextContent(message);
 		await expect.element(page.getByLabelText('Password', { exact: true })).toHaveValue('');
 	});
 }

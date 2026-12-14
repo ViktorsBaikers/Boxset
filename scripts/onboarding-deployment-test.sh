@@ -17,6 +17,12 @@ offline)
 		grep -Fq "\"expectedKind\": \"$kind\"" "$cases" || { echo "DEPLOY-OFFLINE-FAIL missing kind $kind" >&2; exit 1; }
 	done
 	grep -Fxq 'scripts/onboarding-deployment-test.sh' .dockerignore || { echo "DEPLOY-OFFLINE-FAIL driver not excluded from image" >&2; exit 1; }
+	for tmpl in deploy/unraid/boxset.xml deploy/truenas/boxset.yaml; do
+		grep -Fq 'BOXSET_SETUP_TOKEN' "$tmpl" || { echo "DEPLOY-OFFLINE-FAIL missing optional token field in $tmpl" >&2; exit 1; }
+		grep -Fq 'ghcr.io/viktorsbaikers/boxset' "$tmpl" || { echo "DEPLOY-OFFLINE-FAIL missing image in $tmpl" >&2; exit 1; }
+	done
+	grep -Fq 'BOXSET_SETUP_TOKEN=' deploy/truenas/boxset.yaml || { echo "DEPLOY-OFFLINE-FAIL truenas token entry not empty" >&2; exit 1; }
+	if grep -Fq 'BOXSET_SETUP_TOKEN="' deploy/unraid/boxset.xml deploy/truenas/boxset.yaml; then echo "DEPLOY-OFFLINE-FAIL template seeds a token default" >&2; exit 1; fi
 	if grep -Eq 'docker[.]sock' "$0"; then echo "DEPLOY-OFFLINE-FAIL socket delegation" >&2; exit 1; fi
 	echo "DEPLOY-OFFLINE-PASS cases=4 driver_excluded=true socket_delegated=false"
 	;;
