@@ -1,0 +1,44 @@
+{
+  "Env": {
+    "Kind": "event",
+    "EventKind": "downloaded",
+    "DestinationID": 7,
+    "DestinationKind": "script",
+    "TitleID": 42,
+    "Title": "Film",
+    "Identities": ["id-1", "id-2"],
+    "Selected": 3,
+    "Completed": 2,
+    "Skipped": 1,
+    "Remaining": 0,
+    "Path": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "TZ": "UTC",
+    "Lang": "C.UTF-8",
+    "Want": {
+      "BOXSET_DESTINATION_ID": "7",
+      "BOXSET_DESTINATION_KIND": "script",
+      "BOXSET_EVENT_KIND": "event",
+      "BOXSET_EVENT_TYPE": "downloaded",
+      "BOXSET_IDENTITIES": "id-1,id-2",
+      "BOXSET_COMPLETED": "2",
+      "BOXSET_SELECTED": "3",
+      "BOXSET_SKIPPED": "1",
+      "BOXSET_REMAINING": "0",
+      "BOXSET_TITLE": "Film",
+      "BOXSET_TITLE_ID": "42",
+      "LANG": "C.UTF-8",
+      "LC_ALL": "C.UTF-8",
+      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "TZ": "UTC"
+    }
+  },
+  "Refused": [
+    {"Case": "tz_newline", "Reason": "script_config_invalid"},
+    {"Case": "identity_comma", "Reason": "script_wire_invalid"},
+    {"Case": "identity_newline", "Reason": "script_wire_invalid"},
+    {"Case": "title_newline", "Reason": "script_wire_invalid"},
+    {"Case": "relative_path", "Reason": "script_config_invalid"},
+    {"Case": "nul_arg", "Reason": "script_config_invalid"},
+    {"Case": "wrong_kind", "Reason": "script_wire_invalid"}
+  ]
+}

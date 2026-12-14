@@ -37,7 +37,7 @@ const (
 	retainLibraryLeaves   = 30
 	retainWantedLeaves    = 45
 	retainVersionLeaves   = 8
-	retainAnimeLeaves     = 3
+	retainAnimeLeaves     = 18
 	retainMaxRecord       = 2048
 	retainMaxEvents       = 256
 	retainMaxEventsBytes  = 262144
@@ -358,12 +358,28 @@ BC-M05	execution	assignment	validate	correspondence	identity=unverified or dupli
 BC-M05	execution	assignment	commit	receipt	status=assignment receipt minted only after the durable file record commits	terminal
 BC-M05	cleanup	terminal	append	cause	status=cleanup appends its cause and never deletes or overwrites the retained primary or terminal	cleanup`
 
-// The Anime baseline3 partition: the two pre-enhancement B0 identity checks
-// plus the sole sample-writer bound. Registered beside the closure, Library,
-// Wanted and M05 partitions and never counted in the 618/95/713 census.
+// The Anime partition: the baseline3 pre-enhancement B0 identity checks and
+// sample-writer bound, plus the fifteen loaded-convergence observers the
+// later slice adds. Registered beside the closure, Library, Wanted and M05
+// partitions and never counted in the 618/95/713 census.
 const retentionAnimeTSV = `BC-ANIME	baseline	importer	compare	producer	identity=bind correct immutable B0 producer,not matcher guess	identity
 BC-ANIME	baseline	fixture	compare	manifest	identity=decode and compare frozen labelled input and manifest identity	identity
-BC-ANIME	serialize	samples	encode	bounded	write=complete result serialization or export fails after healthy checks	retain`
+BC-ANIME	serialize	samples	encode	bounded	write=complete result serialization or export fails after healthy checks	retain
+BC-ANIME	selection	client	observe	selected	status=actual client selected observation unavailable or unknown	child
+BC-ANIME	mapping	generation	pin	complete	status=complete generation pin cannot be acquired	child
+BC-ANIME	mapping	scope	resolve	correspondence	identity=correspondence does not resolve to a verified scoped target	identity
+BC-ANIME	publication	scope	compare	revision	identity=scope revision changed before effect acceptance	identity
+BC-ANIME	publication	root	verify	identity	identity=root evidence does not verify against the admitted root	identity
+BC-ANIME	publication	probe	observe	terminal	status=managed probe terminal unknown or failed	child
+BC-ANIME	publication	transfer	observe	verified	status=verified transfer not observed	child
+BC-ANIME	publication	bin	observe	preserved	status=recycle-bin preservation not observed	child
+BC-ANIME	publication	flush	observe	durable	status=publication flush durability not observed	retain
+BC-ANIME	publication	final	observe	verified	status=final path does not verify	identity
+BC-ANIME	publication	links	observe	committed	status=canonical coverage links not committed	child
+BC-ANIME	completion	queue	observe	terminal	identity=selected queue terminal does not resolve	identity
+BC-ANIME	contention	workload	compare	progress	bounds=foreground or background progress outside inherited bounds	protocol
+BC-ANIME	convergence	unchanged	compare	work	identity=unchanged work identity differs across duplicate polls	identity
+BC-ANIME	convergence	changed	compare	revalidation	identity=changed evidence not revalidated	identity`
 
 const retentionOperationTSV = `BD-RETAIN-WRITE	retention	diagnostics	close	store_root	status=owned store directory release fails	retain
 BD-AUTHORITY	prepare	manifest,p,h,q,r,w1,w2,w3,w4,w5,w6,w7,runner	close	construction_handles	status=owned no-follow construction handle release fails	retain

@@ -6449,8 +6449,8 @@ original-workload-output' ] || return 1
 		_an_ok=1
 		[ "$_an_st" = 0 ] || _an_ok=0
 		grep -Fq -- '--- PASS: TestAnimeBaselineRetentionMap' "$_br/anime-retention.log" || _an_ok=0
-		grep -Fq 'ANIME-BASELINE-MAP-PASS leaves=3 missing=0 extra=0 duplicates=0' "$_br/anime-retention.log" || _an_ok=0
-		grep -Fq 'ANIME-BASELINE-TRANSPORT leaves=3 transported=3 removal_success=3 removal_failure=3 cleanup_refusal=3 alias_rejected=1 unreached=0' "$_br/anime-retention.log" || _an_ok=0
+		grep -Fq 'ANIME-RETENTION-MAP-PASS leaves=18 missing=0 extra=0 duplicates=0' "$_br/anime-retention.log" || _an_ok=0
+		grep -Fq 'ANIME-RETENTION-TRANSPORT leaves=18 transported=18 removal_success=18 removal_failure=18 cleanup_refusal=18 alias_rejected=1 unreached=0' "$_br/anime-retention.log" || _an_ok=0
 	fi
 	[ "$_an_ok" = 1 ] || _br_bad "anime baseline cohort" "go retainer map test did not pass"
 	if [ "$_br_fail" != 0 ]; then

@@ -3879,8 +3879,8 @@ func TestBenchRetentionProtocol(t *testing.T) {
 	if got := countPrefix(retentionTable, "BC-"); got != retainChildLeaves {
 		t.Fatalf("child leaves = %d, want %d", got, retainChildLeaves)
 	}
-	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 1002 || len(retentionLibraryTable) != retainLibraryLeaves || len(retentionWantedTable) != retainWantedLeaves || len(retentionVersionTable) != retainVersionLeaves || len(retentionAnimeTable) != retainAnimeLeaves {
-		t.Fatalf("compatibility/operations/index/library/wanted/version/anime = %d/%d/%d/%d/%d/%d/%d, want 713/205/1002/30/45/6/3",
+	if len(retentionTable) != 713 || len(retentionOperations) != 205 || len(retentionByID) != 1019 || len(retentionLibraryTable) != retainLibraryLeaves || len(retentionWantedTable) != retainWantedLeaves || len(retentionVersionTable) != retainVersionLeaves || len(retentionAnimeTable) != retainAnimeLeaves {
+		t.Fatalf("compatibility/operations/index/library/wanted/version/anime = %d/%d/%d/%d/%d/%d/%d, want 713/205/1019/30/45/8/18",
 			len(retentionTable), len(retentionOperations), len(retentionByID), len(retentionLibraryTable), len(retentionWantedTable), len(retentionVersionTable), len(retentionAnimeTable))
 	}
 	if leaf, ok := lookupRetention("BD-RETAIN-FINAL:retention:terminal:unlink:pending_predecessor:status"); !ok || leaf.Decision != "retain" {
@@ -7571,11 +7571,12 @@ func TestM05Retention(t *testing.T) {
 	}
 }
 
-// TestAnimeBaselineRetentionMap qualifies the Anime baseline3 through the sole
-// retainer: each literal leaf drives a ten-member source record (seven-key
-// failure, base occurrence without a result) to a nineteen-member event and
-// thirteen-member terminal, a legal-ID alias refuses, and cleanup refusal,
-// failed-removal and successful-removal each reopen the retained bytes.
+// TestAnimeBaselineRetentionMap qualifies the Anime partition through the sole
+// retainer: each literal leaf (baseline3 plus the fifteen loaded-convergence
+// observers) drives a ten-member source record (seven-key failure, base
+// occurrence without a result) to a nineteen-member event and thirteen-member
+// terminal, a legal-ID alias refuses, and cleanup refusal, failed-removal and
+// successful-removal each reopen the retained bytes.
 func TestAnimeBaselineRetentionMap(t *testing.T) {
 	type baselineCase struct {
 		id, stage, resource, emitter, predicate, check, reason, family, decision string
@@ -7584,6 +7585,21 @@ func TestAnimeBaselineRetentionMap(t *testing.T) {
 		{"BC-ANIME:baseline:importer:compare:producer:identity", "baseline", "importer", "compare", "producer", "identity", "producer_identity_mismatch", "preparation", "identity"},
 		{"BC-ANIME:baseline:fixture:compare:manifest:identity", "baseline", "fixture", "compare", "manifest", "identity", "manifest_identity_mismatch", "preparation", "identity"},
 		{"BC-ANIME:serialize:samples:encode:bounded:write", "serialize", "samples", "encode", "bounded", "write", "sample_write_failed", "retention", "retain"},
+		{"BC-ANIME:selection:client:observe:selected:status", "selection", "client", "observe", "selected", "status", "selected_status_unavailable", "observation", "child"},
+		{"BC-ANIME:mapping:generation:pin:complete:status", "mapping", "generation", "pin", "complete", "status", "generation_pin_unavailable", "observation", "child"},
+		{"BC-ANIME:mapping:scope:resolve:correspondence:identity", "mapping", "scope", "resolve", "correspondence", "identity", "correspondence_unresolved", "preparation", "identity"},
+		{"BC-ANIME:publication:scope:compare:revision:identity", "publication", "scope", "compare", "revision", "identity", "scope_revision_changed", "preparation", "identity"},
+		{"BC-ANIME:publication:root:verify:identity:identity", "publication", "root", "verify", "identity", "identity", "root_identity_mismatch", "preparation", "identity"},
+		{"BC-ANIME:publication:probe:observe:terminal:status", "publication", "probe", "observe", "terminal", "status", "probe_terminal_unknown", "publication", "child"},
+		{"BC-ANIME:publication:transfer:observe:verified:status", "publication", "transfer", "observe", "verified", "status", "verified_transfer_unobserved", "publication", "child"},
+		{"BC-ANIME:publication:bin:observe:preserved:status", "publication", "bin", "observe", "preserved", "status", "bin_preservation_unobserved", "publication", "child"},
+		{"BC-ANIME:publication:flush:observe:durable:status", "publication", "flush", "observe", "durable", "status", "flush_durability_unobserved", "retention", "retain"},
+		{"BC-ANIME:publication:final:observe:verified:status", "publication", "final", "observe", "verified", "status", "final_path_unverified", "publication", "identity"},
+		{"BC-ANIME:publication:links:observe:committed:status", "publication", "links", "observe", "committed", "status", "links_uncommitted", "publication", "child"},
+		{"BC-ANIME:completion:queue:observe:terminal:identity", "completion", "queue", "observe", "terminal", "identity", "queue_terminal_unresolved", "observation", "identity"},
+		{"BC-ANIME:contention:workload:compare:progress:bounds", "contention", "workload", "compare", "progress", "bounds", "progress_out_of_bounds", "observation", "protocol"},
+		{"BC-ANIME:convergence:unchanged:compare:work:identity", "convergence", "unchanged", "compare", "work", "identity", "unchanged_work_mismatch", "observation", "identity"},
+		{"BC-ANIME:convergence:changed:compare:revalidation:identity", "convergence", "changed", "compare", "revalidation", "identity", "change_not_revalidated", "observation", "identity"},
 	}
 	seen := map[string]int{}
 	for _, leaf := range retentionAnimeTable {
@@ -7627,7 +7643,7 @@ func TestAnimeBaselineRetentionMap(t *testing.T) {
 		if err := os.Mkdir(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		identity := retentionIdentityFixture(strings.Repeat(string(rune('1'+i)), 32))
+		identity := retentionIdentityFixture(strings.Repeat(string("0123456789abcdef"[i%16]), 32))
 		expected := retentionExpectedFixture(t, identity)
 		if err := retentionActionFixture(t, realRetainOps(), expected).initRetention(dir, identity); err != nil {
 			t.Fatal(err)
@@ -7721,12 +7737,12 @@ func TestAnimeBaselineRetentionMap(t *testing.T) {
 		removalSuccess++
 	}
 	unreached := len(cases) - transported
-	if missing != 0 || extra != 0 || duplicates != 0 || unreached != 0 || transported != 3 ||
-		removalSuccess != 3 || removalFailure != 3 || cleanupRefusal != 3 || aliasRejected != 1 {
-		t.Fatalf("baseline census missing=%d extra=%d duplicates=%d unreached=%d transported=%d removal_success=%d removal_failure=%d cleanup_refusal=%d alias_rejected=%d",
+	if missing != 0 || extra != 0 || duplicates != 0 || unreached != 0 || transported != retainAnimeLeaves ||
+		removalSuccess != retainAnimeLeaves || removalFailure != retainAnimeLeaves || cleanupRefusal != retainAnimeLeaves || aliasRejected != 1 {
+		t.Fatalf("anime census missing=%d extra=%d duplicates=%d unreached=%d transported=%d removal_success=%d removal_failure=%d cleanup_refusal=%d alias_rejected=%d",
 			missing, extra, duplicates, unreached, transported, removalSuccess, removalFailure, cleanupRefusal, aliasRejected)
 	}
-	fmt.Printf("ANIME-BASELINE-MAP-PASS leaves=%d missing=%d extra=%d duplicates=%d\n", len(cases), missing, extra, duplicates)
-	fmt.Printf("ANIME-BASELINE-TRANSPORT leaves=%d transported=%d removal_success=%d removal_failure=%d cleanup_refusal=%d alias_rejected=%d unreached=%d\n",
+	fmt.Printf("ANIME-RETENTION-MAP-PASS leaves=%d missing=%d extra=%d duplicates=%d\n", len(cases), missing, extra, duplicates)
+	fmt.Printf("ANIME-RETENTION-TRANSPORT leaves=%d transported=%d removal_success=%d removal_failure=%d cleanup_refusal=%d alias_rejected=%d unreached=%d\n",
 		len(cases), transported, removalSuccess, removalFailure, cleanupRefusal, aliasRejected, unreached)
 }
