@@ -3566,6 +3566,48 @@ export async function patchEverydayPreferences(
 	throw failure(result.response, result.error);
 }
 
+export type PreferenceSnapshot = components['schemas']['PreferenceSnapshot'];
+export type PreferencePatchBody = components['schemas']['PreferencePatchBody'];
+export type LocaleManifest = components['schemas']['LocaleManifest'];
+
+/** Read the current user's five-field preferences; revision "0" until first saved. */
+export async function getCurrentPreferences(signal?: AbortSignal): Promise<PreferenceSnapshot> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/preferences/current', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+/** Patch the current user's five-field preferences under its exact revision. */
+export async function patchCurrentPreferences(
+	body: PreferencePatchBody
+): Promise<PreferenceSnapshot> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/preferences/current', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+/** Read the compiled locale manifest with its truthful fallback. */
+export async function listPreferenceLocales(signal?: AbortSignal): Promise<LocaleManifest> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/preferences/locales', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type FeedMeta = components['schemas']['FeedMetaDTO'];
 export type FeedPreview = components['schemas']['FeedPreview'];
 export type FeedScopeInput = components['schemas']['FeedScope'];

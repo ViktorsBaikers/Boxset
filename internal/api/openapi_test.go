@@ -793,6 +793,18 @@ var expected = map[string]struct {
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"409": {"idempotency_conflict", "revision_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"GET /api/v1/preferences/current": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"PATCH /api/v1/preferences/current": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"409": {"bypass_no_preference", "idempotency_conflict", "revision_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/preferences/locales": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"POST /api/v1/calendar/feed-previews": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"feed_not_found"}, "422": {"feed_too_large", "validation_failed"}, "500": {"internal_error"}, "503": {"dependency_unavailable", "draining", "recovering"},
 	}},

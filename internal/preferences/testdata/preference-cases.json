@@ -1,0 +1,9 @@
+[
+  {"name": "absent defaults", "theme": "dark", "density": "comfortable", "reducedMotion": false, "language": "en", "advanced": false, "revision": 0, "configured": false},
+  {"name": "first cas", "patch": {"theme": "light"}, "expected": 0, "theme": "light", "density": "comfortable", "reducedMotion": false, "language": "en", "advanced": false, "revision": 1, "configured": true},
+  {"name": "second cas", "patch": {"density": "compact", "advanced": true}, "expected": 1, "theme": "light", "density": "compact", "reducedMotion": false, "language": "en", "advanced": true, "revision": 2, "configured": true},
+  {"name": "invalid theme", "patch": {"theme": "neon"}, "expected": 0, "error": "validation_failed"},
+  {"name": "invalid density", "patch": {"density": "roomy"}, "expected": 0, "error": "validation_failed"},
+  {"name": "unknown language", "patch": {"language": "xx"}, "expected": 0, "error": "validation_failed"},
+  {"name": "empty patch", "patch": {}, "expected": 0, "error": "validation_failed"}
+]
