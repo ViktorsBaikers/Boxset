@@ -1045,7 +1045,7 @@ func TestSeriesImportNamingNativeImport(t *testing.T) {
 				origin_scheme, origin_host, origin_port, tls_pin_spki, category, scope_revision, settings,
 				remove_completed_downloads, remove_failed_downloads, created_at, updated_at)
 			 VALUES ('cinema', 1, 'qbittorrent', 'Cinema', 1, 'torrent', 5, 'qbittorrent', '5.0', '2.8',
-				'http', '127.0.0.1', 8080, NULL, NULL, NULL, '', 1, '{}', NULL, NULL, 1, 1)`,
+				'http', '127.0.0.1', 8080, NULL, '', 1, '{}', 1, NULL, 1, 1)`,
 			`INSERT INTO indexer_config (key, name, kind, base_url, api_path, secret_id, enabled, priority,
 				config_revision, capability_revision, api_limit, api_window_s, grab_limit, grab_window_s, created_at, updated_at)
 			 VALUES ('news', 'Newznab', 'newznab', 'https://indexer.test', '/api', 1, 1, 5, 1, 1, 10, 60, 5, 60, 1, 1)`,

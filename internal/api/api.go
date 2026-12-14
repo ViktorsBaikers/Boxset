@@ -319,6 +319,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, everydayAttentionOperations(h)...)
 	ops = append(ops, everydayHomeOperations(h)...)
 	ops = append(ops, everydaySearchOperations(h)...)
+	ops = append(ops, everydayPreferencesOperations(h)...)
 	ops = append(ops, compatKeyOperations(h)...)
 	ops = append(ops, keyOperations(h)...)
 	ops = append(ops, calendarFeedOperations(h)...)

@@ -1,0 +1,3 @@
+{"name":"satisfying_pack","packTexts":["Hashidate S01"],"singleTexts":[],"remainingIds":[],"coveredByPack":[12,13],"satisfyingPackKey":"pack-1","stoppingReason":"pack_satisfied"}
+{"name":"fallback_rejected_pack","packTexts":["Hashidate S01","Tatehashi S01"],"singleTexts":["Hashidate S01E02","Tatehashi S01E02"],"remainingIds":[12],"coveredByPack":[],"satisfyingPackKey":"","stoppingReason":"fallback_singles"}
+{"name":"fallback_absolute","packTexts":["Hashidate 005-006"],"singleTexts":["Hashidate 005","Hashidate 006"],"remainingIds":[21,22],"coveredByPack":[],"satisfyingPackKey":"","stoppingReason":"fallback_singles"}

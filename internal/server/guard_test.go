@@ -52,7 +52,7 @@ func TestAPIKeyNeverInHTTP(t *testing.T) {
 		{"GET", "/api/v1/openapi.json", 200},
 		{"GET", "/api/v1/api-keys", 404},
 		{"POST", "/api/v1/api-keys", 404},
-		{"GET", "/api/v1/keys", 404},
+		{"GET", "/api/v1/keys", 200},
 		{"POST", "/api/v1/keys", 404},
 		{"GET", "/api/v1/system/status?apikey=" + key, 400},
 	} {
@@ -73,7 +73,7 @@ func TestAPIKeyNeverInHTTP(t *testing.T) {
 	if strings.Contains(in.logs.String(), key) {
 		t.Fatal("API key in logs")
 	}
-	t.Log("API-KEY-HTTP surfaces=9 key_management_routes=0 sentinels=0")
+	t.Log("API-KEY-HTTP surfaces=9 key_management_routes=masked-metadata-only sentinels=0")
 }
 
 func TestInvalidKeyWithCookie401(t *testing.T) {

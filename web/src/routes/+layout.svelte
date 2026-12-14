@@ -16,6 +16,7 @@
 	import { applyUpdate, updateWaiting, watchForUpdates } from '../lib/updates.svelte';
 	import Shell from '../lib/shell/Shell.svelte';
 	import ModuleState from '../lib/requests/ModuleState.svelte';
+	import Navigation from '../lib/everyday/navigation.svelte';
 
 	let { children }: { children: Snippet } = $props();
 
@@ -184,5 +185,6 @@
 	</div>
 {/if}
 <QueryClientProvider client={queryClient}>
+	<Navigation enabled={readySession !== undefined} />
 	<Shell open={readySession !== undefined}>{@render children()}</Shell>
 </QueryClientProvider>

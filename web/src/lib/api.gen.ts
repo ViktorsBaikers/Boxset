@@ -1856,6 +1856,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/preferences/everyday": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the current subject's everyday preferences */
+        get: operations["getEverydayPreferences"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Patch the current subject's everyday preferences */
+        patch: operations["patchEverydayPreferences"];
+        trace?: never;
+    };
     "/api/v1/releases/search": {
         parameters: {
             query?: never;
@@ -5931,6 +5949,16 @@ export interface components {
             requestId: string;
             zone: string;
         };
+        PatchEverydayPreferencesBody: {
+            calendarZone?: string;
+            displayLanguage?: string;
+            expectedRevision: string | null;
+            /** Format: int64 */
+            firstWeekday?: number;
+            requestId: string;
+            shortcuts?: components["schemas"]["ShortcutPatchDTO"];
+            weekHeaderKey?: string;
+        };
         PathMappingDecision: {
             clientId?: string;
             databaseHeadroom: string;
@@ -7141,6 +7169,21 @@ export interface components {
         SetupCreated: {
             user: components["schemas"]["User"];
         };
+        ShortcutBindingDTO: {
+            command: string;
+            enabled: boolean;
+            key: string;
+            modifiers: string[] | null;
+        };
+        ShortcutPatchDTO: {
+            bindings: components["schemas"]["ShortcutBindingDTO"][] | null;
+            singleKeyEnabled: boolean;
+        };
+        ShortcutPreferenceDTO: {
+            bindings: components["schemas"]["ShortcutBindingDTO"][] | null;
+            revision: string;
+            singleKeyEnabled: boolean;
+        };
         SourceHealth: {
             /** Format: int64 */
             authorityRevision?: number;
@@ -7521,6 +7564,17 @@ export interface components {
             expectedRevision: number;
             /** @enum {string} */
             role?: "admin" | "member" | "viewer";
+        };
+        UserPreferenceDTO: {
+            calendarZone: string | null;
+            displayLanguage: string | null;
+            /** Format: int64 */
+            firstWeekday: number | null;
+            revision: string | null;
+            shortcuts: components["schemas"]["ShortcutPreferenceDTO"];
+            /** @enum {string} */
+            state: "absent" | "configured";
+            weekHeaderKey: string | null;
         };
         VerifyCatalogueInputBody: {
             rootPath: string;
@@ -19397,6 +19451,169 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEverydayPreferences: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserPreferenceDTO"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    patchEverydayPreferences: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchEverydayPreferencesBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserPreferenceDTO"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

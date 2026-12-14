@@ -3331,6 +3331,46 @@ export async function getEverydaySearch(
 	throw failure(result.response, result.error);
 }
 
+export type UserPreference = components['schemas']['UserPreferenceDTO'];
+export type ShortcutPreference = components['schemas']['ShortcutPreferenceDTO'];
+export type ShortcutBinding = components['schemas']['ShortcutBindingDTO'];
+
+/** Read the current subject's everyday preferences; absent until first saved. */
+export async function getEverydayPreferences(signal?: AbortSignal): Promise<UserPreference> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/preferences/everyday', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type EverydayPreferencePatch = {
+	requestId: string;
+	expectedRevision: string | null;
+	displayLanguage?: string;
+	calendarZone?: string;
+	shortcuts?: { singleKeyEnabled: boolean; bindings: ShortcutBinding[] };
+	firstWeekday?: number;
+	weekHeaderKey?: string;
+};
+
+/** Patch the current subject's everyday preferences under its parent revision. */
+export async function patchEverydayPreferences(
+	body: EverydayPreferencePatch
+): Promise<UserPreference> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/preferences/everyday', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type FeedMeta = components['schemas']['FeedMetaDTO'];
 export type FeedPreview = components['schemas']['FeedPreview'];
 export type FeedScopeInput = components['schemas']['FeedScope'];
