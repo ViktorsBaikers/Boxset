@@ -41,6 +41,8 @@ import type {
 	removeMembership,
 	updateStatus,
 	checkUpdate,
+	assignVersions,
+	catalogue,
 	UpdateStatus,
 	UpdateCheck
 } from './api';
@@ -262,3 +264,18 @@ export const updatesContract: [
 	Equals<Schemas['Problem']['currentResourceRevision'], string | undefined>,
 	Equals<Schemas['Problem']['currentRevision'], number | undefined>
 ] = [true, true, true, true, true, true, true, true, true, true, true];
+
+// The onboarding adoption surface resolves through the same helpers: the
+// catalogue preview and the verified assignment verdicts are generated
+// types, and only an assigned verdict carries a receipt.
+export const adoptionContract: [
+	Equals<Awaited<ReturnType<typeof catalogue>>, Schemas['Catalogue']>,
+	Equals<Awaited<ReturnType<typeof assignVersions>>, Schemas['AssignmentOutcome'][]>,
+	Equals<Parameters<typeof assignVersions>[0], Schemas['AssignmentCandidate'][]>,
+	Equals<
+		Schemas['AssignmentOutcome']['state'],
+		'assigned' | 'ambiguous' | 'unsupported' | 'blocked'
+	>,
+	Equals<Schemas['AssignmentOutcome']['receipt'], string | undefined>,
+	Equals<Schemas['Catalogue']['generation'], Schemas['Generation'] | undefined>
+] = [true, true, true, true, true, true];

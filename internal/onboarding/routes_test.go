@@ -189,6 +189,9 @@ func TestM14RoutePolicyDiagnostics(t *testing.T) {
 		"M14.route_policy.indexer_preview_schema",
 		"M14.route_policy.indexer_schema ",
 		"M14.route_policy.indexer_previewindexer_schema",
+		"M14.route_policy.policy_shape",
+		"M14.route_policy.policy_shape ",
+		"M14.route_policy.policy_shapepolicy_shape",
 	} {
 		if _, ok := RouteDiagnostic(id); ok {
 			t.Fatalf("RouteDiagnostic(%q) accepted, want reject", id)

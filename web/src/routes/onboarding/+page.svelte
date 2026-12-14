@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { libraryScope } from '../../lib/session';
 	import { onboardingRouteOptions } from '../../lib/library/query';
@@ -6,17 +7,29 @@
 	import Downloader from '../../lib/onboarding/downloader.svelte';
 	import Capacity from '../../lib/onboarding/capacity.svelte';
 	import Indexers from '../../lib/onboarding/indexers.svelte';
-	import { ApiError, onboardingProgress, onboardingTransition, session } from '../../lib/api';
+	import Quality from '../../lib/onboarding/quality.svelte';
+	import Adoption from '../../lib/onboarding/adoption.svelte';
+	import {
+		ApiError,
+		assignVersions,
+		catalogue,
+		onboardingProgress,
+		onboardingTransition,
+		session,
+		type AssignmentCandidate,
+		type AssignmentOutcome
+	} from '../../lib/api';
 	import Progress from '../../lib/onboarding/progress.svelte';
 	import Button from '../../lib/ui/Button.svelte';
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
-	// Seven-step setup progress. The page reads the server snapshot and
-	// paints nothing protected from itself: loading, denied and unavailable
-	// are distinct states, and an unavailable answer never renders as
-	// unvisited steps. Skip is the only mutation this page offers — step
-	// commit bodies do not exist yet, so no action here claims a save.
+	// Seven-step setup progress plus the mounted original-owner steps. The
+	// page reads the server snapshot and paints nothing protected from
+	// itself: loading, denied and unavailable are distinct states, and an
+	// unavailable answer never renders as unvisited steps. Skip is the
+	// only progress mutation this page offers — step bodies live in their
+	// original owner components — so no action here claims a save of its own.
 	const queryClient = useQueryClient();
 	const progress = createQuery(() => ({
 		queryKey: ['onboarding-progress'],
@@ -46,7 +59,34 @@
 			?.bindings?.find((binding) => binding.kind === 'client')?.id
 	);
 	const canProviders = $derived((current.data?.rights ?? []).includes('providers:manage'));
+	const canManage = $derived((current.data?.rights ?? []).includes('library:manage'));
 	const routeScope = $derived(current.data ? libraryScope(current.data) : undefined);
+	const catalogueQuery = createQuery(() => ({
+		queryKey: ['onboarding-adoption-catalogue', routeScope ?? 'unconfirmed'],
+		queryFn: ({ signal }) => catalogue(signal),
+		enabled: routeScope !== undefined,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const catalogueUnavailable = $derived.by(() => {
+		if (!catalogueQuery.isError) return false;
+		const error = catalogueQuery.error;
+		return !(error instanceof ApiError) || (error.status !== 401 && error.status !== 403);
+	});
+	let adoptionOutcomes = $state<AssignmentOutcome[]>([]);
+	const adopt = createMutation(() => ({
+		mutationFn: (candidate: AssignmentCandidate) => assignVersions([candidate]),
+		retry: false,
+		onSuccess: (items) => {
+			const byPath = new SvelteMap(adoptionOutcomes.map((o) => [o.relativePath ?? '', o]));
+			// Keyed by path: a later verdict for one file replaces only
+			// that file's outcome; sibling receipts stay as recorded.
+			for (const item of items) byPath.set(item.relativePath ?? '', item);
+			adoptionOutcomes = [...byPath.values()];
+		}
+	}));
 	const route = createQuery(() => ({
 		...(routeScope && foldersRootId
 			? onboardingRouteOptions(routeScope, foldersRootId)
@@ -136,4 +176,14 @@
 	<Downloader clientId={downloaderClientId} routeCapability={route.data?.capability} />
 	<Capacity />
 	<Indexers editable={canProviders} />
+	<Quality editable={canManage} />
+	<Adoption
+		catalogue={catalogueQuery.data ?? null}
+		unavailable={catalogueUnavailable}
+		rootKey={foldersRootId}
+		editable={canManage}
+		busy={adopt.isPending}
+		outcomes={adoptionOutcomes}
+		onConfirm={(candidate: AssignmentCandidate) => adopt.mutate(candidate)}
+	/>
 {/if}
