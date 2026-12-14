@@ -75,6 +75,7 @@
 				{/each}
 			</ul>
 		{/if}
+		<p class="text-ink-muted">{m.account_policy_disclosure()}</p>
 
 		<form
 			class="flex flex-col gap-4"

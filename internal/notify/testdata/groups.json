@@ -1,0 +1,10 @@
+{
+  "kinds": ["webhook", "discord", "telegram", "ntfy", "gotify", "pushover", "smtp", "apprise", "script"],
+  "worked_example": {
+    "first_event": "12:00",
+    "partial": "12:05",
+    "follow_up_progress": ["12:06", "12:07"],
+    "follow_up": "12:11",
+    "settlement": "12:20"
+  }
+}
