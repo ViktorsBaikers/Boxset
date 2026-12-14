@@ -321,6 +321,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, everydaySearchOperations(h)...)
 	ops = append(ops, everydayPreferencesOperations(h)...)
 	ops = append(ops, compatKeyOperations(h)...)
+	ops = append(ops, onboardingOperations(h)...)
 	ops = append(ops, keyOperations(h)...)
 	ops = append(ops, calendarFeedOperations(h)...)
 	ops = append(ops, identityOperations(h)...)

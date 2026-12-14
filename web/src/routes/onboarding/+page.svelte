@@ -1,0 +1,86 @@
+<script lang="ts">
+	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { ApiError, onboardingProgress, onboardingTransition } from '../../lib/api';
+	import Progress from '../../lib/onboarding/progress.svelte';
+	import Button from '../../lib/ui/Button.svelte';
+	import Status from '../../lib/ui/Status.svelte';
+	import { m } from '../../../.svelte-kit/paraglide/messages.js';
+
+	// Seven-step setup progress. The page reads the server snapshot and
+	// paints nothing protected from itself: loading, denied and unavailable
+	// are distinct states, and an unavailable answer never renders as
+	// unvisited steps. Skip is the only mutation this page offers — step
+	// commit bodies do not exist yet, so no action here claims a save.
+	const queryClient = useQueryClient();
+	const progress = createQuery(() => ({
+		queryKey: ['onboarding-progress'],
+		queryFn: ({ signal }) => onboardingProgress(signal),
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+
+	const denied = $derived(
+		progress.isError &&
+			progress.error instanceof ApiError &&
+			(progress.error.status === 401 || progress.error.status === 403)
+	);
+
+	function requestId(): string {
+		const bytes = new Uint8Array(16);
+		crypto.getRandomValues(bytes);
+		return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+	}
+
+	const skip = createMutation(() => ({
+		mutationFn: (step: string) => {
+			const revision = progress.data?.revision;
+			if (revision === undefined) return Promise.reject(new Error('no progress loaded'));
+			return onboardingTransition(step, {
+				requestId: requestId(),
+				expectedRevision: revision,
+				action: 'skip'
+			});
+		},
+		retry: false,
+		onSuccess: (snapshot) => {
+			queryClient.setQueryData(['onboarding-progress'], snapshot);
+		},
+		onError: () => {
+			// A conflict means newer accepted state exists; refetch it rather
+			// than undoing or repeating anything.
+			void queryClient.invalidateQueries({ queryKey: ['onboarding-progress'] });
+		}
+	}));
+
+	const conflict = $derived(
+		skip.isError &&
+			skip.error instanceof ApiError &&
+			(skip.error.status === 409 || skip.error.code === 'progress_conflict')
+	);
+</script>
+
+{#if progress.isPending}
+	<Status>{m.onboarding_loading()}</Status>
+{:else if denied}
+	<div class="flex flex-col gap-2">
+		<Status tone="fault">{m.onboarding_denied()}</Status>
+		<p class="text-ink-muted">{m.onboarding_denied_next()}</p>
+	</div>
+{:else if progress.isError || !progress.data}
+	<div class="flex flex-col gap-2">
+		<Status tone="fault">{m.onboarding_unavailable()}</Status>
+		<p class="text-ink-muted">{m.onboarding_unavailable_next()}</p>
+		<Button onclick={() => void progress.refetch()}>{m.onboarding_retry()}</Button>
+	</div>
+{:else}
+	{#if conflict}
+		<Status tone="fault">{m.onboarding_conflict()}</Status>
+	{/if}
+	<Progress
+		snapshot={progress.data}
+		busyStep={skip.isPending ? skip.variables : undefined}
+		onSkip={(step: string) => skip.mutate(step)}
+	/>
+{/if}

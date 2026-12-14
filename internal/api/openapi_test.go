@@ -949,6 +949,12 @@ var expected = map[string]struct {
 	"POST /api/v1/keys/{id}/revoke": {ClassPrincipal, auth.RightKeysManage, "200", map[string][]string{
 		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"key_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"recovering"},
 	}},
+	"GET /api/v1/onboarding": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "500": {"internal_error"}, "503": {"draining", "recovering", "owner_unavailable"},
+	}},
+	"POST /api/v1/onboarding/steps/{step}/transition": {ClassPrincipal, auth.RightSystemRecover, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"progress_conflict", "request_conflict", "operation_pending"}, "422": {"validation_failed", "step_receipt_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering", "owner_unavailable"},
+	}},
 }
 
 func TestOpenAPISemantics(t *testing.T) {

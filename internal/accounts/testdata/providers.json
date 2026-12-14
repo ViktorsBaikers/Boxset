@@ -1,0 +1,23 @@
+{
+  "trakt": {
+    "device": {"device_code": "trakt-device-code", "user_code": "ABCD1234", "verification_url": "https://trakt.tv/activate", "expires_in": 600, "interval": 5},
+    "token": {"access_token": "trakt-access-sentinel", "refresh_token": "trakt-refresh-sentinel", "expires_in": 2592000, "token_type": "Bearer"},
+    "refresh": {"access_token": "trakt-access-refreshed", "refresh_token": "trakt-refresh-sentinel-2", "expires_in": 2592000, "token_type": "Bearer"},
+    "profile": {"username": "casey", "name": "Casey", "ids": {"trakt": 42}},
+    "profile_changed": {"username": "mallory", "name": "Mallory", "ids": {"trakt": 99}}
+  },
+  "mal": {
+    "token": {"access_token": "mal-access-sentinel", "refresh_token": "mal-refresh-sentinel", "expires_in": 2678400, "token_type": "Bearer"},
+    "refresh": {"access_token": "mal-access-refreshed", "refresh_token": "mal-refresh-sentinel-2", "expires_in": 2678400, "token_type": "Bearer"},
+    "profile": {"id": 7, "name": "casey"}
+  },
+  "simkl": {
+    "token": {"access_token": "simkl-access-sentinel"},
+    "profile": {"user": {"id": 9, "name": "casey"}}
+  },
+  "anilist": {
+    "token": {"access_token": "anilist-access-sentinel", "expires_in": 31536000, "token_type": "Bearer"},
+    "profile": {"data": {"Viewer": {"id": 11, "name": "casey"}}},
+    "profile_changed": {"data": {"Viewer": {"id": 12, "name": "mallory"}}}
+  }
+}

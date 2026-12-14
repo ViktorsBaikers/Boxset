@@ -1,0 +1,146 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/onboarding"
+)
+
+type onboardingFake struct {
+	fakeService
+	snap     onboarding.Snapshot
+	err      error
+	gotStep  onboarding.Step
+	gotTrans onboarding.Transition
+	transErr error
+}
+
+func (f *onboardingFake) OnboardingProgress(context.Context, auth.Actor) (onboarding.Snapshot, error) {
+	return f.snap, f.err
+}
+
+func (f *onboardingFake) OnboardingTransition(_ context.Context, _ auth.Actor, step onboarding.Step, tr onboarding.Transition) (onboarding.Snapshot, error) {
+	f.gotStep = step
+	f.gotTrans = tr
+	if f.transErr != nil {
+		return onboarding.Snapshot{}, f.transErr
+	}
+	return f.snap, nil
+}
+
+func onboardingServer(t *testing.T, f *onboardingFake, rights ...string) (*http.ServeMux, context.Context) {
+	t.Helper()
+	m := http.NewServeMux()
+	New(m, f)
+	ctx := auth.WithActor(t.Context(), auth.Actor{})
+	ctx = auth.WithPrincipal(ctx, auth.Principal{Rights: rights})
+	return m, ctx
+}
+
+func TestOnboardingAPI(t *testing.T) {
+	snap := onboarding.NewState().Project(onboarding.Observed{})
+	fake := &onboardingFake{snap: snap}
+	mux, ctx := onboardingServer(t, fake, auth.RightStatusRead, auth.RightSystemRecover)
+
+	// GET is effect-free, no-store, and projects all seven steps in order.
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/onboarding", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("get status = %d cache=%q body=%s", w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+	}
+	var dto ProgressSnapshotDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto.Contract != "onboarding.1" || len(dto.Steps) != 7 || dto.ResumeStep != "folders" || dto.Configured || dto.Completed {
+		t.Fatalf("dto = %+v", dto)
+	}
+	for i, want := range []string{"folders", "downloader", "indexers", "quality", "media_server", "library_import", "health"} {
+		if dto.Steps[i].Step != want || dto.Steps[i].Capability != "unchecked" {
+			t.Fatalf("step %d = %+v", i, dto.Steps[i])
+		}
+	}
+
+	// Skip forwards step, action and expected revision; acknowledge leaves
+	// operation state for the server to load (never client-asserted).
+	body := strings.NewReader(`{"requestId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","expectedRevision":"1","action":"skip"}`)
+	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/onboarding/steps/folders/transition", body).WithContext(ctx)
+	r2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	mux.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("skip status = %d body=%s", w2.Code, w2.Body.String())
+	}
+	if fake.gotStep != onboarding.StepFolders || fake.gotTrans.Action != "skip" || fake.gotTrans.ExpectedRevision != 1 || fake.gotTrans.Operation != nil {
+		t.Fatalf("forwarded = %s %+v", fake.gotStep, fake.gotTrans)
+	}
+
+	body3 := strings.NewReader(`{"requestId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","expectedRevision":"2","action":"acknowledge","operationOwner":"roots","operationId":"7","operationRevision":"3"}`)
+	r3 := httptest.NewRequest(http.MethodPost, "/api/v1/onboarding/steps/folders/transition", body3).WithContext(ctx)
+	r3.Header.Set("Content-Type", "application/json")
+	w3 := httptest.NewRecorder()
+	mux.ServeHTTP(w3, r3)
+	if w3.Code != http.StatusOK {
+		t.Fatalf("ack status = %d body=%s", w3.Code, w3.Body.String())
+	}
+	if fake.gotTrans.Operation == nil || fake.gotTrans.Operation.State != "" {
+		t.Fatalf("operation state client-asserted: %+v", fake.gotTrans.Operation)
+	}
+
+	// Unknown step refuses 422 before the service.
+	body4 := strings.NewReader(`{"requestId":"cccccccccccccccccccccccccccccccc","expectedRevision":"1","action":"skip"}`)
+	r4 := httptest.NewRequest(http.MethodPost, "/api/v1/onboarding/steps/bogus/transition", body4).WithContext(ctx)
+	r4.Header.Set("Content-Type", "application/json")
+	w4 := httptest.NewRecorder()
+	mux.ServeHTTP(w4, r4)
+	if w4.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("bogus step status = %d, want 422 body=%s", w4.Code, w4.Body.String())
+	}
+
+	// Domain conflicts map to their fixed codes.
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{onboarding.ErrProgressConflict, "progress_conflict"},
+		{onboarding.ErrRequestConflict, "request_conflict"},
+		{onboarding.ErrOperationPending, "operation_pending"},
+	} {
+		bad := &onboardingFake{snap: snap, transErr: tc.err}
+		m2, ctx2 := onboardingServer(t, bad, auth.RightSystemRecover)
+		b := strings.NewReader(`{"requestId":"dddddddddddddddddddddddddddddddd","expectedRevision":"1","action":"skip"}`)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/onboarding/steps/folders/transition", b).WithContext(ctx2)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		m2.ServeHTTP(rec, req)
+		var prob Problem
+		_ = json.Unmarshal(rec.Body.Bytes(), &prob)
+		if rec.Code != http.StatusConflict || prob.Code != tc.code {
+			t.Fatalf("conflict = %d %q, want 409 %s body=%s", rec.Code, prob.Code, tc.code, rec.Body.String())
+		}
+	}
+
+	// A composition without the capability refuses 503, never invents progress.
+	plain := &onboardingPlainFake{}
+	m3 := http.NewServeMux()
+	New(m3, plain)
+	ctx3 := auth.WithActor(t.Context(), auth.Actor{})
+	ctx3 = auth.WithPrincipal(ctx3, auth.Principal{Rights: []string{auth.RightStatusRead}})
+	r5 := httptest.NewRequest(http.MethodGet, "/api/v1/onboarding", nil).WithContext(ctx3)
+	w5 := httptest.NewRecorder()
+	m3.ServeHTTP(w5, r5)
+	var prob Problem
+	_ = json.Unmarshal(w5.Body.Bytes(), &prob)
+	if w5.Code != http.StatusServiceUnavailable || prob.Code != "owner_unavailable" {
+		t.Fatalf("absent service = %d %q body=%s", w5.Code, prob.Code, w5.Body.String())
+	}
+}
+
+type onboardingPlainFake struct{ fakeService }

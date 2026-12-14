@@ -1856,6 +1856,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/onboarding": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the seven-step setup progress */
+        get: operations["getOnboardingProgress"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/onboarding/steps/{step}/transition": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Skip a setup step or acknowledge its original receipt */
+        post: operations["transitionOnboardingStep"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/preferences/everyday": {
         parameters: {
             query?: never;
@@ -5951,6 +5985,25 @@ export interface components {
             /** Format: int64 */
             sizeBytes: number;
         };
+        OnboardingActionDTO: {
+            group?: string;
+            kind: string;
+            resourceId?: string;
+            step?: string;
+        };
+        OnboardingReasonDTO: {
+            code: string;
+            params?: string[] | null;
+        };
+        OnboardingTransitionBody: {
+            /** @enum {string} */
+            action: "skip" | "acknowledge";
+            expectedRevision: string;
+            operationId?: string;
+            operationOwner?: string;
+            operationRevision?: string;
+            requestId: string;
+        };
         Operation: {
             /** Format: int64 */
             applied: number;
@@ -5966,6 +6019,12 @@ export interface components {
             state: "pending" | "running" | "reconciling" | "succeeded" | "failed" | "review";
             /** Format: int64 */
             total: number;
+        };
+        OperationRefDTO: {
+            id: string;
+            owner: string;
+            revision: string;
+            state: string;
         };
         Ownership: {
             instanceId?: string;
@@ -6224,6 +6283,14 @@ export interface components {
             instanceId: string;
             mode: string;
             profileSourceIds?: string[] | null;
+        };
+        ProgressSnapshotDTO: {
+            completed: boolean;
+            configured: boolean;
+            contract: string;
+            resumeStep: string;
+            revision: string;
+            steps: components["schemas"]["StepProgressDTO"][] | null;
         };
         ProviderRef: {
             id: string;
@@ -6540,6 +6607,11 @@ export interface components {
             members?: string[] | null;
             /** Format: int64 */
             windowSeconds: number;
+        };
+        ResourceBindingDTO: {
+            id: string;
+            kind: string;
+            revision: string;
         };
         RootDecision: {
             choice: string;
@@ -7275,6 +7347,18 @@ export interface components {
             state: "starting" | "recovering" | "ready" | "draining";
             timings: components["schemas"]["Timings"];
             version: string;
+        };
+        StepProgressDTO: {
+            actions?: components["schemas"]["OnboardingActionDTO"][] | null;
+            bindings?: components["schemas"]["ResourceBindingDTO"][] | null;
+            capability: string;
+            committedAt?: string;
+            mark: string;
+            operation?: components["schemas"]["OperationRefDTO"];
+            reasons?: components["schemas"]["OnboardingReasonDTO"][] | null;
+            revision: string;
+            skippedAt?: string;
+            step: string;
         };
         StoppingPolicy: {
             /** Format: int64 */
@@ -19480,6 +19564,162 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getOnboardingProgress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProgressSnapshotDTO"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    transitionOnboardingStep: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                step: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OnboardingTransitionBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProgressSnapshotDTO"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

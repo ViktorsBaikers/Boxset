@@ -1,0 +1,130 @@
+{
+	"cases": [
+		{
+			"name": "fresh-unvisited",
+			"observed": {},
+			"expect": {
+				"configured": false,
+				"completed": false,
+				"resumeStep": "folders",
+				"marks": ["unvisited", "unvisited", "unvisited", "unvisited", "unvisited", "unvisited", "unvisited"],
+				"capabilities": ["unchecked", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked"]
+			}
+		},
+		{
+			"name": "skip-first-two",
+			"ops": [
+				{ "action": "skip", "step": "folders", "requestId": "00000000000000000000000000000001" },
+				{ "action": "skip", "step": "downloader", "requestId": "00000000000000000000000000000002" }
+			],
+			"observed": {},
+			"expect": {
+				"configured": false,
+				"completed": false,
+				"resumeStep": "indexers",
+				"marks": ["skipped", "skipped", "unvisited", "unvisited", "unvisited", "unvisited", "unvisited"]
+			}
+		},
+		{
+			"name": "all-skipped-completes-without-certifying",
+			"ops": [
+				{ "action": "skip", "step": "folders", "requestId": "00000000000000000000000000000011" },
+				{ "action": "skip", "step": "downloader", "requestId": "00000000000000000000000000000012" },
+				{ "action": "skip", "step": "indexers", "requestId": "00000000000000000000000000000013" },
+				{ "action": "skip", "step": "quality", "requestId": "00000000000000000000000000000014" },
+				{ "action": "skip", "step": "media_server", "requestId": "00000000000000000000000000000015" },
+				{ "action": "skip", "step": "library_import", "requestId": "00000000000000000000000000000016" },
+				{ "action": "skip", "step": "health", "requestId": "00000000000000000000000000000017" }
+			],
+			"observed": {},
+			"expect": {
+				"configured": false,
+				"completed": true,
+				"resumeStep": "health",
+				"capabilities": ["unchecked", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked"]
+			}
+		},
+		{
+			"name": "committed-current-when-binding-and-check-observed",
+			"ops": [
+				{ "action": "link", "step": "folders", "requestId": "00000000000000000000000000000021",
+					"operation": { "owner": "roots", "id": "7", "revision": "3", "state": "completed" },
+					"bindings": [{ "kind": "root", "id": "1", "revision": "3" }] }
+			],
+			"observed": { "bindings": { "root/1": "3" }, "checks": { "folders": "passed" } },
+			"expect": {
+				"configured": true,
+				"completed": false,
+				"resumeStep": "downloader",
+				"capabilities": ["current", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked"]
+			}
+		},
+		{
+			"name": "committed-unobserved-never-current",
+			"ops": [
+				{ "action": "link", "step": "folders", "requestId": "00000000000000000000000000000031",
+					"operation": { "owner": "roots", "id": "7", "revision": "3", "state": "completed" },
+					"bindings": [{ "kind": "root", "id": "1", "revision": "3" }] }
+			],
+			"observed": {},
+			"expect": {
+				"configured": true,
+				"completed": false,
+				"resumeStep": "downloader",
+				"capabilities": ["unknown", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked"]
+			}
+		},
+		{
+			"name": "direct-edit-makes-binding-stale-and-resumes-there",
+			"ops": [
+				{ "action": "link", "step": "folders", "requestId": "00000000000000000000000000000041",
+					"operation": { "owner": "roots", "id": "7", "revision": "3", "state": "completed" },
+					"bindings": [{ "kind": "root", "id": "1", "revision": "3" }] },
+				{ "action": "skip", "step": "downloader", "requestId": "00000000000000000000000000000042" },
+				{ "action": "skip", "step": "indexers", "requestId": "00000000000000000000000000000043" },
+				{ "action": "skip", "step": "quality", "requestId": "00000000000000000000000000000044" },
+				{ "action": "skip", "step": "media_server", "requestId": "00000000000000000000000000000045" },
+				{ "action": "skip", "step": "library_import", "requestId": "00000000000000000000000000000046" },
+				{ "action": "skip", "step": "health", "requestId": "00000000000000000000000000000047" }
+			],
+			"observed": { "bindings": { "root/1": "4" }, "checks": { "folders": "passed" } },
+			"expect": {
+				"configured": true,
+				"completed": true,
+				"resumeStep": "folders",
+				"capabilities": ["stale", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked"]
+			}
+		},
+		{
+			"name": "acknowledge-without-binding-stays-unknown",
+			"ops": [
+				{ "action": "acknowledge", "step": "downloader", "requestId": "00000000000000000000000000000051",
+					"operation": { "owner": "clients", "id": "9", "revision": "2", "state": "completed" } }
+			],
+			"observed": { "checks": { "downloader": "passed" } },
+			"expect": {
+				"configured": false,
+				"completed": false,
+				"resumeStep": "folders",
+				"capabilities": ["unchecked", "unknown", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked"]
+			}
+		},
+		{
+			"name": "skip-after-commit-retains-binding-and-operation",
+			"ops": [
+				{ "action": "link", "step": "folders", "requestId": "00000000000000000000000000000061",
+					"operation": { "owner": "roots", "id": "7", "revision": "3", "state": "completed" },
+					"bindings": [{ "kind": "root", "id": "1", "revision": "3" }] },
+				{ "action": "skip", "step": "folders", "requestId": "00000000000000000000000000000062" }
+			],
+			"observed": { "bindings": { "root/1": "3" }, "checks": { "folders": "passed" } },
+			"expect": {
+				"configured": true,
+				"completed": false,
+				"resumeStep": "downloader",
+				"marks": ["skipped", "unvisited", "unvisited", "unvisited", "unvisited", "unvisited", "unvisited"],
+				"capabilities": ["unchecked", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked", "unchecked"]
+			}
+		}
+	]
+}

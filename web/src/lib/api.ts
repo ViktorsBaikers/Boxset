@@ -269,6 +269,39 @@ export async function session(signal?: AbortSignal): Promise<Session> {
 	throw failure(result.response, result.error);
 }
 
+export type ProgressSnapshot = components['schemas']['ProgressSnapshotDTO'];
+export type StepProgress = components['schemas']['StepProgressDTO'];
+export type OnboardingTransitionInput = components['schemas']['OnboardingTransitionBody'];
+
+export async function onboardingProgress(signal?: AbortSignal): Promise<ProgressSnapshot> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/onboarding', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function onboardingTransition(
+	step: string,
+	input: OnboardingTransitionInput
+): Promise<ProgressSnapshot> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/onboarding/steps/{step}/transition', {
+			params: { path: { step } },
+			body: input,
+			headers: { 'Content-Type': 'application/json' }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type UserCreate = components['schemas']['UserCreate'];
 export type RequestBody = components['schemas']['RequestBody'];
 export type Request = components['schemas']['Request'];
