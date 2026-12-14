@@ -8,8 +8,10 @@
 	import Capacity from '../../lib/onboarding/capacity.svelte';
 	import Indexers from '../../lib/onboarding/indexers.svelte';
 	import Quality from '../../lib/onboarding/quality.svelte';
+	import MediaServer from '../../lib/onboarding/media-server.svelte';
 	import Adoption from '../../lib/onboarding/adoption.svelte';
 	import ConfigImport from '../../lib/onboarding/config-import.svelte';
+	import ImportRecovery from '../../lib/onboarding/import-recovery.svelte';
 	import {
 		ApiError,
 		assignVersions,
@@ -207,6 +209,7 @@
 	<Capacity />
 	<Indexers editable={canProviders} />
 	<Quality editable={canManage} />
+	<MediaServer />
 	<Adoption
 		catalogue={catalogueQuery.data ?? null}
 		unavailable={catalogueUnavailable}
@@ -225,4 +228,5 @@
 		report={managerPreview.data ?? null}
 		onPreview={(id: string) => managerPreview.mutate(id)}
 	/>
+	<ImportRecovery />
 {/if}

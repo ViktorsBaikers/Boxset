@@ -198,6 +198,12 @@ func TestM14RoutePolicyDiagnostics(t *testing.T) {
 		"M14.route_policy.comparison_generation_capture",
 		"M14.route_policy.comparison_capture ",
 		"M14.route_policy.comparison_capturecomparison_generation",
+		"M14.route_policy.media_schema",
+		"M14.route_policy.media_generation",
+		"M14.route_policy.media_schemageneration",
+		"M14.route_policy.media_generation_schema",
+		"M14.route_policy.media_schema ",
+		"M14.route_policy.media_generationmedia_schema",
 	} {
 		if _, ok := RouteDiagnostic(id); ok {
 			t.Fatalf("RouteDiagnostic(%q) accepted, want reject", id)

@@ -1,0 +1,10 @@
+[
+	{"name": "actual at ceiling minus one", "totalNS": 899999999999, "origin": "actual_unassisted", "want": "pass"},
+	{"name": "actual at ceiling", "totalNS": 900000000000, "origin": "actual_unassisted", "want": "pass"},
+	{"name": "actual one over ceiling", "totalNS": 900000000001, "origin": "actual_unassisted", "want": "ceiling"},
+	{"name": "actual zero total", "totalNS": 0, "origin": "actual_unassisted", "want": "ceiling"},
+	{"name": "fixture at ceiling", "totalNS": 900000000000, "origin": "fixture", "want": "not_actual"},
+	{"name": "scripted at ceiling", "totalNS": 900000000000, "origin": "scripted", "want": "not_actual"},
+	{"name": "assisted at ceiling", "totalNS": 900000000000, "origin": "assisted", "want": "not_actual"},
+	{"name": "empty origin at ceiling", "totalNS": 900000000000, "origin": "", "want": "not_actual"}
+]
