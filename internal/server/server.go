@@ -99,6 +99,9 @@ type Backend struct {
 	// DB is the one store the composition owns: the users event's revision is
 	// read from it after an edit commits.
 	DB *store.DB
+	// DataDir is the resolved data directory, so the backup catalogue reads
+	// the backups directory of this installation and no other.
+	DataDir string
 	// Hub is the installation's one event hub. Nil until the effects composition
 	// attaches it.
 	Hub *events.Hub

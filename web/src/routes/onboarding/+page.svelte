@@ -12,17 +12,23 @@
 	import Adoption from '../../lib/onboarding/adoption.svelte';
 	import ConfigImport from '../../lib/onboarding/config-import.svelte';
 	import ImportRecovery from '../../lib/onboarding/import-recovery.svelte';
+	import Household from '../../lib/onboarding/household.svelte';
+	import { canPaintRequests, requestsQueryKey } from '../../lib/requests/cache';
 	import {
 		ApiError,
 		assignVersions,
 		catalogue,
+		createRequest,
+		joinRequest,
+		listRequests,
 		interopConnections,
 		onboardingProgress,
 		onboardingTransition,
 		previewInterop,
 		session,
 		type AssignmentCandidate,
-		type AssignmentOutcome
+		type AssignmentOutcome,
+		type RequestBody
 	} from '../../lib/api';
 	import Progress from '../../lib/onboarding/progress.svelte';
 	import Button from '../../lib/ui/Button.svelte';
@@ -118,6 +124,69 @@
 				entities: ['library', 'tags', 'quality_profiles']
 			}),
 		retry: false
+	}));
+	// First private household need: the original own-requests list
+	// behind the same paint fence as the requests pages, and the
+	// original create/join operations. Nothing paints until the
+	// live protected commit proves this exact session and scope,
+	// so a held or late result from another identity never reaches
+	// this surface. A denied answer stays denied and any other
+	// failure reads unavailable — never as an empty list.
+	const canRequest = $derived(
+		(current.data?.rights.includes('requests:write_own') ?? false) &&
+			(current.data?.rights.includes('requests:read_own') ?? false)
+	);
+	const householdPaint = $derived(canPaintRequests(current.data, routeScope));
+	const householdQuery = createQuery(() => ({
+		queryKey: routeScope ? requestsQueryKey(routeScope) : ['requests', 'pending'],
+		queryFn: ({ signal }) => listRequests(signal),
+		enabled: canRequest && householdPaint,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const householdDenied = $derived(
+		current.data !== undefined &&
+			(!canRequest ||
+				(householdQuery.isError &&
+					householdQuery.error instanceof ApiError &&
+					(householdQuery.error.status === 401 || householdQuery.error.status === 403)))
+	);
+	const householdUnavailable = $derived(householdQuery.isError && !householdDenied);
+	const householdRequests = $derived(
+		householdPaint && householdQuery.data ? householdQuery.data.items : null
+	);
+	let householdError = $state('');
+	function householdFailure(error: unknown): string {
+		if (error instanceof ApiError && error.code === 'request_no_candidate')
+			return m.requests_no_candidate();
+		if (
+			error instanceof ApiError &&
+			(error.code === 'request_conflict' || error.code === 'request_already_exists')
+		)
+			return m.onboarding_household_conflict();
+		return m.requests_failed();
+	}
+	const householdDone = async () => {
+		householdError = '';
+		await queryClient.invalidateQueries({ queryKey: ['requests'] });
+	};
+	const householdCreate = createMutation(() => ({
+		mutationFn: (body: RequestBody) => createRequest(body),
+		retry: false,
+		onSuccess: householdDone,
+		onError: (error) => {
+			householdError = householdFailure(error);
+		}
+	}));
+	const householdJoin = createMutation(() => ({
+		mutationFn: (body: RequestBody) => joinRequest(body),
+		retry: false,
+		onSuccess: householdDone,
+		onError: (error) => {
+			householdError = householdFailure(error);
+		}
 	}));
 	const route = createQuery(() => ({
 		...(routeScope && foldersRootId
@@ -229,4 +298,14 @@
 		onPreview={(id: string) => managerPreview.mutate(id)}
 	/>
 	<ImportRecovery />
+	<Household
+		requests={householdRequests}
+		denied={householdDenied}
+		unavailable={householdUnavailable}
+		editable={canRequest && householdPaint}
+		busy={householdCreate.isPending || householdJoin.isPending}
+		formError={householdError}
+		onCreate={(body: RequestBody) => householdCreate.mutate(body)}
+		onJoin={(body: RequestBody) => householdJoin.mutate(body)}
+	/>
 {/if}

@@ -1350,6 +1350,43 @@ export async function checkUpdate(check: UpdateCheck): Promise<UpdateStatus> {
 	throw failure(result.response, result.error);
 }
 
+export type BackupRecord = components['schemas']['BackupRecord'];
+export type BackupPage = components['schemas']['BackupPage'];
+export type BackupCreated = components['schemas']['Job'];
+
+// Lists published database backups, newest first. The server decides
+// current private-read authority; this call only carries the page bounds.
+export async function backupList(
+	limit = 50,
+	cursor?: string,
+	signal?: AbortSignal
+): Promise<BackupPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/backups', {
+			params: { query: { limit, cursor } },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Admits one manual database-backup job. Acceptance is not a finished
+// backup: the copy appears in the list only after its job publishes it.
+export async function createBackup(): Promise<BackupCreated> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/system/backups');
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type BinScopeInput = {
 	rootPath: string;
 	centralBinPath?: string;

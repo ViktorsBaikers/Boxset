@@ -3025,6 +3025,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List published database backups, newest first */
+        get: operations["listBackups"];
+        put?: never;
+        /** Admit one manual database backup job */
+        post: operations["createBackup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/household-module": {
         parameters: {
             query?: never;
@@ -3570,6 +3588,43 @@ export interface components {
             revision: string;
             scopeDigest: string;
             statement: string;
+        };
+        BackupPage: {
+            items: components["schemas"]["BackupRecord"][];
+            nextCursor?: string;
+        };
+        BackupRecord: {
+            /** @enum {string} */
+            class: "manual" | "scheduled" | "pre_migration";
+            /** Format: date-time */
+            createdAt: string;
+            databaseIncluded: boolean;
+            /** @description The copy's file token; never a path. */
+            id: string;
+            keyIncluded: boolean;
+            /** @enum {string} */
+            keyState: "unknown" | "available" | "missing" | "mismatch";
+            mediaIncluded: boolean;
+            /** @enum {string} */
+            presence: "present" | "missing" | "unknown";
+            /** Format: date-time */
+            publishedAt: string;
+            reasonCode?: string;
+            /** @enum {string} */
+            restoreTest: "never" | "passed" | "failed" | "unavailable";
+            /** Format: date-time */
+            restoreTestedAt?: string;
+            schemaVersion?: string;
+            sha256?: string;
+            /** @description Exact byte count as a decimal string. */
+            sizeBytes?: string;
+            /**
+             * @description Ready only when this copy itself validated.
+             * @enum {string}
+             */
+            state: "ready" | "review";
+            /** @enum {string} */
+            validation: "unknown" | "valid" | "invalid";
         };
         BinExclusion: {
             candidate: string;
@@ -27884,6 +27939,151 @@ export interface operations {
             };
             /** @description Unprocessable Entity */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listBackups: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                /** @description Copy class; every class when omitted. */
+                class?: "manual" | "scheduled" | "pre_migration";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Job"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -456,6 +456,14 @@ func (d *DB) snapshotInto(ctx context.Context, dest string) (err error) {
 	return err
 }
 
+// SnapshotInto copies the database as it stands now to dest, outside any
+// transaction under the writer admission lease. Dest must not exist. It is the
+// one snapshot producer the manual-backup publication and the pre-migration
+// hook share, so neither copies the file by a second route.
+func (d *DB) SnapshotInto(ctx context.Context, dest string) error {
+	return d.snapshotInto(ctx, dest)
+}
+
 // fileState is what the read-only inspection found.
 type fileState struct {
 	applied int64  // highest applied version, 0 for a predecessor file
