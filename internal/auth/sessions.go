@@ -156,6 +156,75 @@ func (s *Sessions) Login(ctx context.Context, username, password string) (Sessio
 	return result, token, installation, nil
 }
 
+// LoginBoundUser mints the existing local cookie session for an account an
+// explicit identity binding resolved (ResolveSignIn). It re-reads the
+// account inside the writer: a missing or disabled account gets no session.
+// The credential is returned only to the cookie writer, after the insert
+// commits, exactly like Login. bound, when set, caps the session inside
+// the verified assertion's expiry; a bound already past refuses.
+//
+// shortcut: session rights are re-derived from the stored account role on
+// every later authentication, and no federated-session provenance column
+// exists yet to persist a ceiling-intersected role. Until that lands, a
+// mapped role below the local role fails closed here instead of minting
+// rights the next request would silently widen back to the local role.
+func (s *Sessions) LoginBoundUser(ctx context.Context, userID int64, effectiveRole string, bound time.Time) (Session, string, error) {
+	if userID <= 0 || roleRank(effectiveRole) == 0 {
+		return Session{}, "", ErrCredentialsInvalid
+	}
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	token := base64.RawURLEncoding.EncodeToString(b)
+	v := Verifier(token)
+	now := s.now().UTC().Truncate(time.Second)
+	expires := now.Add(SessionTTL)
+	if !bound.IsZero() {
+		if !bound.After(now) {
+			return Session{}, "", ErrCredentialsInvalid
+		}
+		bound = bound.UTC().Truncate(time.Second)
+		if bound.Before(expires) {
+			expires = bound
+		}
+	}
+	result := Session{Credential: "cookie", ExpiresAt: expires, Rights: roleRights(effectiveRole)}
+	err := s.db.Write(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		current, e := q.GetUser(ctx, userID)
+		if e != nil {
+			return ErrCredentialsInvalid
+		}
+		if current.Disabled != 0 || current.Role != effectiveRole {
+			return ErrCredentialsInvalid
+		}
+		inst, e := q.GetInstallation(ctx)
+		if e != nil {
+			return e
+		}
+		cfg, e := q.GetCurrentAuthConfiguration(ctx)
+		if e != nil {
+			return e
+		}
+		result.User = User{ID: current.ID, Username: current.Username, Role: current.Role, Disabled: current.Disabled != 0, Revision: current.Revision, CreatedAt: time.Unix(current.CreatedAt, 0).UTC()}
+		result.RestoreEpoch = inst.RestoreEpoch
+		result.InstallationID = inst.InstallID
+		result.CredentialRevision = 1
+		result.UserRevision = current.Revision
+		result.PermissionRevision = cfg.PermissionRevision
+		result.IdentityConfigRevision = cfg.IdentityConfigRevision
+		result.ID, e = q.CreateSession(ctx, storedb.CreateSessionParams{TokenSha256: hex.EncodeToString(v[:]), UserID: userID, Epoch: inst.RestoreEpoch, CreatedAt: now.Unix(), ExpiresAt: expires.Unix()})
+		return e
+	})
+	if err != nil {
+		return Session{}, "", err
+	}
+	s.mu.Lock()
+	s.activityTime(result.RestoreEpoch)
+	s.mu.Unlock()
+	result.tokenSHA256 = hex.EncodeToString(v[:])
+	return result, token, nil
+}
+
 func (s *Sessions) Installation(ctx context.Context) (string, error) {
 	var id string
 	err := s.db.Read(ctx, func(tx *sql.Tx) error { i, e := storedb.New(tx).GetInstallation(ctx); id = i.InstallID; return e })

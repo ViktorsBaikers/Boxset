@@ -97,3 +97,54 @@ const list = createInfiniteQuery(() =>
 `api.ts` for the generated request and returns the same `LibraryPage` component.
 It never downloads the catalogue: the query is a keyset page, not an all-ids
 list.
+
+## Views and display
+
+The same server page renders as Posters (default), Shelf, or Table. Switch
+with the View control; the order, total, and loaded pages do not change.
+Posters offers Small, Medium, and Large sizes. Density is Comfortable or
+Compact. Titles, the monitored word, and the quality profile can each be
+shown or hidden.
+
+In Table view, columns can be shown or hidden and reordered with the move
+buttons or by dragging a column row. Title is required and stays first in
+the list of options; it cannot be hidden or moved. Column choices only
+cover fields the page actually returns: title, status, monitored, quality
+profile, kind, size, and spine marks. A value the page does not return is
+never invented for display.
+
+Titles render in their own language and direction. In Shelf and Table, the
+list reports each row's position out of the loaded rows; the header total
+always shows the full filtered count from the server.
+
+## Selection actions
+
+A selection resolves its membership on the server once, stores the exact
+items, and shows a bounded preview (50 at a time). Execute then acts on
+those stored items under your current permissions; the original filter is
+never re-run, so an item stays in the selection even if an earlier item's
+change moves it out of the live filter. The receipt pages the same stored
+items (500 at a time) with each item's outcome.
+
+Create a preview for titles matching a filter, minus any exclusions:
+
+```sh
+curl -sS -X POST "http://127.0.0.1:8484/api/v1/library/selections" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"00000000000000000000000000000001","operation":"monitor","monitored":true,"query":{"language":"en","kind":"movie","filter":"{\"predicates\":[{\"property\":\"monitored\",\"operator\":\"is\",\"value\":false}]}"}}'
+```
+
+Read the next preview page with the returned cursor; the same selection,
+review revision, operation and digest are bound into it:
+
+```sh
+curl -sS "http://127.0.0.1:8484/api/v1/library/selections/<selectionId>/preview?expectedRevision=1&cursor=<nextPreviewCursor>"
+```
+
+Execute the reviewed selection with the preview's `payloadDigest`, then
+read the receipt the same way (`/receipt`, with `expectedRevision` and
+`cursor` together for continuations, or neither for the first page). A
+conflict on the receipt read reloads the same receipt; it never creates a
+new preview or repeats an effect. Operations with no available action in
+this build (refresh, search, rename, tags, minimum availability) can be
+previewed but refuse to execute without changing anything.

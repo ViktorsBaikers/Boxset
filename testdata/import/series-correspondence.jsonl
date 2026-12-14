@@ -1,0 +1,10 @@
+{"entries":[{"episodeIds":[102],"season":1,"number":2,"equivalence":"descriptive_only"}],"claims":[{"episodeId":102,"season":1,"number":2}],"reason":""}
+{"entries":[{"episodeIds":[102],"season":1,"number":2,"equivalence":"known_whole"}],"claims":[{"episodeId":102,"season":1,"number":2}],"reason":""}
+{"entries":[{"episodeIds":[101],"season":1,"number":1,"equivalence":"unknown"}],"claims":[{"episodeId":101,"season":1,"number":1}],"reason":"correspondence_unknown_recut"}
+{"entries":[{"episodeIds":[101,102],"season":1,"number":1,"equivalence":"known_whole"}],"claims":[{"episodeId":102,"season":1,"number":2}],"reason":"correspondence_partial"}
+{"entries":[{"episodeIds":[101,102],"season":1,"number":1,"equivalence":"known_whole"}],"claims":[{"episodeId":101,"season":1,"number":1},{"episodeId":102,"season":1,"number":2}],"reason":""}
+{"entries":[{"episodeIds":[102],"season":1,"number":2,"equivalence":"descriptive_only"},{"episodeIds":[101],"season":1,"number":1,"equivalence":"unknown"}],"claims":[{"episodeId":102,"season":1,"number":2}],"reason":""}
+{"entries":[{"episodeIds":[],"season":1,"number":3,"equivalence":"unknown"}],"claims":[{"episodeId":103,"season":1,"number":3}],"reason":"correspondence_unknown_recut"}
+{"entries":[{"episodeIds":[102],"season":1,"number":2,"equivalence":"mystery"}],"claims":[{"episodeId":102,"season":1,"number":2}],"reason":"correspondence_unknown_recut"}
+{"entries":[{"episodeIds":[201],"season":2,"number":1,"equivalence":"known_whole"}],"claims":[{"episodeId":102,"season":1,"number":2}],"reason":""}
+{"entries":[],"claims":[{"episodeId":102,"season":1,"number":2}],"reason":""}

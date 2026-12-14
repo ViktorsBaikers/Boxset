@@ -7,6 +7,8 @@ import Libraries from './Libraries.svelte';
 import VersionEditor from './VersionEditor.svelte';
 import VersionState from './VersionState.svelte';
 import type { VersionState as VersionStateT } from '../api';
+import Assignment from './Assignment.svelte';
+import type { AssignmentOutcome } from '../api';
 import type { LibraryConfiguration } from '../api';
 
 afterEach(async () => {
@@ -231,5 +233,43 @@ test('VersionState loading, denied and failed states are explicit', async () => 
 	await render(VersionState, { props: { failed: true } });
 	await expect
 		.element(page.getByText("This version's state could not be checked. Nothing was changed."))
+		.toBeVisible();
+});
+
+test('Assignment shows assigned only with its receipt and keeps review explicit', async () => {
+	const outcomes: AssignmentOutcome[] = [
+		{
+			state: 'assigned',
+			slotId: 11,
+			relativePath: 'Movies/Film/FilmUHD.mkv',
+			fileId: 7,
+			receipt: 'media/Movies/Film/FilmUHD.mkv@2'
+		},
+		{
+			state: 'ambiguous',
+			slotId: 12,
+			relativePath: 'Movies/Film/Guessed.mkv',
+			reason: 'correspondence_unverified'
+		}
+	];
+	await render(Assignment, { props: { outcomes } });
+	await expect.element(page.getByText('Assigned to this version')).toBeVisible();
+	await expect.element(page.getByText('Receipt media/Movies/Film/FilmUHD.mkv@2')).toBeVisible();
+	await expect
+		.element(page.getByText('Needs review — this file is not assigned yet'))
+		.toBeVisible();
+	await expect.element(page.getByText('correspondence_unverified')).toBeVisible();
+});
+
+test('Assignment loading, denied and failed states are explicit', async () => {
+	await render(Assignment, { props: { loading: true } });
+	await expect.element(page.getByText('Checking file assignments…')).toBeVisible();
+	await cleanup();
+	await render(Assignment, { props: { denied: true } });
+	await expect.element(page.getByText('You do not have access to assign files.')).toBeVisible();
+	await cleanup();
+	await render(Assignment, { props: { failed: true } });
+	await expect
+		.element(page.getByText('Assignments could not be checked. Nothing was assigned or moved.'))
 		.toBeVisible();
 });

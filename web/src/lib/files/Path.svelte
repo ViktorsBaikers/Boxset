@@ -73,7 +73,11 @@
 			<p role="alert" class="text-body text-fault">{m.files_path_changed()}</p>
 		{/if}
 		{#if report.state === 'unavailable'}
-			<p role="status" class="text-body text-fault">{m.files_path_unavailable()}</p>
+			<p role="status" class="text-body text-fault">
+				{report.evidence === 'permission_denied'
+					? m.files_path_permission()
+					: m.files_path_unavailable()}
+			</p>
 		{:else}
 			<dl class="flex flex-col gap-2">
 				{#each [row(m.files_path_state(), report.state), row(m.files_path_case(), report.case), row(m.files_path_normalize(), report.normalize), row(m.files_path_hardlink(), report.hardlink), row(m.files_path_bin(), report.binRename), ...(report.rootDigest ? [row(m.files_path_identity(), report.rootDigest)] : [])] as item (item.label)}

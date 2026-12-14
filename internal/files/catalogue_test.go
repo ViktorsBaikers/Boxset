@@ -160,6 +160,37 @@ func TestM07Catalogue(t *testing.T) {
 	if err != nil || view.Generation == nil || view.Generation.ID != gen2.ID || len(view.Observations) != 5 {
 		t.Fatalf("catalogue after partial scan = %+v %v, want last complete retained", view, err)
 	}
+	// Restore the locked subtree, then prove omissions are never sealed
+	// complete: a tree deeper than the scan bound, and a symlink the walk
+	// refuses to follow, each seal partial and keep gen2 active.
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeMedia(t, root, "a/b/c/d/e/f/g/h/i/j/deep.mkv", "deep", mtime)
+	genDeep, err := svc.Scan(t.Context(), root)
+	if err != nil {
+		t.Fatalf("deep scan: %v", err)
+	}
+	if genDeep.State != StatePartial || genDeep.ActivatedAt != nil {
+		t.Fatalf("deep-truncated generation = %+v, want sealed partial, never activated", genDeep)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(movie, filepath.Join(root, "link.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	genLink, err := svc.Scan(t.Context(), root)
+	if err != nil {
+		t.Fatalf("symlink scan: %v", err)
+	}
+	if genLink.State != StatePartial || genLink.ActivatedAt != nil {
+		t.Fatalf("symlink-skipping generation = %+v, want sealed partial, never activated", genLink)
+	}
+	view, err = svc.Catalogue(t.Context())
+	if err != nil || view.Generation == nil || view.Generation.ID != gen2.ID || len(view.Observations) != 5 {
+		t.Fatalf("catalogue after omitted-entry scans = %+v %v, want last complete retained", view, err)
+	}
 }
 
 // TestM07Storage proves the catalogue store helpers: real id allocation in

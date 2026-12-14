@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
 )
 
@@ -205,5 +206,249 @@ func TestSeriesImportSkipRoute(t *testing.T) {
 	}
 	if skips != 0 {
 		t.Fatalf("skip receipts = %d, want 0", skips)
+	}
+}
+
+// TestSeriesImportCustody proves the selected-management route's custody
+// fence: while member 12 is unresolved the work's payload custody is held
+// on exactly that member; after the real skip and complete routes resolve
+// it, custody reads clear and the terminal work is never reopened by a
+// custody read.
+func TestSeriesImportCustody(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	seedSeriesSelection(t, in)
+	header := cookie.Name + "=" + cookie.Value
+	ctx := t.Context()
+	custody := func() queue.SeriesCustodyReport {
+		t.Helper()
+		var report queue.SeriesCustodyReport
+		if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+			var err error
+			report, err = queue.GetSeriesCustody(ctx, tx, 1, nil)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+
+	before := custody()
+	if !before.Held || len(before.Unresolved) != 1 || before.Unresolved[0] != 12 {
+		t.Fatalf("custody before skip = %+v, want held on unresolved member 12", before)
+	}
+
+	skipBody := fmt.Sprintf(`{"reason":"unreachable_member","evidenceSha256":%q}`, strings.Repeat("b", 64))
+	if w := request(in.h, "POST", "/api/v1/series/1/selections/1/members/12/skip", skipBody, "Cookie", header, "Content-Type", "application/json"); w.Code != 200 {
+		t.Fatalf("skip = %d (%s)", w.Code, w.Body.String())
+	}
+	if w := request(in.h, "POST", "/api/v1/series/1/selections/1/complete", `{"executionId":1}`, "Cookie", header, "Content-Type", "application/json"); w.Code != 200 {
+		t.Fatalf("complete = %d (%s)", w.Code, w.Body.String())
+	}
+
+	after := custody()
+	if after.Held || len(after.Unresolved) != 0 || after.WorkState != "completed" {
+		t.Fatalf("custody after completion = %+v, want clear on the completed work", after)
+	}
+	again := custody()
+	if again.WorkState != "completed" || again.Held {
+		t.Fatalf("custody re-read = %+v, want terminal work never reopened", again)
+	}
+	var removals int64
+	if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_removal`).Scan(&removals)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if removals != 0 {
+		t.Fatalf("removals after custody reads = %d, want 0 (custody never sends removal)", removals)
+	}
+}
+
+// TestSeriesImportAssembly is the assembled closure over the reached
+// producers on one real installation: the retained selection reads
+// through the generated routes, completion refuses while a member is
+// unresolved, recovery and custody name exactly that member without
+// fabricating a resolution, and the authored skip plus completion
+// clear the work while the unselected episodes stay Wanted.
+func TestSeriesImportAssembly(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	seedSeriesSelection(t, in)
+	header := cookie.Name + "=" + cookie.Value
+	ctx := t.Context()
+
+	w := request(in.h, "GET", "/api/v1/series/1/selections/1", "", "Cookie", header)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"remainingWanted":8`) {
+		t.Fatalf("assembled status = %d %s, want retained set with 8 wanted", w.Code, w.Body.String())
+	}
+	// Terminal completion cannot close over the pending sibling.
+	w = request(in.h, "POST", "/api/v1/series/1/selections/1/complete", `{"executionId":1}`, "Cookie", header, "Content-Type", "application/json")
+	if w.Code != 409 {
+		t.Fatalf("complete with unresolved member = %d (%s), want 409", w.Code, w.Body.String())
+	}
+	var workState string
+	if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT state FROM selected_work WHERE id = 1`).Scan(&workState)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if workState == "completed" {
+		t.Fatal("work completed with member 12 unresolved")
+	}
+
+	if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+		rep, err := queue.GetSeriesRecoveryReport(ctx, tx, 1, nil)
+		if err != nil {
+			return err
+		}
+		if rep.Complete || len(rep.Resolved) != 1 || rep.Resolved[0] != 11 ||
+			len(rep.Unresolved) != 1 || rep.Unresolved[0].SlotID != 12 {
+			t.Fatalf("recovery = %+v, want only member 12 unresolved", rep)
+		}
+		custody, err := queue.GetSeriesCustody(ctx, tx, 1, nil)
+		if err != nil {
+			return err
+		}
+		if !custody.Held || len(custody.Unresolved) != 1 || custody.Unresolved[0] != 12 {
+			t.Fatalf("custody = %+v, want held on member 12 only", custody)
+		}
+		var skips int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series_skip_member`).Scan(&skips); err != nil {
+			return err
+		}
+		if skips != 0 {
+			t.Fatalf("recovery/custody fabricated %d skip receipts", skips)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	skipBody := fmt.Sprintf(`{"reason":"unreachable_member","evidenceSha256":%q}`, strings.Repeat("b", 64))
+	if w := request(in.h, "POST", "/api/v1/series/1/selections/1/members/12/skip", skipBody, "Cookie", header, "Content-Type", "application/json"); w.Code != 200 {
+		t.Fatalf("assembled skip = %d (%s)", w.Code, w.Body.String())
+	}
+	w = request(in.h, "POST", "/api/v1/series/1/selections/1/complete", `{"executionId":1}`, "Cookie", header, "Content-Type", "application/json")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"remainingWanted":8`) {
+		t.Fatalf("assembled complete = %d %s, want completed with 8 still wanted", w.Code, w.Body.String())
+	}
+	if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM selected_work WHERE id = 1`).Scan(&workState); err != nil {
+			return err
+		}
+		if workState != "completed" {
+			t.Fatalf("work state = %q, want completed", workState)
+		}
+		var removals int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_removal`).Scan(&removals); err != nil {
+			return err
+		}
+		if removals != 0 {
+			t.Fatalf("assembled chain sent %d removals, want 0 (completion never removes)", removals)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSeriesImportFakeIntegrationNegative proves fabricated or
+// out-of-set inputs against the real routes create no receipts, no
+// coverage and no completion: anonymous and wrong-title reads, a skip
+// of the already-imported member, a skip with forged evidence, and a
+// skip naming no retained member.
+func TestSeriesImportFakeIntegrationNegative(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	seedSeriesSelection(t, in)
+	header := cookie.Name + "=" + cookie.Value
+	ctx := t.Context()
+
+	if w := request(in.h, "GET", "/api/v1/series/1/selections/1", ""); w.Code != 401 {
+		t.Fatalf("anonymous status = %d, want 401", w.Code)
+	}
+	if w := request(in.h, "GET", "/api/v1/series/2/selections/1", "", "Cookie", header); w.Code != 404 {
+		t.Fatalf("wrong-title status = %d, want 404", w.Code)
+	}
+	good := strings.Repeat("b", 64)
+	cases := []struct {
+		name string
+		path string
+		body string
+		want int
+	}{
+		{"skip already-imported member", "/api/v1/series/1/selections/1/members/11/skip", fmt.Sprintf(`{"reason":"unreachable_member","evidenceSha256":%q}`, good), 409},
+		{"skip with forged evidence", "/api/v1/series/1/selections/1/members/12/skip", `{"reason":"unreachable_member","evidenceSha256":"not-a-sha"}`, 422},
+		{"skip unretained member", "/api/v1/series/1/selections/1/members/99/skip", fmt.Sprintf(`{"reason":"unreachable_member","evidenceSha256":%q}`, good), 422},
+	}
+	for _, c := range cases {
+		w := request(in.h, "POST", c.path, c.body, "Cookie", header, "Content-Type", "application/json")
+		if w.Code != c.want {
+			t.Fatalf("%s = %d (%s), want %d", c.name, w.Code, w.Body.String(), c.want)
+		}
+	}
+	if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+		var skips, attestations12 int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series_skip_member`).Scan(&skips); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series_member_outcome_attestation WHERE slot_id = 12`).Scan(&attestations12); err != nil {
+			return err
+		}
+		if skips != 0 || attestations12 != 0 {
+			t.Fatalf("negatives created skips=%d attestations12=%d, want 0/0", skips, attestations12)
+		}
+		var workState string
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM selected_work WHERE id = 1`).Scan(&workState); err != nil {
+			return err
+		}
+		if workState == "completed" {
+			t.Fatal("negatives completed the work")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSeriesImportWanted reads the Wanted projection for the search
+// fixture slot through the real route: the desired, remaining
+// episodes are named, and an anonymous read is refused.
+func TestSeriesImportWanted(t *testing.T) {
+	in, cookie, _ := seriesSearchFixture(t)
+	header := cookie.Name + "=" + cookie.Value
+	// The route reads the synced projection, as the scope-apply path
+	// leaves it; sync the fixture slot through the real library seam.
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		return library.SyncSeriesWantedProjection(t.Context(), tx, 1, 9, 1000, "UTC")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := request(in.h, "GET", "/api/v1/series/1/wanted?slotId=9&limit=50", "", "Cookie", header)
+	if w.Code != 200 {
+		t.Fatalf("wanted = %d (%s), want 200", w.Code, w.Body.String())
+	}
+	var page struct {
+		Total int `json:"total"`
+		Items []struct {
+			EpisodeID int64 `json:"episodeId"`
+			Remaining bool  `json:"remaining"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Total == 0 || len(page.Items) == 0 {
+		t.Fatalf("wanted page = %+v, want the fixture desired rows", page)
+	}
+	found101 := false
+	for _, item := range page.Items {
+		if item.EpisodeID == 101 && item.Remaining {
+			found101 = true
+		}
+	}
+	if !found101 {
+		t.Fatalf("wanted items = %+v, want remaining episode 101", page.Items)
+	}
+	if denied := request(in.h, "GET", "/api/v1/series/1/wanted?slotId=9&limit=50", ""); denied.Code != 401 {
+		t.Fatalf("anonymous wanted = %d, want 401", denied.Code)
 	}
 }

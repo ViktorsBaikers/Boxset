@@ -122,12 +122,12 @@ export type ImportReviewPage = components['schemas']['ImportReviewPage'];
 export type ImportReviewItem = components['schemas']['ImportReviewItem'];
 export type AcceptedCorrection = components['schemas']['AcceptedCorrection'];
 export type NamingView = components['schemas']['NamingView'];
-export type QueueItem = components['schemas']['QueueItem'];
-export type QueuePage = components['schemas']['QueuePage'];
-export type HistoryEntry = components['schemas']['HistoryEntry'];
-export type HistoryPage = components['schemas']['HistoryPage'];
-export type BlocklistEntry = components['schemas']['BlocklistEntry'];
-export type BlocklistPage = components['schemas']['BlocklistPage'];
+export type QueueItem = components['schemas']['EverydayWorkRow'];
+export type QueuePage = components['schemas']['EverydayWorkGroupPage'];
+export type HistoryEntry = components['schemas']['EverydayHistoryRow'];
+export type HistoryPage = components['schemas']['EverydayWorkGroupPage'];
+export type BlocklistEntry = components['schemas']['EverydayBlocklistRow'];
+export type BlocklistPage = components['schemas']['EverydayWorkGroupPage'];
 export type SeriesOperation = components['schemas']['SeriesOperation'];
 export type SeriesAuthority = components['schemas']['SeriesAuthority'];
 export type SeriesScope = components['schemas']['SeriesScope'];
@@ -272,6 +272,11 @@ export async function session(signal?: AbortSignal): Promise<Session> {
 export type UserCreate = components['schemas']['UserCreate'];
 export type RequestBody = components['schemas']['RequestBody'];
 export type Request = components['schemas']['Request'];
+export type IdentityProvider = components['schemas']['IdentityProvider'];
+export type IdentityProviderInput = components['schemas']['IdentityProviderInput'];
+export type IdentityBinding = components['schemas']['IdentityBinding'];
+export type IdentityGroupMapping = components['schemas']['IdentityGroupMapping'];
+export type IdentityPublicProvider = components['schemas']['IdentityPublicProvider'];
 export type RequestPage = components['schemas']['RequestPage'];
 
 export async function listUsers(signal?: AbortSignal): Promise<{ items: User[] }> {
@@ -296,6 +301,125 @@ export async function createAccount(input: UserCreate): Promise<User> {
 	throw failure(result.response, result.error);
 }
 
+export async function listIdentityProviders(
+	signal?: AbortSignal
+): Promise<{ items: IdentityProvider[] }> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/identity/providers', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function listPublicIdentityProviders(
+	signal?: AbortSignal
+): Promise<{ items: IdentityPublicProvider[] }> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/identity/providers/public', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function createIdentityProvider(
+	input: IdentityProviderInput
+): Promise<IdentityProvider> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/identity/providers', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function configureIdentityProvider(
+	id: number,
+	input: IdentityProviderInput
+): Promise<IdentityProvider> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/identity/providers/{id}', {
+			params: { path: { id } },
+			body: input
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function listIdentityBindings(
+	userId: number,
+	signal?: AbortSignal
+): Promise<{ items: IdentityBinding[] }> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/identity/bindings', {
+			params: { query: { userId } },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function bindIdentity(input: {
+	requestId: string;
+	providerId: number;
+	userId: number;
+	subject: string;
+}): Promise<IdentityBinding> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/identity/bindings', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function unbindIdentity(
+	id: number,
+	input: { requestId: string; expectedRevision: number }
+): Promise<IdentityBinding> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/identity/bindings/{id}/unbind', {
+			params: { path: { id } },
+			body: input
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function startIdentity(input: {
+	providerId: number;
+	returnPath: string;
+}): Promise<{ authorizationUrl: string }> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/identity/start', { body: input });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
 export async function createRequest(input: RequestBody): Promise<Request> {
 	let result;
 	try {
@@ -2425,6 +2549,28 @@ export async function versionDestination(
 	throw failure(result.response, result.error);
 }
 
+export type AssignmentCandidate = components['schemas']['AssignmentCandidate'];
+export type AssignmentOutcome = components['schemas']['AssignmentOutcome'];
+
+// Assigns verified same-folder files to their version slots. Only a reply
+// carrying a receipt has recorded anything; ambiguous outcomes stay in
+// review and never imply the file was imported.
+export async function assignVersions(
+	candidates: AssignmentCandidate[]
+): Promise<AssignmentOutcome[]> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/versions/assignments', {
+			body: { candidates },
+			cache: 'no-store'
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data.items;
+	throw failure(result.response, result.error);
+}
+
 export type VersionState = components['schemas']['VersionState'];
 
 // Reads one version's public wanted/restriction projection. A read never
@@ -2689,6 +2835,87 @@ export type VersionPatchItemInput = {
 	patch: Omit<VersionPatch, 'requestId'>;
 };
 
+export type SelectionPreview = components['schemas']['SelectionPreview'];
+export type SelectionReceipt = components['schemas']['SelectionReceipt'];
+export type SelectionPreviewBody =
+	paths['/api/v1/library/selections']['post']['requestBody']['content']['application/json'];
+export type SelectionExecuteBody = Omit<
+	paths['/api/v1/library/selections/{id}/execute']['post']['requestBody']['content']['application/json'],
+	'requestId'
+>;
+
+// Resolves and stores one reviewed selection membership server-side. The
+// browser never uploads a full-catalogue id list for a filtered selection.
+export async function previewLibrarySelection(
+	body: SelectionPreviewBody,
+	requestId: string
+): Promise<SelectionPreview> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/library/selections', {
+			body: { ...body, requestId }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Executes one reviewed selection over its stored membership. A 409 here
+// reloads the stored receipt; it never re-posts the preview.
+export async function executeLibrarySelection(
+	selectionId: number,
+	body: SelectionExecuteBody,
+	requestId: string
+): Promise<SelectionReceipt> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/library/selections/{id}/execute', {
+			params: { path: { id: selectionId } },
+			body: { ...body, requestId }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function getLibrarySelectionPreview(
+	request: paths['/api/v1/library/selections/{id}/preview']['get']['parameters'],
+	signal?: AbortSignal
+): Promise<SelectionPreview> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/library/selections/{id}/preview', {
+			params: request,
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function getLibrarySelectionReceipt(
+	request: paths['/api/v1/library/selections/{id}/receipt']['get']['parameters'],
+	signal?: AbortSignal
+): Promise<SelectionReceipt> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/library/selections/{id}/receipt', {
+			params: request,
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type CalendarPage = components['schemas']['EverydayCalendarPage'];
 export type CalendarEvent = NonNullable<CalendarPage['events']>[number];
 export type CalendarZone = components['schemas']['CalendarZonePreference'];
@@ -2734,6 +2961,73 @@ export async function patchCalendarZone(body: {
 	let result;
 	try {
 		result = await client.PATCH('/api/v1/calendar/zone', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type EverydayCorrectionRequest = components['schemas']['EverydayCorrectionRequest'];
+export type EverydayCorrectionResult = components['schemas']['EverydayCorrectionResult'];
+export type EverydayCorrectionInspection = components['schemas']['EverydayCorrectionInspection'];
+
+/** Charge one supported affected-only root recheck for an operation. */
+export async function correctEverydayWork(
+	body: EverydayCorrectionRequest
+): Promise<EverydayCorrectionResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/activity/corrections', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+/** Inspect committed recovery attempts for one exact operation. */
+export async function getCorrection(
+	operationId: number,
+	operationNamespace: string,
+	correctionId?: number
+): Promise<EverydayCorrectionInspection> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/activity/corrections/{id}', {
+			params: {
+				path: { id: operationId },
+				query: { operationNamespace, ...(correctionId ? { correctionId } : {}) }
+			}
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+/** Charge one evidence-corrected matching/probe retry for an operation. */
+export async function correctEverydayMatching(
+	body: EverydayCorrectionRequest
+): Promise<EverydayCorrectionResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/activity/corrections/matching', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+/** Charge one observation-only transfer/cleanup reconciliation for an operation. */
+export async function correctEverydayTransfer(
+	body: EverydayCorrectionRequest
+): Promise<EverydayCorrectionResult> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/activity/corrections/transfer', { body });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

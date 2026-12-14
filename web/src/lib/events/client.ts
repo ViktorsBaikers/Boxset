@@ -5,6 +5,7 @@ import type { QueryClient } from '@tanstack/svelte-query';
 import { resolve } from '$app/paths';
 import { announceProtectedInvalidation, closeProtectedGate } from '../restoration.svelte';
 import type { EventsFrame, EventsIdentity, EventHello } from '../api';
+import { LIVE_REFETCH_WINDOW_MS, RevisionGate } from '../library/live';
 
 type Message =
 	| { type: 'hello'; hello: EventHello }
@@ -21,8 +22,8 @@ const base = resolve('/').replace(/\/$/, '');
 // A job frame names a collection no route subscribes to, so it refetches nothing.
 const affected: Record<EventsFrame['event'], readonly string[]> = {
 	hello: ['access'],
-	resync: ['access'],
 	job: [],
+	resync: ['access', 'library', 'series'],
 	users: ['access'],
 	movie: ['library', 'series'],
 	indexers: ['settings-indexers'],
@@ -44,6 +45,10 @@ let confirmed: EventsIdentity | undefined;
 // still holds it must not confirm it again, or the refusal would repeat for ever.
 let stale: EventsIdentity | undefined;
 let deferred = new Set<string>();
+// The committed collection revision the last applied movie frame named.
+const revisions = new RevisionGate();
+let lastFlushAt = 0;
+let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
 function same(a: EventsIdentity, b: EventsIdentity): boolean {
 	return a.installId === b.installId && a.userId === b.userId && a.restoreEpoch === b.restoreEpoch;
@@ -51,10 +56,22 @@ function same(a: EventsIdentity, b: EventsIdentity): boolean {
 
 // flush applies the invalidations the frames collected. A write is in flight, so the
 // refetch waits for the last mutation to settle — its failure included — and lands
-// once, however many frames arrived meanwhile.
+// once, however many frames arrived meanwhile. After a flush, further frames wait
+// out the per-key window, so a burst refetches at most once per key per window.
 function flush(): void {
 	if (!client || deferred.size === 0) return;
 	if (client.isMutating() > 0) return;
+	const wait = LIVE_REFETCH_WINDOW_MS - (Date.now() - lastFlushAt);
+	if (wait > 0) {
+		flushTimer ??= setTimeout(() => {
+			flushTimer = undefined;
+			flush();
+		}, wait);
+		return;
+	}
+	clearTimeout(flushTimer);
+	flushTimer = undefined;
+	lastFlushAt = Date.now();
 	const keys = deferred;
 	deferred = new Set();
 	for (const query of client.getQueryCache().getAll()) {
@@ -79,6 +96,10 @@ function reset(): void {
 	announceProtectedInvalidation();
 	if (!client) return;
 	deferred = new Set();
+	clearTimeout(flushTimer);
+	flushTimer = undefined;
+	lastFlushAt = 0;
+	revisions.reset();
 	for (const query of client.getQueryCache().getAll()) {
 		if (!protectedKeys.has(String(query.queryKey[0]))) continue;
 		const { queryFn } = query.options;
@@ -94,9 +115,14 @@ function receive(event: MessageEvent): void {
 		case 'hello':
 			invalidate(affected.hello);
 			return;
-		case 'frame':
-			invalidate(affected[message.frame.event]);
+		case 'frame': {
+			const { frame } = message;
+			// A stale or duplicate committed revision never invalidates again;
+			// arrival order is not commit order.
+			if (frame.event === 'movie' && !revisions.accept(frame.data.collectionRevision)) return;
+			invalidate(affected[frame.event]);
 			return;
+		}
 		case 'identity-changed':
 			stale = confirmed ?? stale;
 			confirmed = undefined;
@@ -153,6 +179,8 @@ export function startEvents(
 // the other tabs. A port the worker already dropped leaves nothing to send.
 export function leaveEvents(): void {
 	deferred = new Set();
+	clearTimeout(flushTimer);
+	flushTimer = undefined;
 	if (!joined) return;
 	joined = false;
 	confirmed = undefined;
@@ -168,5 +196,7 @@ export function stopEvents(): void {
 	confirmed = undefined;
 	stale = undefined;
 	deferred = new Set();
+	clearTimeout(flushTimer);
+	flushTimer = undefined;
 	if (owned && port) port.postMessage({ stop: true });
 }

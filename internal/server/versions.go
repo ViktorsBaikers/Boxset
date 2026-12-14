@@ -86,6 +86,17 @@ func (s *Server) VersionDestination(ctx context.Context, slotID library.SlotID) 
 	return b.Library.VersionDestination(ctx, b.Roots, slotID)
 }
 
+// AssignVersions is the assignment arm over the canonical Library owner
+// against the composition's root registry. It records verified file
+// ownership only; physical placement stays with the importer that owns it.
+func (s *Server) AssignVersions(ctx context.Context, candidates []library.AssignmentCandidate) ([]library.AssignmentOutcome, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return nil, api.NewProblem(503, "recovering")
+	}
+	return b.Library.AssignVersions(ctx, b.Roots, candidates)
+}
+
 // CreateVersion is the VersionsService create arm over the canonical
 // explicit-policy writer.
 func (s *Server) CreateVersion(ctx context.Context, titleID library.TitleID, in library.VersionCreate) (library.VersionSummary, string, error) {

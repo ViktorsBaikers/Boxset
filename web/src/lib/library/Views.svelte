@@ -7,7 +7,7 @@
 	import Table from './Table.svelte';
 	import type { LibraryRow } from './query';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
-
+	import { resolveFocusTarget } from './focus';
 	let {
 		items,
 		resolvedLanguage,
@@ -39,12 +39,51 @@
 	const gridHeight = $derived(
 		`${Math.ceil(Math.max(1, Math.ceil(items.length / Math.max(1, columns))) * rowHeight * 1.25)}px`
 	);
+
+	// Focus lives on a title link. A refetch that removes or recreates the
+	// focused row drops focus to the body; restore it to the surviving row,
+	// its next or previous neighbour, once the new window has mounted.
+	let container: HTMLDivElement | undefined = $state();
+	let focusedId: number | undefined;
+	let previousIds: number[] = [];
+	const titleIdOf = (target: EventTarget | null): number | undefined => {
+		const link = target instanceof Element ? target.closest('a') : null;
+		const match = link ? /\/movies\/(\d+)$/.exec(new URL(link.href).pathname) : null;
+		return match ? Number(match[1]) : undefined;
+	};
+	const captureFocus = (event: FocusEvent) => {
+		focusedId = titleIdOf(event.target);
+	};
+	const clearMovedFocus = (event: FocusEvent) => {
+		const next = event.relatedTarget;
+		if (focusedId !== undefined && !(next instanceof Node && container?.contains(next)))
+			focusedId = undefined;
+	};
+	$effect(() => {
+		const ids = items.map((row) => row.id);
+		const focused = focusedId;
+		const lost =
+			container !== undefined &&
+			focused !== undefined &&
+			(document.activeElement === document.body || document.activeElement === null);
+		if (lost) {
+			const target = resolveFocusTarget(previousIds, focused, ids);
+			if (target.kind !== 'control')
+				container?.querySelector<HTMLAnchorElement>(`a[href$="/movies/${target.id}"]`)?.focus();
+		}
+		previousIds = ids;
+	});
 </script>
 
 <!-- One loaded page set, three renderers. The wrappers own list semantics,
      keyboard scrolling and per-item position over the loaded rows; the
      server total stays in the Library header. -->
-<div style={options.view === 'posters' ? `height: ${gridHeight}` : undefined}>
+<div
+	bind:this={container}
+	onfocusin={captureFocus}
+	onfocusout={clearMovedFocus}
+	style={options.view === 'posters' ? `height: ${gridHeight}` : undefined}
+>
 	{#if options.view === 'posters'}
 		<PosterGrid
 			data={items}

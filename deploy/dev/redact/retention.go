@@ -36,7 +36,7 @@ const (
 	retainTotalLeaves     = 713
 	retainLibraryLeaves   = 30
 	retainWantedLeaves    = 45
-	retainVersionLeaves   = 6
+	retainVersionLeaves   = 8
 	retainAnimeLeaves     = 3
 	retainMaxRecord       = 2048
 	retainMaxEvents       = 256
@@ -354,6 +354,8 @@ BC-M05	execution	version	validate	policy_revision	identity=stale expected revisi
 BC-M05	execution	version	validate	retirement_path	status=ordinary scope reduction refuses as retirement_required	protocol
 BC-M05	execution	version	commit	required_intent	status=explicit version transaction requires its intent in the same commit	child
 BC-M05	execution	version	commit	transaction	status=enclosing commit acknowledgement	terminal
+BC-M05	execution	assignment	validate	correspondence	identity=unverified or duplicate correspondence refuses assignment without overwrite	protocol
+BC-M05	execution	assignment	commit	receipt	status=assignment receipt minted only after the durable file record commits	terminal
 BC-M05	cleanup	terminal	append	cause	status=cleanup appends its cause and never deletes or overwrites the retained primary or terminal	cleanup`
 
 // The Anime baseline3 partition: the two pre-enhancement B0 identity checks

@@ -9,6 +9,7 @@
 	import Profiles from '../../lib/settings/profiles.svelte';
 	import MappingPreview from '../../lib/settings/MappingPreview.svelte';
 	import HandlingSettings from '../../lib/settings/HandlingSettings.svelte';
+	import IdentityProviders from '../../lib/settings/IdentityProviders.svelte';
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
@@ -84,5 +85,6 @@
 		/>
 		<MappingPreview editable={canManage} />
 		<HandlingSettings editable={canManage} />
+		<IdentityProviders editable={rights.includes('identity:manage')} />
 	{/if}
 </main>

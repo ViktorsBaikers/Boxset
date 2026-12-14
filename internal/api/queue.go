@@ -14,6 +14,7 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
 )
 
@@ -179,7 +180,7 @@ type QueueListInput struct {
 
 type QueueListOutput struct {
 	CacheControl string `header:"Cache-Control"`
-	Body         queue.QueuePage
+	Body         library.EverydayWorkGroupPage
 }
 
 type HistoryListInput struct {
@@ -192,7 +193,7 @@ type HistoryListInput struct {
 
 type HistoryListOutput struct {
 	CacheControl string `header:"Cache-Control"`
-	Body         queue.HistoryPage
+	Body         library.EverydayWorkGroupPage
 }
 
 type BlocklistListInput struct {
@@ -202,7 +203,7 @@ type BlocklistListInput struct {
 
 type BlocklistListOutput struct {
 	CacheControl string `header:"Cache-Control"`
-	Body         queue.BlocklistPage
+	Body         library.EverydayWorkGroupPage
 }
 
 type RecoveryListInput struct {
@@ -303,58 +304,105 @@ func (h *handlers) verifyPathMapping(ctx context.Context, in *PathMappingPreview
 	return &PathMappingDecisionOutput{CacheControl: "no-store", Body: pathMappingDecision(decision)}, nil
 }
 
-func (h *handlers) listQueue(ctx context.Context, in *QueueListInput) (*QueueListOutput, error) {
+// everydayWork dispatches one group through EverydayWorkService when
+// the composition attaches it (current-actor recheck in the server),
+// else through the ActivityService projection below. The returned
+// arm must name the requested group; a mismatch is recovering.
+func (h *handlers) everydayWork(ctx context.Context, q library.EverydayWorkQuery) (library.EverydayWorkGroupPage, error) {
+	if err := library.ValidateEverydayWorkQuery(q); err != nil {
+		return library.EverydayWorkGroupPage{}, NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	}
+	if svc, ok := h.svc.(EverydayWorkService); ok {
+		if actor, err := everydayActor(ctx); err == nil {
+			page, err := svc.EverydayWork(ctx, actor, q)
+			if err != nil {
+				if problem := everydayCorrectionProblem(err); problem != nil {
+					return library.EverydayWorkGroupPage{}, problem
+				}
+				return library.EverydayWorkGroupPage{}, err
+			}
+			if _, ok := everydayWorkPage(page, q.Group); !ok {
+				return library.EverydayWorkGroupPage{}, NewProblem(http.StatusServiceUnavailable, "recovering")
+			}
+			return page, nil
+		}
+	}
 	if err := activityManager(ctx); err != nil {
-		return nil, err
+		return library.EverydayWorkGroupPage{}, err
 	}
 	svc, ok := activityService(h.svc)
 	if !ok {
-		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+		return library.EverydayWorkGroupPage{}, NewProblem(http.StatusServiceUnavailable, "recovering")
 	}
-	page, err := svc.Queue(ctx, in.After, in.Limit, in.ReviewAfter, in.ReviewLimit)
-	if err != nil {
-		if problem := queueProblem(err); problem != nil {
-			return nil, problem
+	switch q.Group {
+	case "queue":
+		page, err := svc.Queue(ctx, q.After, q.Limit, q.ReviewAfter, q.ReviewLimit)
+		if err != nil {
+			if problem := queueProblem(err); problem != nil {
+				return library.EverydayWorkGroupPage{}, problem
+			}
+			return library.EverydayWorkGroupPage{}, err
 		}
+		projected := ProjectQueuePage(page)
+		return library.EverydayWorkGroupPage{Group: "queue", Queue: &projected}, nil
+	case "history":
+		page, err := svc.History(ctx, queue.HistoryQuery{
+			TitleID: q.TitleID, AfterID: q.After, BeforeTime: q.BeforeTime,
+			BeforeID: q.BeforeID, Limit: q.Limit,
+		})
+		if err != nil {
+			if problem := queueProblem(err); problem != nil {
+				return library.EverydayWorkGroupPage{}, problem
+			}
+			return library.EverydayWorkGroupPage{}, err
+		}
+		projected := ProjectHistoryPage(page)
+		return library.EverydayWorkGroupPage{Group: "history", History: &projected}, nil
+	case "blocklist":
+		page, err := svc.Blocklist(ctx, q.After, q.Limit)
+		if err != nil {
+			if problem := queueProblem(err); problem != nil {
+				return library.EverydayWorkGroupPage{}, problem
+			}
+			return library.EverydayWorkGroupPage{}, err
+		}
+		projected := ProjectBlocklistPage(page)
+		return library.EverydayWorkGroupPage{Group: "blocklist", Blocklist: &projected}, nil
+	}
+	return library.EverydayWorkGroupPage{}, NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+}
+
+func (h *handlers) listQueue(ctx context.Context, in *QueueListInput) (*QueueListOutput, error) {
+	reviewLimit := in.ReviewLimit
+	if reviewLimit == 0 {
+		reviewLimit = 50
+	}
+	page, err := h.everydayWork(ctx, library.EverydayWorkQuery{
+		Group: "queue", After: in.After, Limit: in.Limit,
+		ReviewAfter: in.ReviewAfter, ReviewLimit: reviewLimit,
+	})
+	if err != nil {
 		return nil, err
 	}
 	return &QueueListOutput{CacheControl: "no-store", Body: page}, nil
 }
 
 func (h *handlers) listHistory(ctx context.Context, in *HistoryListInput) (*HistoryListOutput, error) {
-	if err := activityManager(ctx); err != nil {
-		return nil, err
-	}
-	svc, ok := activityService(h.svc)
-	if !ok {
-		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
-	}
-	page, err := svc.History(ctx, queue.HistoryQuery{
-		TitleID: in.TitleID, AfterID: in.After, BeforeTime: in.BeforeTime,
-		BeforeID: in.BeforeID, Limit: in.Limit,
+	page, err := h.everydayWork(ctx, library.EverydayWorkQuery{
+		Group: "history", TitleID: in.TitleID, After: in.After,
+		BeforeTime: in.BeforeTime, BeforeID: in.BeforeID, Limit: in.Limit,
 	})
 	if err != nil {
-		if problem := queueProblem(err); problem != nil {
-			return nil, problem
-		}
 		return nil, err
 	}
 	return &HistoryListOutput{CacheControl: "no-store", Body: page}, nil
 }
 
 func (h *handlers) listBlocklist(ctx context.Context, in *BlocklistListInput) (*BlocklistListOutput, error) {
-	if err := activityManager(ctx); err != nil {
-		return nil, err
-	}
-	svc, ok := activityService(h.svc)
-	if !ok {
-		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
-	}
-	page, err := svc.Blocklist(ctx, in.After, in.Limit)
+	page, err := h.everydayWork(ctx, library.EverydayWorkQuery{
+		Group: "blocklist", After: in.After, Limit: in.Limit,
+	})
 	if err != nil {
-		if problem := queueProblem(err); problem != nil {
-			return nil, problem
-		}
 		return nil, err
 	}
 	return &BlocklistListOutput{CacheControl: "no-store", Body: page}, nil

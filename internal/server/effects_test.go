@@ -2620,22 +2620,24 @@ func TestRestoreQueueReviewRowsOverHTTP(t *testing.T) {
 		t.Fatalf("queue status = %d: %s", w.Code, w.Body.String())
 	}
 	var page struct {
-		Review []struct {
-			ClientID  string `json:"clientId"`
-			ItemID    string `json:"itemId"`
-			State     string `json:"state"`
-			Code      string `json:"code"`
-			Review    bool   `json:"review"`
-			Reconcile bool   `json:"reconcile"`
-		} `json:"review"`
+		Queue *struct {
+			Review []struct {
+				ClientID  string `json:"clientId"`
+				ItemID    string `json:"itemId"`
+				State     string `json:"state"`
+				Code      string `json:"code"`
+				Review    bool   `json:"review"`
+				Reconcile bool   `json:"reconcile"`
+			} `json:"review"`
+		} `json:"queue"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Review) != 1 {
-		t.Fatalf("review rows = %+v", page.Review)
+	if page.Queue == nil || len(page.Queue.Review) != 1 {
+		t.Fatalf("review rows = %+v", page)
 	}
-	row := page.Review[0]
+	row := page.Queue.Review[0]
 	if row.ClientID != "cinema" || row.ItemID != "restored-9" || row.State != "completed" ||
 		row.Code != identify.CodeUnknownAfterRestore || !row.Review || !row.Reconcile {
 		t.Fatalf("review row = %+v", row)
@@ -2673,12 +2675,14 @@ func TestRestoreQueueReviewRowsPageOverHTTP(t *testing.T) {
 	in.s.Attach(backend)
 
 	type reviewPage struct {
-		Review []struct {
-			ItemID string `json:"itemId"`
-		} `json:"review"`
-		ReviewTotal int64 `json:"reviewTotal"`
-		ReviewMore  bool  `json:"reviewMore"`
-		ReviewNext  int64 `json:"reviewNext"`
+		Queue *struct {
+			Review []struct {
+				ItemID string `json:"itemId"`
+			} `json:"review"`
+			ReviewTotal int64 `json:"reviewTotal"`
+			ReviewMore  bool  `json:"reviewMore"`
+			ReviewNext  int64 `json:"reviewNext"`
+		} `json:"queue"`
 	}
 	get := func(query string) reviewPage {
 		t.Helper()
@@ -2690,14 +2694,17 @@ func TestRestoreQueueReviewRowsPageOverHTTP(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
 			t.Fatal(err)
 		}
+		if page.Queue == nil {
+			t.Fatalf("queue arm missing: %s", w.Body.String())
+		}
 		return page
 	}
-	first := get("?reviewLimit=50")
+	first := get("?reviewLimit=50").Queue
 	if len(first.Review) != 50 || first.ReviewTotal != 60 || !first.ReviewMore || first.ReviewNext == 0 {
 		t.Fatalf("first review page = %d rows, total %d, more %v, next %d",
 			len(first.Review), first.ReviewTotal, first.ReviewMore, first.ReviewNext)
 	}
-	second := get(fmt.Sprintf("?reviewLimit=50&reviewAfter=%d", first.ReviewNext))
+	second := get(fmt.Sprintf("?reviewLimit=50&reviewAfter=%d", first.ReviewNext)).Queue
 	if len(second.Review) != 10 || second.ReviewTotal != 60 || second.ReviewMore {
 		t.Fatalf("second review page = %d rows, total %d, more %v",
 			len(second.Review), second.ReviewTotal, second.ReviewMore)

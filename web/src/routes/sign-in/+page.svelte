@@ -15,6 +15,7 @@
 	import Button from '../../lib/ui/Button.svelte';
 	import Field from '../../lib/ui/Field.svelte';
 	import Status from '../../lib/ui/Status.svelte';
+	import OIDCSignIn from '../../lib/settings/OIDCSignIn.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
 	const queryClient = useQueryClient();
@@ -133,6 +134,7 @@
 				>
 			</div>
 		</Form>
+		<OIDCSignIn returnPath="/" />
 		<a class="text-control text-ink underline" href={resolve('/setup')}
 			>{m.session_first_access()}</a
 		>

@@ -11,7 +11,9 @@ import {
 	type LibraryPage,
 	type LibraryPageParam,
 	type LibraryQuery,
-	type LibraryQueryScope
+	type LibraryQueryScope,
+	librarySelectionPreviewOptions,
+	librarySelectionReceiptOptions
 } from './query';
 
 test('nextAfter follows the last id and keeps the cursor on an empty page', () => {
@@ -177,4 +179,31 @@ test('persistence is limited to successful non-search browse keys', () => {
 	expect(isPersistableLibraryQuery(['library'], { language: 'en', q: 'up' })).toBe(false);
 	expect(isPersistableLibraryQuery(['library-search'], { language: 'en' })).toBe(false);
 	expect(isPersistableLibraryQuery(['series-detail'], { language: 'en' })).toBe(false);
+});
+
+test('selection continuation identity binds scope, phase, selection and cursor', () => {
+	const previewRequest = {
+		path: { id: 41 },
+		query: { expectedRevision: 1, cursor: 'preview-cursor' }
+	};
+	const receiptRequest = {
+		path: { id: 41 },
+		query: { expectedRevision: 1, cursor: 'receipt-cursor' }
+	};
+	const preview = librarySelectionPreviewOptions(scope, previewRequest);
+	const receipt = librarySelectionReceiptOptions(scope, receiptRequest);
+	expect(preview.queryKey).not.toEqual(receipt.queryKey);
+	expect(librarySelectionPreviewOptions(scope, previewRequest).queryKey).toEqual(preview.queryKey);
+	expect(
+		librarySelectionPreviewOptions(scope, {
+			path: { id: 42 },
+			query: { expectedRevision: 1, cursor: 'preview-cursor' }
+		}).queryKey
+	).not.toEqual(preview.queryKey);
+	expect(
+		librarySelectionPreviewOptions({ ...scope, permissionKey: 'b'.repeat(64) }, previewRequest)
+			.queryKey
+	).not.toEqual(preview.queryKey);
+	expect(typeof preview.queryFn).toBe('function');
+	expect(typeof receipt.queryFn).toBe('function');
 });

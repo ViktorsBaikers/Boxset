@@ -164,6 +164,7 @@ type versionsFake struct {
 	status    string
 	gotCreate library.LibraryCreate
 	gotUpdate library.LibraryUpdate
+	gotAssign []library.AssignmentCandidate
 }
 
 func (f *versionsFake) CreateLibrary(_ context.Context, in library.LibraryCreate) (library.LibraryConfiguration, string, error) {
@@ -191,6 +192,14 @@ func (f *versionsFake) RemoveMembership(context.Context, library.LibraryID, libr
 }
 func (f *versionsFake) TitleSlots(context.Context, library.TitleID) ([]library.Slot, error) {
 	return []library.Slot{{ID: 11}}, nil
+}
+func (f *versionsFake) AssignVersions(_ context.Context, candidates []library.AssignmentCandidate) ([]library.AssignmentOutcome, error) {
+	f.gotAssign = candidates
+	out := make([]library.AssignmentOutcome, len(candidates))
+	for i, c := range candidates {
+		out[i] = library.AssignmentOutcome{State: "assigned", SlotID: c.SlotID, RelativePath: c.RelativePath, FileID: int64(i + 1), Receipt: "media/" + c.RelativePath}
+	}
+	return out, nil
 }
 
 func versionsServer(t *testing.T, f *versionsFake, rights ...string) *httptest.Server {
@@ -351,5 +360,28 @@ func TestVersionPolicyHTTP(t *testing.T) {
 	}
 	if sum.Policy.Revision != 2 || sum.Policy.Label != "Main" {
 		t.Fatalf("after refused batch = %+v, want unchanged revision 2 Main", sum.Policy)
+	}
+}
+
+func TestVersionAssignmentHTTP(t *testing.T) {
+	f := &versionsFake{}
+	ts := versionsServer(t, f, auth.RightLibraryManage)
+	body := json.RawMessage(`{"candidates":[{"slotId":11,"rootKey":"media","relativePath":"Movies/Film/FilmUHD.mkv","sizeBytes":2,"correspondenceRef":"sel:uhd"}]}`)
+	var got struct {
+		Items []library.AssignmentOutcome `json:"items"`
+	}
+	if code := doJSON(t, http.MethodPost, ts.URL+"/api/v1/versions/assignments", body, &got); code != http.StatusOK {
+		t.Fatalf("assign = %d %+v, want 200", code, got)
+	}
+	if len(got.Items) != 1 || got.Items[0].State != "assigned" || got.Items[0].Receipt != "media/Movies/Film/FilmUHD.mkv" {
+		t.Fatalf("outcomes = %+v, want one assigned with receipt", got.Items)
+	}
+	if len(f.gotAssign) != 1 || f.gotAssign[0].CorrespondenceRef != "sel:uhd" {
+		t.Fatalf("service candidates = %+v, want verified correspondence passed through", f.gotAssign)
+	}
+	denied := versionsServer(t, &versionsFake{}, auth.RightLibraryRead)
+	var problem Problem
+	if code := doJSON(t, http.MethodPost, denied.URL+"/api/v1/versions/assignments", body, &problem); code != http.StatusForbidden || problem.Code != "forbidden" {
+		t.Fatalf("read-only assign = %d %+v, want 403 forbidden", code, problem)
 	}
 }

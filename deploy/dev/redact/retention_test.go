@@ -7553,6 +7553,8 @@ func TestM05Retention(t *testing.T) {
 		"BC-M05:execution:version:validate:retirement_path:status",
 		"BC-M05:execution:version:commit:required_intent:status",
 		"BC-M05:execution:version:commit:transaction:status",
+		"BC-M05:execution:assignment:validate:correspondence:identity",
+		"BC-M05:execution:assignment:commit:receipt:status",
 		"BC-M05:cleanup:terminal:append:cause:status",
 	}
 	for _, id := range want {

@@ -100,6 +100,21 @@ test('scanning reloads the inventory, and an unavailable root keeps it', async (
 	await expect.element(page.getByText('Movie.2024.mkv')).toBeVisible();
 });
 
+test('an incomplete scan says so and keeps the last complete catalogue', async () => {
+	api.catalogue.mockResolvedValue(inventoried);
+	api.scanCatalogue.mockResolvedValueOnce({
+		...generation,
+		state: 'partial',
+		activatedAt: undefined
+	});
+	render(Catalogue, { editable: true });
+	await expect.element(page.getByText('Movie.2024.mkv')).toBeVisible();
+	await userEvent.type(page.getByLabelText('Folder to scan'), '/media');
+	await userEvent.click(page.getByRole('button', { name: 'Scan folder' }));
+	await expect.element(page.getByText(/That scan was incomplete/)).toBeVisible();
+	await expect.element(page.getByText('Movie.2024.mkv')).toBeVisible();
+});
+
 const availableReport = {
 	rootPath: '/media',
 	observedAt: 1705028645,
@@ -145,4 +160,15 @@ test('an unavailable diagnosis is shown as unavailable, and a changed identity w
 	});
 	await userEvent.click(page.getByRole('button', { name: 'Diagnose folder' }));
 	await expect.element(page.getByText(/That folder is unavailable/)).toBeVisible();
+
+	api.diagnosePath.mockResolvedValueOnce({
+		...availableReport,
+		state: 'unavailable',
+		evidence: 'permission_denied',
+		rootDigest: undefined
+	});
+	await userEvent.click(page.getByRole('button', { name: 'Diagnose folder' }));
+	await expect
+		.element(page.getByText(/cannot be opened with the server's permissions/))
+		.toBeVisible();
 });

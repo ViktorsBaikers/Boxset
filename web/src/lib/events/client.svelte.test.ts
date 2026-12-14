@@ -228,6 +228,51 @@ test('a frame during a write defers the refetch until the last write settles, fa
 	await expect.poll(counts).toEqual({ access: 2, status: 1, users: 1, other: 1, indexers: 1 });
 });
 
+test('a burst of movie frames coalesces to the per-key window and stale revisions are dropped', async () => {
+	let libraryFetches = 0;
+	await queryClient.fetchQuery({
+		queryKey: ['library', 'scope'],
+		queryFn: async () => {
+			libraryFetches += 1;
+			return 'library';
+		}
+	});
+	startEvents(identity, queryClient, channel.port1);
+	const movie = (collectionRevision: number) =>
+		channel.port2.postMessage({
+			type: 'frame',
+			frame: frame('movie', { id: 7, collectionRevision })
+		});
+	movie(1);
+	await expect.poll(() => libraryFetches).toBe(2);
+	// A burst inside the window, plus a stale replay of an older revision: at most
+	// one more refetch lands, and the stale frame adds none. The final wait is a
+	// negative assertion over more than one window, so it cannot poll for a signal.
+	movie(2);
+	movie(3);
+	movie(2);
+	await expect.poll(() => libraryFetches).toBe(3);
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	expect(libraryFetches).toBe(3);
+});
+
+test('a resync refetches the library projection, not only access', async () => {
+	let libraryFetches = 0;
+	await queryClient.fetchQuery({
+		queryKey: ['library', 'scope'],
+		queryFn: async () => {
+			libraryFetches += 1;
+			return 'library';
+		}
+	});
+	startEvents(identity, queryClient, channel.port1);
+	channel.port2.postMessage({
+		type: 'frame',
+		frame: frame('resync', { watermark: 9, reason: 'gap' })
+	});
+	await expect.poll(() => libraryFetches).toBe(2);
+});
+
 test('a changed identity clears the protected projection and confirms nothing new itself', async () => {
 	startEvents(identity, queryClient, channel.port1);
 	channel.port2.postMessage({ type: 'hello', hello });

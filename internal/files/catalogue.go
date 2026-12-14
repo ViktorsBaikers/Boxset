@@ -202,6 +202,12 @@ func (s *Service) Scan(ctx context.Context, rootPath string) (Generation, error)
 
 var errEntryBound = errors.New("files: entry bound")
 
+// errWalkIncomplete marks entries the walk deliberately did not inventory
+// (past the depth bound, or a symlink it refuses to follow). Such a pass
+// seals partial: omitting entries while sealing complete would present a
+// truncated inventory as the whole tree.
+var errWalkIncomplete = errors.New("files: walk incomplete")
+
 // collect walks the rooted tree read-only in deterministic order. It
 // returns at most maxScanEntries inputs; hitting the bound reports
 // errEntryBound with the collected prefix.
@@ -218,6 +224,7 @@ func collect(root *os.Root) ([]ObservationInput, bool, error) {
 		}
 		if d.IsDir() {
 			if depthOf(path) > maxScanDepth {
+				walkErr = errWalkIncomplete
 				return filepath.SkipDir
 			}
 			if d.Name() == ".boxset-recycle" {
@@ -226,7 +233,8 @@ func collect(root *os.Root) ([]ObservationInput, bool, error) {
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
-			return nil // never follow a link out of the rooted tree
+			walkErr = errWalkIncomplete
+			return nil // never follow a link out of the rooted tree; the omission seals partial
 		}
 		if len(inputs) >= maxScanEntries {
 			walkErr = errEntryBound

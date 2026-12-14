@@ -154,6 +154,10 @@ type Backend struct {
 	// UpdateFetch replaces the provider exchange (tests only); nil builds
 	// the shared-outbound fetcher from the URLs below.
 	UpdateFetch func(ctx context.Context, channel string) (version, sourceRevision string, err error)
+	// Identity is the federated identity owner (providers, bindings and
+	// the OIDC relying party). Nil builds it from DB, Secrets and Outbound
+	// on Attach.
+	Identity *auth.IdentityStore
 	// StableUpdateURL and EdgeUpdateURL override the qualified metadata
 	// sources. Empty edge means no qualified producer: unavailable.
 	StableUpdateURL string
@@ -284,6 +288,12 @@ func (s *Server) Attach(b Backend) {
 	}
 	if b.Files == nil && b.DB != nil {
 		b.Files = files.New(b.DB, files.Config{})
+	}
+	if b.Identity == nil && b.DB != nil {
+		b.Identity = auth.NewIdentityStore(b.DB, b.Secrets)
+		if b.Outbound != nil {
+			b.Identity.RP = auth.NewOIDC(oidcHTTPClient(b.Outbound))
+		}
 	}
 	if b.Requests == nil && b.DB != nil {
 		b.Requests = requests.New(b.DB, s)

@@ -472,6 +472,34 @@ func AssignSeriesMember(ctx context.Context, tx *sql.Tx, workID, slotID int64, f
 		}
 		return SeriesAssignment{State: "ambiguous", Reason: code}, nil
 	}
+	dailyKey, dailyReason := SeriesDailyKey(filename)
+	if dailyReason != "" {
+		return ambiguous(dailyReason)
+	}
+	if dailyKey.SourceDate != "" {
+		if len(claims) > 0 || reason == CodeSeriesConflictingLabels || reason == CodeSeriesDuplicateLabel {
+			return ambiguous(CodeSeriesConflictingLabels)
+		}
+		daily, err := assignSeriesDailyMember(ctx, tx, workID, slotID, titleID, now, filename, dailyKey, ambiguous)
+		if err != nil || daily.State != "assigned" || len(daily.Targets) != 1 {
+			return daily, err
+		}
+		// The daily helper owns its insert; the dispatcher owns the
+		// correspondence fence, so a refusal here unwinds the daily
+		// target row in the same transaction before recording the
+		// member ambiguous.
+		_, _, fenceReason, err := checkSeriesCorrespondence(ctx, tx, titleID, daily.Targets)
+		if err != nil {
+			return SeriesAssignment{}, err
+		}
+		if fenceReason == "" {
+			return daily, nil
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM series_member_target WHERE selected_work_id = ? AND slot_id = ?`, workID, slotID); err != nil {
+			return SeriesAssignment{}, err
+		}
+		return ambiguous(fenceReason)
+	}
 	if reason != "" {
 		return ambiguous(reason)
 	}
@@ -521,6 +549,20 @@ func AssignSeriesMember(ctx context.Context, tx *sql.Tx, workID, slotID int64, f
 	if err := rows.Close(); err != nil {
 		return SeriesAssignment{}, err
 	}
+	fenceClaims := make([]SeriesEpisodeClaim, 0, len(pending))
+	for _, p := range pending {
+		c := p.claim
+		c.EpisodeID = p.target.episodeID
+		c.RequiredPartID = p.target.partID
+		fenceClaims = append(fenceClaims, c)
+	}
+	fenceRev, hasAuthority, fenceReason, err := checkSeriesCorrespondence(ctx, tx, titleID, fenceClaims)
+	if err != nil {
+		return SeriesAssignment{}, err
+	}
+	if fenceReason != "" {
+		return ambiguous(fenceReason)
+	}
 	var resolved []SeriesEpisodeClaim
 	for _, p := range pending {
 		c, t := p.claim, p.target
@@ -528,6 +570,9 @@ func AssignSeriesMember(ctx context.Context, tx *sql.Tx, workID, slotID int64, f
 		claim.EpisodeID = t.episodeID
 		claim.RequiredPartID = t.partID
 		resolved = append(resolved, claim)
+		if hasAuthority {
+			t.mappingRevision = fenceRev
+		}
 		sum := sha256.Sum256([]byte(fmt.Sprintf("%d/%d/%s/%d/%d/%d/med:%d", workID, slotID, path.Base(filename), t.episodeID, t.partID, c.Season, c.Number)))
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO series_member_target (selected_work_id, slot_id, title_id, episode_id, required_part_id, season, number, mapping_revision, authority_revision, evidence_sha256, assigned_at)
@@ -549,15 +594,26 @@ func RecordSeriesEpisodeLink(ctx context.Context, tx *sql.Tx, workID, slotID, ep
 	if workID <= 0 || slotID <= 0 || episodeID <= 0 || requiredPartID <= 0 || fileID <= 0 || receiptID <= 0 || mappingRevision <= 0 || revision <= 0 {
 		return fmt.Errorf("%w: episode link identity", ErrSeriesAssignment)
 	}
-	var titleID int64
-	if err := tx.QueryRowContext(ctx, `SELECT title_id FROM series_member_target WHERE selected_work_id = ? AND slot_id = ? AND episode_id = ? AND required_part_id = ?`, workID, slotID, episodeID, requiredPartID).Scan(&titleID); err != nil {
+	var titleID, storedRev int64
+	if err := tx.QueryRowContext(ctx, `SELECT title_id, mapping_revision FROM series_member_target WHERE selected_work_id = ? AND slot_id = ? AND episode_id = ? AND required_part_id = ?`, workID, slotID, episodeID, requiredPartID).Scan(&titleID, &storedRev); err != nil {
 		return fmt.Errorf("%w: no assigned target for link", ErrSeriesAssignment)
+	}
+	// Stale-generation fence: the link must carry the revision the target
+	// was assigned under, and that revision must still be the authority's
+	// current mapping revision. A superseded generation never relinks by
+	// numbers alone; prior links stay untouched.
+	currentRev, hasAuthority, err := seriesCorrespondenceCurrentRev(ctx, tx, titleID)
+	if err != nil {
+		return err
+	}
+	if mappingRevision != storedRev || (hasAuthority && storedRev != currentRev) {
+		return fmt.Errorf("%w: %s: link revision %d, stored %d, current %d", ErrSeriesAssignment, CodeSeriesCorrespondenceStale, mappingRevision, storedRev, currentRev)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO episode_file_part (episode_id, title_id, required_part_id, slot_id, file_id, publication_receipt_ref, selection_member_ref, mapping_revision, revision)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, episodeID, titleID, requiredPartID, slotID, fileID, strconv.FormatInt(receiptID, 10), fmt.Sprintf("%d/%d", workID, slotID), mappingRevision, revision); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE series_import_member SET state = 'published', revision = revision + 1, updated_at = ? WHERE selected_work_id = ? AND slot_id = ?`, now, workID, slotID)
+	_, err = tx.ExecContext(ctx, `UPDATE series_import_member SET state = 'published', revision = revision + 1, updated_at = ? WHERE selected_work_id = ? AND slot_id = ?`, now, workID, slotID)
 	return err
 }

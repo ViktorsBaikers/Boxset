@@ -3,7 +3,7 @@
 import type { InfiniteData } from '@tanstack/svelte-query';
 import * as v from 'valibot';
 import type { components, paths } from '../api.gen';
-import { libraryTitles } from './../api';
+import { libraryTitles, getLibrarySelectionPreview, getLibrarySelectionReceipt } from './../api';
 
 export type KeysetPage<T> = {
 	items: T[];
@@ -142,6 +142,58 @@ export function libraryQueryOptions(scope: LibraryQueryScope, query: LibraryQuer
 		networkMode: 'always' as const,
 		retry: false,
 		gcTime: 24 * 60 * 60 * 1000,
+		staleTime: 0
+	};
+}
+
+export type LibrarySelectionPreviewRequest =
+	paths['/api/v1/library/selections/{id}/preview']['get']['parameters'];
+export type LibrarySelectionReceiptRequest =
+	paths['/api/v1/library/selections/{id}/receipt']['get']['parameters'];
+
+function selectionScopeKey(
+	scope: LibraryQueryScope,
+	phase: string,
+	request: unknown
+): readonly unknown[] {
+	return [
+		phase,
+		scope.installId,
+		scope.base,
+		scope.credential,
+		scope.userId,
+		scope.restoreEpoch,
+		scope.permissionKey,
+		scope.cacheSchema,
+		scope.buildCompatibility,
+		JSON.stringify(request)
+	] as const;
+}
+
+/** The stored-preview continuation read. It never resolves new membership. */
+export function librarySelectionPreviewOptions(
+	scope: LibraryQueryScope,
+	request: LibrarySelectionPreviewRequest
+) {
+	return {
+		queryKey: selectionScopeKey(scope, 'library-selection-preview', request),
+		queryFn: ({ signal }: { signal?: AbortSignal }) => getLibrarySelectionPreview(request, signal),
+		networkMode: 'always' as const,
+		retry: false,
+		staleTime: 0
+	};
+}
+
+/** The stored-receipt read. A 409 here reloads this same receipt. */
+export function librarySelectionReceiptOptions(
+	scope: LibraryQueryScope,
+	request: LibrarySelectionReceiptRequest
+) {
+	return {
+		queryKey: selectionScopeKey(scope, 'library-selection-receipt', request),
+		queryFn: ({ signal }: { signal?: AbortSignal }) => getLibrarySelectionReceipt(request, signal),
+		networkMode: 'always' as const,
+		retry: false,
 		staleTime: 0
 	};
 }

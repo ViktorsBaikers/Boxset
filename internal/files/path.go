@@ -8,6 +8,7 @@ package files
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -43,29 +44,49 @@ type PathReport struct {
 // root that refuses writes reports read_only with the write-dependent
 // facts unknown instead of guessed. An unopenable or non-directory path
 // reports unavailable — never an empty success.
-func (s *Service) DiagnosePath(_ context.Context, rootPath string) (PathReport, error) {
+func (s *Service) DiagnosePath(ctx context.Context, rootPath string) (PathReport, error) {
 	out := PathReport{
 		RootPath: rootPath, ObservedAt: s.now().Unix(),
 		State: "unavailable", Case: "unknown", Normalize: "unknown",
 		Hardlink: "unknown", BinRename: "unknown",
 	}
-	if pre, err := os.Stat(rootPath); err == nil && !pre.IsDir() {
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	pre, preErr := os.Stat(rootPath)
+	if preErr == nil && !pre.IsDir() {
 		out.Evidence = "not_a_directory"
 		return out, nil
 	}
 	root, err := os.OpenRoot(rootPath)
 	if err != nil {
-		out.Evidence = "root_unavailable"
+		if errors.Is(err, fs.ErrPermission) {
+			out.Evidence = "permission_denied"
+		} else {
+			out.Evidence = "root_unavailable"
+		}
 		return out, nil
 	}
 	defer func() { _ = root.Close() }()
-	info, err := os.Stat(rootPath)
-	if err != nil || !info.IsDir() {
+	// Identity comes from the pinned rooted handle, not a second unrooted
+	// stat: if the path was recreated between the two stats, the rooted
+	// facts and the path facts describe different directories and no
+	// probe is trusted (changed root pauses the work before any effect).
+	info, err := root.Stat(".")
+	if err != nil {
+		out.Evidence = "root_unavailable"
+		return out, nil
+	}
+	if !info.IsDir() {
 		out.Evidence = "not_a_directory"
 		return out, nil
 	}
+	if preErr == nil && !os.SameFile(pre, info) {
+		out.Evidence = "root_changed"
+		return out, nil
+	}
 	out.State = "available"
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
 		out.Device = uint64(st.Dev)
 		out.Inode = uint64(st.Ino)
 		out.RootDigest = rootDigest(rootPath, out.Device, out.Inode, birthTime(rootPath))
@@ -75,12 +96,22 @@ func (s *Service) DiagnosePath(_ context.Context, rootPath string) (PathReport, 
 	if again, err := root.Stat("."); err == nil {
 		out.SelfSameFile = os.SameFile(info, again)
 	}
-
-	probe := fmt.Sprintf(".boxset-diagnose-%d", os.Getpid())
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	probe, err := probeName()
+	if err != nil {
+		out.Evidence = "probe_failed"
+		return out, nil
+	}
 	if err := root.WriteFile(probe, []byte("probe"), 0o600); err != nil {
-		out.State = "read_only"
 		out.Writable = false
-		out.Evidence = "not_writable"
+		if errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS) {
+			out.State = "read_only"
+			out.Evidence = "not_writable"
+		} else {
+			out.Evidence = "probe_failed"
+		}
 		return out, nil
 	}
 	defer func() { _ = root.Remove(probe) }()
@@ -124,16 +155,44 @@ func (s *Service) DiagnosePath(_ context.Context, rootPath string) (PathReport, 
 	}
 
 	const bin = ".boxset-recycle"
+	// Bin route is the actual device of the bin entry, not the mkdir
+	// outcome: a pre-existing bin that is a file, or a symlink to another
+	// filesystem, must not read as same_filesystem (an ErrExist mkdir
+	// says nothing about where renames into it would land).
 	if err := root.Mkdir(bin, 0o700); err == nil {
 		out.BinRename = "same_filesystem"
 	} else if errors.Is(err, fs.ErrExist) {
-		out.BinRename = "same_filesystem"
+		out.BinRename = "unknown"
+		if binInfo, serr := root.Stat(bin); serr == nil && binInfo.IsDir() {
+			out.BinRename = "same_filesystem"
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+				if bt, bok := binInfo.Sys().(*syscall.Stat_t); bok && bt != nil {
+					if uint64(bt.Dev) != uint64(st.Dev) {
+						out.BinRename = "cross_filesystem"
+					}
+				} else {
+					out.BinRename = "unknown"
+				}
+			}
+		} else if serr == nil {
+			out.BinRename = "unsupported"
+		}
 	} else if errors.Is(err, syscall.EXDEV) {
 		out.BinRename = "cross_filesystem"
 	} else {
 		out.BinRename = "unsupported"
 	}
 	return out, nil
+}
+
+// probeName is unique per diagnosis, so concurrent probes of one root
+// never create, link or remove each other's probe files.
+func probeName() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(".boxset-diagnose-%d-%s", os.Getpid(), hex.EncodeToString(b[:])), nil
 }
 
 // rootDigest binds a diagnosis to the exact root identity observed: the

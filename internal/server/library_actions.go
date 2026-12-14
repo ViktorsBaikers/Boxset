@@ -27,3 +27,41 @@ func (s *Server) PatchVersions(ctx context.Context, items []library.VersionPatch
 	}
 	return b.Library.PatchVersions(ctx, items)
 }
+
+// PreviewSelection is the LibrarySelectionService preview arm: it resolves
+// and stores the reviewed membership.
+func (s *Server) PreviewSelection(ctx context.Context, req library.SelectionRequest) (library.SelectionPreview, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.SelectionPreview{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return b.Library.PreviewSelection(ctx, req)
+}
+
+// ExecuteSelection is the LibrarySelectionService execute arm: it activates
+// the stored reviewed membership under current authority.
+func (s *Server) ExecuteSelection(ctx context.Context, exec library.SelectionExecute) (library.SelectionReceipt, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.SelectionReceipt{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return b.Library.ExecuteSelection(ctx, exec)
+}
+
+// SelectionPreviewPage is the LibrarySelectionService preview continuation arm.
+func (s *Server) SelectionPreviewPage(ctx context.Context, req library.SelectionPreviewPageRequest) (library.SelectionPreview, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.SelectionPreview{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return b.Library.SelectionPreviewPage(ctx, req)
+}
+
+// SelectionReceiptPage is the LibrarySelectionService receipt continuation arm.
+func (s *Server) SelectionReceiptPage(ctx context.Context, req library.SelectionReceiptPageRequest) (library.SelectionReceipt, error) {
+	b := s.backend.Load()
+	if b == nil || b.Library == nil {
+		return library.SelectionReceipt{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return b.Library.SelectionReceiptPage(ctx, req)
+}

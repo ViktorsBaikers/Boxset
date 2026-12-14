@@ -287,6 +287,21 @@ func versionStateService(h *handlers) (VersionStateService, error) {
 	return svc, nil
 }
 
+// AssignmentService is the same-folder version assignment capability. It
+// is asserted separately so compositions without it answer recovering for
+// the assignment operation only.
+type AssignmentService interface {
+	AssignVersions(ctx context.Context, candidates []library.AssignmentCandidate) ([]library.AssignmentOutcome, error)
+}
+
+func assignmentService(h *handlers) (AssignmentService, error) {
+	svc, ok := h.svc.(AssignmentService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	return svc, nil
+}
+
 func versionPolicyService(h *handlers) (VersionsService, error) {
 	svc, ok := h.svc.(VersionsService)
 	if !ok {
@@ -510,6 +525,44 @@ func (h *handlers) versionDestination(ctx context.Context, in *VersionDestinatio
 	return &VersionDestinationOutput{Body: binding}, nil
 }
 
+// VersionAssignmentInput assigns verified same-folder version files.
+type VersionAssignmentInput struct {
+	Body struct {
+		Candidates []library.AssignmentCandidate `json:"candidates"`
+	}
+}
+
+// VersionAssignmentOutput is the per-candidate assignment outcomes.
+type VersionAssignmentOutput struct {
+	Body struct {
+		Items []library.AssignmentOutcome `json:"items" nullable:"false"`
+	}
+}
+
+func (h *handlers) assignVersions(ctx context.Context, in *VersionAssignmentInput) (*VersionAssignmentOutput, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return nil, NewProblem(http.StatusUnauthorized, "unauthenticated")
+	}
+	if !p.Has(auth.RightLibraryManage) {
+		return nil, NewProblem(http.StatusForbidden, "forbidden")
+	}
+	svc, err := assignmentService(h)
+	if err != nil {
+		return nil, err
+	}
+	items, err := svc.AssignVersions(ctx, in.Body.Candidates)
+	if err != nil {
+		if errors.Is(err, library.ErrIdentityConflict) {
+			return nil, NewProblem(http.StatusConflict, "identity_conflict")
+		}
+		return nil, versionsProblem(err)
+	}
+	out := &VersionAssignmentOutput{}
+	out.Body.Items = items
+	return out, nil
+}
+
 func versionsOperations(h *handlers) []operation {
 	errorsFor := func(extra map[int][]string) map[int][]string {
 		base := map[int][]string{
@@ -599,6 +652,11 @@ func versionsOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "patchVersion", Method: http.MethodPatch, Path: Prefix + "/versions/{id}", Summary: "Patch one version policy at its expected revision", Tags: []string{"versions"}, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.patchVersion) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: errorsFor(nil),
+		},
+		{
+			op:       huma.Operation{OperationID: "assignVersions", Method: http.MethodPost, Path: Prefix + "/versions/assignments", Summary: "Assign verified same-folder version files to their slots", Tags: []string{"versions"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.assignVersions) }, class: ClassPrincipal, right: auth.RightLibraryManage,
 			errors: errorsFor(nil),
 		},
 	}

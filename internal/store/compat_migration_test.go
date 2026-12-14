@@ -14,8 +14,7 @@ import (
 // store, reopens with nothing pending, refuses junk rows at its
 // closed arms, and leaves the compat contract tables in place. The
 // later 00048 request-cancel and 00049 symptom migrations apply after
-// it, then 00050 membership, then 00051 recovery choice, then 00052
-// household module state.
+// household module state, then 00053 identity.
 func TestCompatSchemaMigration(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "boxset.db")
@@ -38,8 +37,8 @@ func TestCompatSchemaMigration(t *testing.T) {
 		if err := tx.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&version); err != nil {
 			return err
 		}
-		if version != 52 {
-			t.Errorf("latest applied migration = %d, want 52", version)
+		if version != 53 {
+			t.Errorf("latest applied migration = %d, want 53", version)
 		}
 		return nil
 	}); err != nil {
@@ -111,6 +110,70 @@ func TestCompatSchemaMigration(t *testing.T) {
 		}
 		if n != 1 {
 			return errors.New("compat_id row lost across reopen")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIdentitySchemaMigration proves 00053 applies and reopens: the
+// OIDC provider/binding/observation/federated-session chain inserts,
+// closed arms refuse junk, and identity operation receipts require a
+// keyed digest.
+func TestIdentitySchemaMigration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "boxset.db")
+	db, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		stmts := []string{
+			`INSERT INTO "user" (id, username, username_key, password_phc, role, created_at) VALUES (1, 'ada', 'ada', 'phc', 'member', 1)`,
+			`INSERT INTO identity_provider (id, revision, enabled, kind, display_name, issuer, client_id, token_auth_style, group_source, group_claim, group_map_revision, provider_artifact_digest, scopes, signing_algorithms, group_mappings) VALUES (1, 1, 1, 'keycloak', 'KC', 'https://idp.example.com', 'boxset', 'none', 'id_token', 'groups', 1, '` + digest + `', '["openid"]', '["RS256"]', '[]')`,
+			`INSERT INTO identity_binding (id, revision, user_id, source_kind, provider_id, provider_config_revision, issuer, subject, enabled, created_at) VALUES (1, 1, 1, 'oidc', 1, 1, 'https://idp.example.com', 'sub-1', 1, 1)`,
+			`INSERT INTO identity_observation (id, revision, binding_id, binding_revision, source_kind, provider_config_revision, group_map_revision, observed_at, valid_until, groups_digest, mapped_role, state) VALUES (1, 1, 1, 1, 'oidc', 1, 1, 10, 20, '` + digest + `', 'member', 'valid')`,
+			`INSERT INTO session (id, token_sha256, user_id, epoch, created_at, expires_at) VALUES (1, '` + digest + `', 1, 1, 10, 20)`,
+			`INSERT INTO federated_session (session_id, binding_id, binding_revision, observation_id, provider_config_revision, provenance_version) VALUES (1, 1, 1, 1, 1, 1)`,
+			`INSERT INTO household_operation (id, revision, installation_ref, subject_kind, subject_user_id, operation_code, resource_namespace, resource_id, request_id, payload_digest, digest_key_id, state, created_at) VALUES (1, 1, 'install-1', 'user', 1, 'identity_bind', 'identity_binding', 1, 'req-1', '` + digest + `', '` + digest + `', 'completed', 1)`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		junk := []string{
+			`INSERT INTO identity_binding (id, revision, user_id, source_kind, issuer, subject, enabled, created_at) VALUES (2, 1, 1, 'oidc', 'https://idp.example.com', 'sub-2', 1, 1)`,
+			`INSERT INTO identity_binding (id, revision, user_id, source_kind, provider_id, provider_config_revision, issuer, subject, enabled, created_at) VALUES (3, 1, 1, 'oidc', 1, 1, 'https://idp.example.com', 'sub-1', 1, 1)`,
+			`INSERT INTO identity_observation (id, revision, binding_id, binding_revision, source_kind, provider_config_revision, group_map_revision, observed_at, valid_until, groups_digest, state) VALUES (2, 1, 1, 1, 'oidc', 1, 1, 10, 20, '` + digest + `', 'valid')`,
+			`INSERT INTO household_operation (id, revision, installation_ref, subject_kind, subject_user_id, operation_code, resource_namespace, resource_id, request_id, payload_digest, state, created_at) VALUES (2, 1, 'install-1', 'user', 1, 'identity_bind', 'identity_binding', 1, 'req-2', '` + digest + `', 'completed', 1)`,
+		}
+		for _, stmt := range junk {
+			if _, err := tx.ExecContext(ctx, stmt); err == nil {
+				return errors.New("junk identity row accepted: " + stmt)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, path, Options{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.Read(ctx, func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM federated_session WHERE session_id = 1`).Scan(&n); err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.New("federated_session row lost across reopen")
 		}
 		return nil
 	}); err != nil {

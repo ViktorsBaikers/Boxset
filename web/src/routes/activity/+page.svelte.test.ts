@@ -53,72 +53,99 @@ function fixture(rights: string[], queue?: (url: URL) => Response | Promise<Resp
 			case '/api/v1/activity/queue':
 				if (queue) return queue(url);
 				return Response.json({
-					items: [
-						{
-							id: 1,
-							clientId: 'cinema',
-							itemId: 'item-1',
-							protocol: 'torrent',
-							name: 'Dune 2021 1080p',
-							sizeBytes: 10,
-							state: 'importing',
-							updatedAt: 1
-						}
-					],
-					review: [
-						{
-							clientId: 'cinema',
-							itemId: 'restored-item-9',
-							state: 'completed',
-							code: 'unknown_after_restore',
-							reason: 'no_tracked_work',
-							review: true,
-							reconcile: true
-						}
-					],
-					total: 1,
-					more: false
+					group: 'queue',
+					queue: {
+						group: 'queue',
+						items: [
+							{
+								kind: 'acquisition',
+								id: 1,
+								clientId: 'cinema',
+								itemId: 'item-1',
+								protocol: 'torrent',
+								name: 'Dune 2021 1080p',
+								sizeBytes: 10,
+								state: 'importing',
+								review: false,
+								reconcile: false,
+								targets: {},
+								seeding: 'unknown',
+								cleanup: 'unknown',
+								completionKnown: false,
+								updatedAt: 1
+							}
+						],
+						review: [
+							{
+								kind: 'client_observation',
+								clientId: 'cinema',
+								itemId: 'restored-item-9',
+								state: 'completed',
+								code: 'unknown_after_restore',
+								reason: 'no_tracked_work',
+								review: true,
+								reconcile: true,
+								targets: {},
+								seeding: 'unknown',
+								cleanup: 'unknown',
+								completionKnown: false
+							}
+						],
+						total: 1,
+						more: false,
+						reviewTotal: 1,
+						reviewMore: false
+					}
 				});
 			case '/api/v1/activity/history':
 				return Response.json({
-					items: [
-						{
-							id: 1,
-							kind: 'imported_source',
-							titleId: 1,
-							eventKey: 'imported:event-1',
-							eventTime: 1000,
-							observedAt: 1000,
-							outcome: 'imported',
-							indexerName: 'News',
-							detail: {
-								origin: { source: 'manual', sourceId: 'event-1' },
-								release: { title: 'The Matrix' },
-								download: { client: 'cinema' },
-								mappings: [{ filePath: 'matrix.mkv' }]
-							},
-							createdAt: 1000
-						}
-					],
-					total: 1,
-					more: false
+					group: 'history',
+					history: {
+						group: 'history',
+						items: [
+							{
+								id: 1,
+								kind: 'imported_source',
+								origin: 'imported',
+								titleId: 1,
+								eventKey: 'imported:event-1',
+								eventTime: 1000,
+								observedAt: 1000,
+								outcome: 'imported',
+								indexerName: 'News',
+								detail: {
+									origin: { source: 'manual', sourceId: 'event-1' },
+									release: { title: 'The Matrix' },
+									download: { client: 'cinema' },
+									mappings: [{ filePath: 'matrix.mkv' }]
+								},
+								createdAt: 1000
+							}
+						],
+						total: 1,
+						more: false
+					}
 				});
 			case '/api/v1/activity/blocklist':
 				return Response.json({
-					items: [
-						{
-							id: 1,
-							releaseKey: 'rel-1',
-							title: 'Dune',
-							protocol: 'torrent',
-							reason: 'checksum',
-							origin: 'native',
-							state: 'active',
-							createdAt: 1
-						}
-					],
-					total: 1,
-					more: false
+					group: 'blocklist',
+					blocklist: {
+						group: 'blocklist',
+						items: [
+							{
+								id: 1,
+								releaseKey: 'rel-1',
+								title: 'Dune',
+								protocol: 'torrent',
+								reason: 'checksum',
+								origin: 'native',
+								state: 'active',
+								createdAt: 1
+							}
+						],
+						total: 1,
+						more: false
+					}
 				});
 		}
 		throw new Error(`unexpected request: ${url.pathname}`);
@@ -165,13 +192,17 @@ test('a manager pages beyond fifty restored reviews through reviewNext', async (
 		}));
 		const page = all.slice(after, after + 50);
 		return Response.json({
-			items: [],
-			review: page,
-			total: 0,
-			more: false,
-			reviewTotal: all.length,
-			reviewMore: after + page.length < all.length,
-			reviewNext: after + page.length
+			group: 'queue',
+			queue: {
+				group: 'queue',
+				items: [],
+				review: page,
+				total: 0,
+				more: false,
+				reviewTotal: all.length,
+				reviewMore: after + page.length < all.length,
+				reviewNext: after + page.length
+			}
 		});
 	});
 	await renderPage();

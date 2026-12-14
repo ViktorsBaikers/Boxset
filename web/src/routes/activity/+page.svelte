@@ -30,19 +30,50 @@
 		queryKey: pageKey('activity/queue', { after: 0, limit: 50 }),
 		queryFn: ({ pageParam, signal }) => activityQueue(0, 50, pageParam, 50, signal),
 		initialPageParam: 0,
-		getNextPageParam: (last) => (last.reviewMore ? last.reviewNext : undefined),
+		getNextPageParam: (last) => (last.queue?.reviewMore ? last.queue.reviewNext : undefined),
 		enabled: canManage,
 		networkMode: 'always',
 		retry: false,
 		gcTime: 0,
 		staleTime: 0
 	}));
-	const queueRows = $derived(queue.data?.pages[0]?.items ?? []);
-	const queueTotal = $derived(queue.data?.pages[0]?.total ?? 0);
-	const queueReview = $derived(queue.data?.pages.flatMap((page) => page.review ?? []) ?? []);
-	const queueHandoffs = $derived(queue.data?.pages.flatMap((page) => page.handoffs ?? []) ?? []);
-	const queueCleanups = $derived(queue.data?.pages.flatMap((page) => page.cleanups ?? []) ?? []);
-	const reviewMore = $derived(queue.data?.pages.at(-1)?.reviewMore ?? false);
+	const queueRows = $derived(
+		(queue.data?.pages[0]?.queue?.items ?? []).map((row) => ({
+			id: row.id,
+			clientId: row.clientId,
+			selectedWorkId: row.selectedWorkId,
+			itemId: row.itemId,
+			protocol: row.protocol ?? '',
+			name: row.name ?? row.itemId,
+			sizeBytes: row.sizeBytes,
+			state: row.state,
+			reason: row.reason,
+			completedAt: row.completedAt,
+			importStartedAt: row.importStartedAt,
+			updatedAt: row.updatedAt ?? 0
+		}))
+	);
+	const queueTotal = $derived(queue.data?.pages[0]?.queue?.total ?? 0);
+	const queueReview = $derived(
+		queue.data?.pages.flatMap((page) =>
+			(page.queue?.review ?? []).map((row) => ({
+				clientId: row.clientId,
+				itemId: row.itemId,
+				state: row.state,
+				code: row.code ?? '',
+				reason: row.reason,
+				review: row.review,
+				reconcile: row.reconcile
+			}))
+		) ?? []
+	);
+	const queueHandoffs = $derived(
+		queue.data?.pages.flatMap((page) => page.queue?.handoffs ?? []) ?? []
+	);
+	const queueCleanups = $derived(
+		queue.data?.pages.flatMap((page) => page.queue?.cleanups ?? []) ?? []
+	);
+	const reviewMore = $derived(queue.data?.pages.at(-1)?.queue?.reviewMore ?? false);
 	const history = createQuery(() => ({
 		queryKey: pageKey('activity/history', { titleId: 0, after: 0, limit: 50 }),
 		queryFn: ({ signal }) => activityHistory({ limit: 50 }, signal),
@@ -61,6 +92,26 @@
 		gcTime: 0,
 		staleTime: 0
 	}));
+	const historyRows = $derived(
+		(history.data?.history?.items ?? []).map((row) => ({
+			id: row.id,
+			kind: row.kind,
+			titleId: row.titleId,
+			slotId: row.slotId,
+			episodeId: row.episodeId,
+			requiredPartId: row.requiredPartId,
+			workId: row.workId,
+			eventTime: row.eventTime,
+			outcome: row.outcome,
+			reason: row.reason,
+			indexerName: row.indexerName,
+			detail: row.detail,
+			profile: row.profile
+		}))
+	);
+	const historyTotal = $derived(history.data?.history?.total ?? 0);
+	const blocklistRows = $derived(blocklist.data?.blocklist?.items ?? []);
+	const blocklistTotal = $derived(blocklist.data?.blocklist?.total ?? 0);
 	const failure = $derived.by(() => {
 		const error = current.error ?? queue.error ?? history.error ?? blocklist.error;
 		const status = error instanceof ApiError ? error.status : 0;
@@ -100,15 +151,10 @@
 			onretry={retry}
 			onreviewmore={() => void queue.fetchNextPage()}
 		/>
-		<History
-			rows={history.data?.items ?? []}
-			total={history.data?.total ?? 0}
-			loading={history.isPending}
-			onretry={retry}
-		/>
+		<History rows={historyRows} total={historyTotal} loading={history.isPending} onretry={retry} />
 		<Blocklist
-			rows={blocklist.data?.items ?? []}
-			total={blocklist.data?.total ?? 0}
+			rows={blocklistRows}
+			total={blocklistTotal}
 			loading={blocklist.isPending}
 			onretry={retry}
 		/>

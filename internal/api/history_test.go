@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
@@ -32,6 +33,30 @@ func (s historyService) History(ctx context.Context, q queue.HistoryQuery) (queu
 }
 func (s historyService) Blocklist(ctx context.Context, after int64, limit int) (queue.BlocklistPage, error) {
 	return s.machine.Blocklist(ctx, after, limit)
+}
+
+func decodeHistoryPage(t *testing.T, body []byte) library.EverydayHistoryPage {
+	t.Helper()
+	var page library.EverydayWorkGroupPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Group != "history" || page.History == nil {
+		t.Fatalf("history group page = %+v", page)
+	}
+	return *page.History
+}
+
+func decodeQueuePage(t *testing.T, body []byte) library.EverydayWorkPage {
+	t.Helper()
+	var page library.EverydayWorkGroupPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Group != "queue" || page.Queue == nil {
+		t.Fatalf("queue group page = %+v", page)
+	}
+	return *page.Queue
 }
 
 // TestHistoryComposition drives the mounted Huma operation over the real store:
@@ -107,10 +132,7 @@ func TestHistoryComposition(t *testing.T) {
 	if got := w.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("history Cache-Control = %q, want no-store", got)
 	}
-	var page queue.HistoryPage
-	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
-		t.Fatal(err)
-	}
+	page := decodeHistoryPage(t, w.Body.Bytes())
 	if page.Total != 1 || len(page.Items) != 1 {
 		t.Fatalf("history page = %+v", page)
 	}
@@ -133,18 +155,12 @@ func TestHistoryComposition(t *testing.T) {
 	// A title filter never exposes another title's row; the unfiltered page
 	// carries both.
 	wide := request("/activity/history")
-	var all queue.HistoryPage
-	if err := json.Unmarshal(wide.Body.Bytes(), &all); err != nil {
-		t.Fatal(err)
-	}
+	all := decodeHistoryPage(t, wide.Body.Bytes())
 	if all.Total != 2 || len(all.Items) != 2 {
 		t.Fatalf("unfiltered history = %+v", all)
 	}
 	other := request("/activity/history?titleId=2")
-	var otherPage queue.HistoryPage
-	if err := json.Unmarshal(other.Body.Bytes(), &otherPage); err != nil {
-		t.Fatal(err)
-	}
+	otherPage := decodeHistoryPage(t, other.Body.Bytes())
 	if otherPage.Total != 1 || otherPage.Items[0].TitleID != 2 {
 		t.Fatalf("other title page = %+v", otherPage)
 	}
@@ -205,10 +221,7 @@ func TestHistoryComposition(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("series history = %d %s", w.Code, w.Body.String())
 		}
-		var page queue.HistoryPage
-		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
-			t.Fatal(err)
-		}
+		page := decodeHistoryPage(t, w.Body.Bytes())
 		if page.Total != 1 || len(page.Items) != 1 || len(page.Items[0].Detail.Mappings) != 2 {
 			t.Fatalf("series page = %+v", page)
 		}
@@ -299,10 +312,7 @@ func TestHistoryOutcome(t *testing.T) {
 				t.Fatalf("wire body missing %s: %s", want, raw)
 			}
 		}
-		var page queue.HistoryPage
-		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
-			t.Fatal(err)
-		}
+		page := decodeHistoryPage(t, w.Body.Bytes())
 		if page.Total != 1 || len(page.Items) != 1 {
 			t.Fatalf("page = %+v, want the one series row", page)
 		}
@@ -437,10 +447,7 @@ func TestHandoffProjection(t *testing.T) {
 	if strings.Contains(w.Body.String(), "secret-watch") {
 		t.Fatalf("queue leaked a watch path: %s", w.Body.String())
 	}
-	var page queue.QueuePage
-	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
-		t.Fatal(err)
-	}
+	page := decodeQueuePage(t, w.Body.Bytes())
 	if len(page.Handoffs) != 1 {
 		t.Fatalf("handoffs = %+v, want one projection", page.Handoffs)
 	}

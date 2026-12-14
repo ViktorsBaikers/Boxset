@@ -38,8 +38,11 @@
 		scanning = true;
 		status = '';
 		try {
-			await scanCatalogue(rootPath.trim());
+			const generation = await scanCatalogue(rootPath.trim());
 			await load();
+			if (generation.state !== 'complete') {
+				status = m.files_catalogue_partial();
+			}
 		} catch (error) {
 			status =
 				error instanceof ApiError && error.code === 'root_unavailable'
