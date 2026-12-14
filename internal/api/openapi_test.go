@@ -499,6 +499,18 @@ var expected = map[string]struct {
 		"400": {"secret_in_url", "body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"GET /api/v1/health/observations": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"secret_in_url", "body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"resource_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/health/causes": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"secret_in_url", "body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"resource_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/health/causes/{id}/work": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
+		"400": {"secret_in_url", "body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"resource_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"GET /api/v1/activity/recoveries": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
@@ -880,7 +892,7 @@ var expected = map[string]struct {
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"POST /api/v1/identity/bindings": {ClassPrincipal, auth.RightIdentityManage, "201", map[string][]string{
-		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"identity_not_found"}, "409": {"identity_conflict", "revision_conflict", "provider_disabled"}, "413": {"body_too_large"}, "422": {"validation_failed", "secret_required", "user_not_found"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"identity_not_found"}, "409": {"identity_conflict", "revision_conflict", "provider_disabled"}, "413": {"body_too_large"}, "422": {"validation_failed", "forward_config_invalid", "secret_required", "user_not_found"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"POST /api/v1/identity/bindings/{id}/unbind": {ClassPrincipal, auth.RightIdentityManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"identity_not_found"}, "409": {"identity_conflict", "revision_conflict", "provider_disabled"}, "413": {"body_too_large"}, "422": {"validation_failed", "secret_required", "user_not_found"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
@@ -890,6 +902,12 @@ var expected = map[string]struct {
 	}},
 	"GET /api/v1/identity/bindings/{id}/observation": {ClassPrincipal, auth.RightIdentityManage, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"identity_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/identity/forward": {ClassPrincipal, auth.RightIdentityManage, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"PUT /api/v1/identity/forward": {ClassPrincipal, auth.RightIdentityManage, "200", map[string][]string{
+		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"identity_not_found"}, "409": {"identity_conflict", "revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed", "forward_config_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"POST /api/v1/identity/start": {ClassLogin, "", "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"credentials_invalid"}, "403": {"cross_origin_denied"}, "404": {"identity_not_found"}, "409": {"provider_disabled"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "502": {"oidc_unavailable"}, "503": {"draining", "recovering"},

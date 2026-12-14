@@ -23,6 +23,9 @@ type IdentityService interface {
 	UnbindIdentity(ctx context.Context, actor auth.Actor, id int64, in auth.ProviderUnbind) (auth.Binding, error)
 	RelinkIdentity(ctx context.Context, actor auth.Actor, id int64, in auth.ProviderRelink) (auth.Binding, error)
 	ObserveIdentity(ctx context.Context, bindingID int64, limit int) (auth.BindingObservation, error)
+	GetIdentityForward(ctx context.Context) (auth.ForwardConfig, bool, error)
+	ConfigureIdentityForward(ctx context.Context, actor auth.Actor, in auth.ForwardConfigure) (auth.ForwardConfig, error)
+	BindForwardIdentity(ctx context.Context, actor auth.Actor, in auth.ForwardBind) (auth.Binding, error)
 	StartIdentity(ctx context.Context, providerID int64, returnPath string) (authorizationURL, returnCookie string, err error)
 	CompleteIdentity(ctx context.Context, code, state string) (location, setCookie string, err error)
 }
@@ -101,13 +104,17 @@ type IdentityProviderPatchInput struct {
 type IdentityProviderPatchOutput struct{ Body IdentityProvider }
 
 type IdentityBinding struct {
-	ID         int64  `json:"id" minimum:"1"`
-	Revision   int64  `json:"revision" minimum:"1"`
-	UserID     int64  `json:"userId" minimum:"1"`
-	ProviderID *int64 `json:"providerId,omitempty" minimum:"1"`
-	Issuer     string `json:"issuer" minLength:"1" maxLength:"2048"`
-	Subject    string `json:"subject" minLength:"1" maxLength:"255"`
-	Enabled    bool   `json:"enabled"`
+	ID                     int64  `json:"id" minimum:"1"`
+	Revision               int64  `json:"revision" minimum:"1"`
+	UserID                 int64  `json:"userId" minimum:"1"`
+	SourceKind             string `json:"sourceKind" enum:"oidc,forward"`
+	ProviderID             *int64 `json:"providerId,omitempty" minimum:"1"`
+	ProviderConfigRevision *int64 `json:"providerConfigRevision,omitempty" minimum:"1"`
+	ForwardConfigID        *int64 `json:"forwardConfigId,omitempty" minimum:"1"`
+	ForwardConfigRevision  *int64 `json:"forwardConfigRevision,omitempty" minimum:"1"`
+	Issuer                 string `json:"issuer" minLength:"1" maxLength:"2048"`
+	Subject                string `json:"subject" minLength:"1" maxLength:"255"`
+	Enabled                bool   `json:"enabled"`
 }
 type IdentityBindingPage struct {
 	Items []IdentityBinding `json:"items" maxItems:"500" nullable:"false"`
@@ -117,10 +124,11 @@ type IdentityBindingsInput struct {
 }
 type IdentityBindingsOutput struct{ Body IdentityBindingPage }
 type IdentityBindInput struct {
-	RequestID  string `json:"requestId" minLength:"1" maxLength:"128"`
-	ProviderID int64  `json:"providerId" minimum:"1"`
-	UserID     int64  `json:"userId" minimum:"1"`
-	Subject    string `json:"subject" minLength:"1" maxLength:"255"`
+	RequestID       string `json:"requestId" minLength:"1" maxLength:"128"`
+	ProviderID      *int64 `json:"providerId,omitempty" minimum:"1"`
+	ForwardConfigID *int64 `json:"forwardConfigId,omitempty" minimum:"1"`
+	UserID          int64  `json:"userId" minimum:"1"`
+	Subject         string `json:"subject" minLength:"1" maxLength:"255"`
 }
 type IdentityBindBody struct{ Body IdentityBindInput }
 type IdentityBindOutput struct {
@@ -227,13 +235,29 @@ func identityProviderOf(rec auth.ProviderRecord) IdentityProvider {
 }
 
 func identityBindingOf(b auth.Binding) IdentityBinding {
+	kind := b.SourceKind
+	if kind == "" {
+		kind = "oidc"
+	}
 	out := IdentityBinding{
-		ID: b.ID, Revision: b.Revision, UserID: b.UserID, Issuer: b.Issuer,
+		ID: b.ID, Revision: b.Revision, UserID: b.UserID, SourceKind: kind, Issuer: b.Issuer,
 		Subject: b.Subject, Enabled: b.Enabled,
 	}
 	if b.ProviderID > 0 {
 		id := b.ProviderID
 		out.ProviderID = &id
+	}
+	if b.ProviderConfigRevision > 0 {
+		rev := b.ProviderConfigRevision
+		out.ProviderConfigRevision = &rev
+	}
+	if b.ForwardConfigID > 0 {
+		id := b.ForwardConfigID
+		out.ForwardConfigID = &id
+	}
+	if b.ForwardConfigRevision > 0 {
+		rev := b.ForwardConfigRevision
+		out.ForwardConfigRevision = &rev
 	}
 	return out
 }
@@ -293,6 +317,8 @@ func identityProblem(err error) error {
 		return NewProblem(401, "credential_invalid")
 	case errors.Is(err, auth.ErrIdentityUnavailable):
 		return NewProblem(503, "recovering")
+	case err != nil && err.Error() == "forward_config_invalid":
+		return NewProblem(422, "forward_config_invalid")
 	case err != nil && (err.Error() == "secret_required" || err.Error() == "identity_config_invalid"):
 		if err.Error() == "secret_required" {
 			return NewProblem(422, "secret_required")
@@ -437,7 +463,7 @@ func identityOperations(h *handlers) []operation {
 		{
 			op:       huma.Operation{OperationID: "bindIdentity", Method: http.MethodPost, Path: Prefix + "/identity/bindings", Summary: "Bind one provider subject to one account", Tags: []string{"identity"}, DefaultStatus: 201, MaxBodyBytes: nativeJSONBodyBytes},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.bindIdentity) }, class: ClassPrincipal, right: auth.RightIdentityManage,
-			errors: manage,
+			errors: operationErrors(manage, map[int][]string{422: {"forward_config_invalid"}}),
 		},
 		{
 			op:       huma.Operation{OperationID: "unbindIdentity", Method: http.MethodPost, Path: Prefix + "/identity/bindings/{id}/unbind", Summary: "Disable one identity binding", Tags: []string{"identity"}, MaxBodyBytes: nativeJSONBodyBytes},
@@ -518,10 +544,20 @@ func (h *handlers) bindIdentity(ctx context.Context, in *IdentityBindBody) (*Ide
 	if err != nil {
 		return nil, err
 	}
-	binding, err := svc.BindIdentity(ctx, actor, auth.ProviderBind{
-		RequestID: in.Body.RequestID, ProviderID: in.Body.ProviderID,
-		UserID: in.Body.UserID, Subject: in.Body.Subject,
-	})
+	var binding auth.Binding
+	switch {
+	case in.Body.ForwardConfigID != nil && in.Body.ProviderID == nil:
+		binding, err = svc.BindForwardIdentity(ctx, actor, auth.ForwardBind{
+			RequestID: in.Body.RequestID, UserID: in.Body.UserID, Subject: in.Body.Subject,
+		})
+	case in.Body.ProviderID != nil && in.Body.ForwardConfigID == nil:
+		binding, err = svc.BindIdentity(ctx, actor, auth.ProviderBind{
+			RequestID: in.Body.RequestID, ProviderID: *in.Body.ProviderID,
+			UserID: in.Body.UserID, Subject: in.Body.Subject,
+		})
+	default:
+		return nil, NewProblem(422, "validation_failed")
+	}
 	if err != nil {
 		return nil, identityProblem(err)
 	}

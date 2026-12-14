@@ -153,6 +153,24 @@ func (a Actor) Recheck(ctx context.Context, q *storedb.Queries, right string, no
 		}
 		rights = BypassRights()
 		principal = confirmed(&principal, i.InstallID, 0, 0, CredentialLocalBypass, i.RestoreEpoch, cfg.BypassRevision, cfg, rights)
+	case CredentialForward:
+		// The guard validated the peer, headers, binding and a fresh
+		// observation for this request; the recheck re-reads the current
+		// account so a disable or role change fences the next decision.
+		// Streams additionally fence config/binding/observation currency
+		// in Revalidate.
+		row, err := q.GetUser(ctx, a.userID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return Principal{}, ErrSessionInvalid
+		}
+		if err != nil {
+			return Principal{}, err
+		}
+		if row.Disabled != 0 || !now.Before(a.expires) {
+			return Principal{}, ErrSessionInvalid
+		}
+		rights = roleRights(row.Role)
+		principal = confirmed(&principal, i.InstallID, row.ID, row.Revision, CredentialForward, i.RestoreEpoch, a.revision, cfg, rights)
 	default:
 		return Principal{}, ErrSessionInvalid
 	}

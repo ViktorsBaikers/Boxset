@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 )
 
 func diag(state, hardlink, bin string, stable bool) PathReport {
@@ -150,5 +152,141 @@ func baseWithRoot(root string, size int64) AdmissionInput {
 	return AdmissionInput{
 		RootPath: root, SourcePath: "a.mkv", DestinationPath: "b.mkv",
 		SizeBytes: size, RequestedMode: "auto",
+	}
+}
+
+// TestM07TransferReceiptTruth proves the actual-mode label always comes
+// from the producer receipt: a copy receipt is copied-not-linked even when
+// a hardlink was previewed, and a hardlink-only preview whose receipt is a
+// copy is flagged as a fallback violation, never as a link.
+func TestM07TransferReceiptTruth(t *testing.T) {
+	copyResult := fileplace.Result{State: "published", Transfer: &fileplace.TransferReceipt{Mode: fileplace.ModeCopy}}
+	p := Admit(diag("available", "supported", "same_filesystem", true), new(int64(0)), AdmissionInput{HardlinkOnly: true})
+	o := OutcomeFromReceipt(p, copyResult)
+	if o.ActualMode != TransferCopy || o.Label != "copied_not_linked" || o.Reason != "hardlink_only_fallback" || !o.Fallback {
+		t.Fatalf("hardlink-only copy outcome = %+v, want flagged copied-not-linked fallback", o)
+	}
+	auto := Admit(diag("available", "supported", "same_filesystem", true), new(int64(0)), AdmissionInput{})
+	o = OutcomeFromReceipt(auto, fileplace.Result{State: "published", Transfer: &fileplace.TransferReceipt{Mode: TransferHardlink}})
+	if o.ActualMode != TransferHardlink || o.Label != "linked" || o.Fallback {
+		t.Fatalf("hardlink outcome = %+v, want linked without fallback", o)
+	}
+	blocked := OutcomeFromReceipt(auto, fileplace.Result{State: "blocked", Reasons: []fileplace.Reason{{Code: fileplace.ReasonNoSpace}}})
+	if blocked.ActualMode != TransferNone || blocked.Reason != fileplace.ReasonNoSpace {
+		t.Fatalf("blocked outcome = %+v, want no_space refusal", blocked)
+	}
+	// A read-only root admits no mode, however much free space it claims.
+	p = Admit(diag("read_only", "unknown", "unknown", false), new(int64(1<<40)), AdmissionInput{})
+	if p.Mode != TransferNone || p.Reason != "read_only" {
+		t.Fatalf("read-only preview = %+v, want refusal", p)
+	}
+	// An expected digest never matches an evidence-free (empty) digest.
+	p = Admit(PathReport{State: "available", Hardlink: "supported", InodeStable: true}, new(int64(0)), AdmissionInput{ExpectedRootDigest: "digest-1"})
+	if p.Mode != TransferNone || p.Reason != "root_changed" {
+		t.Fatalf("empty-digest preview = %+v, want root_changed refusal", p)
+	}
+}
+
+// TestM07TransferPublish proves the governed publish path: live
+// re-admission immediately before the placement, hardlink admission mapped
+// onto the producer's hardlink mode (no auto copy fallback), copy labelled
+// copied-not-linked, rename through the move branch, and preview refusals
+// (stale root, insufficient current capacity) leaving source and
+// destination untouched.
+func TestM07TransferPublish(t *testing.T) {
+	svc, reg, root, revision := publicationFixture(t)
+	ctx := t.Context()
+	placer := fileplace.NewPlacer(reg, nil)
+	admit := func(src, dst string, size int64) AdmissionInput {
+		return AdmissionInput{RootPath: root, SourcePath: src, DestinationPath: dst, SizeBytes: size, RequestedMode: "auto"}
+	}
+
+	putRooted(t, root, "incoming/link.mkv", "link bytes")
+	in := admit("incoming/link.mkv", "Linked/link.mkv", int64(len("link bytes")))
+	in.HardlinkOnly = true
+	o, err := svc.PublishTransfer(ctx, placer, in, publicationRequest(revision, "incoming/link.mkv", "Linked/link.mkv", "link bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.ActualMode != TransferHardlink || o.Label != "linked" || o.Fallback || o.Result.State != "published" {
+		t.Fatalf("hardlink-only outcome = %+v", o)
+	}
+	if got := rootedBody(t, root, "Linked/link.mkv"); got != "link bytes" {
+		t.Fatalf("linked bytes = %q", got)
+	}
+	if got := rootedBody(t, root, "incoming/link.mkv"); got != "link bytes" {
+		t.Fatalf("hardlink source changed: %q", got)
+	}
+
+	putRooted(t, root, "incoming/copy2.mkv", "copy bytes")
+	in = admit("incoming/copy2.mkv", "Copied/copy2.mkv", int64(len("copy bytes")))
+	in.RequestedMode = "copy"
+	o, err = svc.PublishTransfer(ctx, placer, in, publicationRequest(revision, "incoming/copy2.mkv", "Copied/copy2.mkv", "copy bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.ActualMode != TransferCopy || o.Label != "copied_not_linked" || o.Fallback {
+		t.Fatalf("copy outcome = %+v, want truthful copied-not-linked", o)
+	}
+	if got := rootedBody(t, root, "Copied/copy2.mkv"); got != "copy bytes" {
+		t.Fatalf("copied bytes = %q", got)
+	}
+
+	putRooted(t, root, "incoming/move.mkv", "move bytes")
+	in = admit("incoming/move.mkv", "Moved/move.mkv", int64(len("move bytes")))
+	in.RequestedMode = "rename"
+	moveReq := publicationRequest(revision, "incoming/move.mkv", "Moved/move.mkv", "move bytes")
+	moveReq.WorkKind = fileplace.WorkRename
+	moveReq.Selection = nil
+	fileID := int64(7)
+	moveReq.FileID = &fileID
+	o, err = svc.PublishTransfer(ctx, placer, in, moveReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.ActualMode != TransferRename || o.Fallback {
+		t.Fatalf("rename outcome = %+v, want actual rename", o)
+	}
+	if _, err := os.Stat(filepath.Join(root, "incoming/move.mkv")); !os.IsNotExist(err) {
+		t.Fatalf("rename left source behind: %v", err)
+	}
+	if got := rootedBody(t, root, "Moved/move.mkv"); got != "move bytes" {
+		t.Fatalf("moved bytes = %q", got)
+	}
+
+	// Stale root identity: refused at re-admission, no placement attempted.
+	putRooted(t, root, "incoming/stale.mkv", "stale bytes")
+	in = admit("incoming/stale.mkv", "Stale/stale.mkv", int64(len("stale bytes")))
+	in.ExpectedRootDigest = "stale-digest"
+	o, err = svc.PublishTransfer(ctx, placer, in, publicationRequest(revision, "incoming/stale.mkv", "Stale/stale.mkv", "stale bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.ActualMode != TransferNone || o.Reason != "root_changed" || o.Result.OperationID != 0 {
+		t.Fatalf("stale outcome = %+v, want root_changed refusal with no placement", o)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Stale/stale.mkv")); !os.IsNotExist(err) {
+		t.Fatalf("refused publish created destination: %v", err)
+	}
+
+	// Insufficient current headroom for the copy charge: refused before work.
+	const huge = int64(1) << 62
+	putRooted(t, root, "incoming/huge.mkv", "huge bytes")
+	in = admit("incoming/huge.mkv", "Huge/huge.mkv", huge)
+	in.RequestedMode = "copy"
+	hugeReq := publicationRequest(revision, "incoming/huge.mkv", "Huge/huge.mkv", "huge bytes")
+	hugeReq.SourceIdentity.SizeBytes = huge
+	o, err = svc.PublishTransfer(ctx, placer, in, hugeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.ActualMode != TransferNone || o.Reason != "insufficient_capacity" || o.Result.OperationID != 0 {
+		t.Fatalf("huge outcome = %+v, want insufficient_capacity refusal with no placement", o)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Huge/huge.mkv")); !os.IsNotExist(err) {
+		t.Fatalf("capacity-refused publish created destination: %v", err)
+	}
+	if got := rootedBody(t, root, "incoming/huge.mkv"); got != "huge bytes" {
+		t.Fatalf("source changed on refusal: %q", got)
 	}
 }

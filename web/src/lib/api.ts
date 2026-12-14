@@ -278,6 +278,8 @@ export type IdentityBinding = components['schemas']['IdentityBinding'];
 export type IdentityGroupMapping = components['schemas']['IdentityGroupMapping'];
 export type IdentityBindingObservation = components['schemas']['IdentityBindingObservation'];
 export type IdentityPublicProvider = components['schemas']['IdentityPublicProvider'];
+export type IdentityForward = components['schemas']['IdentityForward'];
+export type IdentityForwardInput = components['schemas']['IdentityForwardInput'];
 export type RequestPage = components['schemas']['RequestPage'];
 
 export async function listUsers(signal?: AbortSignal): Promise<{ items: User[] }> {
@@ -377,7 +379,8 @@ export async function listIdentityBindings(
 
 export async function bindIdentity(input: {
 	requestId: string;
-	providerId: number;
+	providerId?: number;
+	forwardConfigId?: number;
 	userId: number;
 	subject: string;
 }): Promise<IdentityBinding> {
@@ -436,6 +439,30 @@ export async function observeIdentityBinding(
 			params: { path: { id }, query: { limit } },
 			signal
 		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function getIdentityForward(signal?: AbortSignal): Promise<IdentityForward> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/identity/forward', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function configureIdentityForward(
+	input: IdentityForwardInput
+): Promise<IdentityForward> {
+	let result;
+	try {
+		result = await client.PUT('/api/v1/identity/forward', { body: input });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
@@ -3132,6 +3159,70 @@ export async function correctEverydayTransfer(
 	let result;
 	try {
 		result = await client.POST('/api/v1/activity/corrections/transfer', { body });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type EverydayHealthObservation = components['schemas']['EverydayHealthObservation'];
+export type EverydayHealthObservationPage = components['schemas']['EverydayHealthObservationPage'];
+export type EverydayCause = components['schemas']['EverydayCause'];
+export type EverydayCausePage = components['schemas']['EverydayCausePage'];
+export type EverydayCauseWorkPage = components['schemas']['EverydayCauseWorkPage'];
+
+/** List attributable health observations for managers. */
+export async function healthObservations(
+	limit = 50,
+	cursor?: string,
+	signal?: AbortSignal
+): Promise<EverydayHealthObservationPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/health/observations', {
+			params: { query: { limit, ...(cursor ? { cursor } : {}) } },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+/** List verified health causes for managers. */
+export async function healthCauses(
+	limit = 50,
+	cursor?: string,
+	signal?: AbortSignal
+): Promise<EverydayCausePage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/health/causes', {
+			params: { query: { limit, ...(cursor ? { cursor } : {}) } },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+/** List affected work for one verified health cause. */
+export async function healthCauseWork(
+	causeId: string,
+	limit = 50,
+	cursor?: string,
+	signal?: AbortSignal
+): Promise<EverydayCauseWorkPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/health/causes/{id}/work', {
+			params: { path: { id: causeId }, query: { limit, ...(cursor ? { cursor } : {}) } },
+			signal
+		});
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

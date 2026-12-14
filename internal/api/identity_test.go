@@ -68,6 +68,17 @@ func (identityFakeService) ObserveIdentity(context.Context, int64, int) (auth.Bi
 		State: "valid", Latest: &latest, Observations: []auth.Observation{latest},
 	}, nil
 }
+func (identityFakeService) GetIdentityForward(context.Context) (auth.ForwardConfig, bool, error) {
+	return auth.ForwardConfig{}, false, nil
+}
+func (identityFakeService) ConfigureIdentityForward(_ context.Context, _ auth.Actor, in auth.ForwardConfigure) (auth.ForwardConfig, error) {
+	cfg := in.Config
+	cfg.ID, cfg.Revision, cfg.GroupMapRevision = 1, 1, 1
+	return cfg, nil
+}
+func (identityFakeService) BindForwardIdentity(_ context.Context, _ auth.Actor, in auth.ForwardBind) (auth.Binding, error) {
+	return auth.Binding{ID: 4, Revision: 1, UserID: in.UserID, SourceKind: "forward", ForwardConfigID: 1, ForwardConfigRevision: 1, Issuer: "https://auth.example.test", Subject: in.Subject, Enabled: true}, nil
+}
 func (identityFakeService) StartIdentity(context.Context, int64, string) (string, string, error) {
 	return "https://idp.example.test/authorize?state=x", "boxset-oidc-return=abc; Path=/; HttpOnly", nil
 }
@@ -216,5 +227,41 @@ func TestIdentityRelinkAndObserve(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "groups") && strings.Contains(w.Body.String(), "admins") {
 		t.Fatalf("observation leaks group names: %s", w.Body.String())
+	}
+}
+
+const identityForwardBody = `{
+  "requestId":"req-fwd-api","enabled":true,"issuer":"https://auth.example.test",
+  "trustedPeers":["127.0.0.1/32"],"subjectHeader":"X-Forwarded-User",
+  "groupsHeader":"X-Forwarded-Groups","groupsEncoding":"json_array",
+  "groupMappings":[{"group":"family","role":"member"}]
+}`
+
+func TestIdentityForwardAbsentAndConfigure(t *testing.T) {
+	w := identityRequest(t, http.MethodGet, "/identity/forward", "", identityManageRights)
+	if w.Code != 200 {
+		t.Fatalf("get forward status=%d body=%s", w.Code, w.Body.String())
+	}
+	var forward IdentityForward
+	if err := json.Unmarshal(w.Body.Bytes(), &forward); err != nil {
+		t.Fatal(err)
+	}
+	if forward.State != "absent" || forward.Config != nil {
+		t.Fatalf("absent forward = %+v, want no fabricated config", forward)
+	}
+	w = identityRequest(t, http.MethodPut, "/identity/forward", identityForwardBody, identityManageRights)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("configure without providers:manage status=%d body=%s, want 403", w.Code, w.Body.String())
+	}
+	both := []string{auth.RightIdentityManage, auth.RightProvidersManage}
+	w = identityRequest(t, http.MethodPut, "/identity/forward", identityForwardBody, both)
+	if w.Code != 200 {
+		t.Fatalf("configure status=%d body=%s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &forward); err != nil {
+		t.Fatal(err)
+	}
+	if forward.State != "current" || forward.Config == nil || forward.Config.Revision != 1 || forward.Config.Issuer != "https://auth.example.test" {
+		t.Fatalf("saved forward = %+v", forward)
 	}
 }

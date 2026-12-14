@@ -672,6 +672,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/causes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List verified health causes for managers */
+        get: operations["listHealthCauses"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/causes/{id}/work": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List affected work for one verified health cause */
+        get: operations["listHealthCauseWork"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/observations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List attributable health observations for managers */
+        get: operations["listHealthObservations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/identity/bindings": {
         parameters: {
             query?: never;
@@ -751,6 +802,24 @@ export interface paths {
         /** Complete one provider sign-in */
         get: operations["completeIdentity"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/identity/forward": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the configured forward trust */
+        get: operations["getIdentityForward"];
+        /** Configure forward trust */
+        put: operations["configureIdentityForward"];
         post?: never;
         delete?: never;
         options?: never;
@@ -3728,6 +3797,24 @@ export interface components {
             /** Format: int64 */
             collectionRevision: number;
         };
+        EverydayAttentionRemedy: {
+            causeId: string;
+            /** Format: int64 */
+            causeRevision: number;
+            /** Format: int64 */
+            evidenceRevision: number;
+            id: string;
+            kind: string;
+            settingsTarget?: string;
+            state: string;
+        };
+        EverydayAttentionWorkRef: {
+            /** Format: int64 */
+            operationId: number;
+            operationNamespace: string;
+            /** Format: int64 */
+            operationRevision: number;
+        };
         EverydayBlocklistPage: {
             group: string;
             items: components["schemas"]["EverydayBlocklistRow"][] | null;
@@ -3773,6 +3860,41 @@ export interface components {
             /** Format: int64 */
             unknownTotal: number;
             zone: string;
+        };
+        EverydayCause: {
+            /** Format: int64 */
+            affectedCount: number;
+            conditionCode: string;
+            /** Format: int64 */
+            evidenceRevision: number;
+            id: string;
+            /** Format: int64 */
+            observedAt: number;
+            producer: string;
+            resourceId: string;
+            /** Format: int64 */
+            revision: number;
+            verification: string;
+        };
+        EverydayCausePage: {
+            items: components["schemas"]["EverydayCause"][] | null;
+            nextCursor?: string;
+        };
+        EverydayCauseWorkPage: {
+            cause: components["schemas"]["EverydayCause"];
+            items: components["schemas"]["EverydayCauseWorkRow"][] | null;
+            nextCursor?: string;
+        };
+        EverydayCauseWorkRow: {
+            /** Format: int64 */
+            attempts: number;
+            /** Format: int64 */
+            environmentRevision: number;
+            /** Format: int64 */
+            evidenceRevision: number;
+            operation: components["schemas"]["EverydayAttentionWorkRef"];
+            remedy: components["schemas"]["EverydayAttentionRemedy"];
+            state: string;
         };
         EverydayCleanup: {
             /** Format: int64 */
@@ -3867,6 +3989,34 @@ export interface components {
             objectCount: number;
             reason?: string;
             state: string;
+        };
+        EverydayHealthObservation: {
+            /** Format: int64 */
+            attempts: number;
+            cause: components["schemas"]["EverydayCause"];
+            checkId: string;
+            /** Format: int64 */
+            evidenceRevision: number;
+            /** Format: int64 */
+            observedAt?: number;
+            operation: components["schemas"]["EverydayAttentionWorkRef"];
+            producer: string;
+            reasonCode: string;
+            remedies: components["schemas"]["EverydayAttentionRemedy"][] | null;
+            resourceId: string;
+            /** Format: int64 */
+            resourceRevision: number;
+            /** Format: int64 */
+            settingsRevision?: number;
+            settingsTarget?: string;
+            severity?: string;
+            state: string;
+            /** Format: int64 */
+            validUntil?: number;
+        };
+        EverydayHealthObservationPage: {
+            items: components["schemas"]["EverydayHealthObservation"][] | null;
+            nextCursor?: string;
         };
         EverydayHistoryPage: {
             group: string;
@@ -4374,7 +4524,9 @@ export interface components {
         };
         IdentityBindInput: {
             /** Format: int64 */
-            providerId: number;
+            forwardConfigId?: number;
+            /** Format: int64 */
+            providerId?: number;
             requestId: string;
             subject: string;
             /** Format: int64 */
@@ -4383,12 +4535,20 @@ export interface components {
         IdentityBinding: {
             enabled: boolean;
             /** Format: int64 */
+            forwardConfigId?: number;
+            /** Format: int64 */
+            forwardConfigRevision?: number;
+            /** Format: int64 */
             id: number;
             issuer: string;
+            /** Format: int64 */
+            providerConfigRevision?: number;
             /** Format: int64 */
             providerId?: number;
             /** Format: int64 */
             revision: number;
+            /** @enum {string} */
+            sourceKind: "oidc" | "forward";
             subject: string;
             /** Format: int64 */
             userId: number;
@@ -4407,6 +4567,44 @@ export interface components {
         };
         IdentityBindingPage: {
             items: components["schemas"]["IdentityBinding"][];
+        };
+        IdentityForward: {
+            config?: components["schemas"]["IdentityForwardConfig"];
+            /** @enum {string} */
+            state: "absent" | "current";
+        };
+        IdentityForwardConfig: {
+            enabled: boolean;
+            /** Format: int64 */
+            groupMapRevision: number;
+            groupMappings: components["schemas"]["IdentityGroupMapping"][];
+            /** @enum {string} */
+            groupsEncoding: "json_array";
+            groupsHeader: string;
+            /** Format: int64 */
+            id: number;
+            issuer: string;
+            /** Format: int64 */
+            providerId?: number;
+            /** Format: int64 */
+            revision: number;
+            subjectHeader: string;
+            trustedPeers: string[];
+        };
+        IdentityForwardInput: {
+            enabled: boolean;
+            /** Format: int64 */
+            expectedRevision?: number;
+            groupMappings?: components["schemas"]["IdentityGroupMapping"][] | null;
+            /** @enum {string} */
+            groupsEncoding: "json_array";
+            groupsHeader: string;
+            issuer: string;
+            /** Format: int64 */
+            providerId?: number;
+            requestId: string;
+            subjectHeader: string;
+            trustedPeers: string[] | null;
         };
         IdentityGroupMapping: {
             group: string;
@@ -11084,6 +11282,272 @@ export interface operations {
             };
         };
     };
+    listHealthCauses: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EverydayCausePage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listHealthCauseWork: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EverydayCauseWorkPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listHealthObservations: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                producer?: string;
+                resourceId?: string;
+                checkId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EverydayHealthObservationPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listIdentityBindings: {
         parameters: {
             query?: {
@@ -11652,6 +12116,176 @@ export interface operations {
             };
             /** @description Bad Gateway */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getIdentityForward: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdentityForward"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    configureIdentityForward: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IdentityForwardInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdentityForward"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

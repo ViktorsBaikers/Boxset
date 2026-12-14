@@ -50,6 +50,7 @@ type CredentialRef struct {
 	fedProviderID       int64
 	fedGroupMapRevision int64
 	fedValidUntil       time.Time
+	fwConfigRevision    int64 // forward: the config revision the observation was minted under
 }
 
 // SessionRef is the ref of a validated session cookie.
@@ -69,6 +70,19 @@ func SessionRef(s Session) CredentialRef {
 // KeyRef is the ref of a validated API key.
 func KeyRef(s Session) CredentialRef {
 	return CredentialRef{credential: s.Credential, lookup: s.tokenSHA256, user: s.User.ID, revision: s.CredentialRevision, rights: rightsKey(s.Rights), epoch: s.RestoreEpoch}
+}
+
+// ForwardRef is the ref of one validated forward request: the binding,
+// observation and config facts its lease was minted under, so a withdrawal
+// fences the next frame. It carries no header values.
+func forwardRef(s Session, forwardConfigRevision int64) CredentialRef {
+	return CredentialRef{
+		credential: CredentialForward, lookup: s.tokenSHA256, user: s.User.ID,
+		revision: s.CredentialRevision, rights: rightsKey(s.Rights), epoch: s.RestoreEpoch,
+		expires: s.ExpiresAt, fedBindingID: s.fedBindingID, fedBindingRevision: s.fedBindingRevision,
+		fedObservationID: s.fedObservationID, fedGroupMapRevision: s.fedGroupMapRevision,
+		fedValidUntil: s.fedValidUntil, fwConfigRevision: forwardConfigRevision,
+	}
 }
 
 // BypassRef is the ref of the direct-peer grant: the peer the decision matched
@@ -129,6 +143,8 @@ func (r CredentialRef) Valid() bool {
 	switch r.credential {
 	case "cookie", "key":
 		return r.lookup != ""
+	case CredentialForward:
+		return r.fedBindingID > 0 && r.fedObservationID > 0 && r.fwConfigRevision > 0
 	case CredentialLocalBypass:
 		return r.bypasses && r.peer != ""
 	}
@@ -188,6 +204,15 @@ func Revalidate(ctx context.Context, db *store.DB, ref CredentialRef, now time.T
 				return ferr
 			}
 			if fenced {
+				return ErrSessionInvalid
+			}
+		}
+		if ref.credential == CredentialForward {
+			fw, found, ferr := loadForwardConfig(ctx, tx)
+			if ferr != nil {
+				return ferr
+			}
+			if !found || !fw.Enabled || fw.Revision != ref.fwConfigRevision || fw.GroupMapRevision != ref.fedGroupMapRevision {
 				return ErrSessionInvalid
 			}
 		}

@@ -87,7 +87,11 @@ func Admit(report PathReport, free *int64, in AdmissionInput) TransferPreview {
 		p.Reason = "root_unavailable"
 		return p
 	}
-	if in.ExpectedRootDigest != "" && report.RootDigest != "" && in.ExpectedRootDigest != report.RootDigest {
+	if report.State == "read_only" {
+		p.Reason = "read_only"
+		return p
+	}
+	if in.ExpectedRootDigest != "" && in.ExpectedRootDigest != report.RootDigest {
 		p.Reason = "root_changed"
 		return p
 	}
@@ -146,6 +150,101 @@ func Admit(report PathReport, free *int64, in AdmissionInput) TransferPreview {
 		}
 		return gateCopy("copied_not_linked")
 	}
+}
+
+// TransferOutcome is the truth of one governed transfer: the preview it
+// was admitted under, the producer's actual result, and the mode the
+// receipt proves actually ran. A copy that ran where a link or move was
+// previewed is labelled copied-not-linked and flagged as a fallback —
+// never reported as the previewed mode.
+type TransferOutcome struct {
+	Preview    TransferPreview  `json:"preview"`
+	Result     fileplace.Result `json:"result"`
+	ActualMode string           `json:"actualMode"`
+	Label      string           `json:"label,omitempty"`
+	Reason     string           `json:"reason,omitempty"`
+	Fallback   bool             `json:"fallback"`
+}
+
+// OutcomeFromReceipt derives the actual-mode truth from a producer receipt.
+func OutcomeFromReceipt(preview TransferPreview, result fileplace.Result) TransferOutcome {
+	o := TransferOutcome{Preview: preview, Result: result, ActualMode: TransferNone}
+	if result.Transfer == nil {
+		o.Reason = "transfer_blocked"
+		if len(result.Reasons) > 0 {
+			o.Reason = result.Reasons[0].Code
+		}
+		return o
+	}
+	o.ActualMode = result.Transfer.Mode
+	switch result.Transfer.Mode {
+	case fileplace.ModeCopy:
+		o.Label, o.Reason = "copied_not_linked", "copied_not_linked"
+		if preview.HardlinkOnly {
+			o.Reason = "hardlink_only_fallback"
+		}
+	case TransferHardlink:
+		o.Label = "linked"
+	case TransferRename:
+		o.Label = "moved"
+	case "already_in_place":
+		o.Label = "already_in_place"
+	default:
+		o.Label = result.Transfer.Mode
+	}
+	o.Fallback = result.Transfer.Mode != "already_in_place" && preview.Mode != result.Transfer.Mode
+	return o
+}
+
+// PublishTransfer governs one actual transfer: it re-diagnoses the root
+// and re-reads current free space immediately before any effect, maps the
+// admitted mode onto the sole producer without an auto fallback path for
+// link/copy admissions, and reports the receipt's actual mode. A preview
+// refusal (including a changed root or insufficient current headroom)
+// makes no placement attempt, so source and destination stay untouched.
+// Rename admission additionally requires the copy-fallback charge to fit
+// current free space before work starts, since the producer may fall back
+// to a copy inside the placement.
+func (s *Service) PublishTransfer(ctx context.Context, placer *fileplace.Placer, in AdmissionInput, req fileplace.Request) (TransferOutcome, error) {
+	if placer == nil {
+		return TransferOutcome{}, ErrPlacerUnavailable
+	}
+	if req.SourceIdentity.SizeBytes > 0 {
+		in.SizeBytes = req.SourceIdentity.SizeBytes
+	}
+	preview, err := s.PreviewTransfer(ctx, in)
+	if err != nil {
+		return TransferOutcome{}, err
+	}
+	if preview.Mode == TransferNone {
+		return TransferOutcome{Preview: preview, ActualMode: TransferNone, Reason: preview.Reason}, nil
+	}
+	switch preview.Mode {
+	case TransferHardlink:
+		// Never ModeAuto: the producer refuses a failed link instead of
+		// silently copying, so hardlink-only intent cannot downgrade.
+		req.Mode = fileplace.ModeHardlink
+	case TransferCopy:
+		req.Mode = fileplace.ModeCopy
+	case TransferRename:
+		if req.WorkKind != fileplace.WorkRename || !req.CanMoveFiles {
+			return TransferOutcome{Preview: preview, ActualMode: TransferNone, Reason: "rename_not_admitted"}, nil
+		}
+		need := fileplace.RequiredSpace(fileplace.ModeCopy, in.SizeBytes, false)
+		if preview.FreeBytes == nil {
+			return TransferOutcome{Preview: preview, ActualMode: TransferNone, Reason: "capacity_unknown"}, nil
+		}
+		if *preview.FreeBytes < need {
+			return TransferOutcome{Preview: preview, ActualMode: TransferNone, Reason: "insufficient_capacity"}, nil
+		}
+		req.Mode = fileplace.ModeAuto
+	}
+	result, err := placer.Place(ctx, req)
+	outcome := OutcomeFromReceipt(preview, result)
+	if err != nil {
+		return outcome, err
+	}
+	return outcome, nil
 }
 
 // freeBytes reads the filesystem's current free bytes for path, or nil

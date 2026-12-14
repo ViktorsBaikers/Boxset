@@ -303,6 +303,18 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, b *Backend
 		}
 		defer release()
 		r = lookup
+		// Forward trust is decided only when neither compat nor an explicit
+		// key is present: both outrank it in the guard order, and an invalid
+		// explicit key stays terminal ahead of it.
+		var fwdIdentity auth.Session
+		var fwdRef auth.CredentialRef
+		var fwdHandled bool
+		var fwdErr error
+		if b.Identity != nil && len(s.compatRecords(r)) == 0 {
+			if _, explicitKey := r.Header["X-Api-Key"]; !explicitKey {
+				fwdIdentity, fwdRef, fwdHandled, fwdErr = b.Identity.AuthenticateForward(r.Context(), r.RemoteAddr, b.TrustedProxies, r.Header)
+			}
+		}
 		if records := s.compatRecords(r); len(records) > 0 {
 			var ok bool
 			p, r, ref, ok = s.authenticateCompat(w, r, b, records)
@@ -341,6 +353,27 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, b *Backend
 			}
 			ref = auth.KeyRef(identity)
 			r = r.WithContext(auth.WithActor(auth.WithSession(r.Context(), identity), auth.ActorOf(identity)))
+		} else if fwdHandled {
+			if fwdErr != nil {
+				if lookupExpired(w, r) {
+					return p, r, false
+				}
+				status, reason := 500, "internal_error"
+				if errors.Is(fwdErr, auth.ErrSessionInvalid) {
+					status, reason = 401, "credential_invalid"
+				}
+				api.WriteProblem(w, api.NewProblem(status, reason), nil)
+				return p, r, false
+			}
+			fwdIdentity.LocalBypassEnabled = configured
+			var perr error
+			p, perr = auth.SessionPrincipal(fwdIdentity)
+			if perr != nil {
+				api.WriteProblem(w, api.NewProblem(401, "credential_invalid"), nil)
+				return p, r, false
+			}
+			ref = fwdRef
+			r = r.WithContext(auth.WithActor(auth.WithSession(r.Context(), fwdIdentity), auth.ActorOf(fwdIdentity)))
 		} else if cfg, ok := s.CurrentBypass(); ok && bypassGranted(r, cfg) {
 			bypassRef, granted := auth.BypassRef(r.RemoteAddr, cfg)
 			if granted {

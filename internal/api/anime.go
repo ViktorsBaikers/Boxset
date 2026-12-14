@@ -22,7 +22,6 @@ type AnimeService interface {
 	SetAnimeDefaults(ctx context.Context, lib library.LibraryID, d library.AnimeDefaults, expectedRevision int64) (library.AnimeDefaults, error)
 }
 
-
 // AnimeSourceRef is one admitted source revision as the API exposes it.
 type AnimeSourceRef struct {
 	Family        string `json:"family" enum:"anime_offline_database,fribb_anime_lists,anime_lists,thexem,anilist"`

@@ -10,6 +10,7 @@
 		type IdentityBindingObservation
 	} from '../../../lib/api';
 	import IdentityProviders from '../../../lib/settings/IdentityProviders.svelte';
+	import ForwardFields from '../../../lib/identity/ForwardFields.svelte';
 	import Button from '../../../lib/ui/Button.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
@@ -96,6 +97,7 @@
 		<Status tone="fault">{m.identity_denied()}</Status>
 	{:else}
 		<IdentityProviders {editable} />
+		<ForwardFields {editable} />
 		<section class="flex flex-col gap-3" aria-labelledby="identity-admin-title">
 			<h2 id="identity-admin-title" class="text-title text-ink">{m.identity_admin_title()}</h2>
 			<p class="text-body text-ink-muted">{m.identity_admin_intro()}</p>

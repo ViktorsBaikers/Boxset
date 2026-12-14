@@ -166,8 +166,9 @@ func providerRecordOf(row storedb.IdentityProvider) (ProviderRecord, error) {
 
 func bindingOf(row storedb.IdentityBinding) Binding {
 	return Binding{
-		ID: row.ID, Revision: row.Revision, UserID: row.UserID,
+		ID: row.ID, Revision: row.Revision, UserID: row.UserID, SourceKind: row.SourceKind,
 		ProviderID: row.ProviderID.Int64, ProviderConfigRevision: row.ProviderConfigRevision.Int64,
+		ForwardConfigID: row.ForwardConfigID.Int64, ForwardConfigRevision: row.ForwardConfigRevision.Int64,
 		Issuer: row.Issuer, Subject: row.Subject, Enabled: row.Enabled == 1,
 		CreatedAt: time.Unix(row.CreatedAt, 0).UTC(),
 	}

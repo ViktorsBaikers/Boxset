@@ -2,6 +2,7 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { session } from '../../lib/api';
 	import Recovery from '../../lib/everyday/recovery.svelte';
+	import Attention from '../../lib/everyday/attention.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
 	const current = createQuery(() => ({
@@ -43,5 +44,5 @@
 {:else if scope}
 	<Recovery {...scope} />
 {:else}
-	<p>{m.recovery_no_scope()}</p>
+	<Attention />
 {/if}

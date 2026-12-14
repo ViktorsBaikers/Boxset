@@ -260,13 +260,18 @@ func EffectiveRole(localRole, mappedRole string) string {
 }
 
 // Binding is one explicit link between an exact issuer+subject pair and one
-// existing local account. Sign-in never creates one.
+// existing local account. Sign-in never creates one. SourceKind is "oidc"
+// (ProviderID/ProviderConfigRevision set) or "forward" (ForwardConfigID/
+// ForwardConfigRevision set, no provider fields).
 type Binding struct {
 	ID                     int64
 	Revision               int64
 	UserID                 int64
+	SourceKind             string
 	ProviderID             int64
 	ProviderConfigRevision int64
+	ForwardConfigID        int64
+	ForwardConfigRevision  int64
 	Issuer                 string
 	Subject                string
 	Enabled                bool
@@ -382,6 +387,8 @@ type Observation struct {
 	BindingRevision        int64
 	GroupMapRevision       int64
 	ProviderConfigRevision int64
+	ForwardConfigID        int64
+	ForwardConfigRevision  int64
 	ObservedAt             time.Time
 	ValidUntil             time.Time
 	MappedRole             string
@@ -412,6 +419,12 @@ func observationOf(row storedb.IdentityObservation) Observation {
 	}
 	if row.ProviderConfigRevision.Valid {
 		o.ProviderConfigRevision = row.ProviderConfigRevision.Int64
+	}
+	if row.ForwardConfigID.Valid {
+		o.ForwardConfigID = row.ForwardConfigID.Int64
+	}
+	if row.ForwardConfigRevision.Valid {
+		o.ForwardConfigRevision = row.ForwardConfigRevision.Int64
 	}
 	if row.MappedRole.Valid {
 		o.MappedRole = row.MappedRole.String
@@ -478,7 +491,7 @@ func (s *IdentityStore) Relink(ctx context.Context, actor Actor, id int64, in Pr
 		if currentRow.Revision != in.ExpectedRevision {
 			return &RevisionConflict{CurrentRevision: currentRow.Revision}
 		}
-		if currentRow.SourceKind != "oidc" || !currentRow.ProviderID.Valid {
+		if currentRow.SourceKind != "oidc" && currentRow.SourceKind != "forward" {
 			return ErrIdentityConflict
 		}
 		if currentRow.Enabled == 1 && currentRow.UserID == in.UserID {
@@ -494,18 +507,35 @@ func (s *IdentityStore) Relink(ctx context.Context, actor Actor, id int64, in Pr
 		if target.Disabled != 0 {
 			return ErrIdentityConflict
 		}
-		provider, err := q.GetIdentityProvider(ctx, currentRow.ProviderID.Int64)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrIdentityNotFound
-		}
-		if err != nil {
-			return err
+		providerRevision := currentRow.ProviderConfigRevision
+		forwardRevision := currentRow.ForwardConfigRevision
+		if currentRow.SourceKind == "oidc" {
+			if !currentRow.ProviderID.Valid {
+				return ErrIdentityConflict
+			}
+			provider, err := q.GetIdentityProvider(ctx, currentRow.ProviderID.Int64)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrIdentityNotFound
+			}
+			if err != nil {
+				return err
+			}
+			providerRevision = sql.NullInt64{Int64: provider.Revision, Valid: true}
+		} else {
+			cfg, found, err := loadForwardConfig(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return ErrIdentityNotFound
+			}
+			forwardRevision = sql.NullInt64{Int64: cfg.Revision, Valid: true}
 		}
 		row, err := q.CASIdentityBinding(ctx, storedb.CASIdentityBindingParams{
 			Revision: in.ExpectedRevision + 1, UserID: in.UserID, SourceKind: currentRow.SourceKind,
 			ProviderID:             currentRow.ProviderID,
-			ProviderConfigRevision: sql.NullInt64{Int64: provider.Revision, Valid: true},
-			ForwardConfigID:        currentRow.ForwardConfigID, ForwardConfigRevision: currentRow.ForwardConfigRevision,
+			ProviderConfigRevision: providerRevision,
+			ForwardConfigID:        currentRow.ForwardConfigID, ForwardConfigRevision: forwardRevision,
 			Issuer: currentRow.Issuer, Subject: currentRow.Subject, Enabled: 1,
 			ID: id, ExpectedRevision: in.ExpectedRevision,
 		})
@@ -568,6 +598,21 @@ func (s *IdentityStore) Observe(ctx context.Context, bindingID int64, limit int)
 				groupMapRevision = provider.GroupMapRevision
 			}
 		}
+		var forwardGroupMapRevision int64
+		var forwardRevision int64
+		var haveForward bool
+		if row.SourceKind == "forward" {
+			cfg, found, ferr := loadForwardConfig(ctx, tx)
+			if ferr != nil {
+				return ferr
+			}
+			if found {
+				haveForward = true
+				out.ProviderEnabled = cfg.Enabled
+				forwardGroupMapRevision = cfg.GroupMapRevision
+				forwardRevision = cfg.Revision
+			}
+		}
 		rows, err := q.ListIdentityObservationsByBinding(ctx, storedb.ListIdentityObservationsByBindingParams{BindingID: bindingID, Limit: int64(limit)})
 		if err != nil {
 			return err
@@ -598,6 +643,8 @@ func (s *IdentityStore) Observe(ctx context.Context, bindingID int64, limit int)
 			case haveProvider && latest.GroupMapRevision != groupMapRevision:
 				out.State = "unavailable"
 			case !out.ProviderEnabled && row.SourceKind == "oidc":
+				out.State = "unavailable"
+			case row.SourceKind == "forward" && (!haveForward || !out.ProviderEnabled || latest.ForwardConfigRevision != forwardRevision || latest.GroupMapRevision != forwardGroupMapRevision):
 				out.State = "unavailable"
 			default:
 				out.State = "valid"

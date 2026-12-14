@@ -3336,3 +3336,33 @@ func (s *Server) ObserveIdentity(ctx context.Context, bindingID int64, limit int
 	}
 	return store.Observe(ctx, bindingID, limit)
 }
+
+// GetIdentityForward reads the saved forward-trust row, if one exists.
+func (s *Server) GetIdentityForward(ctx context.Context) (auth.ForwardConfig, bool, error) {
+	store, err := s.identityStore()
+	if err != nil {
+		return auth.ForwardConfig{}, false, err
+	}
+	return store.GetForwardConfig(ctx)
+}
+
+// ConfigureIdentityForward saves the forward-trust row through the same
+// identity writer the providers use.
+func (s *Server) ConfigureIdentityForward(ctx context.Context, actor auth.Actor, in auth.ForwardConfigure) (auth.ForwardConfig, error) {
+	store, err := s.identityStore()
+	if err != nil {
+		return auth.ForwardConfig{}, err
+	}
+	cfg, _, err := store.ConfigureForward(ctx, actor, in, s)
+	return cfg, err
+}
+
+// BindForwardIdentity creates one explicit forward-only binding.
+func (s *Server) BindForwardIdentity(ctx context.Context, actor auth.Actor, in auth.ForwardBind) (auth.Binding, error) {
+	store, err := s.identityStore()
+	if err != nil {
+		return auth.Binding{}, err
+	}
+	binding, _, err := store.BindForward(ctx, actor, in, s)
+	return binding, err
+}

@@ -81,7 +81,6 @@ func (s SourceRef) validate() error {
 	return nil
 }
 
-
 // SourceKey is the stored identity of one admitted source revision.
 type SourceKey struct {
 	Family        string

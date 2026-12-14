@@ -255,6 +255,9 @@ func register(a huma.API, o operation) Route {
 	if o.op.Method == http.MethodPatch {
 		doc = item.Patch
 	}
+	if o.op.Method == http.MethodPut {
+		doc = item.Put
+	}
 	for status, resp := range doc.Responses {
 		n, err := strconv.Atoi(status)
 		if err != nil || n < 400 {
@@ -313,9 +316,11 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, everydayMatchingOperations(h)...)
 	ops = append(ops, everydayTransferOperations(h)...)
 	ops = append(ops, everydayObservedOperations(h)...)
+	ops = append(ops, everydayAttentionOperations(h)...)
 	ops = append(ops, compatKeyOperations(h)...)
 	ops = append(ops, calendarFeedOperations(h)...)
 	ops = append(ops, identityOperations(h)...)
+	ops = append(ops, forwardOperations(h)...)
 	ops = append(ops, animeOperations(h)...)
 	return ops
 }

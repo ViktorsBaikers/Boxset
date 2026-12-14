@@ -11,6 +11,7 @@
 	import Blocklist from '../../lib/activity/blocklist.svelte';
 	import History from '../../lib/activity/history.svelte';
 	import Queue from '../../lib/activity/queue.svelte';
+	import Observed from '../../lib/everyday/observed.svelte';
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
@@ -158,5 +159,6 @@
 			loading={blocklist.isPending}
 			onretry={retry}
 		/>
+		<Observed />
 	{/if}
 </main>
