@@ -290,7 +290,7 @@ func apiKey(args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
 		return exitUsage
 	}
-	if args[0] == "create" && (username == "" || name == "" || (scope != "read" && scope != "write" && scope != "admin")) {
+	if args[0] == "create" && (username == "" || name == "" || (scope != "read" && scope != "write" && scope != "indexer-admin" && scope != "admin")) {
 		return exitUsage
 	}
 	if args[0] == "revoke" && id < 1 {

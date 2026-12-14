@@ -3,6 +3,7 @@ package files
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -146,6 +147,89 @@ func TestM07BinExclusion(t *testing.T) {
 		}
 		if excluded, known := svc.Excludes(scope, "anything.mkv"); excluded || known {
 			t.Fatalf("unavailable scope excluded=%v known=%v", excluded, known)
+		}
+	})
+
+	t.Run("renamed bin keeps captured identity, recreated stranger does not inherit scope", func(t *testing.T) {
+		scope, err := svc.ResolveBinScope(ctx, BinScopeInput{RootPath: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if scope.BinInode == 0 {
+			t.Fatalf("scope captured no bin identity: %+v", scope)
+		}
+		if err := os.Rename(filepath.Join(root, ".boxset-recycle"), filepath.Join(root, "vault2")); err != nil {
+			t.Fatal(err)
+		}
+		mk(".boxset-recycle/stranger.mkv")
+		if excluded, known := svc.Excludes(scope, "vault2/kept.mkv"); !excluded || !known {
+			t.Fatalf("renamed bin member excluded=%v known=%v, want captured-identity exclusion", excluded, known)
+		}
+		if excluded, _ := svc.Excludes(scope, ".boxset-recycle/stranger.mkv"); excluded {
+			t.Fatal("recreated same-named stranger inherited the captured bin scope")
+		}
+		// Restore the arrangement later subtests/tests in this func rely on.
+		if err := os.RemoveAll(filepath.Join(root, ".boxset-recycle")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(root, "vault2"), filepath.Join(root, ".boxset-recycle")); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("nested bin escaping the root through a symlink is unknown", func(t *testing.T) {
+		outside := filepath.Join(dir, "outside-bin")
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "kept.mkv"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "esclink")); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Remove(filepath.Join(root, "esclink")) }()
+		scope, err := svc.ResolveBinScope(ctx, BinScopeInput{RootPath: root, NestedBinRel: "esclink"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if scope.State != "unknown" || scope.Reason != "nested_outside_root" {
+			t.Fatalf("escaping nested scope = %+v, want unknown/nested_outside_root", scope)
+		}
+		if excluded, known := svc.Excludes(scope, "esclink/kept.mkv"); excluded || known {
+			t.Fatalf("escaping nested scope claimed excluded=%v known=%v", excluded, known)
+		}
+	})
+
+	t.Run("central bin on another filesystem warns", func(t *testing.T) {
+		shmRoot, err := os.Stat("/dev/shm")
+		if err != nil || !shmRoot.IsDir() {
+			t.Skip("/dev/shm unavailable")
+		}
+		deviceOf := func(info os.FileInfo) uint64 {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+				return uint64(st.Dev)
+			}
+			return 0
+		}
+		rootInfo, err := os.Stat(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if deviceOf(shmRoot) == 0 || deviceOf(shmRoot) == deviceOf(rootInfo) {
+			t.Skip("/dev/shm shares the root device here")
+		}
+		central, err := os.MkdirTemp("/dev/shm", "boxset-bin-scope-*")
+		if err != nil {
+			t.Skipf("/dev/shm not writable here: %v", err)
+		}
+		defer func() { _ = os.RemoveAll(central) }()
+		scope, err := svc.ResolveBinScope(ctx, BinScopeInput{RootPath: root, CentralBinPath: central})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if scope.Mode != BinCentral || scope.State != "resolved" || scope.SameFilesystem || !scope.CrossFilesystemWarning {
+			t.Fatalf("cross-filesystem central scope = %+v, want resolved + warning", scope)
 		}
 	})
 }

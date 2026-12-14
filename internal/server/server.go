@@ -503,6 +503,80 @@ func (s *Server) CreateAccount(ctx context.Context, actor auth.Actor, in auth.Ac
 	return res, err
 }
 
+// ListKeyMetadata is the key-metadata list delegate. The auth layer
+// rechecks keys:manage inside the read snapshot; metadata carries no
+// token or verifier material.
+func (s *Server) ListKeyMetadata(ctx context.Context, actor auth.Actor, q auth.KeyQuery) ([]auth.KeyMetadata, error) {
+	b := s.backend.Load()
+	if b == nil || b.Keys == nil {
+		return nil, errors.New("server: not attached")
+	}
+	return b.Keys.ListMetadata(ctx, actor, s, q)
+}
+
+// UpdateKeyMetadata is the key-metadata patch delegate. A committed
+// scope change fences the owner's streams so a live frame cannot keep
+// painting the old effective rights.
+func (s *Server) UpdateKeyMetadata(ctx context.Context, actor auth.Actor, id int64, patch auth.KeyPatch) (auth.KeyMetadata, error) {
+	b := s.backend.Load()
+	if b == nil || b.Keys == nil {
+		return auth.KeyMetadata{}, errors.New("server: not attached")
+	}
+	m, err := b.Keys.UpdateMetadata(ctx, actor, id, patch, s)
+	if err == nil && b.Hub != nil {
+		b.Hub.PrincipalChanged(m.UserID)
+	}
+	if b.Log != nil {
+		result, reason := "edited", "none"
+		if err != nil {
+			result, reason = "refused", keyAuditReason(err)
+		}
+		b.Log.Info("key edit", "credential", actor.Credential(), "action", "key.update", "result", result, "reason", reason)
+	}
+	return m, err
+}
+
+// RevokeKeyAuthorized is the key-revoke delegate. The verifier leaves
+// runtime memory inside the auth layer after commit; the owner's
+// streams close here so a held frame cannot outlive the revocation.
+func (s *Server) RevokeKeyAuthorized(ctx context.Context, actor auth.Actor, id int64, in auth.KeyRevoke) (auth.KeyMetadata, error) {
+	b := s.backend.Load()
+	if b == nil || b.Keys == nil {
+		return auth.KeyMetadata{}, errors.New("server: not attached")
+	}
+	m, err := b.Keys.RevokeAuthorized(ctx, actor, id, in, s)
+	if err == nil && b.Hub != nil {
+		b.Hub.PrincipalChanged(m.UserID)
+	}
+	if b.Log != nil {
+		result, reason := "revoked", "none"
+		if err != nil {
+			result, reason = "refused", keyAuditReason(err)
+		}
+		b.Log.Info("key revoke", "credential", actor.Credential(), "action", "key.revoke", "result", result, "reason", reason)
+	}
+	return m, err
+}
+
+func keyAuditReason(err error) string {
+	var conflict *auth.RevisionConflict
+	switch {
+	case err == nil:
+		return "none"
+	case errors.As(err, &conflict):
+		return "revision_conflict"
+	case errors.Is(err, auth.ErrKeyNotFound):
+		return "key_not_found"
+	case errors.Is(err, auth.ErrForbidden):
+		return "forbidden"
+	case errors.Is(err, auth.ErrSessionInvalid):
+		return "credential_invalid"
+	case errors.Is(err, auth.ErrKeyInput):
+		return "validation_failed"
+	default:
+		return "internal_error"
+	}
+}
 func (s *Server) requests() (*requests.Service, error) {
 	b := s.backend.Load()
 	if b == nil || b.Requests == nil {

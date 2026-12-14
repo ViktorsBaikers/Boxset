@@ -8,6 +8,7 @@
 	import Button from '../lib/ui/Button.svelte';
 	import Updates from '../lib/operations/Updates.svelte';
 	import Status from '../lib/ui/Status.svelte';
+	import Home from '../lib/everyday/home.svelte';
 	import { m } from '../../.svelte-kit/paraglide/messages.js';
 
 	let online = $state(navigator.onLine);
@@ -139,6 +140,7 @@
 			>
 		{/if}
 		<Updates canCheck={Boolean(current.data.session.user)} />
+		<Home canManage={(current.data.session.rights ?? []).includes('library:manage')} />
 		{#if bypassOnly}
 			<a class="text-control text-ink underline" href={resolve('/sign-in')}>{m.session_sign_in()}</a
 			>

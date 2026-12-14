@@ -54,6 +54,7 @@ type BinScope struct {
 	BinExists              bool            `json:"binExists"`
 	RootDevice             uint64          `json:"rootDevice,omitempty"`
 	BinDevice              uint64          `json:"binDevice,omitempty"`
+	BinInode               uint64          `json:"binInode,omitempty"`
 	SameFilesystem         bool            `json:"sameFilesystem"`
 	CrossFilesystemWarning bool            `json:"crossFilesystemWarning"`
 	RootDigest             string          `json:"rootDigest,omitempty"`
@@ -145,10 +146,18 @@ func (s *Service) ResolveBinScope(_ context.Context, in BinScopeInput) (BinScope
 		scope.State = "unknown"
 		return scope, nil
 	}
+	if scope.Mode == BinNested && !withinRoot(in.RootPath, binPath) {
+		// A nested bin is rooted inside the media root by definition: a
+		// symlink component that physically escapes the root is not a
+		// nested route, and its scope is not guessed.
+		scope.Reason = "nested_outside_root"
+		return scope, nil
+	}
 	scope.BinExists = true
 	scope.State = "resolved"
 	if st, ok := binInfo.Sys().(*syscall.Stat_t); ok {
 		scope.BinDevice = uint64(st.Dev)
+		scope.BinInode = uint64(st.Ino)
 	}
 	scope.SameFilesystem = scope.BinDevice == scope.RootDevice && scope.RootDevice != 0
 	scope.CrossFilesystemWarning = scope.BinDevice != 0 && scope.RootDevice != 0 && !scope.SameFilesystem
@@ -169,6 +178,27 @@ func (s *Service) Excludes(scope BinScope, candidate string) (excluded bool, kno
 		abs = filepath.Join(scope.RootPath, filepath.FromSlash(abs))
 	}
 	abs = filepath.Clean(abs)
+
+	// Captured identity decides whenever resolution saw the bin itself:
+	// a renamed bin still matches (its own inode appears among the
+	// candidate's ancestors), and a stranger recreated at the old path
+	// does not inherit the scope. The bin path is never re-stat'd here.
+	if scope.BinInode != 0 && scope.BinDevice != 0 {
+		for p := abs; ; {
+			if info, err := os.Stat(p); err == nil {
+				if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil &&
+					uint64(st.Dev) == scope.BinDevice && uint64(st.Ino) == scope.BinInode {
+					return true, true
+				}
+			}
+			parent := filepath.Dir(p)
+			if parent == p {
+				break
+			}
+			p = parent
+		}
+		return false, true
+	}
 
 	// Lexical ancestry inside the root is identity-exact for in-root bins
 	// (default/nested): the bin's relative path is the scope.
@@ -198,4 +228,19 @@ func (s *Service) Excludes(scope BinScope, candidate string) (excluded bool, kno
 		p = parent
 	}
 	return false, true
+}
+
+// withinRoot reports whether path physically resolves inside root,
+// following every symlink component on both sides.
+func withinRoot(root, path string) bool {
+	rootResolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	pathResolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(rootResolved, pathResolved)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

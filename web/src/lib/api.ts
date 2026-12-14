@@ -304,6 +304,56 @@ export async function createAccount(input: UserCreate): Promise<User> {
 	throw failure(result.response, result.error);
 }
 
+export type KeyMetadata = components['schemas']['KeyMetadata'];
+export type KeyPatch = components['schemas']['KeyPatch'];
+export type KeyRevoke = components['schemas']['KeyRevoke'];
+
+export async function listKeyMetadata(
+	limit = 50,
+	cursor?: string,
+	signal?: AbortSignal
+): Promise<{ items: KeyMetadata[]; nextCursor?: string }> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/keys', {
+			params: { query: { limit, cursor } },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function patchKeyMetadata(id: number, input: KeyPatch): Promise<KeyMetadata> {
+	let result;
+	try {
+		result = await client.PATCH('/api/v1/keys/{id}', {
+			params: { path: { id } },
+			body: input
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function revokeKey(id: number, input: KeyRevoke): Promise<KeyMetadata> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/keys/{id}/revoke', {
+			params: { path: { id } },
+			body: input
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export async function listIdentityProviders(
 	signal?: AbortSignal
 ): Promise<{ items: IdentityProvider[] }> {
@@ -3221,6 +3271,28 @@ export async function healthCauseWork(
 	try {
 		result = await client.GET('/api/v1/health/causes/{id}/work', {
 			params: { path: { id: causeId }, query: { limit, ...(cursor ? { cursor } : {}) } },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type EverydayHomePage = components['schemas']['EverydayHomePage'];
+export type EverydayHomeSection = NonNullable<EverydayHomePage['sections']>[number];
+
+/** Read the five public Home sections. Language and zone bind the read; the response is never enriched with administrative facts. */
+export async function getEverydayHome(
+	language: string,
+	zone: string,
+	signal?: AbortSignal
+): Promise<EverydayHomePage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/home', {
+			params: { query: { language, zone } },
 			signal
 		});
 	} catch {

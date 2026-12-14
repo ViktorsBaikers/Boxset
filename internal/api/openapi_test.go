@@ -511,6 +511,10 @@ var expected = map[string]struct {
 		"400": {"secret_in_url", "body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"404": {"resource_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"GET /api/v1/home": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url", "body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"resource_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering", "dependency_unavailable"},
+	}},
 	"GET /api/v1/activity/recoveries": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
@@ -917,6 +921,15 @@ var expected = map[string]struct {
 	}},
 	"GET /api/v1/identity/providers/public": {ClassLogin, "", "200", map[string][]string{
 		"400": {"secret_in_url"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/keys": {ClassPrincipal, auth.RightKeysManage, "200", map[string][]string{
+		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"key_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"recovering"},
+	}},
+	"PATCH /api/v1/keys/{id}": {ClassPrincipal, auth.RightKeysManage, "200", map[string][]string{
+		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"key_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"recovering"},
+	}},
+	"POST /api/v1/keys/{id}/revoke": {ClassPrincipal, auth.RightKeysManage, "200", map[string][]string{
+		"400": {"body_invalid", "cursor_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"key_not_found"}, "409": {"revision_conflict"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"recovering"},
 	}},
 }
 

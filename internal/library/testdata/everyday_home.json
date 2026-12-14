@@ -1,0 +1,10 @@
+{
+  "lifecycle_pairs": [
+    {"state": "starting", "condition": "initialization_unavailable"},
+    {"state": "recovering", "condition": "recovery_pending"},
+    {"state": "ready", "condition": "none"},
+    {"state": "draining", "condition": "draining"}
+  ],
+  "section_order": ["attention", "active", "next", "recent", "health"],
+  "max_total_items": 50
+}
