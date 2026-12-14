@@ -964,6 +964,9 @@ var expected = map[string]struct {
 	"GET /api/v1/onboarding": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "500": {"internal_error"}, "503": {"draining", "recovering", "owner_unavailable"},
 	}},
+	"GET /api/v1/onboarding/routes/{rootId}": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"root_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering", "owner_unavailable"},
+	}},
 	"POST /api/v1/onboarding/steps/{step}/transition": {ClassPrincipal, auth.RightSystemRecover, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "409": {"progress_conflict", "request_conflict", "operation_pending"}, "422": {"validation_failed", "step_receipt_invalid"}, "500": {"internal_error"}, "503": {"draining", "recovering", "owner_unavailable"},
 	}},

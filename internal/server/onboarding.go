@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/onboarding"
 )
 
@@ -19,4 +21,21 @@ func (s *Server) OnboardingProgress(_ context.Context, _ auth.Actor) (onboarding
 
 func (s *Server) OnboardingTransition(_ context.Context, _ auth.Actor, _ onboarding.Step, _ onboarding.Transition) (onboarding.Snapshot, error) {
 	return onboarding.Snapshot{}, fmt.Errorf("%w: durable progress migration not yet applied", onboarding.ErrUnavailable)
+}
+
+// ReadOnboardingRoute projects one exact configured root's cached
+// producer observation. It resolves the root id exactly (no prefix or
+// longest-prefix guess), never probes, and never returns the raw path:
+// an unobserved or changed root reads unknown/stale, not success.
+func (s *Server) ReadOnboardingRoute(_ context.Context, _ auth.Actor, rootID string) (onboarding.RouteCapability, error) {
+	b := s.backend.Load()
+	if b == nil || b.Roots == nil {
+		return onboarding.RouteCapability{}, fmt.Errorf("%w: route registry not composed", onboarding.ErrUnavailable)
+	}
+	_, revision, ok := b.Roots.Lookup(fileplace.RootID(rootID))
+	if !ok {
+		return onboarding.RouteCapability{}, onboarding.ErrRouteNotFound
+	}
+	obs, observed := b.Roots.Observation(fileplace.RootID(rootID))
+	return onboarding.ProjectRoute(obs, observed, revision, time.Now().UTC()), nil
 }

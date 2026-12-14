@@ -3,7 +3,12 @@
 import type { InfiniteData } from '@tanstack/svelte-query';
 import * as v from 'valibot';
 import type { components, paths } from '../api.gen';
-import { libraryTitles, getLibrarySelectionPreview, getLibrarySelectionReceipt } from './../api';
+import {
+	libraryTitles,
+	getLibrarySelectionPreview,
+	getLibrarySelectionReceipt,
+	onboardingRoute
+} from './../api';
 
 export type KeysetPage<T> = {
 	items: T[];
@@ -164,6 +169,40 @@ export function libraryQueryOptions(scope: LibraryQueryScope, query: LibraryQuer
 		networkMode: 'always' as const,
 		retry: false,
 		gcTime: 24 * 60 * 60 * 1000,
+		staleTime: 0
+	};
+}
+
+/** The current m14-route namespace key: scope-bound, one exact root id.
+ * A different subject, base, restore epoch or permission revision is a
+ * different key, so a held route result can never paint for another
+ * identity. The key never carries a credential. */
+export function onboardingRouteQueryKey(
+	scope: LibraryQueryScope,
+	rootId: string
+): readonly unknown[] {
+	return [
+		'm14-route',
+		scope.installId,
+		scope.base,
+		scope.credential,
+		scope.userId,
+		scope.restoreEpoch,
+		scope.permissionKey,
+		scope.cacheSchema,
+		scope.buildCompatibility,
+		rootId
+	] as const;
+}
+
+/** The sole query options for one onboarding route read. */
+export function onboardingRouteOptions(scope: LibraryQueryScope, rootId: string) {
+	return {
+		queryKey: onboardingRouteQueryKey(scope, rootId),
+		queryFn: ({ signal }: { signal?: AbortSignal }) => onboardingRoute(rootId, signal),
+		networkMode: 'always' as const,
+		retry: false,
+		gcTime: 0,
 		staleTime: 0
 	};
 }

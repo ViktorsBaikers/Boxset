@@ -15,7 +15,9 @@ import {
 	librarySelectionPreviewOptions,
 	librarySelectionReceiptOptions,
 	everydaySearchQueryKey,
-	normalizeSearchTerm
+	normalizeSearchTerm,
+	onboardingRouteQueryKey,
+	onboardingRouteOptions
 } from './query';
 
 test('nextAfter follows the last id and keeps the cursor on an empty page', () => {
@@ -102,6 +104,22 @@ test('the library options return the same server cursor and stop when absent', (
 		cursor: 'next'
 	});
 	expect(options.getNextPageParam(page())).toBeUndefined();
+});
+
+test('the m14-route key binds scope and exact root, never a credential', () => {
+	const base = onboardingRouteQueryKey(scope, 'media');
+	expect(base[0]).toBe('m14-route');
+	expect(onboardingRouteQueryKey(scope, 'media')).toEqual(base);
+	expect(onboardingRouteQueryKey(scope, 'media2')).not.toEqual(base);
+	expect(onboardingRouteQueryKey({ ...scope, userId: 8 }, 'media')).not.toEqual(base);
+	expect(onboardingRouteQueryKey({ ...scope, restoreEpoch: 3 }, 'media')).not.toEqual(base);
+	expect(onboardingRouteQueryKey({ ...scope, permissionKey: 'b'.repeat(64) }, 'media')).not.toEqual(
+		base
+	);
+	expect(onboardingRouteQueryKey({ ...scope, base: '/nested' }, 'media')).not.toEqual(base);
+	const options = onboardingRouteOptions(scope, 'media');
+	expect(options.queryKey).toEqual(base);
+	expect(options.gcTime).toBe(0);
 });
 
 test('page validation refuses a repaired name and an invalid shape', () => {

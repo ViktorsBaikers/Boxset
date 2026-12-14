@@ -19,6 +19,18 @@ type onboardingFake struct {
 	gotStep  onboarding.Step
 	gotTrans onboarding.Transition
 	transErr error
+	route    onboarding.RouteCapability
+	routeErr error
+}
+
+func (f *onboardingFake) ReadOnboardingRoute(_ context.Context, _ auth.Actor, rootID string) (onboarding.RouteCapability, error) {
+	if f.routeErr != nil {
+		return onboarding.RouteCapability{}, f.routeErr
+	}
+	if rootID != "media" {
+		return onboarding.RouteCapability{}, onboarding.ErrRouteNotFound
+	}
+	return f.route, nil
 }
 
 func (f *onboardingFake) OnboardingProgress(context.Context, auth.Actor) (onboarding.Snapshot, error) {
@@ -140,6 +152,66 @@ func TestOnboardingAPI(t *testing.T) {
 	_ = json.Unmarshal(w5.Body.Bytes(), &prob)
 	if w5.Code != http.StatusServiceUnavailable || prob.Code != "owner_unavailable" {
 		t.Fatalf("absent service = %d %q body=%s", w5.Code, prob.Code, w5.Body.String())
+	}
+}
+
+func TestOnboardingRouteAPI(t *testing.T) {
+	route := onboarding.RouteCapability{
+		RootID: "media", Revision: 3, ObservedRevision: 3, State: "read_only",
+		Capability: onboarding.CapabilityPartial, Writable: false,
+		Hardlink: "unknown", BinRename: "unknown", Case: "unknown", Normalize: "unknown",
+		Reasons: []onboarding.Reason{{Code: "route_read_only"}},
+	}
+	fake := &onboardingFake{route: route}
+	mux, ctx := onboardingServer(t, fake, auth.RightStatusRead)
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/onboarding/routes/media", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("route status = %d cache=%q body=%s", w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "rootPath") {
+		t.Fatalf("route leaks a filesystem path: %s", w.Body.String())
+	}
+	var dto OnboardingRouteDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto.RootID != "media" || dto.Revision != "3" || dto.State != "read_only" || dto.Capability != "partial" || dto.Writable {
+		t.Fatalf("dto = %+v", dto)
+	}
+	if len(dto.Reasons) != 1 || dto.Reasons[0].Code != "route_read_only" {
+		t.Fatalf("dto reasons = %+v", dto.Reasons)
+	}
+	for _, id := range []string{"media2", "missing"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/onboarding/routes/"+id, nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		var prob Problem
+		_ = json.Unmarshal(rec.Body.Bytes(), &prob)
+		if rec.Code != http.StatusNotFound || prob.Code != "root_not_found" {
+			t.Fatalf("route %s = %d %q body=%s", id, rec.Code, prob.Code, rec.Body.String())
+		}
+	}
+	m2, ctx2 := onboardingServer(t, fake)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/onboarding/routes/media", nil).WithContext(ctx2)
+	rec2 := httptest.NewRecorder()
+	m2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("unprivileged route status = %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	plain := &onboardingPlainFake{}
+	m3 := http.NewServeMux()
+	New(m3, plain)
+	ctx3 := auth.WithActor(t.Context(), auth.Actor{})
+	ctx3 = auth.WithPrincipal(ctx3, auth.Principal{Rights: []string{auth.RightStatusRead}})
+	req3 := httptest.NewRequest(http.MethodGet, "/api/v1/onboarding/routes/media", nil).WithContext(ctx3)
+	rec3 := httptest.NewRecorder()
+	m3.ServeHTTP(rec3, req3)
+	var prob3 Problem
+	_ = json.Unmarshal(rec3.Body.Bytes(), &prob3)
+	if rec3.Code != http.StatusServiceUnavailable || prob3.Code != "owner_unavailable" {
+		t.Fatalf("absent route service = %d %q body=%s", rec3.Code, prob3.Code, rec3.Body.String())
 	}
 }
 

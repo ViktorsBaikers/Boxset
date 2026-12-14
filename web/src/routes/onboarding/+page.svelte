@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
-	import { ApiError, onboardingProgress, onboardingTransition } from '../../lib/api';
+	import { libraryScope } from '../../lib/session';
+	import { onboardingRouteOptions } from '../../lib/library/query';
+	import Routes from '../../lib/onboarding/routes.svelte';
+	import { ApiError, onboardingProgress, onboardingTransition, session } from '../../lib/api';
 	import Progress from '../../lib/onboarding/progress.svelte';
 	import Button from '../../lib/ui/Button.svelte';
 	import Status from '../../lib/ui/Status.svelte';
@@ -20,6 +23,41 @@
 		gcTime: 0,
 		staleTime: 0
 	}));
+
+	const current = createQuery(() => ({
+		queryKey: ['settings-session'],
+		queryFn: ({ signal }) => session(signal),
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const foldersRootId = $derived(
+		progress.data?.steps
+			?.find((step) => step.step === 'folders')
+			?.bindings?.find((binding) => binding.kind === 'root')?.id
+	);
+	const routeScope = $derived(current.data ? libraryScope(current.data) : undefined);
+	const route = createQuery(() => ({
+		...(routeScope && foldersRootId
+			? onboardingRouteOptions(routeScope, foldersRootId)
+			: {
+					queryKey: ['m14-route', 'unconfirmed'],
+					queryFn: () => Promise.reject(new Error('unconfirmed'))
+				}),
+		enabled: routeScope !== undefined && foldersRootId !== undefined
+	}));
+	const routeState = $derived(
+		route.isPending
+			? 'loading'
+			: route.isError &&
+				  route.error instanceof ApiError &&
+				  (route.error.status === 401 || route.error.status === 403)
+				? 'denied'
+				: route.isError
+					? 'error'
+					: 'ready'
+	);
 
 	const denied = $derived(
 		progress.isError &&
@@ -83,4 +121,7 @@
 		busyStep={skip.isPending ? skip.variables : undefined}
 		onSkip={(step: string) => skip.mutate(step)}
 	/>
+	{#if foldersRootId}
+		<Routes state={routeState} evidence={route.data} onRetry={() => void route.refetch()} />
+	{/if}
 {/if}

@@ -23,6 +23,54 @@ type OnboardingService interface {
 	OnboardingTransition(ctx context.Context, actor auth.Actor, step onboarding.Step, tr onboarding.Transition) (onboarding.Snapshot, error)
 }
 
+// OnboardingRouteService is the optional actual-route read. A composition
+// without it refuses with 503 owner_unavailable instead of inventing
+// capability facts. The projection carries no filesystem path.
+type OnboardingRouteService interface {
+	ReadOnboardingRoute(ctx context.Context, actor auth.Actor, rootID string) (onboarding.RouteCapability, error)
+}
+
+// OnboardingRouteDTO is the wire form of one actual folder route's
+// capability facts. The raw root path never leaves the server.
+type OnboardingRouteDTO struct {
+	RootID           string                `json:"rootId"`
+	Revision         string                `json:"revision"`
+	ObservedRevision string                `json:"observedRevision"`
+	ObservedAt       *string               `json:"observedAt,omitempty"`
+	State            string                `json:"state"`
+	Capability       string                `json:"capability"`
+	Writable         bool                  `json:"writable"`
+	Hardlink         string                `json:"hardlink"`
+	BinRename        string                `json:"binRename"`
+	Case             string                `json:"case"`
+	Normalize        string                `json:"normalize"`
+	InodeStable      bool                  `json:"inodeStable"`
+	Reasons          []OnboardingReasonDTO `json:"reasons,omitempty"`
+}
+
+func apiRoute(r onboarding.RouteCapability) OnboardingRouteDTO {
+	out := OnboardingRouteDTO{
+		RootID: r.RootID, Revision: strconv.FormatInt(r.Revision, 10),
+		ObservedRevision: strconv.FormatInt(r.ObservedRevision, 10),
+		ObservedAt:       rfc3339(r.ObservedAt), State: r.State, Capability: string(r.Capability),
+		Writable: r.Writable, Hardlink: r.Hardlink, BinRename: r.BinRename,
+		Case: r.Case, Normalize: r.Normalize, InodeStable: r.InodeStable,
+	}
+	for _, rs := range r.Reasons {
+		out.Reasons = append(out.Reasons, OnboardingReasonDTO{Code: rs.Code, Params: rs.Params})
+	}
+	return out
+}
+
+type OnboardingRouteOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         OnboardingRouteDTO
+}
+
+type OnboardingRouteInput struct {
+	RootID string `path:"rootId"`
+}
+
 // ProgressSnapshotDTO is the wire form of onboarding.Snapshot.
 type ProgressSnapshotDTO struct {
 	Contract   string            `json:"contract"`
@@ -146,6 +194,8 @@ func onboardingProblem(err error) error {
 		return NewProblem(http.StatusConflict, "operation_pending")
 	case errors.Is(err, onboarding.ErrReceiptInvalid):
 		return NewProblem(http.StatusUnprocessableEntity, "step_receipt_invalid")
+	case errors.Is(err, onboarding.ErrRouteNotFound):
+		return NewProblem(http.StatusNotFound, "root_not_found")
 
 	case errors.Is(err, onboarding.ErrInvalidTransition), errors.Is(err, onboarding.ErrUnavailable):
 		if errors.Is(err, onboarding.ErrUnavailable) {
@@ -193,6 +243,25 @@ func (h *handlers) getOnboardingProgress(ctx context.Context, _ *struct{}) (*Onb
 		return nil, onboardingProblem(err)
 	}
 	return &OnboardingOutput{CacheControl: "no-store", Body: apiProgress(snap)}, nil
+}
+
+// getOnboardingRoute reads one exact root's actual capability facts. It is
+// effect-free: the server projects its cached producer observation and
+// never probes, so an unobserved root reads unknown, not empty success.
+func (h *handlers) getOnboardingRoute(ctx context.Context, in *OnboardingRouteInput) (*OnboardingRouteOutput, error) {
+	actor, err := onboardingActor(ctx, auth.RightStatusRead)
+	if err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(OnboardingRouteService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "owner_unavailable")
+	}
+	route, err := svc.ReadOnboardingRoute(ctx, actor, in.RootID)
+	if err != nil {
+		return nil, onboardingProblem(err)
+	}
+	return &OnboardingRouteOutput{CacheControl: "no-store", Body: apiRoute(route)}, nil
 }
 
 func (h *handlers) transitionOnboardingStep(ctx context.Context, in *OnboardingTransitionInput) (*OnboardingOutput, error) {
@@ -247,11 +316,19 @@ func onboardingOperations(h *handlers) []operation {
 		http.StatusConflict:            {"progress_conflict", "request_conflict", "operation_pending"},
 		http.StatusUnprocessableEntity: {"validation_failed", "step_receipt_invalid"},
 	})
+	routeErr := operationErrors(readErr, map[int][]string{
+		http.StatusNotFound: {"root_not_found"},
+	})
 	return []operation{
 		{
 			op:       huma.Operation{OperationID: "getOnboardingProgress", Method: http.MethodGet, Path: Prefix + "/onboarding", Summary: "Read the seven-step setup progress", Tags: []string{"onboarding"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getOnboardingProgress) }, class: ClassPrincipal, right: auth.RightStatusRead,
 			errors: readErr,
+		},
+		{
+			op:       huma.Operation{OperationID: "getOnboardingRoute", Method: http.MethodGet, Path: Prefix + "/onboarding/routes/{rootId}", Summary: "Read one folder route's actual capability facts", Tags: []string{"onboarding"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getOnboardingRoute) }, class: ClassPrincipal, right: auth.RightStatusRead,
+			errors: routeErr,
 		},
 		{
 			op:       huma.Operation{OperationID: "transitionOnboardingStep", Method: http.MethodPost, Path: Prefix + "/onboarding/steps/{step}/transition", Summary: "Skip a setup step or acknowledge its original receipt", Tags: []string{"onboarding"}, MaxBodyBytes: nativeJSONBodyBytes},

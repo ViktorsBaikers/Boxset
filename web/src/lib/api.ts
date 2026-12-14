@@ -318,6 +318,26 @@ export async function onboardingTransition(
 	throw failure(result.response, result.error);
 }
 
+export type OnboardingRoute = components['schemas']['OnboardingRouteDTO'];
+
+export async function onboardingRoute(
+	rootId: string,
+	signal?: AbortSignal
+): Promise<OnboardingRoute> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/onboarding/routes/{rootId}', {
+			params: { path: { rootId } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type UserCreate = components['schemas']['UserCreate'];
 export type RequestBody = components['schemas']['RequestBody'];
 export type Request = components['schemas']['Request'];
