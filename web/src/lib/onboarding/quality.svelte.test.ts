@@ -97,3 +97,16 @@ test('without edit rights the recipe renders read-only with no save', async () =
 	expect(page.getByRole('button', { name: 'Save profile' }).query()).toBeNull();
 	expect(api.updateProfile).not.toHaveBeenCalled();
 });
+
+test('comparison section reads unavailable and touches no profile save', async () => {
+	api.profiles.mockResolvedValue(structuredClone(seeded));
+
+	await render(Quality, { props: { editable: true } });
+
+	await expect
+		.element(
+			page.getByText('Comparison is not available yet. Nothing was compared and nothing changed.')
+		)
+		.toBeVisible();
+	expect(api.updateProfile).not.toHaveBeenCalled();
+});

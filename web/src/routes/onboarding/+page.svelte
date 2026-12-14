@@ -9,12 +9,15 @@
 	import Indexers from '../../lib/onboarding/indexers.svelte';
 	import Quality from '../../lib/onboarding/quality.svelte';
 	import Adoption from '../../lib/onboarding/adoption.svelte';
+	import ConfigImport from '../../lib/onboarding/config-import.svelte';
 	import {
 		ApiError,
 		assignVersions,
 		catalogue,
+		interopConnections,
 		onboardingProgress,
 		onboardingTransition,
+		previewInterop,
 		session,
 		type AssignmentCandidate,
 		type AssignmentOutcome
@@ -86,6 +89,33 @@
 			for (const item of items) byPath.set(item.relativePath ?? '', item);
 			adoptionOutcomes = [...byPath.values()];
 		}
+	}));
+	// Manager-configuration preview: the original connections list and
+	// the original dry preview. A denied answer stays denied and any
+	// other failure reads unavailable — never as an empty source list.
+	// The preview mutation only reads the connected source; it imports
+	// nothing, so repeating it converges on the same sealed report.
+	const connectionsQuery = createQuery(() => ({
+		queryKey: ['onboarding-manager-connections'],
+		queryFn: ({ signal }) => interopConnections(signal),
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const connectionsDenied = $derived(
+		connectionsQuery.isError &&
+			connectionsQuery.error instanceof ApiError &&
+			(connectionsQuery.error.status === 401 || connectionsQuery.error.status === 403)
+	);
+	const connectionsUnavailable = $derived(connectionsQuery.isError && !connectionsDenied);
+	const managerPreview = createMutation(() => ({
+		mutationFn: (connectionId: string) =>
+			previewInterop({
+				source: { connectionId },
+				entities: ['library', 'tags', 'quality_profiles']
+			}),
+		retry: false
 	}));
 	const route = createQuery(() => ({
 		...(routeScope && foldersRootId
@@ -185,5 +215,14 @@
 		busy={adopt.isPending}
 		outcomes={adoptionOutcomes}
 		onConfirm={(candidate: AssignmentCandidate) => adopt.mutate(candidate)}
+	/>
+	<ConfigImport
+		connections={connectionsQuery.data?.items ?? null}
+		denied={connectionsDenied}
+		unavailable={connectionsUnavailable}
+		editable={canManage}
+		busy={managerPreview.isPending}
+		report={managerPreview.data ?? null}
+		onPreview={(id: string) => managerPreview.mutate(id)}
 	/>
 {/if}

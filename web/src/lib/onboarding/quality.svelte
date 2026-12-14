@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Profiles from '../settings/profiles.svelte';
+	import Comparison from './comparison.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
 	// The quality-recipe step. Editing reuses the ordinary Settings quality
@@ -22,4 +23,5 @@
 	<h2 id="onboarding-quality-title" class="text-control">{m.onboarding_quality_title()}</h2>
 	<p class="text-ink-muted">{m.onboarding_quality_note()}</p>
 	<Profiles {editable} />
+	<Comparison />
 </section>
