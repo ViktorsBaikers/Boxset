@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 )
@@ -54,6 +55,18 @@ func (identityFakeService) BindIdentity(_ context.Context, _ auth.Actor, _ auth.
 }
 func (identityFakeService) UnbindIdentity(_ context.Context, _ auth.Actor, _ int64, _ auth.ProviderUnbind) (auth.Binding, error) {
 	return auth.Binding{ID: 3, Revision: 2, UserID: 1, ProviderID: 7, Issuer: "https://idp.example.test/realms/household", Subject: "user-1"}, nil
+}
+func (identityFakeService) RelinkIdentity(_ context.Context, _ auth.Actor, id int64, in auth.ProviderRelink) (auth.Binding, error) {
+	return auth.Binding{ID: id, Revision: in.ExpectedRevision + 1, UserID: in.UserID, ProviderID: 7, Issuer: "https://idp.example.test/realms/household", Subject: "user-1", Enabled: true}, nil
+}
+func (identityFakeService) ObserveIdentity(context.Context, int64, int) (auth.BindingObservation, error) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	latest := auth.Observation{ID: 9, Revision: 1, BindingID: 3, BindingRevision: 1, GroupMapRevision: 1, ProviderConfigRevision: 1, ObservedAt: now, ValidUntil: now.Add(time.Hour), MappedRole: auth.RoleAdmin, State: "valid"}
+	return auth.BindingObservation{
+		Binding:         auth.Binding{ID: 3, Revision: 1, UserID: 1, ProviderID: 7, Issuer: "https://idp.example.test/realms/household", Subject: "user-1", Enabled: true},
+		ProviderEnabled: true, LocalRole: auth.RoleAdmin, EffectiveRole: auth.RoleAdmin,
+		State: "valid", Latest: &latest, Observations: []auth.Observation{latest},
+	}, nil
 }
 func (identityFakeService) StartIdentity(context.Context, int64, string) (string, string, error) {
 	return "https://idp.example.test/authorize?state=x", "boxset-oidc-return=abc; Path=/; HttpOnly", nil
@@ -168,5 +181,40 @@ func TestIdentityStartAndCallbackRedirect(t *testing.T) {
 	}
 	if !strings.Contains(w.Header().Get("Set-Cookie"), "boxset=") {
 		t.Fatalf("callback Set-Cookie = %q", w.Header().Get("Set-Cookie"))
+	}
+}
+
+func TestIdentityRelinkAndObserve(t *testing.T) {
+	w := identityRequest(t, http.MethodPost, "/identity/bindings/3/relink",
+		`{"requestId":"req-relink","expectedRevision":2,"userId":9}`, identityManageRights)
+	if w.Code != 200 {
+		t.Fatalf("relink status=%d body=%s", w.Code, w.Body.String())
+	}
+	var binding IdentityBinding
+	if err := json.Unmarshal(w.Body.Bytes(), &binding); err != nil {
+		t.Fatal(err)
+	}
+	if binding.ID != 3 || binding.Revision != 3 || binding.UserID != 9 || !binding.Enabled {
+		t.Fatalf("relinked = %+v", binding)
+	}
+	w = identityRequest(t, http.MethodPost, "/identity/bindings/3/relink",
+		`{"requestId":"req-relink-2","expectedRevision":3,"userId":9}`, []string{auth.RightUsersRead})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("relink without right status=%d body=%s, want 403", w.Code, w.Body.String())
+	}
+	w = identityRequest(t, http.MethodGet, "/identity/bindings/3/observation", "", identityManageRights)
+	if w.Code != 200 {
+		t.Fatalf("observe status=%d body=%s", w.Code, w.Body.String())
+	}
+	var obs IdentityBindingObservation
+	if err := json.Unmarshal(w.Body.Bytes(), &obs); err != nil {
+		t.Fatal(err)
+	}
+	if obs.State != "valid" || obs.LocalRole != auth.RoleAdmin || obs.EffectiveRole != auth.RoleAdmin ||
+		obs.Latest == nil || obs.Latest.State != "valid" || len(obs.Observations) != 1 {
+		t.Fatalf("observation = %+v", obs)
+	}
+	if strings.Contains(w.Body.String(), "groups") && strings.Contains(w.Body.String(), "admins") {
+		t.Fatalf("observation leaks group names: %s", w.Body.String())
 	}
 }

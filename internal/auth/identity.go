@@ -1,12 +1,19 @@
 package auth
 
 import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
 // Provider kinds an installation may configure. All four speak the same
@@ -352,4 +359,264 @@ type VerifiedClaims struct {
 	// read the configured group claim; it is cleared before return and
 	// never serialized.
 	raw map[string]json.RawMessage
+}
+
+// ProviderRelink is the one explicit replacement recorded against a retained
+// binding row: target UserID is the NEW account (the current account for a
+// reactivation of a disabled row). ExpectedRevision is the retained binding
+// revision the administrator saw; a stale view conflicts and never replaces
+// an intervening winner.
+type ProviderRelink struct {
+	RequestID        string
+	ExpectedRevision int64
+	UserID           int64
+}
+
+// Observation is one bounded read of a retained verified-assertion
+// observation. It carries no group names and no claim material: only the
+// mapped role, the lease bounds and the closed state.
+type Observation struct {
+	ID                     int64
+	Revision               int64
+	BindingID              int64
+	BindingRevision        int64
+	GroupMapRevision       int64
+	ProviderConfigRevision int64
+	ObservedAt             time.Time
+	ValidUntil             time.Time
+	MappedRole             string
+	State                  string
+}
+
+// BindingObservation is the current identity state of one binding: the
+// binding and its provider enablement, the local account ceiling, the
+// effective role a still-valid latest observation grants, and a bounded
+// newest-first observation history. State is one of valid, no_role,
+// unavailable, revoked, expired, unbound or unobserved; only valid grants.
+type BindingObservation struct {
+	Binding         Binding
+	ProviderEnabled bool
+	LocalRole       string
+	EffectiveRole   string
+	State           string
+	Latest          *Observation
+	Observations    []Observation
+}
+
+func observationOf(row storedb.IdentityObservation) Observation {
+	o := Observation{
+		ID: row.ID, Revision: row.Revision, BindingID: row.BindingID,
+		BindingRevision: row.BindingRevision, GroupMapRevision: row.GroupMapRevision,
+		ObservedAt: time.Unix(row.ObservedAt, 0).UTC(), ValidUntil: time.Unix(row.ValidUntil, 0).UTC(),
+		State: row.State,
+	}
+	if row.ProviderConfigRevision.Valid {
+		o.ProviderConfigRevision = row.ProviderConfigRevision.Int64
+	}
+	if row.MappedRole.Valid {
+		o.MappedRole = row.MappedRole.String
+	}
+	return o
+}
+
+// Relink replaces the account of one retained OIDC binding, or reactivates
+// it when the target is its current account and the row is disabled. The
+// row keeps its id, issuer+subject pair and history; its revision advances
+// exactly once, so every federated session minted against the old revision
+// or account fences at its next current-authority read. The local role of
+// either account is never rewritten here. All preconditions enter the same
+// canonical identity_bind receipt as Bind.
+func (s *IdentityStore) Relink(ctx context.Context, actor Actor, id int64, in ProviderRelink, current CurrentAuthority) (Binding, bool, error) {
+	if !validRequestID(in.RequestID) || id <= 0 || in.ExpectedRevision <= 0 || in.UserID <= 0 {
+		return Binding{}, false, errors.New("identity_config_invalid")
+	}
+	var installation string
+	if err := s.DB.Read(ctx, func(tx *sql.Tx) error {
+		i, e := storedb.New(tx).GetInstallation(ctx)
+		installation = i.InstallID
+		return e
+	}); err != nil {
+		return Binding{}, false, err
+	}
+	digest, keyID := identityDigest(installation, "identity_bind", in.RequestID,
+		fmt.Sprint(id), fmt.Sprint(in.ExpectedRevision), fmt.Sprint(in.UserID))
+	var (
+		binding  Binding
+		replayed bool
+	)
+	err := s.DB.Write(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		p, err := actor.Recheck(ctx, q, RightIdentityManage, s.now(), current)
+		if err != nil {
+			return err
+		}
+		kind, userID, scope, err := subjectOf(p, installation)
+		if err != nil {
+			return err
+		}
+		if op, found, err := findReceipt(ctx, tx, installation, "identity_bind", in.RequestID, kind, userID, scope); err != nil {
+			return err
+		} else if found {
+			if op.digest != digest || op.resultID <= 0 {
+				return ErrIdentityConflict
+			}
+			row, err := q.GetIdentityBinding(ctx, op.resultID)
+			if err != nil {
+				return err
+			}
+			binding = bindingOf(row)
+			replayed = true
+			return nil
+		}
+		currentRow, err := q.GetIdentityBinding(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrIdentityNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if currentRow.Revision != in.ExpectedRevision {
+			return &RevisionConflict{CurrentRevision: currentRow.Revision}
+		}
+		if currentRow.SourceKind != "oidc" || !currentRow.ProviderID.Valid {
+			return ErrIdentityConflict
+		}
+		if currentRow.Enabled == 1 && currentRow.UserID == in.UserID {
+			return ErrIdentityConflict
+		}
+		target, err := q.GetUser(ctx, in.UserID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUserNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if target.Disabled != 0 {
+			return ErrIdentityConflict
+		}
+		provider, err := q.GetIdentityProvider(ctx, currentRow.ProviderID.Int64)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrIdentityNotFound
+		}
+		if err != nil {
+			return err
+		}
+		row, err := q.CASIdentityBinding(ctx, storedb.CASIdentityBindingParams{
+			Revision: in.ExpectedRevision + 1, UserID: in.UserID, SourceKind: currentRow.SourceKind,
+			ProviderID:             currentRow.ProviderID,
+			ProviderConfigRevision: sql.NullInt64{Int64: provider.Revision, Valid: true},
+			ForwardConfigID:        currentRow.ForwardConfigID, ForwardConfigRevision: currentRow.ForwardConfigRevision,
+			Issuer: currentRow.Issuer, Subject: currentRow.Subject, Enabled: 1,
+			ID: id, ExpectedRevision: in.ExpectedRevision,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return &RevisionConflict{CurrentRevision: currentRow.Revision}
+		}
+		if err != nil {
+			return err
+		}
+		binding = bindingOf(row)
+		return insertReceipt(ctx, tx, q, installation, "identity_bind", "identity_binding", id, in.RequestID, digest, keyID, kind, userID, scope, "identity_binding", id, row.Revision, s.now())
+	})
+	if err != nil {
+		return Binding{}, false, err
+	}
+	return binding, replayed, nil
+}
+
+// Observe reads the current identity state of one binding with a bounded
+// observation history (at most 100 rows, newest first). It writes nothing
+// and extends no lease: an expired or superseded latest observation reports
+// its closed state and grants nothing.
+func (s *IdentityStore) Observe(ctx context.Context, bindingID int64, limit int) (BindingObservation, error) {
+	if bindingID <= 0 {
+		return BindingObservation{}, errors.New("identity_config_invalid")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	now := s.now().UTC()
+	var out BindingObservation
+	err := s.DB.Read(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		row, err := q.GetIdentityBinding(ctx, bindingID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrIdentityNotFound
+		}
+		if err != nil {
+			return err
+		}
+		out.Binding = bindingOf(row)
+		user, err := q.GetUser(ctx, row.UserID)
+		if err != nil {
+			return err
+		}
+		out.LocalRole = user.Role
+		var groupMapRevision int64
+		var haveProvider bool
+		if row.SourceKind == "oidc" && row.ProviderID.Valid {
+			provider, perr := q.GetIdentityProvider(ctx, row.ProviderID.Int64)
+			if perr != nil && !errors.Is(perr, sql.ErrNoRows) {
+				return perr
+			}
+			if perr == nil {
+				haveProvider = true
+				out.ProviderEnabled = provider.Enabled == 1
+				groupMapRevision = provider.GroupMapRevision
+			}
+		}
+		rows, err := q.ListIdentityObservationsByBinding(ctx, storedb.ListIdentityObservationsByBindingParams{BindingID: bindingID, Limit: int64(limit)})
+		if err != nil {
+			return err
+		}
+		out.Observations = make([]Observation, 0, len(rows))
+		for i := len(rows) - 1; i >= 0; i-- {
+			out.Observations = append(out.Observations, observationOf(rows[i]))
+		}
+		switch {
+		case row.Enabled != 1:
+			out.State = "unbound"
+		case len(rows) == 0:
+			out.State = "unobserved"
+		default:
+			latest := observationOf(rows[len(rows)-1])
+			out.Latest = &latest
+			switch {
+			case latest.BindingRevision != row.Revision:
+				out.State = "revoked"
+			case latest.State != "valid":
+				if latest.State == "no_role" {
+					out.State = "no_role"
+				} else {
+					out.State = "unavailable"
+				}
+			case !latest.ValidUntil.After(now):
+				out.State = "expired"
+			case haveProvider && latest.GroupMapRevision != groupMapRevision:
+				out.State = "unavailable"
+			case !out.ProviderEnabled && row.SourceKind == "oidc":
+				out.State = "unavailable"
+			default:
+				out.State = "valid"
+				out.EffectiveRole = EffectiveRole(out.LocalRole, latest.MappedRole)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return BindingObservation{}, err
+	}
+	return out, nil
+}
+
+// groupsDigestOf derives the retained observation digest. groups is empty
+// only for a mapped-role sign-in recorded through LoginBoundUser, which
+// never sees the verified group strings; the digest then binds the mapped
+// role and binding revision instead of inventing group membership.
+func groupsDigestOf(role string, bindingID, bindingRevision int64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("identity-observation-v1\n%s\n%d\n%d", role, bindingID, bindingRevision)))
+	return hex.EncodeToString(sum[:])
 }

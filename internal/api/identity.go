@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/danielgtaylor/huma/v2"
@@ -20,6 +21,8 @@ type IdentityService interface {
 	BindIdentity(ctx context.Context, actor auth.Actor, in auth.ProviderBind) (auth.Binding, error)
 	ListPublicIdentityProviders(ctx context.Context) ([]auth.ProviderRecord, error)
 	UnbindIdentity(ctx context.Context, actor auth.Actor, id int64, in auth.ProviderUnbind) (auth.Binding, error)
+	RelinkIdentity(ctx context.Context, actor auth.Actor, id int64, in auth.ProviderRelink) (auth.Binding, error)
+	ObserveIdentity(ctx context.Context, bindingID int64, limit int) (auth.BindingObservation, error)
 	StartIdentity(ctx context.Context, providerID int64, returnPath string) (authorizationURL, returnCookie string, err error)
 	CompleteIdentity(ctx context.Context, code, state string) (location, setCookie string, err error)
 }
@@ -132,6 +135,50 @@ type IdentityUnbindInput struct {
 	}
 }
 type IdentityUnbindOutput struct{ Body IdentityBinding }
+
+type IdentityRelinkInput struct {
+	ID   int64 `path:"id" minimum:"1"`
+	Body struct {
+		RequestID        string `json:"requestId" minLength:"1" maxLength:"128"`
+		ExpectedRevision int64  `json:"expectedRevision" minimum:"1"`
+		UserID           int64  `json:"userId" minimum:"1"`
+	}
+}
+type IdentityRelinkOutput struct{ Body IdentityBinding }
+
+// IdentityObservation is one retained verified-assertion observation in
+// bounded form: lease bounds and mapped role only, never group names or
+// claim material.
+type IdentityObservation struct {
+	ID                     int64     `json:"id" minimum:"1"`
+	Revision               int64     `json:"revision" minimum:"1"`
+	BindingID              int64     `json:"bindingId" minimum:"1"`
+	BindingRevision        int64     `json:"bindingRevision" minimum:"1"`
+	GroupMapRevision       int64     `json:"groupMapRevision" minimum:"1"`
+	ProviderConfigRevision int64     `json:"providerConfigRevision" minimum:"0"`
+	ObservedAt             time.Time `json:"observedAt" format:"date-time"`
+	ValidUntil             time.Time `json:"validUntil" format:"date-time"`
+	MappedRole             string    `json:"mappedRole,omitempty" maxLength:"16"`
+	State                  string    `json:"state" enum:"valid,no_role,unavailable,revoked"`
+}
+
+// IdentityBindingObservation is the current identity state of one binding.
+// State is valid only while the latest observation still grants; the local
+// role is the account ceiling and is never rewritten by a group map.
+type IdentityBindingObservation struct {
+	Binding         IdentityBinding       `json:"binding"`
+	ProviderEnabled bool                  `json:"providerEnabled"`
+	LocalRole       string                `json:"localRole" enum:"admin,member,viewer"`
+	EffectiveRole   string                `json:"effectiveRole,omitempty" enum:"admin,member,viewer"`
+	State           string                `json:"state" enum:"valid,no_role,unavailable,revoked,expired,unbound,unobserved"`
+	Latest          *IdentityObservation  `json:"latest,omitempty"`
+	Observations    []IdentityObservation `json:"observations" maxItems:"100" nullable:"false"`
+}
+type IdentityObserveInput struct {
+	ID    int64 `path:"id" minimum:"1"`
+	Limit int   `query:"limit" minimum:"1" maximum:"100" default:"20"`
+}
+type IdentityObserveOutput struct{ Body IdentityBindingObservation }
 
 type IdentityStartInput struct {
 	ProviderID int64  `json:"providerId" minimum:"1"`
@@ -398,6 +445,22 @@ func identityOperations(h *handlers) []operation {
 			errors: manage,
 		},
 		{
+			op:       huma.Operation{OperationID: "relinkIdentity", Method: http.MethodPost, Path: Prefix + "/identity/bindings/{id}/relink", Summary: "Replace the account of one identity binding or reactivate it", Tags: []string{"identity"}, MaxBodyBytes: nativeJSONBodyBytes},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.relinkIdentity) }, class: ClassPrincipal, right: auth.RightIdentityManage,
+			errors: manage,
+		},
+		{
+			op:       huma.Operation{OperationID: "getIdentityBindingObservation", Method: http.MethodGet, Path: Prefix + "/identity/bindings/{id}/observation", Summary: "Read the current identity state of one binding", Tags: []string{"identity"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.observeIdentity) }, class: ClassPrincipal, right: auth.RightIdentityManage,
+			errors: map[int][]string{
+				400: {"secret_in_url"},
+				401: {"unauthenticated", "credential_invalid"},
+				403: {"forbidden"},
+				404: {"identity_not_found"},
+				503: {"draining", "recovering"},
+			},
+		},
+		{
 			op:       huma.Operation{OperationID: "listPublicIdentityProviders", Method: http.MethodGet, Path: Prefix + "/identity/providers/public", Summary: "List enabled identity providers for sign-in", Tags: []string{"identity"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.listPublicIdentityProviders) }, class: ClassLogin,
 			errors: map[int][]string{
@@ -481,6 +544,61 @@ func (h *handlers) unbindIdentity(ctx context.Context, in *IdentityUnbindInput) 
 		return nil, identityProblem(err)
 	}
 	return &IdentityUnbindOutput{Body: identityBindingOf(binding)}, nil
+}
+
+func identityObservationOf(o auth.Observation) IdentityObservation {
+	return IdentityObservation{
+		ID: o.ID, Revision: o.Revision, BindingID: o.BindingID,
+		BindingRevision: o.BindingRevision, GroupMapRevision: o.GroupMapRevision,
+		ProviderConfigRevision: o.ProviderConfigRevision,
+		ObservedAt:             o.ObservedAt, ValidUntil: o.ValidUntil,
+		MappedRole: o.MappedRole, State: o.State,
+	}
+}
+
+func (h *handlers) relinkIdentity(ctx context.Context, in *IdentityRelinkInput) (*IdentityRelinkOutput, error) {
+	actor, err := h.identityActor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	svc, err := h.identityService()
+	if err != nil {
+		return nil, err
+	}
+	binding, err := svc.RelinkIdentity(ctx, actor, in.ID, auth.ProviderRelink{
+		RequestID: in.Body.RequestID, ExpectedRevision: in.Body.ExpectedRevision, UserID: in.Body.UserID,
+	})
+	if err != nil {
+		return nil, identityProblem(err)
+	}
+	return &IdentityRelinkOutput{Body: identityBindingOf(binding)}, nil
+}
+
+func (h *handlers) observeIdentity(ctx context.Context, in *IdentityObserveInput) (*IdentityObserveOutput, error) {
+	if _, err := h.identityActor(ctx); err != nil {
+		return nil, err
+	}
+	svc, err := h.identityService()
+	if err != nil {
+		return nil, err
+	}
+	obs, err := svc.ObserveIdentity(ctx, in.ID, in.Limit)
+	if err != nil {
+		return nil, identityProblem(err)
+	}
+	out := IdentityBindingObservation{
+		Binding: identityBindingOf(obs.Binding), ProviderEnabled: obs.ProviderEnabled,
+		LocalRole: obs.LocalRole, EffectiveRole: obs.EffectiveRole, State: obs.State,
+		Observations: make([]IdentityObservation, 0, len(obs.Observations)),
+	}
+	for _, o := range obs.Observations {
+		out.Observations = append(out.Observations, identityObservationOf(o))
+	}
+	if obs.Latest != nil {
+		latest := identityObservationOf(*obs.Latest)
+		out.Latest = &latest
+	}
+	return &IdentityObserveOutput{Body: out}, nil
 }
 
 func (h *handlers) startIdentity(ctx context.Context, in *IdentityStartBody) (*IdentityStartOutput, error) {

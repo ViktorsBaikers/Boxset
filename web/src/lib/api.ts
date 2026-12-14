@@ -276,6 +276,7 @@ export type IdentityProvider = components['schemas']['IdentityProvider'];
 export type IdentityProviderInput = components['schemas']['IdentityProviderInput'];
 export type IdentityBinding = components['schemas']['IdentityBinding'];
 export type IdentityGroupMapping = components['schemas']['IdentityGroupMapping'];
+export type IdentityBindingObservation = components['schemas']['IdentityBindingObservation'];
 export type IdentityPublicProvider = components['schemas']['IdentityPublicProvider'];
 export type RequestPage = components['schemas']['RequestPage'];
 
@@ -399,6 +400,41 @@ export async function unbindIdentity(
 		result = await client.POST('/api/v1/identity/bindings/{id}/unbind', {
 			params: { path: { id } },
 			body: input
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function relinkIdentity(
+	id: number,
+	input: { requestId: string; expectedRevision: number; userId: number }
+): Promise<IdentityBinding> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/identity/bindings/{id}/relink', {
+			params: { path: { id } },
+			body: input
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function observeIdentityBinding(
+	id: number,
+	limit = 20,
+	signal?: AbortSignal
+): Promise<IdentityBindingObservation> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/identity/bindings/{id}/observation', {
+			params: { path: { id }, query: { limit } },
+			signal
 		});
 	} catch {
 		throw new ApiError(0, 'offline');
@@ -1239,6 +1275,50 @@ export async function seriesAuthority(id: number, signal?: AbortSignal): Promise
 	try {
 		result = await client.GET('/api/v1/series/{id}/authority', {
 			params: { path: { id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// The explicit anime surface: decimal-string identities only; every read is
+// revalidated against current authority.
+export type AnimeView = components['schemas']['AnimeView'];
+export type AnimeSourcePage = components['schemas']['AnimeSourcePage'];
+export type AnimeDefaultsView = components['schemas']['AnimeDefaultsView'];
+export type AnimeViewRequest = paths['/api/v1/series/{id}/anime']['get']['parameters'];
+export type AnimeSourcesRequest = paths['/api/v1/anime/sources']['get']['parameters'];
+
+export async function animeView(
+	request: AnimeViewRequest,
+	signal?: AbortSignal
+): Promise<AnimeView> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}/anime', {
+			params: request,
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function animeSources(
+	request: AnimeSourcesRequest,
+	signal?: AbortSignal
+): Promise<AnimeSourcePage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/anime/sources', {
+			params: request,
 			cache: 'no-store',
 			signal
 		});
@@ -2452,6 +2532,30 @@ export async function activityBlocklist(
 	try {
 		result = await client.GET('/api/v1/activity/blocklist', {
 			params: { query: { after, limit } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type EverydayObservedPage = components['schemas']['EverydayObservedPage'];
+export type EverydayObservedRow = components['schemas']['EverydayObservedRow'];
+
+export async function activityObserved(
+	after = 0,
+	limit = 50,
+	reviewAfter = 0,
+	reviewLimit = 50,
+	signal?: AbortSignal
+): Promise<EverydayObservedPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/activity/observed', {
+			params: { query: { after, limit, reviewAfter, reviewLimit } },
 			cache: 'no-store',
 			signal
 		});

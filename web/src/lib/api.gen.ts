@@ -157,6 +157,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/activity/observed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List newly observed and tracked work with its observed state */
+        get: operations["listEverydayObserved"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/activity/queue": {
         parameters: {
             query?: never;
@@ -183,6 +200,23 @@ export interface paths {
         };
         /** List affected-recovery attempts */
         get: operations["listRecoveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/anime/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List recorded anime source revisions with attribution */
+        get: operations["listAnimeSources"];
         put?: never;
         post?: never;
         delete?: never;
@@ -650,6 +684,40 @@ export interface paths {
         put?: never;
         /** Bind one provider subject to one account */
         post: operations["bindIdentity"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/identity/bindings/{id}/observation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the current identity state of one binding */
+        get: operations["getIdentityBindingObservation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/identity/bindings/{id}/relink": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Replace the account of one identity binding or reactivate it */
+        post: operations["relinkIdentity"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1275,6 +1343,23 @@ export interface paths {
         patch: operations["configureLibrary"];
         trace?: never;
     };
+    "/api/v1/libraries/{id}/anime-defaults": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set one library's explicit anime defaults */
+        patch: operations["patchAnimeDefaults"];
+        trace?: never;
+    };
     "/api/v1/libraries/{id}/memberships": {
         parameters: {
             query?: never;
@@ -1885,6 +1970,23 @@ export interface paths {
         put?: never;
         /** Add a series from a provider candidate */
         post: operations["addSeries"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/series/{id}/anime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the explicit anime scope of one series title and slot */
+        get: operations["getAnimeView"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2842,6 +2944,84 @@ export interface components {
             sourceUtc?: number;
             sourceZone?: string;
         };
+        AnimeAliasView: {
+            /** @enum {string} */
+            ambiguity: "unique" | "collision";
+            /** @enum {string} */
+            direction: "ltr" | "rtl" | "auto";
+            language?: string;
+            /** @enum {string} */
+            role: "primary" | "original" | "localized" | "romanized" | "synonym";
+            script?: string;
+            source: components["schemas"]["AnimeSourceRef"];
+            text: string;
+        };
+        AnimeAttribution: {
+            id: string;
+            label: string;
+            licenceId: string;
+            linkId: string;
+            notice: string;
+        };
+        AnimeCrossIDView: {
+            /** @enum {string} */
+            disposition: "corroborated" | "unverified" | "conflict";
+            leftId: string;
+            /** @enum {string} */
+            leftNamespace: "anidb" | "anilist" | "mal" | "tvdb" | "tmdb";
+            rightId: string;
+            /** @enum {string} */
+            rightNamespace: "anidb" | "anilist" | "mal" | "tvdb" | "tmdb";
+            source: components["schemas"]["AnimeSourceRef"];
+        };
+        AnimeDefaultsPayload: {
+            enabled: boolean;
+            /** Format: int64 */
+            expectedRevision: number;
+            indexerIds?: string[] | null;
+            metadataSources: string[] | null;
+            /** @enum {string} */
+            preferredOrder: "absolute" | "seasonal";
+        };
+        AnimeDefaultsView: {
+            enabled: boolean;
+            indexerIds: string[];
+            libraryId: string;
+            metadataSources: string[];
+            /** @enum {string} */
+            preferredOrder: "absolute" | "seasonal";
+            revision: string;
+        };
+        AnimeSourcePage: {
+            changed: boolean;
+            collectionRevision: string;
+            items: components["schemas"]["AnimeSourceView"][];
+            nextCursor?: string;
+            /** Format: int32 */
+            total: number;
+        };
+        AnimeSourceRef: {
+            /** @enum {string} */
+            family: "anime_offline_database" | "fribb_anime_lists" | "anime_lists" | "thexem" | "anilist";
+            payloadSha256: string;
+            release: string;
+            schema: string;
+        };
+        AnimeSourceView: {
+            attribution: components["schemas"]["AnimeAttribution"];
+            source: components["schemas"]["AnimeSourceRef"];
+        };
+        AnimeView: {
+            aliases: components["schemas"]["AnimeAliasView"][];
+            anime: boolean;
+            attributions: components["schemas"]["AnimeAttribution"][];
+            crossIds: components["schemas"]["AnimeCrossIDView"][];
+            /** @enum {string} */
+            preferredOrder?: "absolute" | "seasonal";
+            revision: string;
+            slotId: string;
+            titleId: string;
+        };
         ArtifactRef: {
             /** Format: int64 */
             id: number;
@@ -3790,6 +3970,34 @@ export interface components {
             /** Format: int64 */
             year?: number;
         };
+        EverydayObservedPage: {
+            items: components["schemas"]["EverydayObservedRow"][] | null;
+            more: boolean;
+            review?: components["schemas"]["EverydayObservedRow"][] | null;
+            reviewMore: boolean;
+            /** Format: int64 */
+            reviewNext?: number;
+            /** Format: int64 */
+            reviewTotal: number;
+            /** Format: int64 */
+            total: number;
+        };
+        EverydayObservedRow: {
+            clientId: string;
+            code?: string;
+            /** Format: int64 */
+            id?: number;
+            itemId: string;
+            kind: string;
+            name?: string;
+            observedState: string;
+            reason?: string;
+            reconcile: boolean;
+            review: boolean;
+            /** Format: int64 */
+            selectedWorkId?: number;
+            state: string;
+        };
         EverydayProvenance: {
             inputSha256?: string;
             /** Format: int64 */
@@ -4185,6 +4393,18 @@ export interface components {
             /** Format: int64 */
             userId: number;
         };
+        IdentityBindingObservation: {
+            binding: components["schemas"]["IdentityBinding"];
+            /** @enum {string} */
+            effectiveRole?: "admin" | "member" | "viewer";
+            latest?: components["schemas"]["IdentityObservation"];
+            /** @enum {string} */
+            localRole: "admin" | "member" | "viewer";
+            observations: components["schemas"]["IdentityObservation"][];
+            providerEnabled: boolean;
+            /** @enum {string} */
+            state: "valid" | "no_role" | "unavailable" | "revoked" | "expired" | "unbound" | "unobserved";
+        };
         IdentityBindingPage: {
             items: components["schemas"]["IdentityBinding"][];
         };
@@ -4192,6 +4412,27 @@ export interface components {
             group: string;
             /** @enum {string} */
             role: "admin" | "member" | "viewer";
+        };
+        IdentityObservation: {
+            /** Format: int64 */
+            bindingId: number;
+            /** Format: int64 */
+            bindingRevision: number;
+            /** Format: int64 */
+            groupMapRevision: number;
+            /** Format: int64 */
+            id: number;
+            mappedRole?: string;
+            /** Format: date-time */
+            observedAt: string;
+            /** Format: int64 */
+            providerConfigRevision: number;
+            /** Format: int64 */
+            revision: number;
+            /** @enum {string} */
+            state: "valid" | "no_role" | "unavailable" | "revoked";
+            /** Format: date-time */
+            validUntil: string;
         };
         IdentityProvider: {
             /** @enum {string} */
@@ -4250,6 +4491,13 @@ export interface components {
         };
         IdentityPublicProviderPage: {
             items: components["schemas"]["IdentityPublicProvider"][];
+        };
+        IdentityRelinkInputBody: {
+            /** Format: int64 */
+            expectedRevision: number;
+            requestId: string;
+            /** Format: int64 */
+            userId: number;
         };
         IdentityStartInput: {
             /** Format: int64 */
@@ -7782,6 +8030,86 @@ export interface operations {
             };
         };
     };
+    listEverydayObserved: {
+        parameters: {
+            query?: {
+                after?: number;
+                limit?: number;
+                reviewAfter?: number;
+                reviewLimit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EverydayObservedPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listQueue: {
         parameters: {
             query?: {
@@ -7903,6 +8231,103 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listAnimeSources: {
+        parameters: {
+            query?: {
+                /** @description Page size; the server default is 50. */
+                limit?: number;
+                /** @description Opaque continuation from a previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnimeSourcePage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10750,6 +11175,200 @@ export interface operations {
         responses: {
             /** @description Created */
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdentityBinding"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getIdentityBindingObservation: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdentityBindingObservation"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    relinkIdentity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IdentityRelinkInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15169,6 +15788,113 @@ export interface operations {
             };
         };
     };
+    patchAnimeDefaults: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnimeDefaultsPayload"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnimeDefaultsView"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     addMembership: {
         parameters: {
             query?: never;
@@ -19013,6 +19739,104 @@ export interface operations {
             };
             /** @description Bad Gateway */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAnimeView: {
+        parameters: {
+            query?: {
+                /** @description Selected canonical slot ID as a decimal string. */
+                slotId?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Canonical series title ID as a decimal string. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnimeView"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -3316,3 +3316,23 @@ func validExtension(ext string) bool {
 func apiIndexerSettings(setting indexer.RSSSetting) api.IndexerSettings {
 	return api.IndexerSettingsOf(setting)
 }
+
+// RelinkIdentity replaces the account of one retained binding, or
+// reactivates it, through the same identity writer UnbindIdentity uses.
+func (s *Server) RelinkIdentity(ctx context.Context, actor auth.Actor, id int64, in auth.ProviderRelink) (auth.Binding, error) {
+	store, err := s.identityStore()
+	if err != nil {
+		return auth.Binding{}, err
+	}
+	binding, _, err := store.Relink(ctx, actor, id, in, s)
+	return binding, err
+}
+
+// ObserveIdentity reads the bounded current observation of one binding.
+func (s *Server) ObserveIdentity(ctx context.Context, bindingID int64, limit int) (auth.BindingObservation, error) {
+	store, err := s.identityStore()
+	if err != nil {
+		return auth.BindingObservation{}, err
+	}
+	return store.Observe(ctx, bindingID, limit)
+}

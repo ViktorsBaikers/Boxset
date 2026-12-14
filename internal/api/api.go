@@ -312,9 +312,11 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, everydayRecoveryOperations(h)...)
 	ops = append(ops, everydayMatchingOperations(h)...)
 	ops = append(ops, everydayTransferOperations(h)...)
+	ops = append(ops, everydayObservedOperations(h)...)
 	ops = append(ops, compatKeyOperations(h)...)
 	ops = append(ops, calendarFeedOperations(h)...)
 	ops = append(ops, identityOperations(h)...)
+	ops = append(ops, animeOperations(h)...)
 	return ops
 }
 

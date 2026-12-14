@@ -325,7 +325,17 @@ func (l *Library) AddMembership(ctx context.Context, req MembershipRequest) (Mem
 		if err != nil {
 			return err
 		}
-		res, _, err = enroll(ctx, tx, req.LibraryID, def, req.MetadataID, req.Kind, req.Name, keys, OwnerLocal)
+		var refs []slotRef
+		res, refs, err = enroll(ctx, tx, req.LibraryID, def, req.MetadataID, req.Kind, req.Name, keys, OwnerLocal)
+		if err == nil {
+			var created []SlotID
+			for _, r := range refs {
+				if r.created {
+					created = append(created, r.id)
+				}
+			}
+			err = applyAnimeDefaults(ctx, tx, req.LibraryID, int64(res.TitleID), created)
+		}
 		if errors.Is(err, ErrIdentityConflict) {
 			conflict = err // returned after the commit, so enroll's hold persists
 			return nil
@@ -362,7 +372,17 @@ func (l *Library) ApplyPersona(ctx context.Context, req PersonaRequest) (Members
 		if err := tx.QueryRowContext(ctx, `SELECT slot_key FROM persona WHERE key = ?`, req.Persona).Scan(&key); err != nil {
 			return notFound(err, "persona "+strconv.Quote(req.Persona))
 		}
-		res, _, err = enroll(ctx, tx, req.LibraryID, def, req.MetadataID, req.Kind, req.Name, []string{key}, OwnerLocal)
+		var refs []slotRef
+		res, refs, err = enroll(ctx, tx, req.LibraryID, def, req.MetadataID, req.Kind, req.Name, []string{key}, OwnerLocal)
+		if err == nil {
+			var created []SlotID
+			for _, r := range refs {
+				if r.created {
+					created = append(created, r.id)
+				}
+			}
+			err = applyAnimeDefaults(ctx, tx, req.LibraryID, int64(res.TitleID), created)
+		}
 		if errors.Is(err, ErrIdentityConflict) {
 			conflict = err // returned after the commit, so enroll's hold persists
 			return nil

@@ -41,11 +41,29 @@ type CredentialRef struct {
 	bypassRev  int64  // bypass: the published revision the grant was accepted at
 	configHash string // bypass: the published validated-config digest the grant was accepted at
 	bypasses   bool
+	// federated cookie streams: the binding, observation and provider facts
+	// the session was minted against, so a withdrawal decided after the
+	// guard accepted fences the next frame. Zero for plain sessions.
+	fedBindingID        int64
+	fedBindingRevision  int64
+	fedObservationID    int64
+	fedProviderID       int64
+	fedGroupMapRevision int64
+	fedValidUntil       time.Time
 }
 
 // SessionRef is the ref of a validated session cookie.
 func SessionRef(s Session) CredentialRef {
-	return CredentialRef{credential: s.Credential, lookup: s.tokenSHA256, user: s.User.ID, revision: s.CredentialRevision, rights: rightsKey(s.Rights), epoch: s.RestoreEpoch, expires: s.ExpiresAt}
+	ref := CredentialRef{credential: s.Credential, lookup: s.tokenSHA256, user: s.User.ID, revision: s.CredentialRevision, rights: rightsKey(s.Rights), epoch: s.RestoreEpoch, expires: s.ExpiresAt}
+	if s.federated {
+		ref.fedBindingID = s.fedBindingID
+		ref.fedBindingRevision = s.fedBindingRevision
+		ref.fedObservationID = s.fedObservationID
+		ref.fedProviderID = s.fedProviderID
+		ref.fedGroupMapRevision = s.fedGroupMapRevision
+		ref.fedValidUntil = s.fedValidUntil
+	}
+	return ref
 }
 
 // KeyRef is the ref of a validated API key.
@@ -159,6 +177,18 @@ func Revalidate(ctx context.Context, db *store.DB, ref CredentialRef, now time.T
 		for _, right := range accepted {
 			if !slices.Contains(p.Rights, right) {
 				return ErrForbidden
+			}
+		}
+		if ref.fedBindingID != 0 {
+			if !ref.fedValidUntil.After(now) {
+				return ErrSessionInvalid
+			}
+			fenced, ferr := federatedFenced(ctx, q, ref.user, ref.fedBindingID, ref.fedBindingRevision, ref.fedObservationID, now.Unix())
+			if ferr != nil {
+				return ferr
+			}
+			if fenced {
+				return ErrSessionInvalid
 			}
 		}
 		principal = p

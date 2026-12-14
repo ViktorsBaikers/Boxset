@@ -38,6 +38,17 @@ type Session struct {
 	PermissionRevision     int64
 	IdentityConfigRevision int64
 	tokenSHA256            string
+	// Federated provenance, set only when the stored session row carries a
+	// federated_session row: the binding, observation and provider facts the
+	// session was minted against. SessionRef carries them into streams so a
+	// withdrawal fences frames without re-reading the credential.
+	federated           bool
+	fedBindingID        int64
+	fedBindingRevision  int64
+	fedObservationID    int64
+	fedProviderID       int64
+	fedGroupMapRevision int64
+	fedValidUntil       time.Time
 	// LocalBypassEnabled reports that the installation configures the direct-peer
 	// grant; it is a fact for the warning, never a grant by itself.
 	LocalBypassEnabled bool
@@ -162,12 +173,11 @@ func (s *Sessions) Login(ctx context.Context, username, password string) (Sessio
 // The credential is returned only to the cookie writer, after the insert
 // commits, exactly like Login. bound, when set, caps the session inside
 // the verified assertion's expiry; a bound already past refuses.
-//
 // shortcut: session rights are re-derived from the stored account role on
-// every later authentication, and no federated-session provenance column
-// exists yet to persist a ceiling-intersected role. Until that lands, a
-// mapped role below the local role fails closed here instead of minting
-// rights the next request would silently widen back to the local role.
+// every later authentication, so a mapped role below the local role fails
+// closed here instead of minting rights the next request would silently
+// widen back to the local role. The federated provenance row recorded
+// below fences the session on withdrawal; it carries no role of its own.
 func (s *Sessions) LoginBoundUser(ctx context.Context, userID int64, effectiveRole string, bound time.Time) (Session, string, error) {
 	if userID <= 0 || roleRank(effectiveRole) == 0 {
 		return Session{}, "", ErrCredentialsInvalid
@@ -213,7 +223,68 @@ func (s *Sessions) LoginBoundUser(ctx context.Context, userID int64, effectiveRo
 		result.PermissionRevision = cfg.PermissionRevision
 		result.IdentityConfigRevision = cfg.IdentityConfigRevision
 		result.ID, e = q.CreateSession(ctx, storedb.CreateSessionParams{TokenSha256: hex.EncodeToString(v[:]), UserID: userID, Epoch: inst.RestoreEpoch, CreatedAt: now.Unix(), ExpiresAt: expires.Unix()})
-		return e
+		if e != nil {
+			return e
+		}
+		// Record the observation and federated provenance in the same writer
+		// when the account carries bindings: an account whose bindings are
+		// all disabled refuses here, so a withdrawal committed while the
+		// caller waited for the writer mints nothing. An account with no
+		// binding rows keeps the plain local session (direct callers only;
+		// the provider callback resolves a binding first).
+		// shortcut: with several enabled bindings the lowest id is recorded;
+		// passing the resolved BindingID through LoginBoundUser needs the
+		// callback caller, which is outside this slice's paths.
+		bindings, e := q.ListIdentityBindings(ctx, storedb.ListIdentityBindingsParams{UserID: userID, Limit: 500})
+		if e != nil {
+			return e
+		}
+		var chosen *storedb.IdentityBinding
+		for i := range bindings {
+			if bindings[i].SourceKind == "oidc" && bindings[i].Enabled == 1 {
+				chosen = &bindings[i]
+				break
+			}
+		}
+		if chosen == nil && len(bindings) > 0 {
+			return ErrCredentialsInvalid
+		}
+		if chosen != nil {
+			if !chosen.ProviderID.Valid {
+				return ErrCredentialsInvalid
+			}
+			provider, e := q.GetIdentityProvider(ctx, chosen.ProviderID.Int64)
+			if e != nil || provider.Enabled != 1 {
+				return ErrCredentialsInvalid
+			}
+			var observationID int64
+			if e := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0)+1 FROM identity_observation`).Scan(&observationID); e != nil {
+				return e
+			}
+			if _, e := q.InsertIdentityObservation(ctx, storedb.InsertIdentityObservationParams{
+				ID: observationID, Revision: 1, BindingID: chosen.ID, BindingRevision: chosen.Revision,
+				SourceKind: "oidc", ProviderConfigRevision: sql.NullInt64{Int64: provider.Revision, Valid: true},
+				GroupMapRevision: provider.GroupMapRevision, ObservedAt: now.Unix(), ValidUntil: expires.Unix(),
+				GroupsDigest: groupsDigestOf(effectiveRole, chosen.ID, chosen.Revision),
+				MappedRole:   sql.NullString{String: effectiveRole, Valid: true}, State: "valid",
+			}); e != nil {
+				return e
+			}
+			if _, e := q.InsertFederatedSession(ctx, storedb.InsertFederatedSessionParams{
+				SessionID: result.ID, BindingID: chosen.ID, BindingRevision: chosen.Revision,
+				ObservationID: observationID, ProviderConfigRevision: provider.Revision, ProvenanceVersion: 1,
+			}); e != nil {
+				return e
+			}
+			result.federated = true
+			result.fedBindingID = chosen.ID
+			result.fedBindingRevision = chosen.Revision
+			result.fedObservationID = observationID
+			result.fedProviderID = provider.ID
+			result.fedGroupMapRevision = provider.GroupMapRevision
+			result.fedValidUntil = expires
+		}
+		return nil
 	})
 	if err != nil {
 		return Session{}, "", err
@@ -250,18 +321,94 @@ func (s *Sessions) Authenticate(ctx context.Context, token string) (Session, err
 	return identity, nil
 }
 
+// federatedFenced reports whether a federated session's provenance no longer
+// matches the current binding, observation and provider rows: the binding
+// was unbound, relinked or reactivated (revision or account moved), the
+// observation expired or left the valid state, or the provider was
+// disabled or its group map changed since the observation. A missing row
+// fences too. Plain local sessions hold no federated row and never fence
+// here, so withdrawing one identity never ends an unrelated password
+// session of the same account.
+func federatedFenced(ctx context.Context, q *storedb.Queries, userID, bindingID, bindingRevision, observationID int64, nowUnix int64) (bool, error) {
+	binding, err := q.GetIdentityBinding(ctx, bindingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if binding.Enabled != 1 || binding.Revision != bindingRevision || binding.UserID != userID {
+		return true, nil
+	}
+	obs, err := q.GetIdentityObservation(ctx, observationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if obs.State != "valid" || obs.BindingID != bindingID || obs.BindingRevision != bindingRevision || obs.ValidUntil <= nowUnix {
+		return true, nil
+	}
+	if binding.SourceKind == "oidc" && binding.ProviderID.Valid {
+		provider, err := q.GetIdentityProvider(ctx, binding.ProviderID.Int64)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if provider.Enabled != 1 || provider.GroupMapRevision != obs.GroupMapRevision || provider.Issuer != binding.Issuer {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *Sessions) AuthenticateReadOnly(ctx context.Context, token string) (Session, error) {
 	if len(token) != 43 {
 		return Session{}, ErrSessionInvalid
 	}
 	v := Verifier(token)
 	var row storedb.ReadSessionRow
+	var fedBindingID, fedBindingRevision, fedObservationID, fedProviderID, fedGroupMapRevision int64
+	var fedValidUntil time.Time
 	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
 		var e error
-		row, e = storedb.New(tx).ReadSession(ctx, hex.EncodeToString(v[:]))
-		return e
+		row, e = q.ReadSession(ctx, hex.EncodeToString(v[:]))
+		if e != nil {
+			return e
+		}
+		fed, e := q.GetFederatedSession(ctx, row.ID)
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		fenced, e := federatedFenced(ctx, q, row.UserID, fed.BindingID, fed.BindingRevision, fed.ObservationID, s.now().UTC().Unix())
+		if e != nil {
+			return e
+		}
+		if fenced {
+			return ErrSessionInvalid
+		}
+		obs, e := q.GetIdentityObservation(ctx, fed.ObservationID)
+		if e != nil {
+			return e
+		}
+		fedBindingID, fedBindingRevision = fed.BindingID, fed.BindingRevision
+		fedObservationID, fedProviderID = fed.ObservationID, fed.ProviderConfigRevision
+		fedGroupMapRevision = obs.GroupMapRevision
+		fedValidUntil = time.Unix(obs.ValidUntil, 0).UTC()
+		return nil
 	})
 	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, ErrSessionInvalid
+	}
+	if errors.Is(err, ErrSessionInvalid) {
+		s.forget(false, row.TokenSha256)
 		return Session{}, ErrSessionInvalid
 	}
 	if err != nil {
@@ -308,10 +455,16 @@ func (s *Sessions) AuthenticateReadOnly(ctx context.Context, token string) (Sess
 	}
 	if exists {
 		pending.expires = now.Truncate(time.Second).Add(SessionTTL)
+		if !fedValidUntil.IsZero() && pending.expires.After(fedValidUntil) {
+			pending.expires = fedValidUntil
+		}
 		s.expiry[key] = pending
 		expires = pending.expires
 	}
-	return Session{ID: row.ID, User: User{ID: row.UserID, Username: row.Username, Role: row.Role, Revision: row.UserRevision, CreatedAt: time.Unix(row.CreatedAt, 0).UTC()}, Rights: roleRights(row.Role), Credential: "cookie", RestoreEpoch: row.RestoreEpoch, ExpiresAt: expires, InstallationID: row.InstallID, CredentialRevision: row.CredentialRevision, UserRevision: row.UserRevision, PermissionRevision: row.PermissionRevision, IdentityConfigRevision: row.IdentityConfigRevision, tokenSHA256: key}, nil
+	if !fedValidUntil.IsZero() && expires.After(fedValidUntil) {
+		expires = fedValidUntil
+	}
+	return Session{ID: row.ID, User: User{ID: row.UserID, Username: row.Username, Role: row.Role, Revision: row.UserRevision, CreatedAt: time.Unix(row.CreatedAt, 0).UTC()}, Rights: roleRights(row.Role), Credential: "cookie", RestoreEpoch: row.RestoreEpoch, ExpiresAt: expires, InstallationID: row.InstallID, CredentialRevision: row.CredentialRevision, UserRevision: row.UserRevision, PermissionRevision: row.PermissionRevision, IdentityConfigRevision: row.IdentityConfigRevision, tokenSHA256: key, federated: fedBindingID != 0, fedBindingID: fedBindingID, fedBindingRevision: fedBindingRevision, fedObservationID: fedObservationID, fedProviderID: fedProviderID, fedGroupMapRevision: fedGroupMapRevision, fedValidUntil: fedValidUntil}, nil
 }
 
 func (s *Sessions) Logout(ctx context.Context, session Session) error {

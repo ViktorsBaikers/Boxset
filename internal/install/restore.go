@@ -375,6 +375,35 @@ type AuthoritySetup struct {
 	ConsumedAt  int64
 }
 
+// AuthorityBinding is one explicit identity binding as a file holds it. A
+// restore preserves the pinned copy's enablement and revisions, never the
+// snapshot's: an unlink committed after the snapshot cannot resurrect.
+type AuthorityBinding struct {
+	ID                     int64
+	Revision               int64
+	UserID                 int64
+	SourceKind             string
+	ProviderID             sql.NullInt64
+	ProviderConfigRevision sql.NullInt64
+	ForwardConfigID        sql.NullInt64
+	ForwardConfigRevision  sql.NullInt64
+	Issuer                 string
+	Subject                string
+	Enabled                int64
+	CreatedAt              int64
+}
+
+// AuthorityProvider is the fencing-relevant slice of one provider row: its
+// enablement, revision and group-map revision. Provider configuration
+// content stays with the restored file's own rows.
+type AuthorityProvider struct {
+	ID               int64
+	Revision         int64
+	Enabled          int64
+	Issuer           string
+	GroupMapRevision int64
+}
+
 // Authority is the identity and access state of one database file: what a
 // restore must preserve from the current installation and never take from the
 // snapshot.
@@ -383,13 +412,19 @@ type Authority struct {
 	Epoch     int64
 	Users     []AuthorityUser
 	Setup     *AuthoritySetup
+	// Bindings and Providers are the pinned identity rows (empty when the
+	// file predates the identity tables; IdentityCapable says whether the
+	// tables exist at all, so a capable file is never read as an empty one).
+	Bindings        []AuthorityBinding
+	Providers       []AuthorityProvider
+	IdentityCapable bool
 }
 
 // HasAuthority reports whether a file already holds access state: any account,
-// or a consumed setup credential. A file without it is never authority for
-// another file's snapshot.
+// a consumed setup credential, or any identity binding or provider. A file
+// without it is never authority for another file's snapshot.
 func (a Authority) HasAuthority() bool {
-	return len(a.Users) > 0 || (a.Setup != nil && a.Setup.ConsumedAt > 0)
+	return len(a.Users) > 0 || (a.Setup != nil && a.Setup.ConsumedAt > 0) || len(a.Bindings) > 0 || len(a.Providers) > 0
 }
 
 // ReadAuthority reads the identity and access rows of an existing database file.
@@ -461,6 +496,48 @@ func ReadAuthority(ctx context.Context, path string) (a Authority, err error) {
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return a, fmt.Errorf("%w: %s: %w", ErrFileNotAuthority, path, err)
+	}
+	// Identity section: a file whose schema predates the identity tables
+	// reads as not capable (empty is then truthful); a capable file with
+	// only one of the two tables is corrupt, never an empty default.
+	var identityTables int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('identity_binding', 'identity_provider')").Scan(&identityTables); err != nil {
+		return a, fmt.Errorf("%w: %s: %w", ErrFileNotAuthority, path, err)
+	}
+	switch identityTables {
+	case 0:
+	case 2:
+		a.IdentityCapable = true
+		brows, err := conn.QueryContext(ctx, "SELECT id, revision, user_id, source_kind, provider_id, provider_config_revision, forward_config_id, forward_config_revision, issuer, subject, enabled, created_at FROM identity_binding ORDER BY id")
+		if err != nil {
+			return a, fmt.Errorf("%w: %s: %w", ErrFileNotAuthority, path, err)
+		}
+		for brows.Next() {
+			var b AuthorityBinding
+			if err := brows.Scan(&b.ID, &b.Revision, &b.UserID, &b.SourceKind, &b.ProviderID, &b.ProviderConfigRevision, &b.ForwardConfigID, &b.ForwardConfigRevision, &b.Issuer, &b.Subject, &b.Enabled, &b.CreatedAt); err != nil {
+				return a, errors.Join(fmt.Errorf("%w: %s: %w", ErrFileNotAuthority, path, err), brows.Close())
+			}
+			a.Bindings = append(a.Bindings, b)
+		}
+		if err := errors.Join(brows.Err(), brows.Close()); err != nil {
+			return a, fmt.Errorf("%w: %s: %w", ErrFileNotAuthority, path, err)
+		}
+		prows, err := conn.QueryContext(ctx, "SELECT id, revision, enabled, issuer, group_map_revision FROM identity_provider ORDER BY id")
+		if err != nil {
+			return a, fmt.Errorf("%w: %s: %w", ErrFileNotAuthority, path, err)
+		}
+		for prows.Next() {
+			var p AuthorityProvider
+			if err := prows.Scan(&p.ID, &p.Revision, &p.Enabled, &p.Issuer, &p.GroupMapRevision); err != nil {
+				return a, errors.Join(fmt.Errorf("%w: %s: %w", ErrFileNotAuthority, path, err), prows.Close())
+			}
+			a.Providers = append(a.Providers, p)
+		}
+		if err := errors.Join(prows.Err(), prows.Close()); err != nil {
+			return a, fmt.Errorf("%w: %s: %w", ErrFileNotAuthority, path, err)
+		}
+	default:
+		return a, fmt.Errorf("%w: %s: identity section is incomplete", ErrFileNotAuthority, path)
 	}
 	return a, nil
 }
