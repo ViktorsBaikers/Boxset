@@ -13,7 +13,9 @@ import {
 	type LibraryQuery,
 	type LibraryQueryScope,
 	librarySelectionPreviewOptions,
-	librarySelectionReceiptOptions
+	librarySelectionReceiptOptions,
+	everydaySearchQueryKey,
+	normalizeSearchTerm
 } from './query';
 
 test('nextAfter follows the last id and keeps the cursor on an empty page', () => {
@@ -206,4 +208,16 @@ test('selection continuation identity binds scope, phase, selection and cursor',
 	).not.toEqual(preview.queryKey);
 	expect(typeof preview.queryFn).toBe('function');
 	expect(typeof receipt.queryFn).toBe('function');
+});
+
+test('everyday search key binds term, language, cursor and scope', () => {
+	expect(normalizeSearchTerm('  UP ')).toBe('up');
+	const base = everydaySearchQueryKey(scope, 'UP', 'en');
+	expect(everydaySearchQueryKey(scope, ' up ', 'en')).toEqual(base);
+	expect(everydaySearchQueryKey(scope, 'ups', 'en')).not.toEqual(base);
+	expect(everydaySearchQueryKey(scope, 'up', 'de')).not.toEqual(base);
+	expect(everydaySearchQueryKey(scope, 'up', 'en', 'cursor-2')).not.toEqual(base);
+	expect(
+		everydaySearchQueryKey({ ...scope, permissionKey: 'b'.repeat(64) }, 'up', 'en')
+	).not.toEqual(base);
 });

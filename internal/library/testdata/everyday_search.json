@@ -1,0 +1,7 @@
+{
+  "people": [
+    {"id": 1, "name": "Olive Person", "knownFor": ["Ocean Film"]},
+    {"id": 2, "name": "Omar Person", "knownFor": ["Office Story"]}
+  ],
+  "kindOrder": ["title", "person", "setting", "action"]
+}

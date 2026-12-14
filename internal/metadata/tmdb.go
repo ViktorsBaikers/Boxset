@@ -430,6 +430,103 @@ func (c *Client) Search(ctx context.Context, query string) ([]SearchResult, erro
 	return results, nil
 }
 
+// PersonRef is one provider person hit. ID is the provider person id, never a
+// canonical title identity; equal numeric ids in the two spaces stay distinct.
+type PersonRef struct {
+	ID       int64    `json:"id"`
+	Name     string   `json:"name"`
+	KnownFor []string `json:"knownFor,omitempty"`
+}
+
+// PersonPage is one bounded provider person page.
+type PersonPage struct {
+	People       []PersonRef `json:"people"`
+	Page         int         `json:"page"`
+	TotalResults int64       `json:"totalResults"`
+	TotalPages   int         `json:"totalPages"`
+}
+
+const maxPersonSearchBytes = 1 << 20
+
+// DecodePersonSearch strictly decodes one bounded TMDB person-search payload.
+// A null, missing, non-positive or overflowing id, or a missing name, refuses
+// the whole payload: a partial roster is never presented as the page.
+func DecodePersonSearch(body []byte) (PersonPage, error) {
+	if len(body) == 0 || len(body) > maxPersonSearchBytes {
+		return PersonPage{}, fmt.Errorf("%w: person page size", ErrProvider)
+	}
+	var out struct {
+		Page         int   `json:"page"`
+		TotalResults int64 `json:"total_results"`
+		TotalPages   int   `json:"total_pages"`
+		Results      []struct {
+			ID       *int64 `json:"id"`
+			Name     string `json:"name"`
+			KnownFor []struct {
+				Title string `json:"title"`
+				Name  string `json:"name"`
+			} `json:"known_for"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return PersonPage{}, fmt.Errorf("%w: %v", ErrProvider, err)
+	}
+	if out.Page < 1 || out.TotalResults < 0 || out.TotalPages < 0 {
+		return PersonPage{}, fmt.Errorf("%w: person page bounds", ErrProvider)
+	}
+	page := PersonPage{People: []PersonRef{}, Page: out.Page, TotalResults: out.TotalResults, TotalPages: out.TotalPages}
+	for _, r := range out.Results {
+		if r.ID == nil || *r.ID <= 0 || strings.TrimSpace(r.Name) == "" {
+			return PersonPage{}, fmt.Errorf("%w: person entry", ErrProvider)
+		}
+		ref := PersonRef{ID: *r.ID, Name: r.Name}
+		for _, k := range r.KnownFor {
+			title := k.Title
+			if title == "" {
+				title = k.Name
+			}
+			if title == "" || len(title) > 200 || len(ref.KnownFor) >= 5 {
+				continue
+			}
+			ref.KnownFor = append(ref.KnownFor, title)
+		}
+		page.People = append(page.People, ref)
+	}
+	return page, nil
+}
+
+// PersonSearch returns one bounded page of provider people for query through
+// the existing configured TMDB client: GET /search/person with
+// include_adult=false, the caller's language and the provider page number.
+// The key travels only as the shared client's scoped credential.
+func (c *Client) PersonSearch(ctx context.Context, query, language string, page int) (PersonPage, error) {
+	query = strings.TrimSpace(query)
+	if query == "" || len(query) > 128 || page < 1 || page > 500 {
+		return PersonPage{}, fmt.Errorf("%w: person search input", ErrProvider)
+	}
+	if language == "" {
+		language = "en-US"
+	}
+	key, err := c.ReadKey(ctx)
+	if err != nil {
+		return PersonPage{}, err
+	}
+	var raw json.RawMessage
+	if err := c.get(ctx, key, "/search/person", url.Values{
+		"query": {query}, "include_adult": {"false"}, "language": {language}, "page": {strconv.Itoa(page)},
+	}, &raw); err != nil {
+		return PersonPage{}, err
+	}
+	decoded, err := DecodePersonSearch(raw)
+	if err != nil {
+		return PersonPage{}, err
+	}
+	if decoded.Page != page {
+		return PersonPage{}, fmt.Errorf("%w: person page mismatch", ErrProvider)
+	}
+	return decoded, nil
+}
+
 // GetMovie reads one movie's facts.
 func (c *Client) GetMovie(ctx context.Context, id int64) (MovieFacts, error) {
 	key, err := c.ReadKey(ctx)

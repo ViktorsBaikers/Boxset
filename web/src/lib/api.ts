@@ -3302,6 +3302,35 @@ export async function getEverydayHome(
 	throw failure(result.response, result.error);
 }
 
+export type EverydaySearchPage = components['schemas']['EverydaySearchPage'];
+export type EverydaySearchResult = components['schemas']['EverydaySearchResult'];
+export type EverydaySearchKindState = components['schemas']['EverydaySearchKindState'];
+
+/** Search titles, people, settings and actions in one bounded combined page. */
+export async function getEverydaySearch(
+	query: { q: string; language?: string; limit?: number; cursor?: string },
+	signal?: AbortSignal
+): Promise<EverydaySearchPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/search', {
+			params: {
+				query: {
+					q: query.q,
+					...(query.language ? { language: query.language } : {}),
+					...(query.limit ? { limit: query.limit } : {}),
+					...(query.cursor ? { cursor: query.cursor } : {})
+				}
+			},
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type FeedMeta = components['schemas']['FeedMetaDTO'];
 export type FeedPreview = components['schemas']['FeedPreview'];
 export type FeedScopeInput = components['schemas']['FeedScope'];

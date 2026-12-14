@@ -312,3 +312,62 @@ func TestArtworkBackdropTier(t *testing.T) {
 		t.Fatal("sized backdrop path admitted")
 	}
 }
+
+func TestMetadataPersonSearch(t *testing.T) {
+	payload := `{"page":1,"total_results":2,"total_pages":1,"results":[
+		{"id":31,"name":"Ada Person","known_for":[{"title":"Known Film"},{"name":"Known Series"}]},
+		{"id":32,"name":"Ada Person","known_for":[]}]}`
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(payload))
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	db, err := store.Open(t.Context(), filepath.Join(dir, "boxset.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	c := NewClient(db, testTransport(t, nil), secret.New(db, dir), Config{EnvKey: testKey, BaseURL: srv.URL, Now: func() time.Time { return time.Unix(10, 0) }})
+	page, err := c.PersonSearch(t.Context(), "ada", "en-US", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/search/person" {
+		t.Fatalf("path = %s, want /search/person", gotPath)
+	}
+	for _, want := range []string{"query=ada", "include_adult=false", "language=en-US", "page=1"} {
+		if !strings.Contains(gotQuery, want) {
+			t.Fatalf("query %q missing %s", gotQuery, want)
+		}
+	}
+	if len(page.People) != 2 || page.People[0].ID != 31 || page.People[0].Name != "Ada Person" ||
+		len(page.People[0].KnownFor) != 2 || page.People[0].KnownFor[1] != "Known Series" {
+		t.Fatalf("page = %+v", page)
+	}
+	if page.TotalResults != 2 {
+		t.Fatalf("total = %d, want 2", page.TotalResults)
+	}
+}
+
+func TestDecodePersonSearchStrict(t *testing.T) {
+	bad := []string{
+		`{"page":1,"total_results":1,"total_pages":1,"results":[{"id":null,"name":"X"}]}`,
+		`{"page":1,"total_results":1,"total_pages":1,"results":[{"name":"X"}]}`,
+		`{"page":1,"total_results":1,"total_pages":1,"results":[{"id":0,"name":"X"}]}`,
+		`{"page":1,"total_results":1,"total_pages":1,"results":[{"id":9223372036854775808,"name":"X"}]}`,
+		`{"page":1,"total_results":1,"total_pages":1,"results":[{"id":7,"name":""}]}`,
+		`{"page":1,"total_results":1,"total_pages":1,"results":[{"id":7}]}`,
+	}
+	for _, body := range bad {
+		if _, err := DecodePersonSearch([]byte(body)); !errors.Is(err, ErrProvider) {
+			t.Fatalf("body %s err = %v, want ErrProvider", body, err)
+		}
+	}
+	good, err := DecodePersonSearch([]byte(`{"page":2,"total_results":21,"total_pages":2,"results":[{"id":7,"name":"X"}]}`))
+	if err != nil || good.Page != 2 || len(good.People) != 1 {
+		t.Fatalf("good page = %+v, %v", good, err)
+	}
+}

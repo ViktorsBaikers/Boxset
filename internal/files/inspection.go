@@ -204,20 +204,42 @@ func (s *Service) inspect(ctx context.Context, source EvidenceSource, rootPath, 
 	}
 	out.Provenance = evidence.Provenance
 	out.Conflicts = evidence.Conflicts
+	if len(out.Streams) == 0 {
+		// A producer that returns no streams has established nothing:
+		// claiming complete would fabricate evidence.
+		out.State, out.Reason = InspectUnknown, "producer_empty"
+		return out, nil
+	}
 	known := map[int]bool{}
+	denied := map[int]bool{}
 	for i := range out.Streams {
+		if known[out.Streams[i].Index] {
+			out.Conflicts = append(out.Conflicts, "duplicate_stream_index")
+		}
 		known[out.Streams[i].Index] = true
 		if out.Streams[i].Reference != "" {
 			// A stream claiming a secondary local/network source is
 			// denied as display evidence: this consumer opens only the
 			// one admitted file, never its claimed references.
 			out.Streams[i].DeniedSecondary = true
+			denied[out.Streams[i].Index] = true
 		}
 	}
+	seenSelected := map[int]bool{}
+	unknownReported, dupReported, deniedReported := false, false, false
 	for _, idx := range out.Selected {
-		if !known[idx] {
+		if seenSelected[idx] && !dupReported {
+			out.Conflicts = append(out.Conflicts, "duplicate_selected_index")
+			dupReported = true
+		}
+		seenSelected[idx] = true
+		if !known[idx] && !unknownReported {
 			out.Conflicts = append(out.Conflicts, "selected_index_unknown")
-			break
+			unknownReported = true
+		}
+		if denied[idx] && !deniedReported {
+			out.Conflicts = append(out.Conflicts, "selected_secondary_denied")
+			deniedReported = true
 		}
 	}
 	out.State = InspectComplete

@@ -2062,6 +2062,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Search titles, people, settings and actions */
+        get: operations["getEverydaySearch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/selected-work/removals": {
         parameters: {
             query?: never;
@@ -4298,6 +4315,35 @@ export interface components {
             items: components["schemas"]["EverydayRecentPublication"][] | null;
             kind: string;
             state: string;
+        };
+        EverydaySearchKindState: {
+            kind: string;
+            /** Format: int64 */
+            revision?: number;
+            state: string;
+            /** Format: int64 */
+            total?: number;
+        };
+        EverydaySearchPage: {
+            /** Format: int64 */
+            collectionRevision?: number;
+            items: components["schemas"]["EverydaySearchResult"][] | null;
+            kinds: components["schemas"]["EverydaySearchKindState"][] | null;
+            nextCursor?: string;
+            query: string;
+            /** Format: int64 */
+            total?: number;
+        };
+        EverydaySearchResult: {
+            detail?: string;
+            href?: string;
+            id: string;
+            kind: string;
+            label: string;
+            /** Format: int64 */
+            personId?: number;
+            /** Format: int64 */
+            titleId?: number;
         };
         EverydayTargetRef: {
             /** Format: int64 */
@@ -20592,6 +20638,95 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEverydaySearch: {
+        parameters: {
+            query: {
+                q: string;
+                language?: string;
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EverydaySearchPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

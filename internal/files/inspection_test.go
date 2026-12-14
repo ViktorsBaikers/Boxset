@@ -160,6 +160,44 @@ func TestM07Inspection(t *testing.T) {
 		}
 	})
 
+	t.Run("empty producer evidence is unknown, never complete", func(t *testing.T) {
+		insp := NewInspector(svc, &fakeProducer{evidence: MediaEvidence{Provenance: "empty-producer"}})
+		out, err := insp.Inspect(ctx, root, "Movie.2024.mkv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.State != InspectUnknown || out.Reason != "producer_empty" || len(out.Streams) != 0 {
+			t.Fatalf("result = %+v, want unknown/producer_empty", out)
+		}
+		if out.Provenance != "empty-producer" || out.SizeBytes == 0 || out.SHA256 == "" {
+			t.Fatalf("provenance/rooted facts lost: %+v", out)
+		}
+	})
+
+	t.Run("duplicate indices and denied selected stream are conflicts", func(t *testing.T) {
+		evidence := completeEvidence()
+		evidence.Streams = append(evidence.Streams, StreamEvidence{Index: 1, Kind: StreamSubtitle})
+		evidence.Streams[1].Reference = "https://peer.test/remote-track.mka"
+		evidence.Selected = []int{1, 1, -3}
+		insp := NewInspector(svc, &fakeProducer{evidence: evidence})
+		out, err := insp.Inspect(ctx, root, "Movie.2024.mkv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.State != InspectComplete || len(out.Streams) != 5 {
+			t.Fatalf("result = %+v streams %d, want complete with every stream preserved", out, len(out.Streams))
+		}
+		for _, want := range []string{"duplicate_stream_index", "duplicate_selected_index", "selected_index_unknown", "selected_secondary_denied"} {
+			found := false
+			for _, c := range out.Conflicts {
+				found = found || c == want
+			}
+			if !found {
+				t.Fatalf("conflicts = %v, want %s", out.Conflicts, want)
+			}
+		}
+	})
+
 	t.Run("inspection leaves the catalogue quiescent", func(t *testing.T) {
 		before, err := svc.Catalogue(ctx)
 		if err != nil {

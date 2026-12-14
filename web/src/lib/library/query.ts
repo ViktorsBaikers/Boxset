@@ -25,6 +25,28 @@ export function pageKey(
 	return [scope, ...Object.entries(filters).map(([name, value]) => `${name}:${value}`)];
 }
 
+/** The client mirror of the server search transform: trim outer space,
+ * NFC, lowercase, NFC. The server re-normalizes and owns the rule. */
+export function normalizeSearchTerm(raw: string): string {
+	return raw.trim().normalize('NFC').toLowerCase().normalize('NFC');
+}
+
+/** The canonical global-search key. Every dimension that changes the
+ * result set is part of the tuple, so a response for another term,
+ * language or cursor can never paint over the current one. */
+export function everydaySearchQueryKey(
+	scope: LibraryQueryScope | string,
+	term: string,
+	language: string,
+	cursor?: string
+): readonly unknown[] {
+	const scopeKey =
+		typeof scope === 'string'
+			? scope
+			: [scope.installId, scope.restoreEpoch, scope.credential, scope.permissionKey];
+	return ['everyday-search', scopeKey, normalizeSearchTerm(term), language, cursor ?? ''];
+}
+
 // The generated query of the one Library Poster page. No handwritten request
 // or page DTO: both shapes come from the committed OpenAPI document.
 export type LibraryQuery = paths['/api/v1/library/titles']['get']['parameters']['query'];

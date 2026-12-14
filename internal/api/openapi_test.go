@@ -515,6 +515,10 @@ var expected = map[string]struct {
 		"400": {"secret_in_url", "body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"404": {"resource_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering", "dependency_unavailable"},
 	}},
+	"GET /api/v1/search": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url", "body_invalid", "query_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"resource_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering", "dependency_unavailable"},
+	}},
 	"GET /api/v1/activity/recoveries": {ClassPrincipal, auth.RightLibraryManage, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
