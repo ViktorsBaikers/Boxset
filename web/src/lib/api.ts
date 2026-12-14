@@ -357,6 +357,36 @@ export async function discover(query: DiscoverQuery, signal?: AbortSignal): Prom
 	throw failure(result.response, result.error);
 }
 
+export type Outcome = components['schemas']['Outcome'];
+
+// Reads the notification outcome history. A read only: opening a row's
+// deep link performs no action.
+export async function listOutcomes(signal?: AbortSignal): Promise<Outcome[]> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/connections/outcomes', { cache: 'no-store', signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function getOutcome(id: number, signal?: AbortSignal): Promise<Outcome> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/connections/outcomes/{id}', {
+			params: { path: { id } },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type UserCreate = components['schemas']['UserCreate'];
 export type RequestBody = components['schemas']['RequestBody'];
 export type Request = components['schemas']['Request'];

@@ -994,6 +994,12 @@ var expected = map[string]struct {
 	"GET /api/v1/discover": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed", "forbidden_filter"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"GET /api/v1/connections/outcomes": {ClassPrincipal, auth.RightConnectionsRead, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"outcome_not_found"}, "500": {"internal_error"}, "503": {"recovering"},
+	}},
+	"GET /api/v1/connections/outcomes/{id}": {ClassPrincipal, auth.RightConnectionsRead, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "404": {"outcome_not_found"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"recovering"},
+	}},
 }
 
 func TestOpenAPISemantics(t *testing.T) {

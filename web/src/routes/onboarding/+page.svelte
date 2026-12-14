@@ -4,6 +4,7 @@
 	import { onboardingRouteOptions } from '../../lib/library/query';
 	import Routes from '../../lib/onboarding/routes.svelte';
 	import Downloader from '../../lib/onboarding/downloader.svelte';
+	import Capacity from '../../lib/onboarding/capacity.svelte';
 	import { ApiError, onboardingProgress, onboardingTransition, session } from '../../lib/api';
 	import Progress from '../../lib/onboarding/progress.svelte';
 	import Button from '../../lib/ui/Button.svelte';
@@ -131,4 +132,5 @@
 		<Routes state={routeState} evidence={route.data} onRetry={() => void route.refetch()} />
 	{/if}
 	<Downloader clientId={downloaderClientId} routeCapability={route.data?.capability} />
+	<Capacity />
 {/if}

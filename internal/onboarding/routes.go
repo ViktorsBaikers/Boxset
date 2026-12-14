@@ -152,6 +152,8 @@ var routeDiagnosticSeams = []string{
 	"M14.route_policy.route_revision",
 	"M14.route_policy.route_projection",
 	"M14.route_policy.route_residual",
+	"M14.route_policy.capacity_projection",
+	"M14.route_policy.capacity_stale",
 }
 
 // RouteDiagnosticIDs returns the owned diagnostic seam ids in table order.

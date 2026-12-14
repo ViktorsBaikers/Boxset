@@ -162,9 +162,11 @@ func TestM14RoutePolicyDiagnostics(t *testing.T) {
 		"M14.route_policy.route_revision",
 		"M14.route_policy.route_projection",
 		"M14.route_policy.route_residual",
+		"M14.route_policy.capacity_projection",
+		"M14.route_policy.capacity_stale",
 	} {
 		if !seen[id] {
-			t.Fatalf("SLICE-006 seam %q missing from table %v", id, ids)
+			t.Fatalf("owned seam %q missing from table %v", id, ids)
 		}
 	}
 	// Collision pairs and unknown/hostile ids reject, never alias.
@@ -177,6 +179,10 @@ func TestM14RoutePolicyDiagnostics(t *testing.T) {
 		"M14.route_policy.downloader_mapping",
 		"M14.route_policy.downloader_schemamapping",
 		"M14.route_policy.downloader_mapping_schema",
+		"M14.route_policy.capacity_projection_stale",
+		"M14.route_policy.capacity_stale_projection",
+		"M14.route_policy.capacity_projection ",
+		"M14.route_policy.capacity_projectioncapacity_stale",
 	} {
 		if _, ok := RouteDiagnostic(id); ok {
 			t.Fatalf("RouteDiagnostic(%q) accepted, want reject", id)

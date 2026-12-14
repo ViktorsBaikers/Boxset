@@ -1,0 +1,5 @@
+[
+  {"identity":"op-1","kind":"partial","state":"delivered","destinationId":7,"selected":10,"completed":4,"skipped":1,"remaining":5,"problemRef":"problem:41","reportRef":"report:9","artifactRef":"artifact:file-77","at":"2026-12-14T12:05:00Z"},
+  {"identity":"op-2","kind":"follow-up","state":"delivered","destinationId":7,"selected":3,"completed":3,"skipped":0,"remaining":2,"problemRef":"problem:41","reportRef":"report:9","artifactRef":"artifact:file-78","at":"2026-12-14T12:11:00Z"},
+  {"identity":"op-1","kind":"digest","state":"delivered","destinationId":7,"selected":10,"completed":4,"skipped":1,"remaining":5,"problemRef":"problem:41","reportRef":"report:9","artifactRef":"artifact:file-77","at":"2026-12-14T12:20:00Z"}
+]
