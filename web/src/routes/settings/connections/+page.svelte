@@ -2,6 +2,7 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { ApiError, session } from '../../../lib/api';
 	import Connections from '../../../lib/connections/connections.svelte';
+	import PushNotifications from '../../../lib/connections/push.svelte';
 	import Status from '../../../lib/ui/Status.svelte';
 	import { m } from '../../../../.svelte-kit/paraglide/messages.js';
 
@@ -35,5 +36,6 @@
 		<Status tone="fault">{m.connections_denied()}</Status>
 	{:else}
 		<Connections editable={canManage} />
+		<PushNotifications vapidPublicKey={null} />
 	{/if}
 </main>

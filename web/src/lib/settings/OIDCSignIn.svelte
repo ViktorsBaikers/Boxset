@@ -6,7 +6,12 @@
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
 
-	let { returnPath = '/' }: { returnPath?: string } = $props();
+	let {
+		returnPath = '/',
+		navigate = (url: string) => {
+			window.location.href = url;
+		}
+	}: { returnPath?: string; navigate?: (url: string) => void } = $props();
 
 	let providers = $state<IdentityPublicProvider[]>([]);
 	let failed = $state(false);
@@ -25,7 +30,7 @@
 		busyId = providerId;
 		try {
 			const { authorizationUrl } = await startIdentity({ providerId, returnPath });
-			window.location.href = authorizationUrl;
+			navigate(authorizationUrl);
 		} catch {
 			failed = true;
 			busyId = 0;

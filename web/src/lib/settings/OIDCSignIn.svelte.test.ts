@@ -27,14 +27,15 @@ test('an enabled provider offers its named sign-in entry', async () => {
 	api.listPublicIdentityProviders.mockResolvedValue({
 		items: [{ id: 7, displayName: 'Household Keycloak' }]
 	});
-	// Same-origin target keeps the test browser on the page it started from.
-	api.startIdentity.mockResolvedValue({ authorizationUrl: '/sign-in#oidc-started' });
-	render(OIDCSignIn, { props: { returnPath: '/' } });
+	api.startIdentity.mockResolvedValue({ authorizationUrl: 'https://idp.example/authorize?x=1' });
+	const navigate = vi.fn();
+	render(OIDCSignIn, { props: { returnPath: '/', navigate } });
 	await expect
 		.element(page.getByRole('button', { name: 'Sign in with Household Keycloak' }))
 		.toBeVisible();
 	await userEvent.click(page.getByRole('button', { name: 'Sign in with Household Keycloak' }));
 	expect(api.startIdentity).toHaveBeenCalledWith({ providerId: 7, returnPath: '/' });
+	expect(navigate).toHaveBeenCalledWith('https://idp.example/authorize?x=1');
 });
 test('no configured provider renders no entry', async () => {
 	api.listPublicIdentityProviders.mockResolvedValue({ items: [] });

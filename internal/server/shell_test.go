@@ -401,6 +401,26 @@ func TestShellRoutesMatchSPA(t *testing.T) {
 	}
 }
 
+// The retained live settings subroutes keep resolving through the shell: the
+// eight-group navigation links to them and they are never orphaned.
+func TestRetainedSettingsSubroutesResolve(t *testing.T) {
+	retained := []string{
+		"/settings/acquisition", "/settings/files", "/settings/system",
+		"/settings/connections", "/settings/identity", "/settings/interop",
+		"/settings/keys", "/settings/requests", "/settings/accounts",
+	}
+	h := mustServer(t, fakeDist(t), "")
+	for _, r := range retained {
+		if !slices.Contains(shellRoutes, r) {
+			t.Errorf("retained settings subroute %q missing from shellRoutes", r)
+		}
+		w := serve(h, "GET", r)
+		if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+			t.Errorf("GET %s = %d %q: want the shell", r, w.Code, w.Header().Get("Content-Type"))
+		}
+	}
+}
+
 func TestUnknownAPINeverShell(t *testing.T) {
 	for _, base := range []string{"", "/media"} {
 		h := mustServer(t, fakeDist(t), base)
