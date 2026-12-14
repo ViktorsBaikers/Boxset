@@ -338,6 +338,25 @@ export async function onboardingRoute(
 	throw failure(result.response, result.error);
 }
 
+export type DiscoverPage = components['schemas']['DiscoverPage'];
+export type DiscoverItem = components['schemas']['DiscoverItem'];
+export type DiscoverQuery = paths['/api/v1/discover']['get']['parameters']['query'];
+
+export async function discover(query: DiscoverQuery, signal?: AbortSignal): Promise<DiscoverPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/discover', {
+			params: { query },
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type UserCreate = components['schemas']['UserCreate'];
 export type RequestBody = components['schemas']['RequestBody'];
 export type Request = components['schemas']['Request'];

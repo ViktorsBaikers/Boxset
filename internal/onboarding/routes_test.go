@@ -174,6 +174,9 @@ func TestM14RoutePolicyDiagnostics(t *testing.T) {
 		"M14.route_policy.downloader_schema",
 		"",
 		"M14.route_policy.route_authorit",
+		"M14.route_policy.downloader_mapping",
+		"M14.route_policy.downloader_schemamapping",
+		"M14.route_policy.downloader_mapping_schema",
 	} {
 		if _, ok := RouteDiagnostic(id); ok {
 			t.Fatalf("RouteDiagnostic(%q) accepted, want reject", id)

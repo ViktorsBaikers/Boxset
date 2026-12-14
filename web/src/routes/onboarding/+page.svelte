@@ -3,6 +3,7 @@
 	import { libraryScope } from '../../lib/session';
 	import { onboardingRouteOptions } from '../../lib/library/query';
 	import Routes from '../../lib/onboarding/routes.svelte';
+	import Downloader from '../../lib/onboarding/downloader.svelte';
 	import { ApiError, onboardingProgress, onboardingTransition, session } from '../../lib/api';
 	import Progress from '../../lib/onboarding/progress.svelte';
 	import Button from '../../lib/ui/Button.svelte';
@@ -36,6 +37,11 @@
 		progress.data?.steps
 			?.find((step) => step.step === 'folders')
 			?.bindings?.find((binding) => binding.kind === 'root')?.id
+	);
+	const downloaderClientId = $derived(
+		progress.data?.steps
+			?.find((step) => step.step === 'downloader')
+			?.bindings?.find((binding) => binding.kind === 'client')?.id
 	);
 	const routeScope = $derived(current.data ? libraryScope(current.data) : undefined);
 	const route = createQuery(() => ({
@@ -124,4 +130,5 @@
 	{#if foldersRootId}
 		<Routes state={routeState} evidence={route.data} onRetry={() => void route.refetch()} />
 	{/if}
+	<Downloader clientId={downloaderClientId} routeCapability={route.data?.capability} />
 {/if}

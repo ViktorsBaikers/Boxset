@@ -502,6 +502,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/discover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Browse one Discover mode over the shared catalogue with only the current member's hide filters */
+        get: operations["listDiscover"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events": {
         parameters: {
             query?: never;
@@ -4070,6 +4087,31 @@ export interface components {
         };
         DiagnosePathInputBody: {
             rootPath: string;
+        };
+        DiscoverItem: {
+            airsOn?: string;
+            key: string;
+            kind: string;
+            networks?: string[] | null;
+            owned: boolean;
+            /** Format: int64 */
+            popularity: number;
+            requested: boolean;
+            season?: string;
+            /** Format: int64 */
+            slotId: number;
+            studios?: string[] | null;
+            title: string;
+            /** Format: int64 */
+            trendScore: number;
+        };
+        DiscoverPage: {
+            items: components["schemas"]["DiscoverItem"][];
+            /** @enum {string} */
+            mode: "trending" | "upcoming" | "popular" | "network-studio" | "seasonal-anime" | "recommendation";
+            nextCursor?: string;
+            /** Format: int64 */
+            total: number;
         };
         Edition: {
             state: string;
@@ -11188,6 +11230,88 @@ export interface operations {
             };
             /** @description Bad Gateway */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listDiscover: {
+        parameters: {
+            query: {
+                /** @description One of the six Discover modes. */
+                mode: "trending" | "upcoming" | "popular" | "network-studio" | "seasonal-anime" | "recommendation";
+                /** @description Network or studio name for network-studio mode. */
+                scope?: string;
+                /** @description Catalogue key to base recommendations on. */
+                seed?: string;
+                /** @description Hide items this member already owns, from this member's facts only. */
+                hide_owned?: boolean;
+                /** @description Hide items this member requested, from this member's facts only. */
+                hide_requested?: boolean;
+                limit?: number;
+                /** @description Opaque continuation minted for this actor, mode and filters. */
+                cursor?: string;
+                /** @description Comma-separated technical filter tokens; identity-shaped filters refuse. */
+                filter?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoverPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

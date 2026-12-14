@@ -36,6 +36,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/connections"
 	"github.com/ViktorsBaikers/Boxset/internal/decision"
 	"github.com/ViktorsBaikers/Boxset/internal/delivery"
+	"github.com/ViktorsBaikers/Boxset/internal/discover"
 	"github.com/ViktorsBaikers/Boxset/internal/events"
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/files"
@@ -164,6 +165,10 @@ type Backend struct {
 	// sources. Empty edge means no qualified producer: unavailable.
 	StableUpdateURL string
 	EdgeUpdateURL   string
+	// DiscoverCatalogue is the shared catalogue the Discover modes
+	// project. Nil means no catalogue producer is attached: Discover
+	// refuses as unavailable, never an invented empty page.
+	DiscoverCatalogue discover.Catalogue
 }
 
 // Server is one http.Server with the recorded runtime bounds and a lifecycle state.

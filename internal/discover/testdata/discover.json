@@ -1,0 +1,11 @@
+[
+  {"key": "seed", "slotId": 10, "title": "Seed Film", "kind": "movie", "networks": ["HBO"], "studios": ["StudioA"], "trendScore": 5, "popularity": 1},
+  {"key": "trend-top", "slotId": 1, "title": "Trending Top", "kind": "movie", "networks": ["HBO"], "trendScore": 90, "popularity": 10},
+  {"key": "trend-second", "slotId": 2, "title": "Trending Second", "kind": "movie", "trendScore": 50, "popularity": 80},
+  {"key": "past-popular", "slotId": 0, "title": "Past Popular", "kind": "movie", "airsOn": "2026-01-01", "trendScore": 99, "popularity": 99},
+  {"key": "upcoming-one", "slotId": 0, "title": "Upcoming One", "kind": "movie", "airsOn": "2027-02-01", "popularity": 5},
+  {"key": "anime-now", "slotId": 3, "title": "Anime Now", "kind": "anime", "studios": ["StudioA"], "season": "winter-2027", "popularity": 70},
+  {"key": "anime-old", "slotId": 4, "title": "Anime Old", "kind": "anime", "season": "fall-2026", "popularity": 95},
+  {"key": "hbo-drama", "slotId": 0, "title": "HBO Drama", "kind": "movie", "networks": ["HBO"], "popularity": 60},
+  {"key": "rec-mate", "slotId": 5, "title": "Recommended Mate", "kind": "movie", "networks": ["HBO"], "studios": ["StudioA"], "popularity": 30}
+]
