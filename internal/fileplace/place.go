@@ -1112,14 +1112,6 @@ func probeHardlink(root *os.Root) string {
 	return "supported"
 }
 
-func freeBytes(path string) int64 {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return -1
-	}
-	return int64(st.Bavail) * int64(st.Bsize)
-}
-
 // splitComponents is used by tests and by callers that need the exact path
 // components without a lexical join.
 var _ = strings.Split

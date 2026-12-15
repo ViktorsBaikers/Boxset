@@ -15,11 +15,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
-	"unsafe"
 )
 
 type PathReport struct {
@@ -86,9 +84,9 @@ func (s *Service) DiagnosePath(ctx context.Context, rootPath string) (PathReport
 		return out, nil
 	}
 	out.State = "available"
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
-		out.Device = uint64(st.Dev)
-		out.Inode = uint64(st.Ino)
+	if dev, ino, _, ok := statNums(info); ok {
+		out.Device = dev
+		out.Inode = ino
 		out.RootDigest = rootDigest(rootPath, out.Device, out.Inode, birthTime(rootPath))
 	}
 	// Self-collision: the root compared to itself by identity, the same
@@ -143,9 +141,9 @@ func (s *Service) DiagnosePath(ctx context.Context, rootPath string) (PathReport
 		srcInfo, _ := root.Stat(probe)
 		linkInfo, _ := root.Lstat(link)
 		if srcInfo != nil && linkInfo != nil {
-			if a, ok := srcInfo.Sys().(*syscall.Stat_t); ok {
-				if b, ok := linkInfo.Sys().(*syscall.Stat_t); ok && a != nil && b != nil {
-					out.InodeStable = uint64(a.Dev) == uint64(b.Dev) && uint64(a.Ino) == uint64(b.Ino)
+			if aDev, aIno, _, aok := statNums(srcInfo); aok {
+				if bDev, bIno, _, bok := statNums(linkInfo); bok {
+					out.InodeStable = aDev == bDev && aIno == bIno
 				}
 			}
 		}
@@ -165,9 +163,9 @@ func (s *Service) DiagnosePath(ctx context.Context, rootPath string) (PathReport
 		out.BinRename = "unknown"
 		if binInfo, serr := root.Stat(bin); serr == nil && binInfo.IsDir() {
 			out.BinRename = "same_filesystem"
-			if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
-				if bt, bok := binInfo.Sys().(*syscall.Stat_t); bok && bt != nil {
-					if uint64(bt.Dev) != uint64(st.Dev) {
+			if dev, _, _, ok := statNums(info); ok {
+				if bDev, _, _, bok := statNums(binInfo); bok {
+					if bDev != dev {
 						out.BinRename = "cross_filesystem"
 					}
 				} else {
@@ -223,52 +221,6 @@ func birthTime(path string) string {
 		return ""
 	}
 	return strconv.FormatInt(sec, 10) + "." + strconv.FormatInt(nsec, 10)
-}
-
-const (
-	statxBtimeMask   = 0x00000fff // STATX_BASIC_STATS|STATX_BTIME (overlayfs fills btime only with basic stats present)
-	statxBtimeBit    = 0x00000800 // STATX_BTIME presence bit in the returned mask
-	statxBufSize     = 256        // sizeof(struct statx)
-	statxBtimeOffset = 80         // offsetof(struct statx, stx_btime): atime,btime,ctime,mtime order
-	atFDCWDValue     = -100       // AT_FDCWD
-)
-
-// statxBtime issues a raw SYS_statx for STATX_BTIME. The stdlib syscall
-// package exports no Statx, and x/sys/unix.Statx exists only on Linux, so
-// the syscall is issued directly: it compiles on every platform and
-// simply fails (fallback "") where unsupported.
-func statxBtime(path string) (sec, nsec int64, ok bool) {
-	num, known := statxSyscallNumber()
-	if !known {
-		return 0, 0, false
-	}
-	buf := make([]byte, statxBufSize)
-	pathPtr, err := syscall.BytePtrFromString(path)
-	if err != nil {
-		return 0, 0, false
-	}
-	_, _, errno := syscall.Syscall6(num, uintptr(^uintptr(99)), uintptr(unsafe.Pointer(pathPtr)), 0, statxBtimeMask, uintptr(unsafe.Pointer(&buf[0])), 0) // AT_FDCWD=-100
-	if errno != 0 {
-		return 0, 0, false
-	}
-	mask := binaryLittleUint32(buf[0:4])
-	if mask&statxBtimeBit == 0 {
-		return 0, 0, false
-	}
-	sec = int64(binaryLittleUint64(buf[statxBtimeOffset : statxBtimeOffset+8]))
-	nsec = int64(binaryLittleUint32(buf[statxBtimeOffset+8 : statxBtimeOffset+12]))
-	return sec, nsec, true
-}
-
-func statxSyscallNumber() (uintptr, bool) {
-	switch runtime.GOARCH {
-	case "amd64":
-		return 332, true // SYS_statx
-	case "arm64":
-		return 383, true
-	default:
-		return 0, false
-	}
 }
 
 func binaryLittleUint32(b []byte) uint32 {

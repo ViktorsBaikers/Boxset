@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 // Bin scope modes.
@@ -88,9 +87,9 @@ func (s *Service) ResolveBinScope(_ context.Context, in BinScopeInput) (BinScope
 		scope.State = "unavailable"
 		return scope, nil
 	}
-	if st, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
-		scope.RootDevice = uint64(st.Dev)
-		scope.RootDigest = rootDigest(in.RootPath, scope.RootDevice, uint64(st.Ino), birthTime(in.RootPath))
+	if dev, ino, _, ok := statNums(rootInfo); ok {
+		scope.RootDevice = dev
+		scope.RootDigest = rootDigest(in.RootPath, scope.RootDevice, ino, birthTime(in.RootPath))
 	}
 
 	var binPath string
@@ -155,9 +154,9 @@ func (s *Service) ResolveBinScope(_ context.Context, in BinScopeInput) (BinScope
 	}
 	scope.BinExists = true
 	scope.State = "resolved"
-	if st, ok := binInfo.Sys().(*syscall.Stat_t); ok {
-		scope.BinDevice = uint64(st.Dev)
-		scope.BinInode = uint64(st.Ino)
+	if dev, ino, _, ok := statNums(binInfo); ok {
+		scope.BinDevice = dev
+		scope.BinInode = ino
 	}
 	scope.SameFilesystem = scope.BinDevice == scope.RootDevice && scope.RootDevice != 0
 	scope.CrossFilesystemWarning = scope.BinDevice != 0 && scope.RootDevice != 0 && !scope.SameFilesystem
@@ -186,8 +185,8 @@ func (s *Service) Excludes(scope BinScope, candidate string) (excluded bool, kno
 	if scope.BinInode != 0 && scope.BinDevice != 0 {
 		for p := abs; ; {
 			if info, err := os.Stat(p); err == nil {
-				if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil &&
-					uint64(st.Dev) == scope.BinDevice && uint64(st.Ino) == scope.BinInode {
+				if dev, ino, _, ok := statNums(info); ok &&
+					dev == scope.BinDevice && ino == scope.BinInode {
 					return true, true
 				}
 			}

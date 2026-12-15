@@ -1796,9 +1796,9 @@ func pullKey(name, baseURL string) string {
 	if len(slug) > 96 {
 		slug = slug[:96]
 	}
-	sum := 0
+	var sum uint32
 	for _, r := range baseURL {
-		sum = (sum*31 + int(r)) & 0xffffffff
+		sum = sum*31 + uint32(r)
 	}
 	return fmt.Sprintf("%s-%08x", slug, sum)
 }

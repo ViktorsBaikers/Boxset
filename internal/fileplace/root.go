@@ -281,10 +281,11 @@ func probeRoot(path string) (RootObservation, error) {
 		out.Hardlink = "supported"
 		srcInfo, _ := root.Stat(probe)
 		linkInfo, _ := root.Lstat(link)
-		if srcInfo != nil && linkInfo != nil && srcInfo.Sys() != nil && linkInfo.Sys() != nil {
-			a, b := srcInfo.Sys().(*syscall.Stat_t), linkInfo.Sys().(*syscall.Stat_t)
-			if a != nil && b != nil {
-				out.InodeStable = a.Dev == b.Dev && a.Ino == b.Ino
+		if srcInfo != nil && linkInfo != nil {
+			if aDev, aIno, _, aok := fileIdentityNums(srcInfo); aok {
+				if bDev, bIno, _, bok := fileIdentityNums(linkInfo); bok {
+					out.InodeStable = aDev == bDev && aIno == bIno
+				}
 			}
 		}
 		_ = root.Remove(link)
@@ -301,9 +302,8 @@ func probeRoot(path string) (RootObservation, error) {
 	} else {
 		out.BinRename = "unsupported"
 	}
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err == nil {
-		out.FreeBytes = int64(st.Bavail) * int64(st.Bsize)
+	if n := freeBytes(path); n >= 0 {
+		out.FreeBytes = n
 	}
 	return out, nil
 }
@@ -529,9 +529,9 @@ var errEmptyScan = errors.New("fileplace: empty scan")
 
 func identityOf(info fs.FileInfo, rootID RootID, relative string) FileIdentity {
 	out := FileIdentity{Root: rootID, Relative: relative, SizeBytes: info.Size(), MTimeNS: info.ModTime().UnixNano()}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		if info.Mode().IsRegular() && st.Nlink > 0 {
-			out.Device, out.Inode, out.InodeStable = uint64(st.Dev), uint64(st.Ino), true
+	if dev, ino, nlink, ok := fileIdentityNums(info); ok {
+		if info.Mode().IsRegular() && nlink > 0 {
+			out.Device, out.Inode, out.InodeStable = dev, ino, true
 		}
 	}
 	return out

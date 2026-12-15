@@ -18,7 +18,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
@@ -260,8 +259,8 @@ func statRootedFile(reg *fileplace.Registry, id fileplace.RootID, revision int64
 		Root: id, Relative: filepath.ToSlash(relative),
 		SizeBytes: info.Size(), MTimeNS: info.ModTime().UnixNano(),
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 0 {
-		out.Device, out.Inode, out.InodeStable = uint64(st.Dev), uint64(st.Ino), true
+	if dev, ino, nlink, ok := statNums(info); ok && nlink > 0 {
+		out.Device, out.Inode, out.InodeStable = dev, ino, true
 	}
 	return out, nil
 }
