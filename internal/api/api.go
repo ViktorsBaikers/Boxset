@@ -310,6 +310,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, backupScheduleOperations(h)...)
 	ops = append(ops, backupRecoveryOperations(h)...)
 	ops = append(ops, scopedRecoveryOperations(h)...)
+	ops = append(ops, recoveryScopeOperations(h)...)
 	ops = append(ops, restorePreviewOperations(h)...)
 	ops = append(ops, requestOperations(h)...)
 	ops = append(ops, householdModuleOperations(h)...)
@@ -339,6 +340,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, healthOperations(h)...)
 	ops = append(ops, logOperations(h)...)
 	ops = append(ops, diagnosticsOperations(h)...)
+	ops = append(ops, taskOperations(h)...)
 	return ops
 }
 

@@ -1359,6 +1359,39 @@ export async function checkUpdate(check: UpdateCheck): Promise<UpdateStatus> {
 	throw failure(result.response, result.error);
 }
 
+export type TaskKind = components['schemas']['TaskKind'];
+export type TaskList = components['schemas']['TaskList'];
+export type TaskRun = components['schemas']['TaskRun'];
+export type TaskJob = components['schemas']['Job'];
+
+// Reads the registered task kinds with their persisted schedule and newest
+// job. The server decides current private-read authority; absence of a
+// schedule or last job is reported, never invented here.
+export async function listTasks(signal?: AbortSignal): Promise<TaskList> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/tasks', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Admits one on-demand run of a runnable kind. The server rechecks current
+// Admin authority before admission; a kind that cannot run on demand is
+// refused, and an open run answers with the same job.
+export async function runTask(kind: string): Promise<TaskJob> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/system/tasks/run', { body: { kind } });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type LogEntry = components['schemas']['LogEntry'];
 export type LogPage = components['schemas']['LogPage'];
 export type LogLevel = LogEntry['level'];
@@ -1502,6 +1535,24 @@ export async function historicalHorizon(signal?: AbortSignal): Promise<Horizon> 
 	let result;
 	try {
 		result = await client.GET('/api/v1/system/recovery/horizon', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type RecoveryScopeChoice = components['schemas']['RecoveryScopeChoice'];
+export type ScopeJob = components['schemas']['Job'];
+
+// Activates exactly the dated checked recovery scope. Acceptance
+// admits one legacy job that rechecks the scope; it is not a
+// finished recovery. Stale, changed or unchecked evidence is
+// refused by the server with a named problem.
+export async function chooseRecoveryScope(choice: RecoveryScopeChoice): Promise<ScopeJob> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/system/recovery/scope', { body: choice });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

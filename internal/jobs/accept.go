@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/store"
@@ -70,9 +71,36 @@ type Job struct {
 	Attempts     int
 	MaxAttempts  int
 	DueAt        int64
+	StartedAt    int64
 	CreatedAt    int64
 	UpdatedAt    int64
 	Revision     int64
+}
+
+// ScheduleInfo is one persisted schedule row as the tasks surface shows it:
+// the next due instant is the stored one, never recomputed for display.
+type ScheduleInfo struct {
+	Name            string
+	Rule            string
+	IntervalSeconds int64
+	HasInterval     bool
+	LocalTime       string
+	Zone            string
+	NextDueAt       int64
+	Revision        int64
+}
+
+// TaskKind is one registered handler kind with its persisted schedule (when
+// a row names the kind) and its newest job row (when one exists). Absence is
+// nil, never an invented schedule or run.
+type TaskKind struct {
+	Kind        string
+	Class       string
+	Lane        string
+	RunNow      bool
+	MaxAttempts int
+	Schedule    *ScheduleInfo
+	LastJob     *Job
 }
 
 // jobFromRow reads one stored row into the read model.
@@ -87,6 +115,7 @@ func jobFromRow(row storedb.Job) (Job, error) {
 		Attempts:    int(row.Attempts),
 		MaxAttempts: int(row.MaxAttempts),
 		DueAt:       row.DueAt,
+		StartedAt:   row.AttemptStartedAt.Int64,
 		CreatedAt:   row.CreatedAt,
 		UpdatedAt:   row.UpdatedAt,
 		Revision:    row.Revision,
@@ -181,8 +210,63 @@ func (r *Runtime) Accept(ctx context.Context, c Caller, kind string) (Job, error
 	}
 	if created {
 		r.Wake()
+		// Post-commit accepted transition: SLICE-005's TaskTransitionHook
+		// seam is this same publish, default no-op when unbound.
+		r.publishEvent(Event{JobID: job.ID, Kind: job.Kind, Class: job.Class, Lane: job.Lane, State: job.State, Reason: job.ReasonCode, Params: job.ReasonParams, Attempts: job.Attempts, MaxAttempts: job.MaxAttempts, DueAt: job.DueAt, CreatedAt: job.CreatedAt, UpdatedAt: job.UpdatedAt, Revision: job.Revision})
 	}
 	return job, nil
+}
+
+// TaskKinds lists every registered handler kind with the persisted schedule
+// row naming it and its newest job row, in one read. It decides nothing and
+// writes nothing; a kind with no schedule row or no job yet reports absence.
+func (r *Runtime) TaskKinds(ctx context.Context) ([]TaskKind, error) {
+	kinds := make([]TaskKind, 0, len(r.handlers))
+	for kind, h := range r.handlers {
+		kinds = append(kinds, TaskKind{Kind: kind, Class: string(h.Class), Lane: string(h.Lane), RunNow: h.RunNow, MaxAttempts: h.MaxAttempts})
+	}
+	sort.Slice(kinds, func(i, j int) bool { return kinds[i].Kind < kinds[j].Kind })
+	err := r.db.Read(ctx, func(tx *sql.Tx) error {
+		q := storedb.New(tx)
+		schedules, err := q.ListSchedules(ctx)
+		if err != nil {
+			return err
+		}
+		latest, err := q.LatestJobsByKind(ctx)
+		if err != nil {
+			return err
+		}
+		byKind := make(map[string]int, len(kinds))
+		for i := range kinds {
+			byKind[kinds[i].Kind] = i
+		}
+		for _, row := range schedules {
+			i, ok := byKind[row.Kind]
+			if !ok {
+				continue
+			}
+			info := &ScheduleInfo{Name: row.Name, Rule: row.Rule, HasInterval: row.IntervalS.Valid, IntervalSeconds: row.IntervalS.Int64, LocalTime: row.LocalTime.String, Zone: row.Zone.String, NextDueAt: row.NextDueAt, Revision: row.Revision}
+			if kinds[i].Schedule == nil || row.NextDueAt < kinds[i].Schedule.NextDueAt {
+				kinds[i].Schedule = info
+			}
+		}
+		for _, row := range latest {
+			i, ok := byKind[row.Kind]
+			if !ok {
+				continue
+			}
+			job, err := jobFromRow(row)
+			if err != nil {
+				return err
+			}
+			kinds[i].LastJob = &job
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return kinds, nil
 }
 
 // Query is one page request of the jobs read model: the page bound, an optional

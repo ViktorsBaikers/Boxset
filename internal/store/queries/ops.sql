@@ -30,3 +30,15 @@ WHERE installation_epoch = ? AND principal_ref = ? AND operation = ?
 UPDATE ops_request SET state = 'retired', revision = revision + 1
 WHERE installation_epoch = ? AND principal_ref = ? AND operation = ?
   AND request_id = ? AND state = 'completed';
+
+-- name: ListSchedules :many
+SELECT id, name, kind, rule, interval_s, local_time, zone, next_due_at, revision
+FROM schedule ORDER BY name;
+
+-- name: LatestJobsByKind :many
+SELECT id, kind, class, lane, dedupe_key, concurrency_key, params, state,
+       reason_code, reason_params, attempts, max_attempts, due_at, expires_at,
+       lease_owner, attempt_started_at, created_by, created_at, updated_at, revision
+FROM job
+WHERE id IN (SELECT MAX(id) FROM job GROUP BY kind)
+ORDER BY kind;

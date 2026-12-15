@@ -10,6 +10,7 @@
 	} from '../api';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
+	import RecoveryScope from './RecoveryScope.svelte';
 
 	let recovery = $state<ScopedRecovery | null>(null);
 	let phase = $state<'loading' | 'ready' | 'denied' | 'error' | 'offline'>('loading');
@@ -167,6 +168,7 @@
 					{m.horizon_unknown({ count: horizon.unknown.length })}
 				</li>
 			</ul>
+			<RecoveryScope {horizon} onRefresh={() => void loadHorizon()} />
 		</div>
 	{:else if horizonPhase === 'error'}
 		<Status tone="fault">{m.horizon_error()}</Status>

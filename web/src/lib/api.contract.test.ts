@@ -54,7 +54,11 @@ import type {
 	BackupScheduleSave,
 	RestorePreview,
 	ScopedRecovery,
-	RecoveryGroup
+	RecoveryGroup,
+	TaskKind,
+	TaskList,
+	TaskRun,
+	TaskJob
 } from './api';
 
 type Equals<A, B> =
@@ -283,6 +287,16 @@ export const logsContract: [
 	Equals<Schemas['LogEntry']['level'], 'debug' | 'info' | 'warn' | 'error'>,
 	Equals<Schemas['LogEntry']['seq'], number>
 ] = [true, true, true, true];
+
+// The task surface resolves through the same helpers: one run answers with
+// the admitted job row, and a kind's schedule/last job stay optional truth.
+export const tasksContract: [
+	Equals<TaskKind, Schemas['TaskKind']>,
+	Equals<TaskList, Schemas['TaskList']>,
+	Equals<TaskRun, Schemas['TaskRun']>,
+	Equals<TaskJob, Schemas['Job']>,
+	Equals<Schemas['TaskSchedule']['nextDueAt'], string>
+] = [true, true, true, true, true];
 
 // The onboarding adoption surface resolves through the same helpers: the
 // catalogue preview and the verified assignment verdicts are generated

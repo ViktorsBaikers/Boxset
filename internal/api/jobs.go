@@ -30,6 +30,7 @@ type Job struct {
 	Attempts     int           `json:"attempts" minimum:"0"`
 	MaxAttempts  int           `json:"maxAttempts" minimum:"1" maximum:"10"`
 	DueAt        time.Time     `json:"dueAt"`
+	StartedAt    *time.Time    `json:"startedAt,omitempty" format:"date-time" doc:"When the current attempt started, UTC; absent when no attempt is open."`
 	CreatedAt    time.Time     `json:"createdAt"`
 	UpdatedAt    time.Time     `json:"updatedAt"`
 	Revision     int64         `json:"revision" minimum:"1"`
@@ -158,6 +159,10 @@ func jobOf(row jobs.Job) Job {
 		CreatedAt:   time.Unix(row.CreatedAt, 0).UTC(),
 		UpdatedAt:   time.Unix(row.UpdatedAt, 0).UTC(),
 		Revision:    row.Revision,
+	}
+	if row.StartedAt > 0 {
+		started := time.Unix(row.StartedAt, 0).UTC()
+		job.StartedAt = &started
 	}
 	if len(row.ReasonParams) > 0 {
 		job.ReasonParams = make(ProblemParams, len(row.ReasonParams))

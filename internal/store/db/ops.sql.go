@@ -220,3 +220,94 @@ func (q *Queries) RetireOpsRequest(ctx context.Context, arg RetireOpsRequestPara
 	}
 	return result.RowsAffected()
 }
+
+const latestJobsByKind = `-- name: LatestJobsByKind :many
+SELECT id, kind, class, lane, dedupe_key, concurrency_key, params, state,
+       reason_code, reason_params, attempts, max_attempts, due_at, expires_at,
+       lease_owner, attempt_started_at, created_by, created_at, updated_at, revision
+FROM job
+WHERE id IN (SELECT MAX(id) FROM job GROUP BY kind)
+ORDER BY kind
+`
+
+func (q *Queries) LatestJobsByKind(ctx context.Context) ([]Job, error) {
+	rows, err := q.db.QueryContext(ctx, latestJobsByKind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Job
+	for rows.Next() {
+		var i Job
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Class,
+			&i.Lane,
+			&i.DedupeKey,
+			&i.ConcurrencyKey,
+			&i.Params,
+			&i.State,
+			&i.ReasonCode,
+			&i.ReasonParams,
+			&i.Attempts,
+			&i.MaxAttempts,
+			&i.DueAt,
+			&i.ExpiresAt,
+			&i.LeaseOwner,
+			&i.AttemptStartedAt,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Revision,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSchedules = `-- name: ListSchedules :many
+SELECT id, name, kind, rule, interval_s, local_time, zone, next_due_at, revision
+FROM schedule ORDER BY name
+`
+
+func (q *Queries) ListSchedules(ctx context.Context) ([]Schedule, error) {
+	rows, err := q.db.QueryContext(ctx, listSchedules)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Schedule
+	for rows.Next() {
+		var i Schedule
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Kind,
+			&i.Rule,
+			&i.IntervalS,
+			&i.LocalTime,
+			&i.Zone,
+			&i.NextDueAt,
+			&i.Revision,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

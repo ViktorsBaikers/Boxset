@@ -8,6 +8,7 @@
 	import Button from '../lib/ui/Button.svelte';
 	import Updates from '../lib/operations/Updates.svelte';
 	import Logs from '../lib/operations/Logs.svelte';
+	import Tasks from '../lib/operations/Tasks.svelte';
 	import Backups from '../lib/operations/Backups.svelte';
 	import Recovery from '../lib/operations/Recovery.svelte';
 	import Status from '../lib/ui/Status.svelte';
@@ -145,6 +146,7 @@
 		{/if}
 		<Updates canCheck={Boolean(current.data.session.user)} />
 		<Logs />
+		<Tasks canRun={Boolean(current.data.session.user)} />
 		<Backups canCreate={Boolean(current.data.session.user)} />
 		<Recovery />
 		<Home canManage={(current.data.session.rights ?? []).includes('library:manage')} />
