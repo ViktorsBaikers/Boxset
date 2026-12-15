@@ -958,6 +958,40 @@ func apiLogEntry(e logs.Entry) api.LogEntry {
 	return api.LogEntry{Seq: e.Seq, Time: e.Time, Level: e.Level, Message: e.Message, Attrs: e.Attrs}
 }
 
+// ExportDiagnostics is the complete diagnostics export behind
+// GET /api/v1/system/diagnostics: the guard has required status:read for
+// this request, and the whole fixed archive is assembled through the one
+// safe-record owner before any byte is written. A refusal stays a
+// refusal; no partial archive is ever presented as complete.
+func (s *Server) ExportDiagnostics(ctx context.Context) ([]byte, error) {
+	b := s.backend.Load()
+	if b == nil || b.LogRing == nil {
+		return nil, api.ErrDiagnosticsNoService
+	}
+	st, err := s.Status(ctx)
+	if err != nil {
+		return nil, api.ErrDiagnosticsUnavailable
+	}
+	statusBody, err := json.Marshal(st)
+	if err != nil {
+		return nil, api.ErrDiagnosticsUnavailable
+	}
+	raw, err := b.LogRing.Diagnostics(ctx, b.DataDir, statusBody)
+	if err != nil {
+		switch {
+		case errors.Is(err, logs.ErrDiagnosticsTooLarge):
+			return nil, api.ErrDiagnosticsTooLarge
+		case errors.Is(err, logs.ErrDiagnosticsIncomplete):
+			return nil, api.ErrDiagnosticsIncomplete
+		case errors.Is(err, logs.ErrDiagnosticsUnsafe), errors.Is(err, logs.ErrDiagnosticsUnavailable):
+			return nil, api.ErrDiagnosticsUnavailable
+		default:
+			return nil, err
+		}
+	}
+	return raw, nil
+}
+
 // Serve accepts connections on l until Shutdown or a listener failure.
 func (s *Server) Serve(l net.Listener) error {
 	// The slow control's start delay runs before the first Accept, so a client

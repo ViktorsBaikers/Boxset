@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
-	import { ApiError, logList, type LogEntry, type LogLevel } from '../api';
+	import { ApiError, diagnosticsExport, logList, type LogEntry, type LogLevel } from '../api';
 	import { subscribeLogs } from '../events/client';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
@@ -9,6 +9,17 @@
 
 	let entries = $state<LogEntry[]>([]);
 	let phase = $state<Phase>('loading');
+
+	type ExportPhase =
+		| 'idle'
+		| 'busy'
+		| 'done'
+		| 'cancelled'
+		| 'too-large'
+		| 'incomplete'
+		| 'unavailable'
+		| 'denied'
+		| 'error';
 	let level = $state<LogLevel | ''>('');
 	let queryInput = $state('');
 	let appliedQuery = $state('');
@@ -16,6 +27,8 @@
 	let watermark = $state(0);
 	let gap = $state(false);
 	let resyncing = $state(false);
+	let exportPhase = $state<ExportPhase>('idle');
+	let exportController: AbortController | null = null;
 
 	const rank: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 
@@ -66,6 +79,49 @@
 		void load();
 	}
 
+	function exportFailure(error: unknown): ExportPhase {
+		if (error instanceof ApiError) {
+			if (error.code === 'diagnostics_too_large') return 'too-large';
+			if (error.code === 'diagnostics_incomplete') return 'incomplete';
+			if (error.code === 'forbidden') return 'denied';
+			if (error.code === 'recovering' || error.code === 'offline') return 'unavailable';
+		}
+		return 'error';
+	}
+
+	async function exportDiagnostics() {
+		if (exportPhase === 'busy') return;
+		const controller = new AbortController();
+		exportController = controller;
+		exportPhase = 'busy';
+		try {
+			const blob = await diagnosticsExport(controller.signal);
+			if (controller.signal.aborted) return;
+			const url = URL.createObjectURL(blob);
+			const anchor = document.createElement('a');
+			anchor.href = url;
+			anchor.download = 'boxset-diagnostics.tar.gz';
+			document.body.appendChild(anchor);
+			anchor.click();
+			anchor.remove();
+			URL.revokeObjectURL(url);
+			exportPhase = 'done';
+		} catch (error) {
+			if (error instanceof Error && error.name === 'AbortError') {
+				if (exportPhase === 'busy') exportPhase = 'cancelled';
+			} else if (exportPhase === 'busy') {
+				exportPhase = exportFailure(error);
+			}
+		} finally {
+			if (exportController === controller) exportController = null;
+			document.getElementById('logs-export')?.focus();
+		}
+	}
+
+	function cancelExport() {
+		exportController?.abort();
+	}
+
 	// The live tail rides the one confirmed stream: identity loss clears
 	// before any new identity can paint, a sequence jump resyncs from a
 	// fresh snapshot, and while paused frames are dropped, not queued.
@@ -75,6 +131,8 @@
 				entries = [];
 				watermark = 0;
 				gap = false;
+				exportPhase = 'idle';
+				exportController?.abort();
 				void load();
 				return;
 			}
@@ -148,6 +206,12 @@
 			>
 				{live ? m.logs_pause() : m.logs_resume()}
 			</Button>
+			{#if exportPhase === 'busy'}
+				<Button id="logs-export" disabled>{m.logs_export_busy()}</Button>
+				<Button onclick={cancelExport}>{m.logs_export_cancel()}</Button>
+			{:else}
+				<Button id="logs-export" onclick={() => void exportDiagnostics()}>{m.logs_export()}</Button>
+			{/if}
 		</div>
 
 		{#if resyncing}
@@ -159,6 +223,22 @@
 			<Status tone="done">{m.logs_live()}</Status>
 		{:else}
 			<Status>{m.logs_paused()}</Status>
+		{/if}
+
+		{#if exportPhase === 'done'}
+			<Status tone="done">{m.logs_export_done()}</Status>
+		{:else if exportPhase === 'cancelled'}
+			<Status>{m.logs_export_cancelled()}</Status>
+		{:else if exportPhase === 'too-large'}
+			<Status tone="fault">{m.logs_export_too_large()}</Status>
+		{:else if exportPhase === 'incomplete'}
+			<Status tone="fault">{m.logs_export_incomplete()}</Status>
+		{:else if exportPhase === 'unavailable'}
+			<Status tone="fault">{m.logs_export_unavailable()}</Status>
+		{:else if exportPhase === 'denied'}
+			<Status tone="fault">{m.logs_export_denied()}</Status>
+		{:else if exportPhase === 'error'}
+			<Status tone="fault">{m.logs_export_error()}</Status>
 		{/if}
 
 		{#if phase === 'loading'}

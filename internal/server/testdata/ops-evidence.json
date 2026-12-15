@@ -1,0 +1,23 @@
+{
+  "backupTakenAt": "2026-01-01T00:00:00Z",
+  "checkedAt": "2026-01-02T00:00:00Z",
+  "leaves": [
+    {"leaf": "inventory_read", "reasonCode": "inventory_invalid"},
+    {"leaf": "backup_read", "reasonCode": "backup_unreadable"},
+    {"leaf": "isolated_restore", "reasonCode": "rehearsal_failed"},
+    {"leaf": "horizon_classify", "reasonCode": "inventory_invalid"},
+    {"leaf": "report_write", "reasonCode": "report_write_failed"},
+    {"leaf": "cleanup", "reasonCode": "cleanup_after_report"}
+  ],
+  "matrix": [
+    {"id": "old-download", "kind": "download", "firstSeenOffsetHours": -1, "expectedBucket": "checked", "expectedReason": "covered_by_backup"},
+    {"id": "new-download", "kind": "download", "firstSeenOffsetHours": 1, "expectedBucket": "unknown", "expectedReason": "newer_than_backup"},
+    {"id": "new-replacement", "kind": "replacement", "firstSeenOffsetHours": 1, "expectedBucket": "unknown", "expectedReason": "newer_than_backup"},
+    {"id": "new-bin", "kind": "bin", "firstSeenOffsetHours": 1, "expectedBucket": "unknown", "expectedReason": "newer_than_backup"},
+    {"id": "new-root", "kind": "root", "firstSeenOffsetHours": 1, "expectedBucket": "unknown", "expectedReason": "newer_than_backup"},
+    {"id": "new-pending", "kind": "pending", "firstSeenOffsetHours": 1, "expectedBucket": "unknown", "expectedReason": "newer_than_backup"},
+    {"id": "new-client", "kind": "unknown_client", "firstSeenOffsetHours": 1, "expectedBucket": "unknown", "expectedReason": "newer_than_backup"},
+    {"id": "retired-thing", "kind": "retired", "firstSeenOffsetHours": -1, "expectedBucket": "excluded", "expectedReason": "retired"},
+    {"id": "omitted-endpoint", "kind": "omitted_endpoint", "firstSeenOffsetHours": -1, "expectedBucket": "unknown", "expectedReason": "omitted_from_backup"}
+  ]
+}

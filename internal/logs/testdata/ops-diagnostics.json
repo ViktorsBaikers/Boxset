@@ -1,0 +1,5 @@
+{
+  "entries": ["manifest.json", "status.json", "logs.json", "crash.log", "crash.log.1"],
+  "expandedCap": 16777216,
+  "compressedCap": 8388608
+}

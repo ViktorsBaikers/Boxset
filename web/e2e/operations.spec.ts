@@ -48,6 +48,11 @@ test('logs panel filters the retained records and tails without leaking a secret
 	await page.getByRole('button', { name: 'Search logs' }).click();
 	await expect(page.getByText('No log records match this filter yet.')).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Pause tail' })).toBeVisible();
+	const downloadPromise = page.waitForEvent('download');
+	await page.getByRole('button', { name: 'Export diagnostics' }).click();
+	const download = await downloadPromise;
+	expect(download.suggestedFilename()).toBe('boxset-diagnostics.tar.gz');
+	await expect(page.getByText('Diagnostics archive downloaded.')).toBeVisible();
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
@@ -111,6 +116,8 @@ test('restart recovery panel shows truthful readiness and no private counts', as
 	await expect(
 		page.getByText(/Recovered — everything is checked|Some work still needs checking/)
 	).toBeVisible();
+	await expect(page.getByText(/Recovery horizon/)).toBeVisible();
+	await expect(page.getByText(/This is a dated check, not a restore/)).toBeVisible();
 	const scan = await new AxeBuilder({ page })
 		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
 		.analyze();

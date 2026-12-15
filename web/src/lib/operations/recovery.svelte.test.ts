@@ -5,14 +5,16 @@ import Recovery from './Recovery.svelte';
 import { ApiError, type ScopedRecovery as ScopedRecoveryData } from '../api';
 
 const api = vi.hoisted(() => ({
-	scopedRecovery: vi.fn()
+	scopedRecovery: vi.fn(),
+	historicalHorizon: vi.fn()
 }));
 
 vi.mock('../api', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('../api')>();
 	return {
 		...actual,
-		scopedRecovery: api.scopedRecovery
+		scopedRecovery: api.scopedRecovery,
+		historicalHorizon: api.historicalHorizon
 	};
 });
 
@@ -28,6 +30,8 @@ function recovery(overrides: Partial<ScopedRecoveryData> = {}): ScopedRecoveryDa
 
 afterEach(async () => {
 	api.scopedRecovery.mockReset();
+	api.historicalHorizon.mockReset();
+	api.historicalHorizon.mockRejectedValue(new ApiError(403, 'forbidden'));
 	await cleanup();
 });
 
@@ -75,4 +79,52 @@ test('denied read shows denied guidance only', async () => {
 	await expect
 		.element(page.getByText('This account cannot read recovery readiness.'))
 		.toBeVisible();
+});
+
+test('dated horizon shows checked excluded and retained unknown counts', async () => {
+	api.scopedRecovery.mockResolvedValue(recovery({ overallReady: false }));
+	api.historicalHorizon.mockResolvedValue({
+		restoreEpoch: 2,
+		mode: 'historical',
+		checkedAt: 1767225600,
+		checked: [
+			{
+				id: 7,
+				titleId: 1,
+				status: 'approved',
+				reasonCode: '',
+				bucket: 'checked',
+				createdAt: 1,
+				updatedAt: 2
+			}
+		],
+		excluded: [],
+		unknown: [
+			{
+				id: 9,
+				titleId: 2,
+				status: 'requested',
+				reasonCode: '',
+				bucket: 'unknown',
+				createdAt: 1,
+				updatedAt: 2
+			}
+		]
+	});
+	render(Recovery);
+	await expect.element(page.getByText(/Recovery horizon/)).toBeVisible();
+	await expect.element(page.getByText(/Checked: 1 — covered by the backup/)).toBeVisible();
+	await expect.element(page.getByText(/Excluded: 0 — retired, never revived/)).toBeVisible();
+	await expect
+		.element(page.getByText(/Unknown: 1 — newer work kept for review, not checked/))
+		.toBeVisible();
+});
+
+test('member horizon refusal hides the horizon without private counts', async () => {
+	api.scopedRecovery.mockResolvedValue(recovery({ overallReady: false, reviewRequired: true }));
+	api.historicalHorizon.mockRejectedValue(new ApiError(403, 'forbidden'));
+	render(Recovery);
+	await expect.element(page.getByText(/Some work still needs checking/)).toBeVisible();
+	expect(page.getByText(/Recovery horizon/).query()).toBeNull();
+	expect(page.getByText(/Unknown:/).query()).toBeNull();
 });

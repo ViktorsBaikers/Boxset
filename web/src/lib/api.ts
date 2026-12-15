@@ -1384,6 +1384,33 @@ export async function logList(
 	throw failure(result.response, result.error);
 }
 
+// Downloads the complete fixed diagnostics archive as one blob. The
+// server assembles it whole before any byte is sent, so a refusal or a
+// cancellation here never yields a partial archive to save. An abort
+// propagates as the fetch AbortError so the caller can tell a cancel
+// from a failure.
+export async function diagnosticsExport(signal?: AbortSignal): Promise<Blob> {
+	let response: Response;
+	try {
+		response = await globalThis.fetch(`${base}/api/v1/system/diagnostics`, {
+			cache: 'no-store',
+			credentials: 'same-origin',
+			signal
+		});
+	} catch (error) {
+		if (error instanceof Error && error.name === 'AbortError') throw error;
+		throw new ApiError(0, 'offline');
+	}
+	if (response.ok) return response.blob();
+	let problem: Problem | undefined;
+	try {
+		problem = (await response.json()) as Problem;
+	} catch {
+		problem = undefined;
+	}
+	throw failure(response, problem);
+}
+
 export type BackupRecord = components['schemas']['BackupRecord'];
 export type BackupPage = components['schemas']['BackupPage'];
 export type BackupCreated = components['schemas']['Job'];
@@ -1460,6 +1487,21 @@ export async function scopedRecovery(signal?: AbortSignal): Promise<ScopedRecove
 	let result;
 	try {
 		result = await client.GET('/api/v1/system/recovery', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type Horizon = components['schemas']['Horizon'];
+
+// Reads the dated recovery horizon. Administrators only: the partition
+// is private detail, and unknown work stays unknown for review.
+export async function historicalHorizon(signal?: AbortSignal): Promise<Horizon> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/recovery/horizon', { signal });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

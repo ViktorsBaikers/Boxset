@@ -5,14 +5,14 @@ import Logs from './Logs.svelte';
 import type * as ApiModule from '../api';
 import { ApiError, type LogEntry, type LogPage } from '../api';
 
-const api = vi.hoisted(() => ({ logList: vi.fn() }));
+const api = vi.hoisted(() => ({ logList: vi.fn(), diagnosticsExport: vi.fn() }));
 const events = vi.hoisted(() => ({
 	handler: undefined as ((entry: LogEntry | null) => void) | undefined
 }));
 
 vi.mock('../api', async (importOriginal) => {
 	const actual = await importOriginal<typeof ApiModule>();
-	return { ...actual, logList: api.logList };
+	return { ...actual, logList: api.logList, diagnosticsExport: api.diagnosticsExport };
 });
 
 vi.mock('../events/client', () => ({
@@ -40,6 +40,7 @@ function logPage(overrides: Partial<LogPage> = {}): LogPage {
 
 afterEach(async () => {
 	api.logList.mockReset();
+	api.diagnosticsExport.mockReset();
 	events.handler = undefined;
 	await cleanup();
 });
@@ -105,4 +106,48 @@ test('denied and unavailable reads never paint a record', async () => {
 	api.logList.mockRejectedValue(new ApiError(503, 'recovering'));
 	render(Logs);
 	await expect.element(page.getByText('Logs are unavailable right now.')).toBeVisible();
+});
+
+test('export downloads the complete archive and says so', async () => {
+	api.logList.mockResolvedValue(logPage());
+	api.diagnosticsExport.mockResolvedValue(new Blob(['archive'], { type: 'application/gzip' }));
+	render(Logs);
+	await expect.element(page.getByText('first record')).toBeVisible();
+	await page.getByRole('button', { name: 'Export diagnostics' }).click();
+	await expect.element(page.getByText('Diagnostics archive downloaded.')).toBeVisible();
+	expect(page.getByText('first record').query()).not.toBeNull();
+});
+
+test('cancelling an export reports the cancel and saves nothing', async () => {
+	api.logList.mockResolvedValue(logPage());
+	api.diagnosticsExport.mockImplementation((signal?: AbortSignal) => {
+		const { promise, reject } = Promise.withResolvers<Blob>();
+		signal?.addEventListener('abort', () => {
+			const abort = new Error('aborted');
+			abort.name = 'AbortError';
+			reject(abort);
+		});
+		return promise;
+	});
+	render(Logs);
+	await expect.element(page.getByText('first record')).toBeVisible();
+	await page.getByRole('button', { name: 'Export diagnostics' }).click();
+	await page.getByRole('button', { name: 'Cancel export' }).click();
+	await expect.element(page.getByText('Diagnostics export cancelled.')).toBeVisible();
+});
+
+test('a too-large refusal is actionable and offers a retry, never a partial save', async () => {
+	api.logList.mockResolvedValue(logPage());
+	api.diagnosticsExport.mockRejectedValue(new ApiError(413, 'diagnostics_too_large'));
+	render(Logs);
+	await expect.element(page.getByText('first record')).toBeVisible();
+	await page.getByRole('button', { name: 'Export diagnostics' }).click();
+	await expect
+		.element(
+			page.getByText(
+				'Diagnostics exceed the export size limit. Wait for older records to rotate out, then try again.'
+			)
+		)
+		.toBeVisible();
+	await expect.element(page.getByRole('button', { name: 'Export diagnostics' })).toBeVisible();
 });

@@ -1,11 +1,20 @@
 <script lang="ts">
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
-	import { ApiError, scopedRecovery, type RecoveryGroup, type ScopedRecovery } from '../api';
+	import {
+		ApiError,
+		historicalHorizon,
+		scopedRecovery,
+		type Horizon,
+		type RecoveryGroup,
+		type ScopedRecovery
+	} from '../api';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
 
 	let recovery = $state<ScopedRecovery | null>(null);
 	let phase = $state<'loading' | 'ready' | 'denied' | 'error' | 'offline'>('loading');
+	let horizon = $state<Horizon | null>(null);
+	let horizonPhase = $state<'loading' | 'ready' | 'hidden' | 'error'>('loading');
 
 	$effect(() => {
 		void load();
@@ -16,6 +25,7 @@
 		try {
 			recovery = await scopedRecovery();
 			phase = 'ready';
+			void loadHorizon();
 		} catch (error) {
 			recovery = null;
 			if (error instanceof ApiError && error.code === 'forbidden') {
@@ -26,6 +36,25 @@
 				phase = 'error';
 			}
 		}
+	}
+
+	// The horizon is administrator detail: a member's forbidden answer
+	// hides it entirely, and any other failure leaves the readiness
+	// panel above untouched.
+	async function loadHorizon() {
+		horizonPhase = 'loading';
+		try {
+			horizon = await historicalHorizon();
+			horizonPhase = 'ready';
+		} catch (error) {
+			horizon = null;
+			horizonPhase = error instanceof ApiError && error.code === 'forbidden' ? 'hidden' : 'error';
+		}
+	}
+
+	function checkedAtLabel(): string {
+		if (!horizon) return '';
+		return new Date(horizon.checkedAt * 1000).toLocaleString();
 	}
 
 	function blockerLabel(kind: RecoveryGroup['blockerKind']): string {
@@ -120,5 +149,26 @@
 			</ul>
 		{/if}
 		<div><Button onclick={() => void load()}>{m.backups_retry()}</Button></div>
+	{/if}
+	{#if horizonPhase === 'ready' && horizon}
+		<div class="flex flex-col gap-1">
+			<h4 class="text-title text-ink">{m.horizon_title()}</h4>
+			<p class="text-body text-ink-muted">
+				{m.horizon_intro({ checkedAt: checkedAtLabel() })}
+			</p>
+			<ul class="flex flex-col gap-1">
+				<li class="wrap-anywhere text-body text-ink">
+					{m.horizon_checked({ count: horizon.checked.length })}
+				</li>
+				<li class="wrap-anywhere text-body text-ink">
+					{m.horizon_excluded({ count: horizon.excluded.length })}
+				</li>
+				<li class="wrap-anywhere text-body text-ink">
+					{m.horizon_unknown({ count: horizon.unknown.length })}
+				</li>
+			</ul>
+		</div>
+	{:else if horizonPhase === 'error'}
+		<Status tone="fault">{m.horizon_error()}</Status>
 	{/if}
 </section>

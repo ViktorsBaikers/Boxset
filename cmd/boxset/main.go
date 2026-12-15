@@ -99,6 +99,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 1 && args[0] == "backup" && args[1] == "create" {
 		return backupCreate(args[2:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "rehearse" {
+		return rehearse(args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "key" && len(args) > 1 && args[1] == "import" {
 		return keyImport(args[2:], stdout, stderr)
 	}
@@ -116,7 +119,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	say(stderr, "usage: boxset serve | boxset setup-token | boxset healthcheck | boxset api-key create|revoke | boxset backup create --output-dir DIR [--include-key] | boxset restore --from FILE | boxset key import FILE | boxset secret reenter --id ID --from FILE | boxset openapi | boxset version\n")
+	say(stderr, "usage: boxset serve | boxset setup-token | boxset healthcheck | boxset api-key create|revoke | boxset backup create --output-dir DIR [--include-key] | boxset restore --from FILE | boxset rehearse --from FILE --current FILE --inventory FILE --report FILE | boxset key import FILE | boxset secret reenter --id ID --from FILE | boxset openapi | boxset version\n")
 	return exitUsage
 }
 

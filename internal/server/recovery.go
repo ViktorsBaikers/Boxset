@@ -9,6 +9,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
+	"github.com/ViktorsBaikers/Boxset/internal/requests"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
@@ -88,6 +89,43 @@ func (s *Server) ScopedRecovery(ctx context.Context) (api.ScopedRecovery, error)
 		out.Groups = groups
 	}
 	return out, nil
+}
+
+// HistoricalHorizon is the getHistoricalHorizon service: the actual
+// household recovery reader's dated checked/excluded/unknown
+// partition, stamped with the instant it was checked. It writes
+// nothing and grants nothing: unknown work stays unknown for review
+// and no newer effect follows from reading the horizon.
+func (s *Server) HistoricalHorizon(ctx context.Context, limit int64) (api.Horizon, error) {
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return api.Horizon{}, api.ErrBackupForbidden
+	}
+	scope, err := s.GetHouseholdRecovery(ctx, actor, limit)
+	if err != nil {
+		if errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrSessionInvalid) {
+			return api.Horizon{}, api.ErrBackupForbidden
+		}
+		return api.Horizon{}, err
+	}
+	items := func(in []requests.RecoveryItem) []api.RecoveryItem {
+		out := make([]api.RecoveryItem, 0, len(in))
+		for _, i := range in {
+			out = append(out, api.RecoveryItem{
+				ID: i.ID, TitleID: i.TitleID, Status: i.Status, Reason: i.Reason,
+				Bucket: i.Bucket, CreatedAt: i.CreatedAt.Unix(), UpdatedAt: i.UpdatedAt.Unix(),
+			})
+		}
+		return out
+	}
+	return api.Horizon{
+		RestoreEpoch: scope.RestoreEpoch,
+		Mode:         scope.Mode,
+		CheckedAt:    time.Now().UTC().Unix(),
+		Checked:      items(scope.Checked),
+		Excluded:     items(scope.Excluded),
+		Unknown:      items(scope.Unknown),
+	}, nil
 }
 
 // recoveryNextAction mirrors the queue ledger's derived next action for
