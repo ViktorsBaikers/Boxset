@@ -150,7 +150,13 @@ RETURNING id;
 -- name: GetGrabCorrection :one
 SELECT id, namespace, operation_id, execution_id, subject_key, member_denominator,
        payload_sha256, binding_sha256, state, created_at
-FROM grab_correction WHERE namespace = ? AND operation_id = ?;
+FROM grab_correction WHERE namespace = ? AND operation_id = ? AND payload_sha256 = ?;
+
+-- name: GetLatestGrabCorrection :one
+SELECT id, namespace, operation_id, execution_id, subject_key, member_denominator,
+       payload_sha256, binding_sha256, state, created_at
+FROM grab_correction WHERE namespace = ? AND operation_id = ?
+ORDER BY id DESC LIMIT 1;
 
 -- name: InsertGrabCorrectionMember :exec
 INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)

@@ -221,16 +221,16 @@ func TestMediaListMigrationState(t *testing.T) {
 		t.Errorf("migration 11 = %s, want %s", hashes[10], want)
 	}
 	// The chain head is pinned by its ordinal and its body hash together:
-	// the identity migration (00053) is the last recorded row.
-	headBody, err := os.ReadFile(filepath.Join("..", "store", "migrations", "00053_identity.sql"))
+	// the grab correction rekey migration (00054) is the last recorded row.
+	headBody, err := os.ReadFile(filepath.Join("..", "store", "migrations", "00054_grab_correction_rekey.sql"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	headSum := sha256.Sum256(headBody)
-	if last := hashes[len(hashes)-1]; last != "53|"+hex.EncodeToString(headSum[:]) {
-		t.Errorf("chain head = %s, want 53|%s (ordinal and hash together)", last, hex.EncodeToString(headSum[:]))
+	if last := hashes[len(hashes)-1]; last != "54|"+hex.EncodeToString(headSum[:]) {
+		t.Errorf("chain head = %s, want 54|%s (ordinal and hash together)", last, hex.EncodeToString(headSum[:]))
 	}
-	if got, want := migrationChainHead(t), int64(53); got != want {
+	if got, want := migrationChainHead(t), int64(54); got != want {
 		t.Errorf("chain head ordinal = %d, want %d", got, want)
 	}
 

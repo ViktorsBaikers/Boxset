@@ -3287,17 +3287,31 @@ func TestCorrectionProjection(t *testing.T) {
 	if mismatch.Code != http.StatusNotFound {
 		t.Fatalf("mismatch status = %d, want 404", mismatch.Code)
 	}
-	// grab_correction is UNIQUE(namespace, operation_id): two accepted
-	// corrections for one operation cannot be stored. Q1/Q2 therefore live on
-	// different operations; same-operation selection stays schema-limited.
+	// Same operation, different payload: a second accepted correction (Q2
+	// for operation 1) is stored alongside Q1.
 	if err := w.in.db.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO grab_correction
+		if _, err := tx.ExecContext(ctx, `INSERT INTO grab_correction
 			(id, namespace, operation_id, execution_id, subject_key, member_denominator,
 			 payload_sha256, binding_sha256, state, created_at)
-			VALUES (3, 'grab', 1, 1, ?, 1, ?, ?, 'accepted', 3)`, digest, evidence, evidence)
+			VALUES (3, 'grab', 1, 1, ?, 1, ?, ?, 'accepted', 3)`, digest, digest, evidence); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
+			VALUES (3, 1, ?, 'failed', 'checked')`, w.slot)
 		return err
-	}); err == nil {
-		t.Fatal("a second correction for one operation was accepted")
+	}); err != nil {
+		t.Fatalf("a payload-distinct correction for one operation was refused: %v", err)
+	}
+	q2resp := request("/api/v1/import?operationId=1&namespace=grab&correctionId=3")
+	if q2resp.Code != http.StatusOK {
+		t.Fatalf("Q2 status = %d, body = %s", q2resp.Code, q2resp.Body.String())
+	}
+	var q2 api.ImportReviewPage
+	if err := json.Unmarshal(q2resp.Body.Bytes(), &q2); err != nil {
+		t.Fatal(err)
+	}
+	if q2.Correction == nil || q2.Correction.ID != 3 || q2.Correction.Members[0].Outcome != "failed" {
+		t.Fatalf("Q2 = %+v", q2.Correction)
 	}
 	// The later Q2 exists; Q1 still resolves to its own record.
 	again := request("/api/v1/import?operationId=1&namespace=grab&correctionId=1")

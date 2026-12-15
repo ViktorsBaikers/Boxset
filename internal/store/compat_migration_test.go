@@ -14,7 +14,7 @@ import (
 // store, reopens with nothing pending, refuses junk rows at its
 // closed arms, and leaves the compat contract tables in place. The
 // later 00048 request-cancel and 00049 symptom migrations apply after
-// household module state, then 00053 identity.
+// household module state, then 00053 identity, then 00054 correction rekey.
 func TestCompatSchemaMigration(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "boxset.db")
@@ -37,8 +37,8 @@ func TestCompatSchemaMigration(t *testing.T) {
 		if err := tx.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&version); err != nil {
 			return err
 		}
-		if version != 53 {
-			t.Errorf("latest applied migration = %d, want 53", version)
+		if version != 54 {
+			t.Errorf("latest applied migration = %d, want 54", version)
 		}
 		return nil
 	}); err != nil {

@@ -44,16 +44,17 @@ func (q *Queries) FindSelectedWork(ctx context.Context, arg FindSelectedWorkPara
 const getGrabCorrection = `-- name: GetGrabCorrection :one
 SELECT id, namespace, operation_id, execution_id, subject_key, member_denominator,
        payload_sha256, binding_sha256, state, created_at
-FROM grab_correction WHERE namespace = ? AND operation_id = ?
+FROM grab_correction WHERE namespace = ? AND operation_id = ? AND payload_sha256 = ?
 `
 
 type GetGrabCorrectionParams struct {
-	Namespace   string
-	OperationID int64
+	Namespace     string
+	OperationID   int64
+	PayloadSha256 string
 }
 
 func (q *Queries) GetGrabCorrection(ctx context.Context, arg GetGrabCorrectionParams) (GrabCorrection, error) {
-	row := q.db.QueryRowContext(ctx, getGrabCorrection, arg.Namespace, arg.OperationID)
+	row := q.db.QueryRowContext(ctx, getGrabCorrection, arg.Namespace, arg.OperationID, arg.PayloadSha256)
 	var i GrabCorrection
 	err := row.Scan(
 		&i.ID,
@@ -224,6 +225,36 @@ func (q *Queries) GetGrabSubmission(ctx context.Context, intentID int64) (GrabSu
 		&i.Revision,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getLatestGrabCorrection = `-- name: GetLatestGrabCorrection :one
+SELECT id, namespace, operation_id, execution_id, subject_key, member_denominator,
+       payload_sha256, binding_sha256, state, created_at
+FROM grab_correction WHERE namespace = ? AND operation_id = ?
+ORDER BY id DESC LIMIT 1
+`
+
+type GetLatestGrabCorrectionParams struct {
+	Namespace   string
+	OperationID int64
+}
+
+func (q *Queries) GetLatestGrabCorrection(ctx context.Context, arg GetLatestGrabCorrectionParams) (GrabCorrection, error) {
+	row := q.db.QueryRowContext(ctx, getLatestGrabCorrection, arg.Namespace, arg.OperationID)
+	var i GrabCorrection
+	err := row.Scan(
+		&i.ID,
+		&i.Namespace,
+		&i.OperationID,
+		&i.ExecutionID,
+		&i.SubjectKey,
+		&i.MemberDenominator,
+		&i.PayloadSha256,
+		&i.BindingSha256,
+		&i.State,
+		&i.CreatedAt,
 	)
 	return i, err
 }

@@ -741,8 +741,9 @@ func (b CorrectionBinding) validate() error {
 }
 
 // RecordCorrection writes one immutable accepted correction and its members. A
-// replay of the same key with the same bytes returns the accepted id; a changed
-// payload or member set is a conflict.
+// replay of the same namespace, operation and payload with the same binding
+// returns the accepted id; the same payload under a changed binding is a
+// conflict; a changed payload is a new correction for the same operation.
 func (s *Service) RecordCorrection(ctx context.Context, actor auth.Actor, binding CorrectionBinding, members []CorrectionMember) (int64, error) {
 	if err := binding.validate(); err != nil {
 		return 0, err
@@ -777,10 +778,10 @@ func (s *Service) RecordCorrection(ctx context.Context, actor auth.Actor, bindin
 	var id int64
 	err = s.db.Write(ctx, func(tx *sql.Tx) error {
 		q := storedb.New(tx)
-		existing, err := q.GetGrabCorrection(ctx, storedb.GetGrabCorrectionParams{Namespace: binding.Namespace, OperationID: binding.OperationID})
+		existing, err := q.GetGrabCorrection(ctx, storedb.GetGrabCorrectionParams{Namespace: binding.Namespace, OperationID: binding.OperationID, PayloadSha256: binding.PayloadSHA256})
 		switch {
 		case err == nil:
-			if existing.PayloadSha256 != binding.PayloadSHA256 || existing.BindingSha256 != bindingDigest {
+			if existing.BindingSha256 != bindingDigest {
 				return ErrCorrectionConflict
 			}
 			id = existing.ID
@@ -865,7 +866,7 @@ func (s *Service) correctionScope(ctx context.Context, binding CorrectionBinding
 	return correctionExecutionScope(binding, members, workID), nil
 }
 
-// Correction reads one accepted correction by its key.
+// Correction reads the latest accepted correction for an operation.
 func (s *Service) Correction(ctx context.Context, namespace string, operationID int64) (CorrectionView, error) {
 	if (namespace != "grab" && namespace != "removal") || operationID <= 0 {
 		return CorrectionView{}, ErrInvalidRequest
@@ -873,7 +874,7 @@ func (s *Service) Correction(ctx context.Context, namespace string, operationID 
 	var view CorrectionView
 	err := s.db.Read(ctx, func(tx *sql.Tx) error {
 		q := storedb.New(tx)
-		row, err := q.GetGrabCorrection(ctx, storedb.GetGrabCorrectionParams{Namespace: namespace, OperationID: operationID})
+		row, err := q.GetLatestGrabCorrection(ctx, storedb.GetLatestGrabCorrectionParams{Namespace: namespace, OperationID: operationID})
 		if err != nil {
 			return err
 		}

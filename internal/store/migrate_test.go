@@ -1049,8 +1049,8 @@ func TestPredecessorFileAdopted(t *testing.T) {
 		upgrade = append(upgrade, p)
 		return nil
 	}}, mustSub(t)))
-	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 53 {
-		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 53", upgrade)
+	if len(upgrade) != 1 || upgrade[0].From != 1 || upgrade[0].To != 54 {
+		t.Fatalf("adopted search upgrade = %+v, want one from 1 to 54", upgrade)
 	}
 	for query, want := range map[string]string{
 		"SELECT count(*) FROM title":        "1",
@@ -2999,7 +2999,7 @@ func seedGrabBase(t *testing.T) (*DB, string, string) {
 }
 
 // TestCorrectionSchema proves the correction record and its members: the unique
-// namespace/operation key, the member denominator, the observed outcome
+// namespace/operation/payload key, the member denominator, the observed outcome
 // vocabulary, the execution parent and the immutable replay rows.
 func TestCorrectionSchema(t *testing.T) {
 	db, digest, key := seedGrabBase(t)
@@ -3030,9 +3030,35 @@ func TestCorrectionSchema(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	invalid("a duplicate namespace/operation", `INSERT INTO grab_correction (id, namespace, operation_id, execution_id,
+	// Reopen through the rekey migration: the correction and its members
+	// survive the parent rebuild, and a payload-distinct correction for the
+	// same operation is admitted beside the first.
+	path := dbPathOf(t, db)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backups := 0
+	db = mustOpenSet(t, path, Options{BeforeMigrate: anyBackup(&backups)}, migrationsThrough(t, 54))
+	other := strings.Repeat("c", 64)
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		for _, query := range []string{
+			`INSERT INTO grab_correction (id, namespace, operation_id, execution_id, subject_key, member_denominator,
+				payload_sha256, binding_sha256, state, created_at)
+			 VALUES (2, 'removal', 5, 1, '` + key + `', 1, '` + other + `', '` + other + `', 'accepted', 2)`,
+			`INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
+			 VALUES (2, 1, 1, 'failed', '')`,
+		} {
+			if _, err := tx.ExecContext(t.Context(), query); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("payload-distinct correction after rekey: %v", err)
+	}
+	invalid("a duplicate namespace/operation/payload", `INSERT INTO grab_correction (id, namespace, operation_id, execution_id,
 		subject_key, member_denominator, payload_sha256, binding_sha256, state, created_at)
-		VALUES (2, 'removal', 5, 1, '`+key+`', 1, '`+digest+`', '`+digest+`', 'accepted', 1)`)
+		VALUES (6, 'removal', 5, 1, '`+key+`', 1, '`+digest+`', '`+other+`', 'accepted', 1)`)
 	invalid("an absent execution parent", `INSERT INTO grab_correction (id, namespace, operation_id, execution_id,
 		subject_key, member_denominator, payload_sha256, binding_sha256, state, created_at)
 		VALUES (3, 'grab', 6, 99, '`+key+`', 1, '`+digest+`', '`+digest+`', 'accepted', 1)`)
@@ -3046,7 +3072,7 @@ func TestCorrectionSchema(t *testing.T) {
 		VALUES (1, 3, 1, 'skipped', '')`)
 	invalid("a member of an absent correction", `INSERT INTO grab_correction_member (correction_id, ordinal, slot_id, outcome, check_evidence)
 		VALUES (99, 1, 1, 'succeeded', '')`)
-	if n := rawRows(t, dbPathOf(t, db), `SELECT namespace || '|' || operation_id FROM grab_correction ORDER BY id`); len(n) != 1 || n[0] != "removal|5" {
+	if n := rawRows(t, dbPathOf(t, db), `SELECT namespace || '|' || operation_id FROM grab_correction ORDER BY id`); len(n) != 2 || n[0] != "removal|5" || n[1] != "removal|5" {
 		t.Fatalf("corrections = %v", n)
 	}
 }

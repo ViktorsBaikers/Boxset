@@ -1188,8 +1188,13 @@ func TestGrabCorrection(t *testing.T) {
 	changed.PayloadSHA256 = strings.Repeat("d", 64)
 	changed.Execution = Execution{ID: 31, InstallationID: fx.execution.InstallationID, SubjectKind: "user", SubjectKey: fx.execution.SubjectKey}
 	insertExecution(t, fx.db, changed.Execution, correctionExecutionScope(changed, members, receipt.SelectedWorkID), receipt.IntentID)
-	if _, err := svc.RecordCorrection(t.Context(), fx.actor, changed, members); !errors.Is(err, ErrCorrectionConflict) {
-		t.Fatalf("changed payload = %v, want ErrCorrectionConflict", err)
+	secondID, err := svc.RecordCorrection(t.Context(), fx.actor, changed, members)
+	if err != nil || secondID == id {
+		t.Fatalf("changed payload = %d, %v, want a second correction for the same operation", secondID, err)
+	}
+	replaySecond, err := svc.RecordCorrection(t.Context(), fx.actor, changed, members)
+	if err != nil || replaySecond != secondID {
+		t.Fatalf("changed payload replay = %d, %v", replaySecond, err)
 	}
 	reworded := []CorrectionMember{{SlotID: 1, Outcome: "succeeded", Evidence: "rechecked"}, {SlotID: 2, Outcome: "remaining_fault", Evidence: "pending"}}
 	changedEvidence := binding
@@ -1199,8 +1204,8 @@ func TestGrabCorrection(t *testing.T) {
 		t.Fatalf("changed member evidence = %v, want ErrCorrectionConflict", err)
 	}
 	view, err := svc.Correction(t.Context(), "grab", receipt.IntentID)
-	if err != nil || view.MemberDenominator != 2 || len(view.Members) != 2 || view.Members[1].Outcome != "remaining_fault" {
-		t.Fatalf("view = %+v, %v", view, err)
+	if err != nil || view.ID != secondID || view.MemberDenominator != 2 || len(view.Members) != 2 || view.Members[1].Outcome != "remaining_fault" {
+		t.Fatalf("view = %+v, %v, want the latest correction", view, err)
 	}
 
 	t.Run("a record-only removal is durable, replayed and applies no client payload", func(t *testing.T) {
@@ -1856,14 +1861,29 @@ func TestSelectedCorrection(t *testing.T) {
 	if got := countRows(t, fx.db, `SELECT COUNT(*) FROM selected_work WHERE id = ? AND state = 'completed'`, receipt.SelectedWorkID); got != 0 {
 		t.Fatal("a recorded correction completed the selected work")
 	}
-	// A changed member set for the same operation is a conflict, not a second
-	// accepted correction.
+	// A changed payload for the same operation is a second accepted
+	// correction; the same payload under a changed binding is a conflict.
 	changed := binding
 	changed.PayloadSHA256 = strings.Repeat("e", 64)
 	changed.Execution = Execution{ID: 53, InstallationID: fx.execution.InstallationID, SubjectKind: "user", SubjectKey: fx.execution.SubjectKey}
 	insertExecution(t, fx.db, changed.Execution, correctionExecutionScope(changed, members, receipt.SelectedWorkID), receipt.IntentID)
-	if _, err := svc.RecordCorrection(t.Context(), fx.actor, changed, members); !errors.Is(err, ErrCorrectionConflict) {
-		t.Fatalf("changed selected correction = %v, want ErrCorrectionConflict", err)
+	secondID, err := svc.RecordCorrection(t.Context(), fx.actor, changed, members)
+	if err != nil || secondID == id {
+		t.Fatalf("changed selected correction = %d, %v, want a second correction", secondID, err)
+	}
+	reworded := []CorrectionMember{
+		{SlotID: 1, Outcome: "succeeded", Evidence: "placed"},
+		{SlotID: 2, Outcome: "failed", Evidence: "rechecked"},
+	}
+	samePayload := binding
+	samePayload.Execution = Execution{ID: 54, InstallationID: fx.execution.InstallationID, SubjectKind: "user", SubjectKey: fx.execution.SubjectKey}
+	insertExecution(t, fx.db, samePayload.Execution, correctionExecutionScope(samePayload, reworded, receipt.SelectedWorkID), receipt.IntentID)
+	if _, err := svc.RecordCorrection(t.Context(), fx.actor, samePayload, reworded); !errors.Is(err, ErrCorrectionConflict) {
+		t.Fatalf("same payload, changed binding = %v, want ErrCorrectionConflict", err)
+	}
+	view, err := svc.Correction(t.Context(), "grab", receipt.IntentID)
+	if err != nil || view.ID != secondID {
+		t.Fatalf("latest selected correction = %+v, %v, want id %d", view, err, secondID)
 	}
 }
 
