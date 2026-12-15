@@ -407,6 +407,9 @@ func serve(stderr io.Writer) int {
 	if os.Getenv(child.Name) != "" {
 		return refuseCode(stderr, exitUsage, "child_cannot_serve", errors.New("this process runs as a Boxset child; start the server as the top-level process"))
 	}
+	if err := dropIdentity(); err != nil {
+		return refuseCode(stderr, exitUsage, "identity_invalid", err)
+	}
 	if err := child.PrepareManagedOwner(); err != nil {
 		return refuse(stderr, "child_owner_unavailable", err)
 	}

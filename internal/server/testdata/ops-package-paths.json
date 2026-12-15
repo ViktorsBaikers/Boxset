@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "attribution": "Original U20 packaged-paths carrier authored for SLICE-004 (boxset-m15-package-runtime): host/container spellings are deployment configuration, judged by the product seams (install.CheckMount mountinfo walk, os.Root rooted opens, install.ReadSecretInput owner-only rule, os.SameFile identity), never by string prefix alone.",
+  "cases": [
+    {"name": "mount_exact_under_nfs_refused", "kind": "mount", "mountPoint": "/media", "mountFS": "nfs", "dir": "/media/boxset", "expect": "refused:nfs"},
+    {"name": "mount_segment_lookalike_allowed", "kind": "mount", "mountPoint": "/media", "mountFS": "nfs", "dir": "/media-evil/boxset", "expect": "allow"},
+    {"name": "mount_stacked_local_on_nfs_allowed", "kind": "mount_stacked_local", "mountPoint": "/media", "mountFS": "nfs", "dir": "/media/boxset", "expect": "allow"},
+    {"name": "mount_container_spelling_allowed", "kind": "mount", "mountPoint": "/media", "mountFS": "nfs", "dir": "/config", "expect": "allow"},
+    {"name": "rooted_escape_refused", "kind": "rooted_escape", "expect": "refused"},
+    {"name": "credential_missing_refused", "kind": "credential_missing", "expect": "refused"},
+    {"name": "credential_group_readable_refused", "kind": "credential_mode", "mode": "0640", "expect": "refused"},
+    {"name": "credential_owner_only_reads", "kind": "credential_mode", "mode": "0600", "expect": "allow"},
+    {"name": "samefile_hardlink_same_identity", "kind": "samefile_link", "expect": "same"},
+    {"name": "replaced_inode_stale_identity", "kind": "replaced_inode", "expect": "different"},
+    {"name": "unrelated_bytes_unchanged", "kind": "unrelated_unchanged", "expect": "unchanged"}
+  ]
+}
