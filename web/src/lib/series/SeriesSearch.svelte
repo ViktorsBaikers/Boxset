@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 	import {
 		ApiError,
@@ -69,12 +69,12 @@
 	);
 
 	$effect(() => {
-		if (episodeId === undefined && desiredEpisodes.length > 0) {
-			episodeId = desiredEpisodes[0].episodeId;
-		}
-		if (seasonText === '' && desiredEpisodes.length > 0) {
-			seasonText = String(desiredEpisodes[0].season);
-		}
+		const first = desiredEpisodes[0];
+		if (!first) return;
+		untrack(() => {
+			if (episodeId === undefined) episodeId = first.episodeId;
+			if (seasonText === '') seasonText = String(first.season);
+		});
 	});
 
 	function requestId(): string {

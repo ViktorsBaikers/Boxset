@@ -167,7 +167,7 @@ export function startEvents(
 		client = queryClient;
 		queryClient.getMutationCache().subscribe(() => flush());
 	}
-	if (confirmed && port && same(confirmed, identity)) return;
+	if (confirmed && same(confirmed, identity)) return;
 	if (stale && same(stale, identity)) return;
 	stale = undefined;
 	confirmed = identity;

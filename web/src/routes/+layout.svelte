@@ -88,7 +88,9 @@
 					.some((mutation) => mutation.state.status === 'pending')
 		});
 		const seenSuffixes: number[] = [confirmation];
-		const projection = () => {
+		let projecting = false;
+		let projectAgain = false;
+		const runProjection = () => {
 			const queries = queryClient.getQueryCache().findAll({ queryKey: ['access'] });
 			// The home reader can move the shared counter without a DOM event (its
 			// Retry button). Adopt the largest suffix it is actively fetching, even
@@ -151,6 +153,25 @@
 				announceProtectedInvalidation();
 				stopEvents();
 			} else leaveEvents();
+		};
+		// Cache events fire synchronously inside the writes above (confirmation
+		// bumps re-key the access query), so a reentrant run would cascade into
+		// nested flushes; coalesce reentrant events into one follow-up pass.
+		const projection = () => {
+			if (projecting) {
+				projectAgain = true;
+				return;
+			}
+			projecting = true;
+			try {
+				runProjection();
+			} finally {
+				projecting = false;
+			}
+			if (projectAgain) {
+				projectAgain = false;
+				queueMicrotask(projection);
+			}
 		};
 		const unsubscribe = queryClient.getQueryCache().subscribe(projection);
 		// A closing document is this tab leaving: without the signal its port would stay

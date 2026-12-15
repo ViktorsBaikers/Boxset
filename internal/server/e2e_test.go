@@ -3213,7 +3213,21 @@ func cookieValue(cookie string) string {
 // and read the accepted release and its out-of-scope sibling.
 func TestSeriesImportBrowser(t *testing.T) {
 	in, cookie, calls := seriesSearchFixture(t)
-	host := httptest.NewServer(in.h)
+	if err := in.db.Write(t.Context(), func(tx *sql.Tx) error {
+		return library.SyncSeriesWantedProjection(t.Context(), tx, 1, 9, 1000, "UTC")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The shared fixture handler serves the synthetic fakeDist shell, which
+	// cannot render the SPA; this browser proof needs the real embedded build
+	// on the same backend (pattern: guard_test.go Attach copy).
+	realS, err := New("")
+	if err != nil {
+		t.Fatalf("New: %v (run `bun --cwd=web run build` first)", err)
+	}
+	realS.Attach(*in.s.backend.Load())
+	realS.SetState(Ready)
+	host := httptest.NewServer(realS.http.Handler)
 	t.Cleanup(host.Close)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
@@ -3224,30 +3238,33 @@ import { chromium } from 'playwright';
 const browser = await chromium.launch({ headless: true });
 try {
   const context = await browser.newContext();
+  let page; const failures = [];
   try {
     await context.addCookies([{
       name: process.env.BOXSET_TEST_COOKIE_NAME,
       value: process.env.BOXSET_TEST_COOKIE_VALUE,
       url: process.env.S5_DEV_URL
     }]);
-    const page = await context.newPage();
-    const failures = [];
+    page = await context.newPage();
+    await page.addInitScript(() => Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true }));
     page.on('console', (message) => {
       if (message.type() === 'error') failures.push(message.text());
     });
-    page.on('pageerror', (error) => failures.push(String(error)));
+    page.on('pageerror', (error) => failures.push(String(error?.stack ?? error)));
+    page.on('response', (r) => { if (r.status() >= 400) failures.push('HTTP ' + r.status() + ' ' + new URL(r.url()).pathname); });
     await page.goto(process.env.S5_DEV_URL + 'series');
     await page.getByLabel('Title ID').fill('1');
-    await page.getByRole('button', { name: 'Open' }).click();
-    await page.getByText('Find releases for missing episodes').waitFor();
+    await page.locator('#series-open-title').locator('xpath=ancestor::form').getByRole('button', { name: 'Open' }).click();
+    await page.getByRole('heading', { name: 'Find releases for missing episodes' }).waitFor();
     await page.getByRole('button', { name: 'Search selected scope' }).click();
     await page.getByText('Night.Court.S01E02.1080p.WEB-DL.x264-GRP').waitFor();
-    await page.getByText(/Out of scope/).waitFor();
+    await page.getByText(/Out of scope/).first().waitFor();
     assert.deepEqual(failures, []);
     console.log('SERIES-IMPORT-BROWSER-PASS');
-  } finally { await context.close(); }
+  } catch (inner) { console.log('FAILURES ' + JSON.stringify(failures).slice(0, 1500) + ' PAGE ' + (await page.evaluate(() => document.body.innerText.slice(0, 2000)))); throw inner; } finally { await context.close(); }
 } catch (error) {
   console.log('SERIES-IMPORT-BROWSER-FAIL ' + String(error?.message ?? error));
+  try { console.log('FAILURES ' + JSON.stringify(failures).slice(0, 1500) + ' PAGE ' + (page ? (await page.evaluate(() => document.body.innerText.slice(0, 2000))) : 'NOPAGE')); } catch {}
   process.exitCode = 1;
 } finally { await browser.close(); }
 `)
@@ -3259,7 +3276,7 @@ try {
 	)
 	output := &browserOutput{}
 	cmd.Stdout, cmd.Stderr = output, output
-	err := cmd.Run()
+	err = cmd.Run()
 	t.Log(output.String())
 	if err != nil || output.overflow || !strings.Contains(output.String(), "SERIES-IMPORT-BROWSER-PASS") {
 		t.Fatalf("series import browser: %v overflow=%t", err, output.overflow)
