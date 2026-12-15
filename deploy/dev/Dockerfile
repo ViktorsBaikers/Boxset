@@ -107,6 +107,7 @@ FROM base AS dev
 ARG APT_PACKAGES="\
     ca-certificates=20250419 \
     fonts-liberation=1:2.1.5-3 \
+    ffmpeg=7:7.1.5-0+deb13u1 \
     gcc=4:14.2.0-1 \
     libasound2t64=1.2.14-1+deb13u1 \
     libatk-bridge2.0-0t64=2.56.2-1+deb13u2 \
