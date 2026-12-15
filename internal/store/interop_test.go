@@ -100,7 +100,7 @@ const (
 	dC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 )
 
-func TestInteropStorageAuditStreams(t *testing.T) {
+func TestInteropStorage(t *testing.T) {
 	path := newPath(t)
 	closeIt(t, mustOpenSet(t, path, Options{}, mustSub(t)))
 	rawExec(t, path,
