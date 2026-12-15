@@ -4355,6 +4355,128 @@ func TestSeriesImportMigration(t *testing.T) {
 	mustOpenSet(t, path, Options{}, mustSub(t))
 }
 
+// TestSeriesImportSchema proves the applied series-import schema carries
+// all five keyed extension tables with their exact FKs and named indexes,
+// refuses a member row whose parent keys do not exist, and recovers
+// old-or-new: a pre-migration store upgrades with its lower rows intact
+// and a post-migration reopen is unchanged.
+func TestSeriesImportSchema(t *testing.T) {
+	ctx := t.Context()
+	tables := []string{"series_import_member", "series_member_target", "series_member_outcome_attestation", "series_skip_member", "series_selection_carry"}
+	wantIndex := map[string]string{
+		"series_import_member":               "series_import_member_operation",
+		"series_member_target":               "series_member_target_episode_slot",
+		"series_member_outcome_attestation":  "series_member_outcome_attestation_outcome",
+		"series_skip_member":                 "series_skip_member_receipt",
+		"series_selection_carry":             "series_selection_carry_to_member",
+	}
+	wantFKs := map[string]string{
+		"series_import_member":              "selected_member:selected_work_id->selected_work_id,selected_member:slot_id->slot_id,slot:slot_id->id,slot:title_id->title_id,title:title_id->id",
+		"series_member_target":              "episode_required_part:episode_id->episode_id,episode_required_part:required_part_id->id,episode_required_part:title_id->title_id,series_import_member:selected_work_id->selected_work_id,series_import_member:slot_id->slot_id,slot:slot_id->id,slot:title_id->title_id",
+		"series_member_outcome_attestation": "download_outcome:outcome_id->id,episode_required_part:episode_id->episode_id,episode_required_part:required_part_id->id,episode_required_part:title_id->title_id,fileplace_publication_receipt:publication_receipt_id->id,series_import_member:selected_work_id->selected_work_id,series_import_member:slot_id->slot_id",
+		"series_skip_member":                "download_outcome:outcome_id->id,series_import_member:selected_work_id->selected_work_id,series_import_member:slot_id->slot_id",
+		"series_selection_carry":            "download_outcome:from_outcome_id->id,episode_required_part:episode_id->episode_id,episode_required_part:required_part_id->id,episode_required_part:title_id->title_id,series_import_member:to_slot_id->slot_id,series_import_member:to_work_id->selected_work_id",
+	}
+	assertSchema := func(db *DB) {
+		t.Helper()
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			for _, table := range tables {
+				var n int
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name=?`, table).Scan(&n); err != nil {
+					return err
+				}
+				if n != 1 {
+					t.Fatalf("missing series import table %s", table)
+				}
+				var idx string
+				if err := tx.QueryRowContext(ctx,
+					`SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name=? AND name NOT LIKE 'sqlite_autoindex%' ORDER BY name`, table).Scan(&idx); err != nil {
+					return err
+				}
+				if idx != wantIndex[table] {
+					t.Fatalf("table %s named index = %q, want %q", table, idx, wantIndex[table])
+				}
+				rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT "table", "from", "to" FROM pragma_foreign_key_list('%s')`, table))
+				if err != nil {
+					return err
+				}
+				var got []string
+				for rows.Next() {
+					var ref, from, to string
+					if err := rows.Scan(&ref, &from, &to); err != nil {
+						_ = rows.Close()
+						return err
+					}
+					got = append(got, ref+":"+from+"->"+to)
+				}
+				if err := rows.Err(); err != nil {
+					return err
+				}
+				_ = rows.Close()
+				slices.Sort(got)
+				if joined := strings.Join(got, ","); joined != wantFKs[table] {
+					t.Fatalf("table %s FKs = %s, want %s", table, joined, wantFKs[table])
+				}
+			}
+			var fkViolations int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&fkViolations); err != nil {
+				return err
+			}
+			if fkViolations != 0 {
+				t.Fatalf("foreign_key_check = %d, want 0", fkViolations)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fresh full apply, then a bogus-parent member insert must refuse.
+	db := openStore(t, newPath(t), Options{})
+	assertSchema(db)
+	err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO series_import_member (selected_work_id, slot_id, title_id, ordinal, state, reason, revision, created_at, updated_at)
+			 VALUES (999, 999, 999, 1, 'pending', '', 1, 1, 1)`)
+		return err
+	})
+	if err == nil {
+		t.Fatal("member with nonexistent parent keys accepted, want FK refusal")
+	}
+	closeIt(t, db)
+
+	// Old-or-new recovery: a store stopped before this migration upgrades
+	// through the public open with its lower title row intact, and a
+	// second reopen keeps the same applied schema.
+	path := newPath(t)
+	old := mustOpenSet(t, path, Options{}, migrationsThrough(t, 37))
+	if err := old.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO title (id, metadata_id, kind, name, year) VALUES (1, 'tmdb:1', 'series', 'Neutral Show', 2026)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeIt(t, old)
+	upgraded, err := Open(ctx, path, Options{BeforeMigrate: anyBackup(new(int))})
+	if err != nil {
+		t.Fatalf("upgrade open: %v", err)
+	}
+	assertSchema(upgraded)
+	var title string
+	if err := upgraded.Read(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT name FROM title WHERE id = 1`).Scan(&title)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if title != "Neutral Show" {
+		t.Fatalf("lower title after upgrade = %q, want intact", title)
+	}
+	closeIt(t, upgraded)
+	again := openStore(t, path, Options{})
+	assertSchema(again)
+	closeIt(t, again)
+}
+
 func TestHandoffMigration(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "store.db")

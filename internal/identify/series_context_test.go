@@ -247,3 +247,86 @@ func TestSeriesContextMultiClaimAtomicity(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestSeriesImportContextOrderIndependent proves the labelled S01E02 member
+// maps its exact canonical target in both judging orders, the bare-ordinal
+// sibling stays ambiguous with no target in either order, and a later
+// multi-episode label on that sibling maps its complete coverage without
+// disturbing the first member.
+func TestSeriesImportContextOrderIndependent(t *testing.T) {
+	for _, forward := range []bool{false, true} {
+		db, _, _ := newImportFixture(t)
+		seedSeriesImportWork(t, db)
+		ctx := t.Context()
+		assign := func(slot int64, name string, at int64) SeriesAssignment {
+			t.Helper()
+			var got SeriesAssignment
+			if err := db.Write(ctx, func(tx *sql.Tx) error {
+				var err error
+				got, err = AssignSeriesMember(ctx, tx, 7, slot, name, at)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		labelled := func() SeriesAssignment {
+			got := assign(71, "tvshow s01 02.mkv", 1001)
+			if got.State != "assigned" || len(got.Targets) != 1 ||
+				got.Targets[0].EpisodeID != 702 || got.Targets[0].RequiredPartID != 7021 ||
+				got.Targets[0].Season != 1 || got.Targets[0].Number != 2 {
+				t.Fatalf("forward=%v labelled member = %+v, want assigned S01E02/part 7021", forward, got)
+			}
+			return got
+		}
+		bare := func() SeriesAssignment {
+			got := assign(72, "Neutral.Show.02.1080p.mkv", 1002)
+			if got.State != "ambiguous" || got.Reason != CodeSeriesSeasonUnlabelled || len(got.Targets) != 0 {
+				t.Fatalf("forward=%v bare member = %+v, want ambiguous season_unlabelled", forward, got)
+			}
+			return got
+		}
+		if forward {
+			labelled()
+			bare()
+		} else {
+			bare()
+			labelled()
+		}
+		// The sibling's own multi-episode label maps both numbers; the
+		// first member's single target is untouched.
+		multi := assign(72, "Neutral.Show.S01E01E02.mkv", 1003)
+		if multi.State != "assigned" || len(multi.Targets) != 2 ||
+			multi.Targets[0].EpisodeID != 701 || multi.Targets[0].RequiredPartID != 7011 ||
+			multi.Targets[1].EpisodeID != 702 || multi.Targets[1].RequiredPartID != 7021 {
+			t.Fatalf("forward=%v multi-episode member = %+v, want assigned E01+E02", forward, multi)
+		}
+		if err := db.Read(ctx, func(tx *sql.Tx) error {
+			var targets71, targets72 int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series_member_target WHERE selected_work_id = 7 AND slot_id = 71`).Scan(&targets71); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series_member_target WHERE selected_work_id = 7 AND slot_id = 72`).Scan(&targets72); err != nil {
+				return err
+			}
+			if targets71 != 1 || targets72 != 2 {
+				t.Fatalf("forward=%v target rows 71=%d 72=%d, want 1/2", forward, targets71, targets72)
+			}
+			outcomes, err := queue.ListOutcomes(ctx, tx, 7)
+			if err != nil {
+				return err
+			}
+			if len(outcomes) != 2 {
+				t.Fatalf("forward=%v outcomes = %d, want complete accepted 2 retained", forward, len(outcomes))
+			}
+			for _, o := range outcomes {
+				if o.State != queue.OutcomePending {
+					t.Fatalf("forward=%v outcome slot %d = %q, want pending until publication", forward, o.SlotID, o.State)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
 // TestSeriesImportMembershipAtomicity proves accepting a series selection
@@ -106,6 +108,83 @@ func TestSeriesImportMembershipAtomicity(t *testing.T) {
 		return AttestSeriesOutcome(ctx, tx, 1, 1, 1, 101, 1001, nil, strings.Repeat("a", 64), 1002)
 	}); !errors.Is(err, ErrSeriesSelectionInvalid) {
 		t.Fatalf("unassigned attestation = %v, want refusal", err)
+	}
+}
+
+// TestSeriesImportMembership proves complete accepted membership persists
+// across a store reopen with both members pending, and the pending handoff
+// keeps each unassigned member unresolved: completion refuses and no skip
+// or attestation is fabricated for either member.
+func TestSeriesImportMembership(t *testing.T) {
+	f := newQueueFixture(t)
+	ctx := t.Context()
+	if err := f.db.Write(ctx, func(tx *sql.Tx) error {
+		n, err := AcceptSeriesSelection(ctx, tx, 1, 1, 1000)
+		if err == nil && n != 2 {
+			err = fmt.Errorf("accepted %d, want complete 2", n)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(ctx, f.path, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.db = reopened
+
+	if err := f.db.Read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT slot_id, ordinal, state FROM series_import_member WHERE selected_work_id = 1 ORDER BY ordinal`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		want := [][3]any{{int64(1), int64(1), "pending"}, {int64(2), int64(2), "pending"}}
+		i := 0
+		for rows.Next() {
+			var slot, ord int64
+			var state string
+			if err := rows.Scan(&slot, &ord, &state); err != nil {
+				return err
+			}
+			if i >= len(want) || slot != want[i][0] || ord != want[i][1] || state != want[i][2] {
+				t.Fatalf("persisted member %d = %d/%d/%q, want %v", i, slot, ord, state, want)
+			}
+			i++
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if i != 2 {
+			t.Fatalf("persisted members = %d, want complete 2 after reopen", i)
+		}
+		outcomes, err := ListOutcomes(ctx, tx, 1)
+		if err != nil {
+			return err
+		}
+		if len(outcomes) != 2 || outcomes[0].State != OutcomePending || outcomes[1].State != OutcomePending {
+			t.Fatalf("persisted outcomes = %+v, want both pending/unresolved", outcomes)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := commitSeries(t, f, "", 1200); !errors.Is(err, ErrCompletionConflict) {
+		t.Fatalf("commit with unassigned members = %v, want ErrCompletionConflict", err)
+	}
+	if got := countRows(t, f, `SELECT COUNT(*) FROM selected_work WHERE id = 1 AND state = 'completed'`); got != 0 {
+		t.Fatal("refused handoff completed the work with members unresolved")
+	}
+	if got := countRows(t, f, `SELECT COUNT(*) FROM series_skip_member`); got != 0 {
+		t.Fatalf("skip receipts = %d, want 0 (no fabricated skip)", got)
+	}
+	if got := countRows(t, f, `SELECT COUNT(*) FROM series_member_outcome_attestation`); got != 0 {
+		t.Fatalf("attestations = %d, want 0 (no fabricated attestation)", got)
 	}
 }
 

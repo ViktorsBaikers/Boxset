@@ -545,6 +545,115 @@ func TestSeriesImportRightsCurrentnessWantedDenied(t *testing.T) {
 	}
 }
 
+// TestSeriesImportCorrectionResumesUnresolved proves current correction
+// (the recovery reserve) resumes only the unresolved member behind the
+// authorized status read: the imported sibling is never charged, an
+// unchanged observation dedupes, a repaired environment earns one fresh
+// charge, and observations for the resolved member, an unretained member
+// or a zero revision refuse whole without fabricating skip/completion.
+func TestSeriesImportCorrectionResumesUnresolved(t *testing.T) {
+	in, cookie := signedIn(t, "")
+	seedSeriesSelection(t, in)
+	header := cookie.Name + "=" + cookie.Value
+	ctx := t.Context()
+
+	if w := request(in.h, "GET", "/api/v1/series/1/selections/1", ""); w.Code != 401 {
+		t.Fatalf("anonymous status = %d, want 401", w.Code)
+	}
+	if w := request(in.h, "GET", "/api/v1/series/1/selections/1", "", "Cookie", header); w.Code != 200 ||
+		!strings.Contains(w.Body.String(), `"outcomeState":"imported"`) {
+		t.Fatalf("authorized status = %d (%s), want imported sibling visible", w.Code, w.Body.String())
+	}
+
+	reserve := func(obs []queue.SeriesBlockerObservation, now int64) (queue.SeriesRecoveryReport, error) {
+		t.Helper()
+		var rep queue.SeriesRecoveryReport
+		err := in.db.Write(ctx, func(tx *sql.Tx) error {
+			var rerr error
+			rep, rerr = queue.ReserveSeriesRecovery(ctx, tx, 1, obs, now)
+			return rerr
+		})
+		return rep, err
+	}
+	attempts := func() int64 {
+		t.Helper()
+		var n int64
+		if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM client_recovery_attempt`).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	rootLost := queue.SeriesBlockerObservation{
+		SlotID: 12, Kind: queue.SeriesBlockerRootLost, Reason: "media root missing",
+		EvidenceRevision: 5, EnvironmentRevision: 7,
+	}
+	rep, err := reserve([]queue.SeriesBlockerObservation{rootLost}, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Complete || fmt.Sprint(rep.Resolved) != "[11]" || len(rep.Unresolved) != 1 ||
+		rep.Unresolved[0].SlotID != 12 || !rep.Unresolved[0].Charged ||
+		rep.Unresolved[0].Attempt == nil || rep.Unresolved[0].Attempt.Ordinal != 1 {
+		t.Fatalf("correction report = %+v, want only unresolved 12 charged once, 11 resolved", rep)
+	}
+	if attempts() != 1 {
+		t.Fatalf("attempts = %d, want exactly the one unresolved member charged", attempts())
+	}
+	rep, err = reserve([]queue.SeriesBlockerObservation{rootLost}, 2100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Unresolved[0].Charged || attempts() != 1 {
+		t.Fatalf("unchanged observation = %+v attempts=%d, want deduped payload replay", rep.Unresolved[0], attempts())
+	}
+	repaired := rootLost
+	repaired.EnvironmentRevision = 8
+	rep, err = reserve([]queue.SeriesBlockerObservation{repaired}, 2200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Unresolved[0].Charged || rep.Unresolved[0].Attempt == nil || attempts() != 2 {
+		t.Fatalf("repaired-environment correction = %+v attempts=%d, want one fresh charge", rep.Unresolved[0], attempts())
+	}
+
+	for name, obs := range map[string][]queue.SeriesBlockerObservation{
+		"resolved member":   {{SlotID: 11, Kind: queue.SeriesBlockerRootLost, EvidenceRevision: 5, EnvironmentRevision: 8}},
+		"unretained member": {{SlotID: 99, Kind: queue.SeriesBlockerRootLost, EvidenceRevision: 5, EnvironmentRevision: 8}},
+		"stale revision":    {{SlotID: 12, Kind: queue.SeriesBlockerRootLost, EvidenceRevision: 0, EnvironmentRevision: 8}},
+	} {
+		if _, err := reserve(obs, 2300); !errors.Is(err, queue.ErrSeriesRecoveryInvalid) {
+			t.Fatalf("%s correction = %v, want recovery-invalid refusal", name, err)
+		}
+	}
+	if attempts() != 2 {
+		t.Fatalf("attempts after refusals = %d, want 2 (refusals charge nothing)", attempts())
+	}
+	if err := in.db.Read(ctx, func(tx *sql.Tx) error {
+		var skips, attestations int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series_skip_member`).Scan(&skips); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM series_member_outcome_attestation WHERE slot_id = 12`).Scan(&attestations); err != nil {
+			return err
+		}
+		var workState, outcome12 string
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM selected_work WHERE id = 1`).Scan(&workState); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM download_outcome WHERE selected_work_id = 1 AND slot_id = 12`).Scan(&outcome12); err != nil {
+			return err
+		}
+		if skips != 0 || attestations != 0 || workState == "completed" || outcome12 != queue.OutcomePending {
+			t.Fatalf("correction fabricated resolution: skips=%d attestations12=%d work=%q outcome12=%q", skips, attestations, workState, outcome12)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // apiSeriesWantedPage mirrors the wire page the rights test consumes.
 type apiSeriesWantedPage struct {
 	Items []struct {
