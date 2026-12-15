@@ -2974,3 +2974,78 @@ func TestPublishLogReentryDoesNotRecurse(t *testing.T) {
 		t.Fatalf("log sink calls = %d, want exactly 1 (reentrant drops suppressed)", calls)
 	}
 }
+
+// TestEventIndexerConfigAuthority proves an indexers frame reaches only a
+// stream whose current authority still holds providers:manage: a second
+// administrator receives it, the direct-peer bypass (whose grant set has no
+// providers:manage) never does, and downgrading the second administrator
+// ends its stream before the next indexers frame while the first keeps
+// receiving. The indexers payload is the committed source change itself.
+func TestEventIndexerConfigAuthority(t *testing.T) {
+	w := newWorld(t, options{heartbeat: 40 * time.Millisecond})
+	w.withViewer()
+
+	open := func(cred string) *sse {
+		stream := w.open(cred, "")
+		if _, err := stream.read(); err != nil {
+			t.Fatalf("%s hello: %v", cred, err)
+		}
+		return stream
+	}
+	admin, second, bypass := open("admin"), open("viewer"), open("bypass")
+	defer admin.close()
+	defer second.close()
+	defer bypass.close()
+
+	indexers := func(id int64) {
+		w.hub.Publish(events.Event{Name: events.NameIndexers, Payload: api.EventIndexers{IndexerID: id, Change: "created"}})
+	}
+	receiveIndexers := func(s *sse, want int64) {
+		t.Helper()
+		f, err := readWithin(t, s, 5*time.Second)
+		if err != nil {
+			t.Fatalf("indexers frame %d: %v", want, err)
+		}
+		if f.event != events.NameIndexers {
+			t.Fatalf("frame event = %q, want %q", f.event, events.NameIndexers)
+		}
+		var body api.EventIndexers
+		if err := json.Unmarshal(f.data, &body); err != nil {
+			t.Fatalf("indexers payload: %v", err)
+		}
+		if body.IndexerID != want || body.Change != "created" {
+			t.Fatalf("indexers payload = %+v, want id %d created", body, want)
+		}
+	}
+
+	// Both administrators hold providers:manage, so both receive the change.
+	indexers(1)
+	receiveIndexers(admin, 1)
+	receiveIndexers(second, 1)
+
+	// The bypass grant has no providers:manage: the next frame it can
+	// receive is the system sentinel published after the change, never the
+	// indexers frame queued ahead of it.
+	indexers(2)
+	receiveIndexers(admin, 2)
+	receiveIndexers(second, 2)
+	w.hub.Publish(events.Event{Name: events.NameSystem, Payload: api.EventSystem{State: "draining"}})
+	for _, s := range []*sse{admin, second, bypass} {
+		f, err := readWithin(t, s, 5*time.Second)
+		if err != nil {
+			t.Fatalf("system sentinel: %v", err)
+		}
+		if f.event != events.NameSystem || strings.Contains(string(f.data), "indexer") {
+			t.Fatalf("frame = %q %s, want the system sentinel and no source change", f.event, f.data)
+		}
+	}
+
+	// Downgrading the second administrator ends its stream before the next
+	// indexers frame; the first administrator keeps receiving.
+	if _, err := auth.UpdateUser(t.Context(), w.db, w.viewer.User.ID, auth.UserPatch{ExpectedRevision: w.viewer.User.Revision, Role: ptr(auth.RoleMember)}); err != nil {
+		t.Fatalf("downgrade: %v", err)
+	}
+	indexers(3)
+	expectClosed(t, second, 5*time.Second)
+	receiveIndexers(admin, 3)
+}
