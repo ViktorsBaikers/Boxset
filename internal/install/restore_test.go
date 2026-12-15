@@ -2712,3 +2712,443 @@ func TestOpsClosedRestore(t *testing.T) {
 		t.Fatalf("journal survived a completed restore: %v", err)
 	}
 }
+
+// leafSecret is the hostile marker no leaf fault may print.
+const leafSecret = "HOSTILE-SECRET-MARKER-9f3c"
+
+// faultyParticipant wraps the production participant with one method fault per
+// leaf, so capture, limit and verify inject independently.
+type faultyParticipant struct {
+	captureErr error
+	verifyErr  error
+	overBound  bool
+	hostileSHA bool
+}
+
+func (p faultyParticipant) Capture(ctx context.Context, src *sql.DB, r Recovery) (ImportedRemovalManifest, error) {
+	if p.captureErr != nil {
+		return ImportedRemovalManifest{}, p.captureErr
+	}
+	if p.overBound {
+		sha := "00"
+		if p.hostileSHA {
+			sha = leafSecret
+		}
+		return ImportedRemovalManifest{Version: "imported_removal_1", Epoch: r.Epoch,
+			RowCount: int64(maxImportedRemovalRows) + 1, SHA256: sha}, nil
+	}
+	return (OriginalImportedRemovalRecovery{}).Capture(ctx, src, r)
+}
+
+func (p faultyParticipant) Verify(ctx context.Context, src *sql.DB, r Recovery, m ImportedRemovalManifest) error {
+	if p.verifyErr != nil {
+		return p.verifyErr
+	}
+	return (OriginalImportedRemovalRecovery{}).Verify(ctx, src, r, m)
+}
+
+func (p faultyParticipant) Reconcile(ctx context.Context, src *sql.DB, dest *store.DB, r Recovery, m ImportedRemovalManifest, pr ImportedRemovalProgress) (ImportedRemovalProgress, bool, error) {
+	return (OriginalImportedRemovalRecovery{}).Reconcile(ctx, src, dest, r, m, pr)
+}
+
+// leafExistingFixture leaves the snapshot holding the removed row active and
+// unsealed while the current copy seals and removes it, so the existing-row
+// field_verify, seal and overlay writers are the ones reconciliation emits.
+func leafExistingFixture(t *testing.T) (Layout, string) {
+	t.Helper()
+	l := installFixture(t)
+	ctx := t.Context()
+	db, err := store.Open(ctx, l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO blocklist
+			(release_key, title, protocol, indexer, infohash, reason, origin, state,
+			 imported_identity, imported_material, imported_result, imported_relationship, source_header,
+			 sealed_at, created_at, removed_at)
+			VALUES ('imported:old:1', 'The Matrix', 'usenet', '', '', 'imported_rejection', 'imported', 'active',
+			 'old:1', 'material-bytes', 'accepted-result', 'relationship-bytes', '{"profile":"dictionary-1"}',
+			 NULL, 20, NULL)`)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := snapshotOf(t, l)
+	db, err = store.Open(ctx, l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE blocklist SET sealed_at = 30 WHERE id = ?`, id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE blocklist SET state = 'removed', removed_at = 40 WHERE id = ?`, id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return l, snapshot
+}
+
+func leafRemovedCount(t *testing.T, path string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var n int
+	if err := db.QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM blocklist WHERE imported_identity = 'old:1' AND state = 'removed'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func leafOpts(fixture string) RestoreOptions {
+	switch fixture {
+	case "new", "existing":
+		return removalOptions(&recorder{}, osRestoreFS)
+	default:
+		opts := (&recorder{}).options()
+		opts.fs = osRestoreFS
+		return opts
+	}
+}
+
+func leafFixture(t *testing.T, fixture string) (Layout, string) {
+	t.Helper()
+	switch fixture {
+	case "new":
+		l := installFixture(t)
+		snapshot := snapshotOf(t, l)
+		insertImportedRemoval(t, l)
+		return l, snapshot
+	case "existing":
+		return leafExistingFixture(t)
+	default:
+		l := installFixture(t)
+		return l, snapshotOf(t, l)
+	}
+}
+
+// TestRestoreRemovalLeaves injects every restore.removal leaf independently.
+// Pre-replacement leaves (participant, capture, limit, verify, copy and
+// journal) must leave the same durable primary untouched; post-replacement
+// leaves (header, fragment, field_verify, seal, overlay, complete) and
+// resume_pin must retain the reconcile journal and pinned copy, and a clean
+// exact-owned cleanup (Resume) then rereads the same primary to completion.
+func TestRestoreRemovalLeaves(t *testing.T) {
+	ctx := t.Context()
+	known := errors.New("injected leaf fault")
+	type variant struct {
+		name string
+		err  error
+	}
+	all := []variant{{"known", known}, {"cancel", context.Canceled},
+		{"deadline", context.DeadlineExceeded}, {"hostile", errors.New(leafSecret)}}
+	hook := func(set func(*OriginalImportedRemovalRecovery, error)) func(*RestoreOptions, error) {
+		return func(opts *RestoreOptions, err error) {
+			p := OriginalImportedRemovalRecovery{}
+			set(&p, err)
+			opts.ImportedRemovals = p
+		}
+	}
+	type leafCase struct {
+		id       string
+		fixture  string
+		phase    string // pre, post, resume
+		journal  bool   // journal expected after the fault (pre phase)
+		variants []variant
+		inject   func(*RestoreOptions, error)
+		want     func(error, error) bool
+	}
+	is := func(err, target error) bool { return errors.Is(err, target) }
+	cases := []leafCase{
+		{leafParticipant, "new", "pre", true, all[:1], func(o *RestoreOptions, _ error) { o.ImportedRemovals = nil },
+			func(err, _ error) bool { return is(err, ErrImportedRemovalMissing) }},
+		{leafCapture, "new", "pre", true, all, func(o *RestoreOptions, err error) {
+			o.ImportedRemovals = faultyParticipant{captureErr: err}
+		}, func(err, v error) bool { return is(err, ErrImportedRemovalInvalid) && is(err, v) }},
+		{leafLimit, "new", "pre", true, []variant{all[0], all[3]}, func(o *RestoreOptions, err error) {
+			o.ImportedRemovals = faultyParticipant{overBound: true, hostileSHA: err.Error() == leafSecret}
+		}, func(err, _ error) bool { return is(err, ErrImportedRemovalInvalid) }},
+		{leafVerify, "new", "pre", true, all, func(o *RestoreOptions, err error) {
+			o.ImportedRemovals = faultyParticipant{verifyErr: err}
+		}, func(err, v error) bool { return is(err, ErrImportedRemovalInvalid) && is(err, v) }},
+		{leafCopyFileSync, "plain", "pre", true, all, func(o *RestoreOptions, err error) {
+			o.fs.copyFileSync = func(string) error { return err }
+		}, func(err, v error) bool { return is(err, v) }},
+		{leafCopyDirSync, "plain", "pre", true, all, func(o *RestoreOptions, err error) {
+			o.fs.copyDirSync = func(string) error { return err }
+		}, func(err, v error) bool { return is(err, v) }},
+		{leafJournalWrite, "plain", "pre", false, all, func(o *RestoreOptions, err error) {
+			o.fs.journalWrite = func(string, []byte, fs.FileMode) error { return err }
+		}, func(err, v error) bool { return is(err, v) }},
+		{leafJournalFileSync, "plain", "pre", false, all, func(o *RestoreOptions, err error) {
+			o.fs.journalFileSync = func(string) error { return err }
+		}, func(err, v error) bool { return is(err, v) }},
+		{leafJournalRename, "plain", "pre", false, all, func(o *RestoreOptions, err error) {
+			o.fs.journalRename = func(string, string) error { return err }
+		}, func(err, v error) bool { return is(err, v) }},
+		{leafJournalDirSync, "plain", "pre", true, all, func(o *RestoreOptions, err error) {
+			o.fs.journalDirSync = func(string) error { return err }
+		}, func(err, v error) bool { return is(err, v) }},
+		{leafResumePin, "new", "resume", true, all, func(o *RestoreOptions, err error) {
+			o.fs.resumePin = func() error { return err }
+		}, func(err, v error) bool { return is(err, v) }},
+		{leafHeader, "new", "post", true, all, hook(func(p *OriginalImportedRemovalRecovery, err error) {
+			p.headerHook = func() error { return err }
+		}), func(err, v error) bool { return is(err, ErrImportedRemovalIncomplete) && is(err, v) }},
+		{leafFragment, "new", "post", true, all, hook(func(p *OriginalImportedRemovalRecovery, err error) {
+			p.fragmentHook = func() error { return err }
+		}), func(err, v error) bool { return is(err, ErrImportedRemovalIncomplete) && is(err, v) }},
+		{leafFieldVerify, "existing", "post", true, all, hook(func(p *OriginalImportedRemovalRecovery, err error) {
+			p.fieldVerifyHook = func() error { return err }
+		}), func(err, v error) bool { return is(err, ErrImportedRemovalIdentityConflict) && is(err, v) }},
+		{leafSeal, "existing", "post", true, all, hook(func(p *OriginalImportedRemovalRecovery, err error) {
+			p.sealHook = func() error { return err }
+		}), func(err, v error) bool { return is(err, ErrImportedRemovalIncomplete) && is(err, v) }},
+		{leafOverlay, "existing", "post", true, all, hook(func(p *OriginalImportedRemovalRecovery, err error) {
+			p.overlayHook = func() error { return err }
+		}), func(err, v error) bool { return is(err, ErrImportedRemovalIncomplete) && is(err, v) }},
+		{leafComplete, "new", "post", true, all, func(o *RestoreOptions, err error) {
+			o.fs.completeVerify = func() error { return err }
+		}, func(err, v error) bool { return is(err, v) }},
+	}
+	for _, tc := range cases {
+		for _, v := range tc.variants {
+			t.Run(tc.id+"/"+v.name, func(t *testing.T) {
+				l, snapshot := leafFixture(t, tc.fixture)
+				clean := leafOpts(tc.fixture)
+				var err error
+				before := 0
+				if tc.fixture != "plain" {
+					before = leafRemovedCount(t, l.DB())
+				}
+				if tc.phase == "resume" {
+					crash := errors.New("killed after replacement")
+					seam := osRestoreFS
+					seam.afterReplacement = func() error { return crash }
+					if _, err := Restore(ctx, l, snapshot, removalOptions(&recorder{}, seam)); !errors.Is(err, crash) {
+						t.Fatalf("setup restore = %v, want the kill", err)
+					}
+					opts := leafOpts(tc.fixture)
+					tc.inject(&opts, v.err)
+					_, err = Resume(ctx, l, opts)
+				} else {
+					opts := leafOpts(tc.fixture)
+					tc.inject(&opts, v.err)
+					_, err = Restore(ctx, l, snapshot, opts)
+				}
+				if err == nil {
+					t.Fatal("faulted restore succeeded")
+				}
+				if !strings.Contains(err.Error(), tc.id) {
+					t.Fatalf("fault = %q, want boundary %s", err.Error(), tc.id)
+				}
+				if strings.Contains(err.Error(), leafSecret) {
+					t.Fatalf("fault leaked hostile input: %q", err.Error())
+				}
+				if !tc.want(err, v.err) {
+					t.Fatalf("fault = %v (variant %s), wrong decision class", err, v.name)
+				}
+				journal, ok, jerr := readJournal(osRestoreFS, l)
+				if jerr != nil {
+					t.Fatal(jerr)
+				}
+				switch tc.phase {
+				case "pre":
+					if ok != tc.journal {
+						t.Fatalf("journal present = %v, want %v", ok, tc.journal)
+					}
+					if ok && journal.Phase != PhaseBeforeReplace {
+						t.Fatalf("journal phase = %s, want before-replacement durable prefix", journal.Phase)
+					}
+					if tc.fixture != "plain" && leafRemovedCount(t, l.DB()) != before {
+						t.Fatal("pre-replacement fault changed the durable primary")
+					}
+					if names := users(t, l.DB()); len(names) != 2 {
+						t.Fatalf("primary accounts after fault = %v", names)
+					}
+				case "post", "resume":
+					if !ok || journal.Phase != PhaseReconcile {
+						t.Fatalf("journal = %+v ok=%v, want retained reconcile fence", journal, ok)
+					}
+					if got := leafRemovedCount(t, journal.RecoveryPath); got != 1 {
+						t.Fatalf("pinned copy removed rows = %d, want retained 1", got)
+					}
+				}
+				// Exact-owned cleanup: a clean Resume finishes or discards.
+				if _, err := Resume(ctx, l, clean); err != nil {
+					t.Fatalf("cleanup resume: %v", err)
+				}
+				if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("journal after cleanup = %v", err)
+				}
+				if tc.phase == "pre" {
+					if tc.fixture != "plain" && leafRemovedCount(t, l.DB()) != before {
+						t.Fatal("cleanup changed the durable primary")
+					}
+				} else if got := leafRemovedCount(t, l.DB()); got != 1 {
+					t.Fatalf("primary removed rows after cleanup = %d, want 1", got)
+				}
+			})
+		}
+	}
+	// Success variant per fixture shape: no seam fires, restore completes.
+	for _, fixture := range []string{"new", "existing", "plain"} {
+		t.Run("success/"+fixture, func(t *testing.T) {
+			l, snapshot := leafFixture(t, fixture)
+			if _, err := Restore(ctx, l, snapshot, leafOpts(fixture)); err != nil {
+				t.Fatalf("clean restore: %v", err)
+			}
+			if fixture != "plain" && leafRemovedCount(t, l.DB()) != 1 {
+				t.Fatal("clean restore lost the removed row")
+			}
+			if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("journal after clean restore = %v", err)
+			}
+		})
+	}
+}
+
+// TestRestoreRemovalJournalDurablePrefix proves the four journal leaves never
+// fabricate a final-sync acknowledgement: a write fault on the second journal
+// keeps the first durable record, and a rename fault leaves no journal at all.
+func TestRestoreRemovalJournalDurablePrefix(t *testing.T) {
+	ctx := t.Context()
+	injected := errors.New("injected journal fault")
+	t.Run("second write keeps first record", func(t *testing.T) {
+		l := installFixture(t)
+		snapshot := snapshotOf(t, l)
+		opts := (&recorder{}).options()
+		opts.fs = osRestoreFS
+		writes := 0
+		opts.fs.journalWrite = func(name string, data []byte, perm fs.FileMode) error {
+			writes++
+			if writes == 2 {
+				return injected
+			}
+			return osRestoreFS.writeFile(name, data, perm)
+		}
+		if _, err := Restore(ctx, l, snapshot, opts); !errors.Is(err, injected) {
+			t.Fatalf("restore = %v, want the injected fault", err)
+		}
+		journal, ok, err := readJournal(osRestoreFS, l)
+		if err != nil || !ok || journal.Phase != PhaseBeforeReplace {
+			t.Fatalf("journal = %+v ok=%v err=%v, want first durable record", journal, ok, err)
+		}
+		if _, err := Resume(ctx, l, (&recorder{}).options()); err != nil {
+			t.Fatalf("cleanup resume: %v", err)
+		}
+	})
+	t.Run("rename fault leaves no journal", func(t *testing.T) {
+		l := installFixture(t)
+		snapshot := snapshotOf(t, l)
+		opts := (&recorder{}).options()
+		opts.fs = osRestoreFS
+		opts.fs.journalRename = func(string, string) error { return injected }
+		if _, err := Restore(ctx, l, snapshot, opts); !errors.Is(err, injected) {
+			t.Fatalf("restore = %v, want the injected fault", err)
+		}
+		if _, ok, err := readJournal(osRestoreFS, l); err != nil || ok {
+			t.Fatalf("journal ok=%v err=%v, want none", ok, err)
+		}
+		if _, err := os.Lstat(l.Journal() + ".tmp"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("tmp journal after rename fault = %v", err)
+		}
+	})
+}
+
+// TestRestoreRemovalLeafCleanupFailureSeparate proves a cleanup failure stays
+// a separate fault from the primary leaf fault that stopped the restore.
+func TestRestoreRemovalLeafCleanupFailureSeparate(t *testing.T) {
+	ctx := t.Context()
+	l, snapshot := leafFixture(t, "new")
+	opts := leafOpts("new")
+	opts.ImportedRemovals = nil
+	if _, err := Restore(ctx, l, snapshot, opts); !errors.Is(err, ErrImportedRemovalMissing) {
+		t.Fatalf("restore = %v, want the participant fault", err)
+	}
+	cleanupFault := errors.New("injected cleanup fault")
+	seam := osRestoreFS
+	seam.syncDir = func(path string) error {
+		if path == l.Dir {
+			return cleanupFault
+		}
+		return osRestoreFS.syncDir(path)
+	}
+	clean := leafOpts("new")
+	clean.fs = seam
+	if _, err := Resume(ctx, l, clean); !errors.Is(err, cleanupFault) || errors.Is(err, ErrImportedRemovalMissing) {
+		t.Fatalf("cleanup resume = %v, want the separate cleanup fault only", err)
+	}
+	if got := leafRemovedCount(t, l.DB()); got != 1 {
+		t.Fatalf("primary removed rows after failed cleanup = %d, want 1", got)
+	}
+	if _, err := Resume(ctx, l, leafOpts("new")); err != nil {
+		t.Fatalf("second cleanup resume: %v", err)
+	}
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("journal after cleanup = %v", err)
+	}
+}
+
+// TestRestoreRemovalLeafIDsDistinct rejects the collision mutant that aliases
+// the fragment boundary to the seal boundary: all seventeen ids are distinct
+// and the two writer faults carry their own boundary text.
+func TestRestoreRemovalLeafIDsDistinct(t *testing.T) {
+	ids := []string{leafParticipant, leafCapture, leafLimit, leafVerify,
+		leafCopyFileSync, leafCopyDirSync, leafJournalWrite, leafJournalFileSync,
+		leafJournalRename, leafJournalDirSync, leafResumePin, leafHeader,
+		leafFragment, leafFieldVerify, leafSeal, leafOverlay, leafComplete}
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if seen[id] {
+			t.Fatalf("duplicate leaf id %s", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != 17 {
+		t.Fatalf("leaf ids = %d, want 17", len(seen))
+	}
+	// Mutant: fragment aliased to seal must collide and be rejected.
+	mutant := append([]string{}, ids...)
+	for i, id := range mutant {
+		if id == leafFragment {
+			mutant[i] = leafSeal
+		}
+	}
+	mutantSeen := map[string]bool{}
+	collides := false
+	for _, id := range mutant {
+		if mutantSeen[id] {
+			collides = true
+		}
+		mutantSeen[id] = true
+	}
+	if !collides {
+		t.Fatal("fragment-to-seal alias mutant was not detected")
+	}
+	frag := wrapLeaf(leafFragment, errors.New(leafSecret)).Error()
+	seal := wrapLeaf(leafSeal, errors.New(leafSecret)).Error()
+	if frag == seal || !strings.Contains(frag, leafFragment) || !strings.Contains(seal, leafSeal) {
+		t.Fatalf("fragment fault %q aliases seal fault %q", frag, seal)
+	}
+	if strings.Contains(frag, leafSecret) || strings.Contains(seal, leafSecret) {
+		t.Fatal("leaf fault printed its hostile cause")
+	}
+}

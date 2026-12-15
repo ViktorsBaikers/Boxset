@@ -74,6 +74,48 @@ var (
 	maxImportedRemovalBytes  = 268435456
 )
 
+// Restore-removal boundary ids. Each id names ONE emit statement on the
+// restore path; a fault at that statement carries only this fixed text, never
+// the wrapped error's own words (which may carry records, paths or secrets).
+const (
+	leafParticipant     = "movie008.restore.removal.participant"
+	leafCapture         = "movie008.restore.removal.capture"
+	leafLimit           = "movie008.restore.removal.limit"
+	leafVerify          = "movie008.restore.removal.verify"
+	leafCopyFileSync    = "movie008.restore.removal.copy_file_sync"
+	leafCopyDirSync     = "movie008.restore.removal.copy_dir_sync"
+	leafJournalWrite    = "movie008.restore.removal.journal_write"
+	leafJournalFileSync = "movie008.restore.removal.journal_file_sync"
+	leafJournalRename   = "movie008.restore.removal.journal_rename"
+	leafJournalDirSync  = "movie008.restore.removal.journal_dir_sync"
+	leafResumePin       = "movie008.restore.removal.resume_pin"
+	leafHeader          = "movie008.restore.removal.header"
+	leafFragment        = "movie008.restore.removal.fragment"
+	leafFieldVerify     = "movie008.restore.removal.field_verify"
+	leafSeal            = "movie008.restore.removal.seal"
+	leafOverlay         = "movie008.restore.removal.overlay"
+	leafComplete        = "movie008.restore.removal.complete"
+)
+
+// leafFault is the fixed-text fault of one restore-removal boundary. Its
+// Error() names only the boundary; the cause stays reachable via Unwrap for
+// errors.Is checks but is never printed, so a hostile cause cannot leak a
+// record, path, key or credential into a log line.
+type leafFault struct {
+	id  string
+	err error
+}
+
+func (e leafFault) Error() string { return "install: restore_removal_failed boundary=" + e.id }
+func (e leafFault) Unwrap() error { return e.err }
+
+func wrapLeaf(id string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return leafFault{id: id, err: err}
+}
+
 // SecretSyncError: a key file's platform barrier did not complete. Stage names
 // which one (file or dir on unix, metadata on Windows) so the operator knows what
 // to fix before retrying.
@@ -743,9 +785,17 @@ type restoreFS struct {
 	writeFile         func(name string, data []byte, perm fs.FileMode) error
 	now               func() time.Time
 	available         func(dir string) (int64, error)
-	beforeReplacement func() error // test seam: after the recovery copy, before the committed replacement
-	afterReplacement  func() error // test seam: after the replacement, before the pre-ready Write
-	afterReconcile    func() error // test seam: after the pre-ready Write, before the journal is removed
+	beforeReplacement func() error                                           // test seam: after the recovery copy, before the committed replacement
+	afterReplacement  func() error                                           // test seam: after the replacement, before the pre-ready Write
+	afterReconcile    func() error                                           // test seam: after the pre-ready Write, before the journal is removed
+	copyFileSync      func(path string) error                                // leaf seam: recovery-copy file sync only
+	copyDirSync       func(path string) error                                // leaf seam: recovery-copy directory sync only
+	journalWrite      func(name string, data []byte, perm fs.FileMode) error // leaf seam: journal tmp write only
+	journalFileSync   func(path string) error                                // leaf seam: journal tmp file sync only
+	journalRename     func(oldpath, newpath string) error                    // leaf seam: journal rename only
+	journalDirSync    func(path string) error                                // leaf seam: journal directory sync only
+	resumePin         func() error                                           // leaf seam: resume pinned-copy validation return only
+	completeVerify    func() error                                           // leaf seam: final verification return in finish only
 }
 
 var osRestoreFS = restoreFS{
@@ -889,11 +939,19 @@ func Restore(ctx context.Context, l Layout, snapshot string, opts RestoreOptions
 	if err := checkpointAndDropLog(ctx, out.RecoveryPath); err != nil {
 		return out, fmt.Errorf("install: restore: %w", err)
 	}
-	if err := opts.fs.syncFile(out.RecoveryPath); err != nil {
-		return out, fmt.Errorf("install: restore: %w", err)
+	copySyncFile := opts.fs.copyFileSync
+	if copySyncFile == nil {
+		copySyncFile = opts.fs.syncFile
 	}
-	if err := opts.fs.syncDir(l.RecoveryDir()); err != nil {
-		return out, fmt.Errorf("install: restore: %w", err)
+	if err := copySyncFile(out.RecoveryPath); err != nil {
+		return out, fmt.Errorf("install: restore: %w", wrapLeaf(leafCopyFileSync, err))
+	}
+	copySyncDir := opts.fs.copyDirSync
+	if copySyncDir == nil {
+		copySyncDir = opts.fs.syncDir
+	}
+	if err := copySyncDir(l.RecoveryDir()); err != nil {
+		return out, fmt.Errorf("install: restore: %w", wrapLeaf(leafCopyDirSync, err))
 	}
 	if out.RecoverySHA256, err = fileSum(out.RecoveryPath); err != nil {
 		return out, fmt.Errorf("install: restore: %w", err)
@@ -1147,20 +1205,23 @@ func captureImportedRemovals(ctx context.Context, opts RestoreOptions, r *Recove
 	}
 	defer func() { _ = src.Close() }()
 	if opts.ImportedRemovals == nil {
-		return verifyEmptyImportedRemovals(ctx, src)
+		if err := verifyEmptyImportedRemovals(ctx, src); err != nil {
+			return fmt.Errorf("%w: %w", err, wrapLeaf(leafParticipant, err))
+		}
+		return nil
 	}
 	manifest, err := opts.ImportedRemovals.Capture(ctx, src, *r)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+		return fmt.Errorf("%w: %w", ErrImportedRemovalInvalid, wrapLeaf(leafCapture, err))
 	}
 	if err := validateImportedRemovalManifest(manifest); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", err, wrapLeaf(leafLimit, err))
 	}
 	if manifest.Epoch != r.Epoch {
 		return fmt.Errorf("%w: manifest generation", ErrImportedRemovalInvalid)
 	}
 	if err := opts.ImportedRemovals.Verify(ctx, src, *r, manifest); err != nil {
-		return fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
+		return fmt.Errorf("%w: %w", ErrImportedRemovalInvalid, wrapLeaf(leafVerify, err))
 	}
 	r.ImportedRemovals = &manifest
 	r.ImportedProgress = &ImportedRemovalProgress{ManifestSHA256: manifest.SHA256, Epoch: manifest.Epoch}
@@ -1209,7 +1270,7 @@ func finishImportedRemovals(ctx context.Context, opts RestoreOptions, r Recovery
 			if errors.Is(err, ErrImportedRemovalIdentityConflict) {
 				return err
 			}
-			return fmt.Errorf("%w: %v", ErrImportedRemovalIncomplete, err)
+			return fmt.Errorf("%w: %w", ErrImportedRemovalIncomplete, err)
 		}
 		if done {
 			return nil
@@ -1225,7 +1286,13 @@ func finishImportedRemovals(ctx context.Context, opts RestoreOptions, r Recovery
 // OriginalImportedRemovalRecovery is the production scalar participant over the
 // existing 00014 rows. It reads the original explicit columns and fragments; it
 // imports no domain or server code and never recaptures from the replacement.
-type OriginalImportedRemovalRecovery struct{}
+type OriginalImportedRemovalRecovery struct {
+	headerHook      func() error // leaf seam: new-row header claim writer only
+	fragmentHook    func() error // leaf seam: fragment insert writer only
+	fieldVerifyHook func() error // leaf seam: existing-row complete-field equality only
+	sealHook        func() error // leaf seam: existing-row seal writer only
+	overlayHook     func() error // leaf seam: existing-row removal overlay writer only
+}
 
 type importedRemovalRecord struct {
 	ID                   int64    `json:"id"`
@@ -1327,7 +1394,7 @@ func (OriginalImportedRemovalRecovery) Verify(ctx context.Context, src *sql.DB, 
 }
 
 // Reconcile restores one bounded batch of removed imported rows.
-func (OriginalImportedRemovalRecovery) Reconcile(ctx context.Context, src *sql.DB, dest *store.DB, r Recovery, m ImportedRemovalManifest, p ImportedRemovalProgress) (ImportedRemovalProgress, bool, error) {
+func (o OriginalImportedRemovalRecovery) Reconcile(ctx context.Context, src *sql.DB, dest *store.DB, r Recovery, m ImportedRemovalManifest, p ImportedRemovalProgress) (ImportedRemovalProgress, bool, error) {
 	if p.Epoch != m.Epoch || p.ManifestSHA256 != m.SHA256 {
 		return p, false, fmt.Errorf("%w: progress generation", ErrImportedRemovalInvalid)
 	}
@@ -1346,7 +1413,7 @@ func (OriginalImportedRemovalRecovery) Reconcile(ctx context.Context, src *sql.D
 		return p, false, fmt.Errorf("%w: %v", ErrImportedRemovalInvalid, err)
 	}
 	if err := dest.Write(ctx, func(tx *sql.Tx) error {
-		return reconcileInstallRemoval(ctx, tx, record, chunks)
+		return o.reconcileInstallRemoval(ctx, tx, record, chunks)
 	}); err != nil {
 		return p, false, err
 	}
@@ -1414,7 +1481,7 @@ func captureRemovedImported(ctx context.Context, src *sql.DB, r Recovery) (Impor
 	return m, nil
 }
 
-func reconcileInstallRemoval(ctx context.Context, tx *sql.Tx, record importedRemovalRecord, chunks [][]byte) error {
+func (o OriginalImportedRemovalRecovery) reconcileInstallRemoval(ctx context.Context, tx *sql.Tx, record importedRemovalRecord, chunks [][]byte) error {
 	var aliases int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist
 		WHERE id = ? OR imported_identity = ?`, record.ID, record.ImportedIdentity).Scan(&aliases); err != nil {
@@ -1436,6 +1503,11 @@ func reconcileInstallRemoval(ctx context.Context, tx *sql.Tx, record importedRem
 		&existing.SourceHeader, &sealedM, &existing.CreatedAt, &removed)
 	switch {
 	case err == nil:
+		if o.fieldVerifyHook != nil {
+			if err := o.fieldVerifyHook(); err != nil {
+				return fmt.Errorf("%w: %w", ErrImportedRemovalIdentityConflict, wrapLeaf(leafFieldVerify, err))
+			}
+		}
 		if existing.ID != record.ID || existing.ImportedIdentity != record.ImportedIdentity ||
 			existing.ImportedMaterial != record.ImportedMaterial || existing.ImportedResult != record.ImportedResult ||
 			existing.ImportedRelationship != record.ImportedRelationship || existing.SourceHeader != record.SourceHeader ||
@@ -1444,14 +1516,19 @@ func reconcileInstallRemoval(ctx context.Context, tx *sql.Tx, record importedRem
 			existing.CreatedAt != record.CreatedAt {
 			return fmt.Errorf("%w: removed imported identity %s changed", ErrImportedRemovalIdentityConflict, record.ImportedIdentity)
 		}
-		if err := reconcileInstallChunks(ctx, tx, record.ID, chunks); err != nil {
+		if err := o.reconcileInstallChunks(ctx, tx, record.ID, chunks); err != nil {
 			return err
 		}
-		if err := reconcileInstallSeal(ctx, tx, record, sealedM); err != nil {
+		if err := o.reconcileInstallSeal(ctx, tx, record, sealedM); err != nil {
 			return err
 		}
 		if existing.State == "removed" {
 			return nil
+		}
+		if o.overlayHook != nil {
+			if err := o.overlayHook(); err != nil {
+				return wrapLeaf(leafOverlay, err)
+			}
 		}
 		removedAt := record.RemovedAt
 		if removedAt == nil {
@@ -1474,6 +1551,11 @@ func reconcileInstallRemoval(ctx context.Context, tx *sql.Tx, record importedRem
 			titleID = sql.NullInt64{Int64: *record.TitleID, Valid: true}
 		}
 	}
+	if o.headerHook != nil {
+		if err := o.headerHook(); err != nil {
+			return wrapLeaf(leafHeader, err)
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO blocklist
 		(id, title_id, release_key, title, protocol, indexer, infohash, reason, origin, state,
 		 imported_identity, imported_material, imported_result, imported_relationship, source_header,
@@ -1485,7 +1567,7 @@ func reconcileInstallRemoval(ctx context.Context, tx *sql.Tx, record importedRem
 	if err != nil {
 		return err
 	}
-	if err := reconcileInstallChunks(ctx, tx, record.ID, chunks); err != nil {
+	if err := o.reconcileInstallChunks(ctx, tx, record.ID, chunks); err != nil {
 		return err
 	}
 	if record.SealedAt != nil {
@@ -1499,7 +1581,7 @@ func reconcileInstallRemoval(ctx context.Context, tx *sql.Tx, record importedRem
 // reconcileInstallSeal restores the pinned seal onto an existing row. Two
 // recorded seals must agree: a differing seal is a changed removal, not an
 // overwrite.
-func reconcileInstallSeal(ctx context.Context, tx *sql.Tx, record importedRemovalRecord, existing sql.NullInt64) error {
+func (o OriginalImportedRemovalRecovery) reconcileInstallSeal(ctx context.Context, tx *sql.Tx, record importedRemovalRecord, existing sql.NullInt64) error {
 	if record.SealedAt == nil {
 		return nil
 	}
@@ -1510,12 +1592,17 @@ func reconcileInstallSeal(ctx context.Context, tx *sql.Tx, record importedRemova
 		}
 		return nil
 	}
+	if o.sealHook != nil {
+		if err := o.sealHook(); err != nil {
+			return wrapLeaf(leafSeal, err)
+		}
+	}
 	_, err := tx.ExecContext(ctx, `UPDATE blocklist SET sealed_at = ? WHERE id = ? AND sealed_at IS NULL`,
 		*record.SealedAt, record.ID)
 	return err
 }
 
-func reconcileInstallChunks(ctx context.Context, tx *sql.Tx, blocklistID int64, chunks [][]byte) error {
+func (o OriginalImportedRemovalRecovery) reconcileInstallChunks(ctx context.Context, tx *sql.Tx, blocklistID int64, chunks [][]byte) error {
 	for ordinal, payload := range chunks {
 		var stored []byte
 		err := tx.QueryRowContext(ctx, `SELECT payload FROM blocklist_imported_chunk
@@ -1535,6 +1622,11 @@ func reconcileInstallChunks(ctx context.Context, tx *sql.Tx, blocklistID int64, 
 		}
 		if sealed.Valid {
 			return fmt.Errorf("%w: sealed row %d lacks fragment %d", ErrImportedRemovalIdentityConflict, blocklistID, ordinal)
+		}
+		if o.fragmentHook != nil {
+			if err := o.fragmentHook(); err != nil {
+				return wrapLeaf(leafFragment, err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO blocklist_imported_chunk (blocklist_id, ordinal, payload)
 			VALUES (?, ?, ?)`, blocklistID, ordinal, payload); err != nil {
@@ -1605,6 +1697,11 @@ func Resume(ctx context.Context, l Layout, opts RestoreOptions) (out Recovery, e
 		}
 		if out.RecoverySHA256 == "" || sum != out.RecoverySHA256 {
 			return out, fmt.Errorf("install: resume: the recovery copy is not the pinned one")
+		}
+		if opts.fs.resumePin != nil {
+			if err := opts.fs.resumePin(); err != nil {
+				return out, fmt.Errorf("install: resume: %w", wrapLeaf(leafResumePin, err))
+			}
 		}
 		pinned, err := ReadAuthority(ctx, out.RecoveryPath)
 		if err != nil {
@@ -1704,6 +1801,11 @@ func finish(ctx context.Context, l Layout, r Recovery, pinned Authority, opts Re
 	// key inventory, never silently dropped or treated as absent.
 	if _, err := ClientConfigReceiptKeyIDs(ctx, db); err != nil {
 		return err
+	}
+	if opts.fs.completeVerify != nil {
+		if err := opts.fs.completeVerify(); err != nil {
+			return wrapLeaf(leafComplete, err)
+		}
 	}
 	if opts.fs.afterReconcile != nil {
 		if err := opts.fs.afterReconcile(); err != nil {
@@ -1825,16 +1927,35 @@ func writeJournal(fsys restoreFS, l Layout, r Recovery) error {
 		return fmt.Errorf("%w: journal record exceeds %d bytes", ErrJournalInvalid, MaxJournalBytes)
 	}
 	tmp := l.Journal() + ".tmp"
-	if err := fsys.writeFile(tmp, append(body, '\n'), 0o600); err != nil {
-		return err
+	journalWrite := fsys.journalWrite
+	if journalWrite == nil {
+		journalWrite = fsys.writeFile
 	}
-	if err := fsys.syncFile(tmp); err != nil {
-		return errors.Join(err, removeIfPresent(tmp))
+	if err := journalWrite(tmp, append(body, '\n'), 0o600); err != nil {
+		return errors.Join(wrapLeaf(leafJournalWrite, err), removeIfPresent(tmp))
 	}
-	if err := fsys.rename(tmp, l.Journal()); err != nil {
-		return errors.Join(err, removeIfPresent(tmp))
+	journalFileSync := fsys.journalFileSync
+	if journalFileSync == nil {
+		journalFileSync = fsys.syncFile
 	}
-	return fsys.syncDir(l.Dir)
+	if err := journalFileSync(tmp); err != nil {
+		return errors.Join(wrapLeaf(leafJournalFileSync, err), removeIfPresent(tmp))
+	}
+	journalRename := fsys.journalRename
+	if journalRename == nil {
+		journalRename = fsys.rename
+	}
+	if err := journalRename(tmp, l.Journal()); err != nil {
+		return errors.Join(wrapLeaf(leafJournalRename, err), removeIfPresent(tmp))
+	}
+	journalDirSync := fsys.journalDirSync
+	if journalDirSync == nil {
+		journalDirSync = fsys.syncDir
+	}
+	if err := journalDirSync(l.Dir); err != nil {
+		return wrapLeaf(leafJournalDirSync, err)
+	}
+	return nil
 }
 
 // decodeJournal strictly decodes one record. An unknown field, a trailing
