@@ -35,3 +35,17 @@ test('updates panel shows the durable channel state and checks without installin
 	expect(scan.violations).toEqual([]);
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test('automatic backup schedule panel shows its state and save control', async ({ page }) => {
+	if (!origin) throw new Error('BOXSET_OPERATIONS_URL is required');
+	await signIn(page);
+	await expect(page.getByRole('heading', { name: 'Automatic backups' })).toBeVisible();
+	await expect(page.getByLabel('Run automatic backups')).toBeVisible();
+	const save = page.getByRole('button', { name: 'Save schedule' });
+	await expect(save).toBeVisible();
+	const scan = await new AxeBuilder({ page })
+		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
+		.analyze();
+	expect(scan.violations).toEqual([]);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});

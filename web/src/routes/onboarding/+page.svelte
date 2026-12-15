@@ -13,22 +13,29 @@
 	import ConfigImport from '../../lib/onboarding/config-import.svelte';
 	import ImportRecovery from '../../lib/onboarding/import-recovery.svelte';
 	import Household from '../../lib/onboarding/household.svelte';
+	import Problem from '../../lib/onboarding/problem.svelte';
 	import { canPaintRequests, requestsQueryKey } from '../../lib/requests/cache';
 	import {
 		ApiError,
 		assignVersions,
 		catalogue,
 		createRequest,
+		identifySymptom,
 		joinRequest,
 		listRequests,
+		listSymptoms,
 		interopConnections,
 		onboardingProgress,
 		onboardingTransition,
 		previewInterop,
+		reopenSymptom,
+		reportSymptom,
+		resolveSymptom,
 		session,
 		type AssignmentCandidate,
 		type AssignmentOutcome,
-		type RequestBody
+		type RequestBody,
+		type Symptom
 	} from '../../lib/api';
 	import Progress from '../../lib/onboarding/progress.svelte';
 	import Button from '../../lib/ui/Button.svelte';
@@ -188,6 +195,112 @@
 			householdError = householdFailure(error);
 		}
 	}));
+	// Private problem reports: the original own-symptoms list behind
+	// the same paint fence, and the original report, admin identify
+	// and explicit resolve/reopen operations. Reporting files an
+	// unknown-copy problem only; identifying names the copy and
+	// changes nothing else; only an explicit resolve at the current
+	// revision closes a report. Nothing here replaces, removes or
+	// auto-closes anything.
+	const problemKey = $derived(
+		routeScope ? ['request-symptoms', routeScope] : ['request-symptoms', 'pending']
+	);
+	const problemQuery = createQuery(() => ({
+		queryKey: problemKey,
+		queryFn: ({ signal }) => listSymptoms(signal),
+		enabled: canRequest && householdPaint,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const problemDenied = $derived(
+		current.data !== undefined &&
+			(!canRequest ||
+				(problemQuery.isError &&
+					problemQuery.error instanceof ApiError &&
+					(problemQuery.error.status === 401 || problemQuery.error.status === 403)))
+	);
+	const problemUnavailable = $derived(problemQuery.isError && !problemDenied);
+	const problemSymptoms = $derived(householdPaint && problemQuery.data ? problemQuery.data : null);
+	let problemError = $state('');
+	let problemReportKey = $state(crypto.randomUUID());
+	let problemTransitionKey = $state(crypto.randomUUID());
+	function problemFailure(error: unknown): string {
+		if (error instanceof ApiError && error.status === 409) return m.onboarding_problem_conflict();
+		if (error instanceof ApiError && (error.status === 401 || error.status === 403))
+			return m.onboarding_problem_denied();
+		return m.request_symptom_failed();
+	}
+	const problemDone = async () => {
+		problemError = '';
+		await queryClient.invalidateQueries({ queryKey: ['request-symptoms'] });
+	};
+	const problemFailed = async (error: unknown) => {
+		problemError = problemFailure(error);
+		if (error instanceof ApiError && error.status === 409) {
+			problemTransitionKey = crypto.randomUUID();
+			await queryClient.invalidateQueries({ queryKey: ['request-symptoms'] });
+		}
+	};
+	const problemReport = createMutation(() => ({
+		mutationFn: (input: { requestId: number; note: string }) => {
+			const linked = (householdRequests ?? []).find((r) => r.id === input.requestId);
+			if (!linked) return Promise.reject(new ApiError(409, 'request_symptom_conflict'));
+			return reportSymptom({
+				clientRequestId: problemReportKey,
+				titleId: linked.titleId,
+				requestId: linked.id,
+				note: input.note
+			});
+		},
+		retry: false,
+		onSuccess: async () => {
+			problemReportKey = crypto.randomUUID();
+			await problemDone();
+		},
+		onError: (error) => void problemFailed(error)
+	}));
+	const problemResolve = createMutation(() => ({
+		mutationFn: (symptom: Symptom) =>
+			resolveSymptom(symptom.id, {
+				expectedRevision: symptom.revision,
+				clientRequestId: problemTransitionKey
+			}),
+		retry: false,
+		onSuccess: async () => {
+			problemTransitionKey = crypto.randomUUID();
+			await problemDone();
+		},
+		onError: (error) => void problemFailed(error)
+	}));
+	const problemReopen = createMutation(() => ({
+		mutationFn: (symptom: Symptom) =>
+			reopenSymptom(symptom.id, {
+				expectedRevision: symptom.revision,
+				clientRequestId: problemTransitionKey
+			}),
+		retry: false,
+		onSuccess: async () => {
+			problemTransitionKey = crypto.randomUUID();
+			await problemDone();
+		},
+		onError: (error) => void problemFailed(error)
+	}));
+	const problemIdentify = createMutation(() => ({
+		mutationFn: (input: { symptom: Symptom; fileId: number }) =>
+			identifySymptom(input.symptom.id, {
+				expectedRevision: input.symptom.revision,
+				clientRequestId: problemTransitionKey,
+				fileId: input.fileId
+			}),
+		retry: false,
+		onSuccess: async () => {
+			problemTransitionKey = crypto.randomUUID();
+			await problemDone();
+		},
+		onError: (error) => void problemFailed(error)
+	}));
 	const route = createQuery(() => ({
 		...(routeScope && foldersRootId
 			? onboardingRouteOptions(routeScope, foldersRootId)
@@ -307,5 +420,22 @@
 		formError={householdError}
 		onCreate={(body: RequestBody) => householdCreate.mutate(body)}
 		onJoin={(body: RequestBody) => householdJoin.mutate(body)}
+	/>
+	<Problem
+		symptoms={problemSymptoms}
+		requests={householdRequests}
+		denied={problemDenied}
+		unavailable={problemUnavailable}
+		editable={canRequest && householdPaint}
+		canIdentify={canManage}
+		busy={problemReport.isPending ||
+			problemResolve.isPending ||
+			problemReopen.isPending ||
+			problemIdentify.isPending}
+		formError={problemError}
+		onReport={(requestId: number, note: string) => problemReport.mutate({ requestId, note })}
+		onResolve={(symptom: Symptom) => problemResolve.mutate(symptom)}
+		onReopen={(symptom: Symptom) => problemReopen.mutate(symptom)}
+		onIdentify={(symptom: Symptom, fileId: number) => problemIdentify.mutate({ symptom, fileId })}
 	/>
 {/if}

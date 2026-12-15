@@ -74,6 +74,20 @@ const ownRequest = {
 	createdAt: 1700000000
 };
 
+const ownSymptom = {
+	id: 9,
+	revision: 1,
+	titleId: 10,
+	requestId: 1,
+	slotId: 20,
+	reporterId: 2,
+	status: 'unresolved',
+	unknownVersion: true,
+	note: 'picture stops halfway',
+	createdAt: 1700000000,
+	updatedAt: 1700000000
+};
+
 async function inspect(page: Page) {
 	const scan = await new AxeBuilder({ page })
 		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
@@ -101,6 +115,7 @@ for (const [base, origin] of Object.entries(origins)) {
 			if (url.pathname === '/api/v1/onboarding') return json(progress);
 			if (url.pathname.startsWith('/api/v1/onboarding/routes/')) return json(routeEvidence);
 			if (url.pathname === '/api/v1/requests') return json({ items: [ownRequest] });
+			if (url.pathname === '/api/v1/request-symptoms') return json({ items: [ownSymptom] });
 			if (url.pathname.endsWith('/files/catalogue'))
 				return json({ generation: null, observations: [] });
 			if (url.pathname.endsWith('/connections')) return json({ items: [] });
@@ -110,6 +125,9 @@ for (const [base, origin] of Object.entries(origins)) {
 		await page.goto(`${origin}/onboarding`);
 		await expect(page.getByText('Your household requests')).toBeVisible();
 		await expect(page.getByText(/catalogue is the same for everyone/)).toBeVisible();
+		await expect(page.getByText('Problems with copies')).toBeVisible();
+		await expect(page.getByText('Which copy is affected is not known yet.')).toBeVisible();
+		await expect(page.getByText(/stays open until it is marked resolved/)).toBeVisible();
 		// The section never claims an optimistic availability for a
 		// merely saved waiting need, and no other person's request
 		// data exists in this mock to leak.

@@ -772,7 +772,7 @@ export async function listSymptoms(signal?: AbortSignal): Promise<Symptom[]> {
 
 async function symptomTransition(
 	id: number,
-	action: 'resolve' | 'reopen',
+	action: 'resolve' | 'reopen' | 'identify',
 	input: SymptomTransitionBody
 ): Promise<Symptom> {
 	let result;
@@ -783,10 +783,15 @@ async function symptomTransition(
 						params: { path: { id } },
 						body: input
 					})
-				: await client.POST('/api/v1/request-symptoms/{id}/reopen', {
-						params: { path: { id } },
-						body: input
-					});
+				: action === 'identify'
+					? await client.POST('/api/v1/request-symptoms/{id}/identify', {
+							params: { path: { id } },
+							body: input
+						})
+					: await client.POST('/api/v1/request-symptoms/{id}/reopen', {
+							params: { path: { id } },
+							body: input
+						});
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
@@ -863,6 +868,10 @@ export async function resolveSymptom(id: number, input: SymptomTransitionBody): 
 
 export async function reopenSymptom(id: number, input: SymptomTransitionBody): Promise<Symptom> {
 	return symptomTransition(id, 'reopen', input);
+}
+
+export async function identifySymptom(id: number, input: SymptomTransitionBody): Promise<Symptom> {
+	return symptomTransition(id, 'identify', input);
 }
 
 export type RequestLimitPolicy = components['schemas']['RequestLimitPolicy'];
@@ -1380,6 +1389,37 @@ export async function createBackup(): Promise<BackupCreated> {
 	let result;
 	try {
 		result = await client.POST('/api/v1/system/backups');
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type BackupScheduleSettings = components['schemas']['BackupScheduleSettings'];
+export type BackupScheduleSave = components['schemas']['BackupScheduleSave'];
+
+// Reads the saved backup schedule. Unconfigured is the initial state; a
+// disabled schedule keeps its rule but has no next due instant.
+export async function backupSchedule(signal?: AbortSignal): Promise<BackupScheduleSettings> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/backup-schedule', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+// Saves the whole schedule under its expected revision. A stale revision
+// answers revision_conflict; reload before saving again.
+export async function saveBackupSchedule(
+	body: BackupScheduleSave
+): Promise<BackupScheduleSettings> {
+	let result;
+	try {
+		result = await client.PUT('/api/v1/system/backup-schedule', { body });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}

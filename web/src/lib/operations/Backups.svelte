@@ -3,6 +3,7 @@
 	import { ApiError, backupList, createBackup, type BackupRecord } from '../api';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
+	import BackupSchedule from './BackupSchedule.svelte';
 
 	let { canCreate }: { canCreate: boolean } = $props();
 	let items = $state<BackupRecord[]>([]);
@@ -155,4 +156,5 @@
 			{/each}
 		</ul>
 	{/if}
+	<BackupSchedule />
 </section>

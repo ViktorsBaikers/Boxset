@@ -44,7 +44,12 @@ import type {
 	assignVersions,
 	catalogue,
 	UpdateStatus,
-	UpdateCheck
+	UpdateCheck,
+	identifySymptom,
+	listSymptoms,
+	reportSymptom,
+	BackupScheduleSettings,
+	BackupScheduleSave
 } from './api';
 
 type Equals<A, B> =
@@ -278,4 +283,28 @@ export const adoptionContract: [
 	>,
 	Equals<Schemas['AssignmentOutcome']['receipt'], string | undefined>,
 	Equals<Schemas['Catalogue']['generation'], Schemas['Generation'] | undefined>
+] = [true, true, true, true, true, true];
+
+// The onboarding problem surface resolves through the same helpers:
+// report, admin identify and explicit resolve/reopen all read and
+// write the generated Symptom types.
+export const problemContract: [
+	Equals<Awaited<ReturnType<typeof listSymptoms>>, Schemas['Symptom'][]>,
+	Equals<Awaited<ReturnType<typeof reportSymptom>>, Schemas['Symptom']>,
+	Equals<Awaited<ReturnType<typeof identifySymptom>>, Schemas['Symptom']>,
+	Equals<Parameters<typeof reportSymptom>[0], Schemas['SymptomBody']>,
+	Equals<Parameters<typeof identifySymptom>[1], Schemas['SymptomTransitionBody']>,
+	Equals<Schemas['Symptom']['status'], 'unresolved' | 'resolved'>,
+	Equals<Schemas['Symptom']['unknownVersion'], boolean>
+] = [true, true, true, true, true, true, true];
+
+// The backup schedule surface resolves through the same helpers: the saved
+// rule union and its CAS revision come from the generated document.
+export const backupScheduleContract: [
+	Equals<BackupScheduleSettings, Schemas['BackupScheduleSettings']>,
+	Equals<BackupScheduleSave, Schemas['BackupScheduleSave']>,
+	Equals<Schemas['BackupScheduleSettings']['state'], 'unconfigured' | 'disabled' | 'enabled'>,
+	Equals<Schemas['BackupScheduleSettings']['rule'], 'unconfigured' | 'interval' | 'daily'>,
+	Equals<Schemas['BackupScheduleSave']['rule'], 'interval' | 'daily'>,
+	Equals<Schemas['BackupScheduleSettings']['revision'], number>
 ] = [true, true, true, true, true, true];
