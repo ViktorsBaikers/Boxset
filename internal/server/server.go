@@ -177,6 +177,10 @@ type Backend struct {
 	// project. Nil means no catalogue producer is attached: Discover
 	// refuses as unavailable, never an invented empty page.
 	DiscoverCatalogue discover.Catalogue
+	// Metrics is the installation's bounded operational registry, fed by
+	// the effects composition's publish and hub seams. Nil means the
+	// scrape answers unavailable, never an empty 200.
+	Metrics *metricRegistry
 }
 
 // Server is one http.Server with the recorded runtime bounds and a lifecycle state.
@@ -267,11 +271,13 @@ func newServer(dist fs.FS, base string) (*Server, error) {
 	apiRoutes = append(apiRoutes, api.Route{Pattern: "GET /img/{id}", Class: api.ClassPrincipal, Right: auth.RightLibraryRead})
 	mux.HandleFunc("GET /api/v1/artwork/{titleId}/{kind}/{name}", s.artworkImage)
 	apiRoutes = append(apiRoutes, api.Route{Pattern: "GET /api/v1/artwork/{titleId}/{kind}/{name}", Class: api.ClassPrincipal, Right: auth.RightLibraryRead})
+	mux.HandleFunc("GET /metrics", s.metrics)
+	apiRoutes = append(apiRoutes, api.Route{Pattern: "GET /metrics", Class: api.ClassPrincipal, Right: auth.RightStatusRead})
 	for _, r := range apiRoutes {
 		routes[r.Pattern] = r
 	}
 	s.http = &http.Server{
-		Handler:           withSecurityHeaders(stripBase(sh.base, compress(s.guard(mux, routes)))),
+		Handler:           withSecurityHeaders(stripBase(sh.base, s.metricsMiddleware(compress(s.guard(mux, routes))))),
 		ReadHeaderTimeout: 10 * time.Second,
 		// ReadTimeout bounds the whole request head and body on every path, so a client
 		// that sends a Content-Length and never sends the body ends inside the route

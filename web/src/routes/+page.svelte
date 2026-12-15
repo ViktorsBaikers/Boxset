@@ -139,6 +139,9 @@
 		{:else}
 			<p class="text-ink-muted">{m.session_local_access()}</p>
 		{/if}
+		{#if current.data.session.user?.role === 'admin'}
+			<p class="wrap-anywhere text-ink-muted">{m.health_metrics_guidance()}</p>
+		{/if}
 		{#if current.data.session.canLogout}
 			<Button onclick={() => signOut.mutate()} disabled={signOut.isPending}
 				>{m.session_sign_out()}</Button

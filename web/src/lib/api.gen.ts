@@ -7129,6 +7129,24 @@ export interface components {
             items: components["schemas"]["RecoveryAttempt"][] | null;
             more: boolean;
         };
+        RecoveryPendingItem: {
+            /** Format: int64 */
+            attempts: number;
+            /** @enum {string} */
+            family: "job" | "recovery_attempt";
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            maxAttempts: number;
+            name: string;
+            operationNamespace?: string;
+            reason?: string;
+            review: boolean;
+            /** Format: int64 */
+            revision: number;
+            /** @enum {string} */
+            state: "queued" | "running" | "reconciling" | "reserved" | "unknown" | "failed" | "review";
+        };
         RecoveryScope: {
             checked: components["schemas"]["RecoveryItem"][];
             excluded: components["schemas"]["RecoveryItem"][];
@@ -7530,6 +7548,9 @@ export interface components {
         ScopedRecovery: {
             groups?: components["schemas"]["RecoveryGroup"][] | null;
             overallReady: boolean;
+            pending?: components["schemas"]["RecoveryPendingItem"][] | null;
+            /** Format: int64 */
+            pendingTotal?: number;
             readReady: boolean;
             reviewRequired: boolean;
             /** @enum {string} */

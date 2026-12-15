@@ -128,3 +128,43 @@ test('member horizon refusal hides the horizon without private counts', async ()
 	expect(page.getByText(/Recovery horizon/).query()).toBeNull();
 	expect(page.getByText(/Unknown:/).query()).toBeNull();
 });
+
+test('retained pending work shows exact identity spend and review', async () => {
+	api.scopedRecovery.mockResolvedValue(
+		recovery({
+			overallReady: false,
+			reviewRequired: true,
+			pending: [
+				{
+					family: 'job',
+					name: 'future.import',
+					state: 'review',
+					id: 7102,
+					attempts: 1,
+					maxAttempts: 3,
+					revision: 2,
+					review: true
+				},
+				{
+					family: 'recovery_attempt',
+					name: 'root',
+					state: 'unknown',
+					id: 501,
+					operationNamespace: 'fileplace.file_operation',
+					attempts: 2,
+					maxAttempts: 3,
+					revision: 1,
+					review: true
+				}
+			],
+			pendingTotal: 2
+		})
+	);
+	render(Recovery);
+	await expect
+		.element(page.getByText(/Task future\.import — Needs review, attempt 1 of 3/))
+		.toBeVisible();
+	await expect
+		.element(page.getByText(/Recovery attempt fileplace\.file_operation #501 — Root/))
+		.toBeVisible();
+});

@@ -40,6 +40,20 @@ func (s *Server) ScopedRecovery(ctx context.Context) (api.ScopedRecovery, error)
 	detail := false
 	unresolved := false
 	var groups []api.RecoveryGroup
+	var pending []api.RecoveryPendingItem
+	var pendingTotal int64
+	// Registered job kinds decide unknown version/provenance: a pending
+	// row whose kind has no handler in this binary is explicit review,
+	// never silent completion. Read before the main transaction so the
+	// runtime's own read does not nest inside it.
+	knownKinds := map[string]bool{}
+	if b.Jobs != nil {
+		if kinds, err := b.Jobs.TaskKinds(ctx); err == nil {
+			for _, k := range kinds {
+				knownKinds[k.Kind] = true
+			}
+		}
+	}
 	authErr := b.DB.Read(ctx, func(tx *sql.Tx) error {
 		p, err := actor.Recheck(ctx, storedb.New(tx), auth.RightStatusRead, time.Now().UTC(), s)
 		if err != nil {
@@ -75,7 +89,83 @@ func (s *Server) ScopedRecovery(ctx context.Context) (api.ScopedRecovery, error)
 				})
 			}
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		// Retained pending work: open jobs and failed handler_missing
+		// jobs (unknown version/provenance), plus unresolved recovery
+		// attempts with their spent ordinal. Review-class rows block
+		// overall readiness for every reader; the keyed items
+		// themselves are administrator detail only. The denominator
+		// rides along so a capped page can never shrink it silently.
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM job WHERE state IN ('queued', 'running', 'reconciling', 'review') OR (state = 'failed' AND reason_code = 'handler_missing')`).Scan(&pendingTotal); err != nil {
+			return err
+		}
+		var attemptCount int64
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM client_recovery_attempt WHERE state IN ('reserved', 'running', 'unknown', 'failed', 'review')`).Scan(&attemptCount); err != nil {
+			return err
+		}
+		pendingTotal += attemptCount
+		const pendingCap = 500
+		jobRows, err := tx.QueryContext(ctx, `SELECT id, kind, state, coalesce(reason_code, ''), attempts, max_attempts, revision
+			FROM job WHERE state IN ('queued', 'running', 'reconciling', 'review')
+				OR (state = 'failed' AND reason_code = 'handler_missing')
+			ORDER BY id LIMIT ?`, pendingCap+1)
+		if err != nil {
+			return err
+		}
+		for jobRows.Next() {
+			var item api.RecoveryPendingItem
+			item.Family = "job"
+			if err := jobRows.Scan(&item.ID, &item.Name, &item.State, &item.Reason, &item.Attempts, &item.MaxAttempts, &item.Revision); err != nil {
+				_ = jobRows.Close()
+				return err
+			}
+			unknownKind := knownKinds != nil && !knownKinds[item.Name]
+			item.Review = item.State == "review" || item.Reason == "handler_missing" || unknownKind
+			if item.Review {
+				unresolved = true
+				out.ReviewRequired = true
+			}
+			if detail && len(pending) < pendingCap {
+				pending = append(pending, item)
+			}
+		}
+		if err := jobRows.Err(); err != nil {
+			_ = jobRows.Close()
+			return err
+		}
+		if err := jobRows.Close(); err != nil {
+			return err
+		}
+		attemptRows, err := tx.QueryContext(ctx, `SELECT operation_namespace, operation_id, blocker_kind, state, ordinal, revision
+			FROM client_recovery_attempt
+			WHERE state IN ('reserved', 'running', 'unknown', 'failed', 'review')
+			ORDER BY operation_namespace, operation_id, blocker_kind, ordinal LIMIT ?`, pendingCap+1)
+		if err != nil {
+			return err
+		}
+		for attemptRows.Next() {
+			var item api.RecoveryPendingItem
+			item.Family = "recovery_attempt"
+			item.MaxAttempts = queue.RecoveryMaxAttempts
+			if err := attemptRows.Scan(&item.OperationNamespace, &item.ID, &item.Name, &item.State, &item.Attempts, &item.Revision); err != nil {
+				_ = attemptRows.Close()
+				return err
+			}
+			item.Review = item.State == queue.RecoveryReview || item.State == queue.RecoveryUnknown
+			if detail && len(pending) < pendingCap {
+				pending = append(pending, item)
+			}
+		}
+		if err := attemptRows.Err(); err != nil {
+			_ = attemptRows.Close()
+			return err
+		}
+		return attemptRows.Close()
 	})
 	if authErr != nil {
 		if errors.Is(authErr, auth.ErrForbidden) || errors.Is(authErr, api.ErrBackupForbidden) ||
@@ -87,6 +177,8 @@ func (s *Server) ScopedRecovery(ctx context.Context) (api.ScopedRecovery, error)
 	out.OverallReady = state == Ready && !unresolved
 	if detail {
 		out.Groups = groups
+		out.Pending = pending
+		out.PendingTotal = pendingTotal
 	}
 	return out, nil
 }

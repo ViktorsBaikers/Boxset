@@ -1,0 +1,11 @@
+{
+  "jobs": [
+    {"id": 7101, "kind": "backup.create", "state": "review", "attempts": 2, "maxAttempts": 3, "revision": 4, "review": true, "reason": "attempts_exhausted"},
+    {"id": 7102, "kind": "future.import", "state": "reconciling", "attempts": 1, "maxAttempts": 3, "revision": 2, "review": true, "reason": ""},
+    {"id": 7103, "kind": "future.delivery", "state": "failed", "attempts": 3, "maxAttempts": 3, "revision": 5, "review": true, "reason": "handler_missing"}
+  ],
+  "recoveryAttempts": [
+    {"id": 501, "namespace": "fileplace.file_operation", "blocker": "root", "state": "unknown", "ordinal": 2, "maxAttempts": 3, "review": true},
+    {"id": 502, "namespace": "fileplace.file_operation", "blocker": "selection", "state": "review", "ordinal": 3, "maxAttempts": 3, "review": true}
+  ]
+}

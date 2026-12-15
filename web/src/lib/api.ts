@@ -1513,6 +1513,7 @@ export async function backupRecovery(signal?: AbortSignal): Promise<BackupRecove
 
 export type ScopedRecovery = components['schemas']['ScopedRecovery'];
 export type RecoveryGroup = components['schemas']['RecoveryGroup'];
+export type RecoveryPendingItem = components['schemas']['RecoveryPendingItem'];
 
 // Reads scoped restart readiness. Groups and counts arrive only for an
 // administrator; a member's safe view carries readiness words only.

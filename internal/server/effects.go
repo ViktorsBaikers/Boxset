@@ -66,6 +66,7 @@ type Effects struct {
 	Files    *files.Service
 	Interop  *interop.Service
 	Decision *decision.Engine
+	Metrics  *metricRegistry
 }
 
 // NewEffects builds the composition around an open store and the installation's
@@ -103,9 +104,15 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	// The landed publish closure selects the hub declared here, so the default
 	// is chosen here and not in ServeConfig.defaults(), where the hub is out of
 	// scope. A caller that supplies its own Publish replaces it.
-	publish := cfg.Publish
-	if publish == nil {
-		publish = func(ev jobs.Event) {
+	// The bounded metrics registry: every post-commit job transition and
+	// hub resync feeds it here, beside (never instead of) the hub publish a
+	// caller-supplied Publish replaces. The backup class lookup reads the
+	// finished row's durable params at publish time.
+	metrics := newMetricRegistry()
+	metrics.backupClass = backupClassLookup(db)
+	basePublish := cfg.Publish
+	if basePublish == nil {
+		basePublish = func(ev jobs.Event) {
 			// Household-private transitions never enter the generic
 			// broadcast: the frame is suppressed before api.JobEvent
 			// encoding, so no request identity, note or reason params
@@ -117,6 +124,10 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 				hub.Publish(events.Event{Name: events.NameJob, Payload: api.JobEvent(ev)})
 			}
 		}
+	}
+	publish := func(ev jobs.Event) {
+		metrics.jobTransition(ev)
+		basePublish(ev)
 	}
 	var engine *decision.Engine
 	parser, err := parse.NewParser(parse.Options{Now: cfg.Now, Location: time.UTC})
@@ -242,6 +253,9 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		InstallID:    installID,
 		RestoreEpoch: restoreEpoch,
 		Now:          cfg.Now,
+		// The bounded resync seam: one count per stream overflow resync,
+		// on the publisher's goroutine, never blocking.
+		ResyncHook: metrics.resync,
 		// The one current-authority decision, over the same store the guard reads:
 		// every frame and heartbeat re-runs it, and nothing here caches a grant.
 		Revalidate: func(ctx context.Context, ref auth.CredentialRef) (auth.Principal, time.Time, error) {
@@ -375,6 +389,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 		Files:    files.New(db, files.Config{}),
 		Interop:  interopSvc,
 		Decision: engine,
+		Metrics:  metrics,
 	}, nil
 }
 

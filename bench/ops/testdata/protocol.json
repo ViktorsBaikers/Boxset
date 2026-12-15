@@ -1,0 +1,10 @@
+{
+  "id": "u38-sustained-v1",
+  "source": "boxset-m00a-closure SLICE-004/005 bench/effects closure fixture and budgets; REQ-011 phase list",
+  "observation_interval_ms": 1000,
+  "windows": 3,
+  "min_completions_per_window": 1,
+  "min_downstream_bytes_per_completion": 1,
+  "phases": ["observation", "matching", "probe", "transfer", "fsync_commit", "integration"],
+  "baseline": "bench/store/baseline.json"
+}

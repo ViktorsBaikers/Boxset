@@ -1,0 +1,112 @@
+{
+  "title": "Boxset operations",
+  "uid": "boxset-operations",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "HTTP request rate",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "sum(rate(boxset_http_requests_total[5m]))", "refId": "A" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "HTTP 5xx rate",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "sum(rate(boxset_http_requests_total{status_class=\"5xx\"}[5m]))", "refId": "A" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "HTTP duration",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        {
+          "expr": "sum(rate(boxset_http_request_duration_seconds_sum[5m])) / clamp_min(sum(rate(boxset_http_request_duration_seconds_count[5m])),1)",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "HTTP in flight",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "sum by(class)(boxset_http_inflight)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Job transitions",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "sum by(kind,state)(rate(boxset_job_transitions_total[5m]))", "refId": "A" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Jobs by state",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "sum by(class,state)(boxset_jobs)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Recovery scopes",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "sum by(owner,state)(boxset_recovery_scopes)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Backup results",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "sum by(class,result)(rate(boxset_backup_results_total[5m]))", "refId": "A" }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Log streams",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "boxset_log_streams", "refId": "A" }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Log resyncs",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "sum by(reason)(rate(boxset_log_resync_total[5m]))", "refId": "A" }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Restore journal present",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "boxset" },
+      "targets": [
+        { "expr": "boxset_restore_journal_present", "refId": "A" }
+      ]
+    }
+  ]
+}

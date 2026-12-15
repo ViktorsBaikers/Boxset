@@ -371,6 +371,7 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	backend.DB = db
 	backend.DataDir = cfg.DataDir
 	backend.Interop = effects.Interop
+	backend.Metrics = effects.Metrics
 	backend.Outbound = effects.Outbound
 	srv.Attach(backend)
 

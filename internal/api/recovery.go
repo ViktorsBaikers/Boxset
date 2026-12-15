@@ -16,11 +16,33 @@ import (
 // administrator's read carries them, a member's safe view omits the field
 // entirely and leaks no count, namespace or operation identity.
 type ScopedRecovery struct {
-	State          string          `json:"state" enum:"starting,recovering,ready,draining"`
-	ReadReady      bool            `json:"readReady"`
-	OverallReady   bool            `json:"overallReady"`
-	ReviewRequired bool            `json:"reviewRequired"`
-	Groups         []RecoveryGroup `json:"groups,omitempty"`
+	State          string                `json:"state" enum:"starting,recovering,ready,draining"`
+	ReadReady      bool                  `json:"readReady"`
+	OverallReady   bool                  `json:"overallReady"`
+	ReviewRequired bool                  `json:"reviewRequired"`
+	Groups         []RecoveryGroup       `json:"groups,omitempty"`
+	Pending        []RecoveryPendingItem `json:"pending,omitempty"`
+	PendingTotal   int64                 `json:"pendingTotal,omitempty"`
+}
+
+// RecoveryPendingItem is one retained piece of accepted pending work:
+// its exact identity, state, revisions and spent retry budget survive
+// upgrade and restart unchanged. Review marks work that needs an
+// operator before it can continue: a job parked in review, a job whose
+// kind this binary has no handler for (unknown version/provenance),
+// or an unresolved recovery attempt. Pending detail is private like
+// Groups: only an administrator's read carries it.
+type RecoveryPendingItem struct {
+	Family             string `json:"family" enum:"job,recovery_attempt"`
+	Name               string `json:"name"`
+	State              string `json:"state" enum:"queued,running,reconciling,reserved,unknown,failed,review"`
+	ID                 int64  `json:"id" minimum:"1"`
+	OperationNamespace string `json:"operationNamespace,omitempty"`
+	Attempts           int64  `json:"attempts" minimum:"0"`
+	MaxAttempts        int64  `json:"maxAttempts" minimum:"0"`
+	Revision           int64  `json:"revision" minimum:"1"`
+	Review             bool   `json:"review"`
+	Reason             string `json:"reason,omitempty"`
 }
 
 // RecoveryGroup is one grouped genuine divergence: every unresolved

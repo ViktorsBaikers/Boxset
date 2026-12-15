@@ -5,8 +5,9 @@
 		historicalHorizon,
 		scopedRecovery,
 		type Horizon,
+		type ScopedRecovery,
 		type RecoveryGroup,
-		type ScopedRecovery
+		type RecoveryPendingItem
 	} from '../api';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
@@ -110,6 +111,45 @@
 				return m.scoped_recovery_action_review();
 		}
 	}
+
+	function pendingStateLabel(item: RecoveryPendingItem): string {
+		switch (item.state) {
+			case 'queued':
+				return m.scoped_recovery_pending_state_queued();
+			case 'reconciling':
+				return m.scoped_recovery_pending_state_reconciling();
+			case 'reserved':
+				return m.scoped_recovery_state_reserved();
+			case 'running':
+				return m.scoped_recovery_state_running();
+			case 'unknown':
+				return m.scoped_recovery_state_unknown();
+			case 'failed':
+				return m.scoped_recovery_state_failed();
+			case 'review':
+				return m.scoped_recovery_state_review();
+		}
+	}
+
+	function pendingLabel(item: RecoveryPendingItem): string {
+		const base =
+			item.family === 'job'
+				? m.scoped_recovery_pending_job({
+						name: item.name,
+						state: pendingStateLabel(item),
+						attempts: item.attempts,
+						maxAttempts: item.maxAttempts
+					})
+				: m.scoped_recovery_pending_attempt({
+						namespace: item.operationNamespace ?? '',
+						id: item.id,
+						blocker: blockerLabel(item.name as RecoveryGroup['blockerKind']),
+						state: pendingStateLabel(item),
+						attempts: item.attempts,
+						maxAttempts: item.maxAttempts
+					});
+		return item.review ? `${base} — ${m.scoped_recovery_pending_review()}` : base;
+	}
 </script>
 
 <section class="flex flex-col gap-2" aria-labelledby="scoped-recovery-title">
@@ -146,6 +186,13 @@
 							action: actionLabel(group.nextAction)
 						})}
 					</li>
+				{/each}
+			</ul>
+		{/if}
+		{#if recovery.pending}
+			<ul class="flex flex-col gap-1">
+				{#each recovery.pending as item (item.family + ':' + (item.operationNamespace ?? '') + ':' + item.name + ':' + item.id)}
+					<li class="wrap-anywhere text-body text-ink">{pendingLabel(item)}</li>
 				{/each}
 			</ul>
 		{/if}
