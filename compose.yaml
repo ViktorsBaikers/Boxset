@@ -1,0 +1,45 @@
+# Boxset quick start (docker compose).
+#   docker compose up -d
+# This is the release file; compose.dev.yaml is the private live
+# development loop and is not a quick start. The image is pinned by
+# digest to the linux/amd64 entry in deploy/release/assets.json;
+# update it in the same change whenever assets.json is recaptured.
+# Create the media directory before the first start and point it at
+# your media tree (or replace ./media below with that host path):
+#   mkdir -p media
+# /config uses the named boxset_config volume.
+# pid: host is required by the managed child guardian and
+# stop_grace_period 40s leaves room for the thirty-second application
+# drain. There is no healthcheck block here: the image carries its own
+# shell-free HEALTHCHECK (/boxset healthcheck) and compose surfaces
+# that as the container health status.
+# The setup token ships empty: leave it blank and retrieve the
+# token with docker exec -it on a terminal, or set your own value (at
+# least 16 characters) before first start. A configured token is
+# consumed once and ignored after the first administrator exists; clear
+# it after setup. It never appears in the startup log, an API response
+# or a child process environment.
+name: boxset
+
+services:
+  boxset:
+    image: ghcr.io/viktorsbaikers/boxset@sha256:de24f66964b9b5720ee4c7b8b63a7c1384566d93aa87cf1edeace389e79f5b6a
+    platform: linux/amd64
+    container_name: boxset
+    restart: unless-stopped
+    pid: host
+    ports:
+      - "8484:8484"
+    volumes:
+      - boxset_config:/config
+      - ./media:/media
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - UMASK=022
+      - TZ=Etc/UTC
+      - BOXSET_SETUP_TOKEN=
+    stop_grace_period: 40s
+
+volumes:
+  boxset_config:
