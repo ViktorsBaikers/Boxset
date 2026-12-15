@@ -158,4 +158,32 @@ func TestEverydayB003(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("precision_transitions", func(t *testing.T) {
+		for _, c := range want.Cases {
+			status, page := get(t, fmt.Sprintf("from=%s&to=%s&zone=%s", c.From, c.To, c.Zone))
+			if status != http.StatusOK {
+				t.Fatalf("%s: status %d page %v", c.Name, status, page)
+			}
+			if page["unknownTotal"] != float64(want.UnknownTotal) {
+				t.Fatalf("%s: unknownTotal = %v, want %d", c.Name, page["unknownTotal"], want.UnknownTotal)
+			}
+			events, _ := page["events"].([]any)
+			if len(events) != len(c.Events) {
+				t.Fatalf("%s: events = %d, want %d: %v", c.Name, len(events), len(c.Events), events)
+			}
+			for i, w := range c.Events {
+				ev, _ := events[i].(map[string]any)
+				if ev["precision"] != w.Precision {
+					t.Errorf("%s event %d precision = %v, want %s (%v)", c.Name, i, ev["precision"], w.Precision, ev)
+				}
+				if w.Precision == "unknown" && fmt.Sprint(ev["civilDate"]) != "" && ev["civilDate"] != nil {
+					t.Errorf("%s event %d unknown-precision carries civilDate %v: %v", c.Name, i, ev["civilDate"], ev)
+				}
+				if w.Precision == "instant" && w.UTCSeconds != 0 && ev["utcSeconds"] != float64(w.UTCSeconds) {
+					t.Errorf("%s event %d utcSeconds = %v, want %d", c.Name, i, ev["utcSeconds"], w.UTCSeconds)
+				}
+			}
+		}
+	})
 }

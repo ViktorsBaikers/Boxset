@@ -17,6 +17,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
+	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
@@ -39,13 +40,14 @@ func libraryServer(t *testing.T, seed func(*store.DB, *library.Library)) *httpte
 	}
 	owner := library.New(db)
 	seed(db, owner)
-	s, err := New("")
+	s, err := newServer(fakeDist(t), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Attach(Backend{
 		Setup: setup, DB: db, Library: owner,
 		Metadata:      metadata.NewClient(db, nil, nil, metadata.Config{}),
+		Queue:         queue.NewMachine(db),
 		SchemaVersion: store.SchemaVersion, RestoreEpoch: 1, Version: "test",
 		LocalBypass: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
 	})
@@ -188,7 +190,7 @@ func TestLibraryAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := library.New(db)
-	s, err := New("")
+	s, err := newServer(fakeDist(t), "")
 	if err != nil {
 		t.Fatal(err)
 	}

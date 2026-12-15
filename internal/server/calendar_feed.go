@@ -244,8 +244,11 @@ func (s *Server) feedSubjectAllowed(ctx context.Context, tx *sql.Tx, subject aut
 func (s *Server) calendarFeedDelivery(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	idStr := ""
-	if len(parts) == 5 {
-		idStr = parts[3]
+	for i, part := range parts {
+		if part == "feeds" && i+1 < len(parts) {
+			idStr = parts[i+1]
+			break
+		}
 	}
 	feedID, err := strconv.ParseInt(idStr, 10, 64)
 	token, ok := feedTokenPresentation(r)

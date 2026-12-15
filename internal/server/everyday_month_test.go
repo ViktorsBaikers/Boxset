@@ -158,6 +158,29 @@ func TestEverydayB002(t *testing.T) {
 		}
 	})
 
+	t.Run("precision_transitions", func(t *testing.T) {
+		status, page := get(t, fmt.Sprintf("from=%s&to=%s&zone=%s", want.From, want.To, want.Zone))
+		if status != http.StatusOK {
+			t.Fatalf("status %d page %v", status, page)
+		}
+		if page["unknownTotal"] != float64(want.UnknownTotal) {
+			t.Fatalf("unknownTotal = %v, want %d", page["unknownTotal"], want.UnknownTotal)
+		}
+		events, _ := page["events"].([]any)
+		if len(events) != len(want.Events) {
+			t.Fatalf("events = %d, want %d: %v", len(events), len(want.Events), events)
+		}
+		for i, w := range want.Events {
+			ev, _ := events[i].(map[string]any)
+			if ev["precision"] != w.Precision {
+				t.Errorf("event %d precision = %v, want %s (%v)", i, ev["precision"], w.Precision, ev)
+			}
+			if w.Precision == "unknown" && fmt.Sprint(ev["civilDate"]) != "" && ev["civilDate"] != nil {
+				t.Errorf("event %d unknown-precision carries civilDate %v: %v", i, ev["civilDate"], ev)
+			}
+		}
+	})
+
 	t.Run("month_window_refused", func(t *testing.T) {
 		status, _ := get(t, "from=2024-01-01&to=2024-04-15&zone=UTC")
 		if status == http.StatusOK {
