@@ -1,21 +1,36 @@
 <?xml version="1.0"?>
-<!-- Boxset for Unraid. The optional setup token ships empty: leave it blank
-     and retrieve the token with docker exec -it on a terminal, or set your
-     own value (at least 16 characters) before first start. A configured
+<!-- Boxset for Unraid. Repository is pinned by digest to the linux/amd64
+     image entry in deploy/release/assets.json. ExtraParams carries the
+     two docker create flags the template contract needs: pid=host (the
+     managed child guardian requires host PID-namespace relations or the
+     start refuses with crash_monitor_unavailable) and stop-timeout=40
+     (at least forty seconds of grace against the thirty-second
+     application drain). The image is distroless and ships no shell; its
+     shell-free HEALTHCHECK runs /boxset healthcheck. The optional setup
+     token ships empty: leave it blank and retrieve the generated token
+     with docker exec -it boxset /boxset setup-token, or set your own
+     value (at least 16 characters) before first start. A configured
      token is consumed once and ignored after the first administrator
      exists; clear the field after setup. It never appears in the startup
      log, an API response or a child process environment. -->
 <Container version="2">
   <Name>boxset</Name>
-  <Repository>ghcr.io/viktorsbaikers/boxset:latest</Repository>
+  <Repository>ghcr.io/viktorsbaikers/boxset@sha256:de24f66964b9b5720ee4c7b8b63a7c1384566d93aa87cf1edeace389e79f5b6a</Repository>
+  <Registry>https://ghcr.io/viktorsbaikers/boxset</Registry>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
   <Support>https://github.com/ViktorsBaikers/Boxset</Support>
   <Project>https://github.com/ViktorsBaikers/Boxset</Project>
-  <Overview>Self-hosted movie, TV and anime library manager.</Overview>
+  <Overview>Self-hosted movie, TV and anime library manager. Map /config to local appdata and /media to your media share. The container is not privileged; Extra Parameters set the host PID namespace and a forty-second stop timeout.</Overview>
   <Category>MediaServer:</Category>
-  <Registry>https://ghcr.io/viktorsbaikers/boxset</Registry>
-  <Config Name="Web UI port" Target="8484" Default="" Mode="tcp" Description="HTTP port of the Boxset web UI." Type="Port" Display="always" Required="true" Mask="false"/>
-  <Config Name="Config path" Target="/config" Default="/mnt/user/appdata/boxset" Description="Host path for the Boxset data directory." Type="Path" Display="always" Required="true" Mask="false"/>
+  <WebUI>http://[IP]:[PORT:8484]/</WebUI>
+  <ExtraParams>--pid=host --stop-timeout=40</ExtraParams>
+  <Config Name="Web UI port" Target="8484" Default="8484" Mode="tcp" Description="HTTP port of the Boxset web UI." Type="Port" Display="always" Required="true" Mask="false"/>
+  <Config Name="Config path" Target="/config" Default="/mnt/user/appdata/boxset" Mode="rw" Description="Host path for the Boxset data directory. Must be a local filesystem; network and FUSE mounts are refused at startup." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Media path" Target="/media" Default="/mnt/user/media" Mode="rw" Description="Host path for your media library, mounted at /media. Configured library folders live under this mount." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="User ID" Target="PUID" Default="1000" Mode="" Description="Numeric user ID Boxset drops to after validating the identity environment (0-65534)." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Group ID" Target="PGID" Default="1000" Mode="" Description="Numeric group ID Boxset drops to after validating the identity environment (0-65534)." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Umask" Target="UMASK" Default="022" Mode="" Description="Umask applied at startup, one to three octal digits (for example 022 or 027)." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Timezone" Target="TZ" Default="Etc/UTC" Mode="" Description="IANA timezone name (for example Europe/London). Boxset carries its own zone database." Type="Variable" Display="always" Required="true" Mask="false"/>
   <Config Name="Optional setup token" Target="BOXSET_SETUP_TOKEN" Default="" Description="Optional: your own first-admin setup token, at least 16 characters. Leave empty to retrieve the generated token with docker exec -it boxset /boxset setup-token instead. Consumed once; clear it after creating the first administrator." Type="Variable" Display="always" Required="false" Mask="true"/>
 </Container>
