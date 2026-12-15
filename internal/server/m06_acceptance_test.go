@@ -1094,3 +1094,76 @@ func TestM06FeedReach(t *testing.T) {
 		t.Fatalf("pending after reopen = %d, %v want both retained", len(pending), err)
 	}
 }
+
+func m06Blocked(t *testing.T, reason string) {
+	t.Helper()
+	t.Fatalf("BLOCKED: %s", reason)
+}
+
+// TestM06Acceptance is the assembled whole-M06 consumer: one subtest per
+// retained proof P01-P18 (test-plan.md), each over real bodies in this
+// package. A leg whose producer is absent fails with an explicit BLOCKED
+// reason instead of a fabricated pass; G-M06 stays red until every leg lands.
+func TestM06Acceptance(t *testing.T) {
+	t.Run("P01", func(t *testing.T) {
+		TestM06SourceReach(t)
+		TestM06TorznabSourceReach(t)
+		TestM06BTNSourceReach(t)
+		TestM06FileListSourceReach(t)
+		TestM06HDBitsSourceReach(t)
+		TestM06PTPSourceReach(t)
+		TestM06TorrentPotatoSourceReach(t)
+	})
+	t.Run("P02", func(t *testing.T) {
+		TestM06FeedReach(t)
+		TestM06PullSourceReach(t)
+	})
+	t.Run("P03", func(t *testing.T) {
+		m06Blocked(t, "no assembled finite multilingual/provider-ID/completed-season search ledger with outage-is-not-a-sweep proof at HEAD; source reaches prove single authorized queries only")
+	})
+	t.Run("P04", func(t *testing.T) {
+		m06Blocked(t, "no assembled U020 charged-budget consumer proof (Movie002 P002-BUDGET owner not consumed here);reach tests use a test budget slot only")
+	})
+	t.Run("P05", func(t *testing.T) {
+		m06Blocked(t, "no six-native/four-bridge exact-admission profile producer assembled at HEAD in this harness")
+	})
+	t.Run("P06", func(t *testing.T) {
+		m06Blocked(t, "no mapping/root/headroom suggestion-preview producer assembled at HEAD in this harness")
+	})
+	t.Run("P07", func(t *testing.T) {
+		m06Blocked(t, "no hostile bounded-artifact (NZB/torrent size cap) acceptance producer assembled at HEAD in this harness")
+	})
+	t.Run("P08", func(t *testing.T) {
+		m06Blocked(t, "no actual grab/transfer producer assembled at HEAD in this harness")
+	})
+	t.Run("P09", func(t *testing.T) {
+		m06Blocked(t, "no causal-strike producer (deliberate waits proven not release failures) assembled at HEAD in this harness")
+	})
+	t.Run("P10", func(t *testing.T) {
+		m06Blocked(t, "no changed-evidence affected-wait-retry producer assembled at HEAD in this harness")
+	})
+	t.Run("P11", func(t *testing.T) {
+		m06Blocked(t, "no P11 ledger producer assembled at HEAD in this harness")
+	})
+	t.Run("P12", func(t *testing.T) {
+		m06Blocked(t, "no separate completion/seeding/cleanup producer chain assembled at HEAD in this harness")
+	})
+	t.Run("P13", func(t *testing.T) {
+		m06Blocked(t, "no real different-hash crossseed/hardlink producer assembled at HEAD in this harness")
+	})
+	t.Run("P14", func(t *testing.T) {
+		m06Blocked(t, "no original schedule/DST/disable/coalescing acceptance producer assembled at HEAD in this harness (baseline schedule test lives outside this package)")
+	})
+	t.Run("P15", func(t *testing.T) {
+		m06Blocked(t, "no browser/UI producer in this handler-level e2e harness; independent browser proof retained under G-UI")
+	})
+	t.Run("P16", func(t *testing.T) {
+		m06Blocked(t, "no atomic required-intent/canonical-slot/correlation-survival acceptance producer assembled at HEAD in this harness")
+	})
+	t.Run("P17", func(t *testing.T) {
+		m06Blocked(t, "no eligible physical usable-work producer (observation to verified publication under outage/reference) assembled at HEAD; P002-BUDGET owner not consumed here")
+	})
+	t.Run("P18", func(t *testing.T) {
+		m06Blocked(t, "complete source/profile/input/state/path/removal finite-cell ledger cannot pass while P03-P17 legs above are BLOCKED; no synthetic cell pass claimed")
+	})
+}
