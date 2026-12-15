@@ -2938,3 +2938,39 @@ func TestEventNames(t *testing.T) {
 		t.Fatalf("declared events = %d, want %d", len(seen), len(want))
 	}
 }
+
+// TestPublishLogReentryDoesNotRecurse proves the drain-time cycle
+// (dropped publish -> log sink -> ring on-record -> publish) terminates:
+// the sink republishes into the closed hub, whose dropped-log must be
+// suppressed instead of recursing until stack overflow.
+func TestPublishLogReentryDoesNotRecurse(t *testing.T) {
+	var hub *events.Hub
+	calls := 0
+	hub = events.New(events.Config{
+		Boot: "boot-events", RestoreEpoch: 1, InstallID: testInstallID,
+		Revalidate: func(context.Context, auth.CredentialRef) (auth.Principal, time.Time, error) {
+			return auth.Principal{}, time.Time{}, nil
+		},
+		Log: func(reason string, kv ...any) {
+			calls++
+			if calls > 3 {
+				t.Fatalf("log sink reentered %d times; recursion guard missing", calls)
+			}
+			hub.Publish(events.Event{Name: events.NameLog, Payload: map[string]any{"reason": reason}})
+		},
+	})
+	hub.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hub.Publish(events.Event{Name: events.NameLog, Payload: map[string]any{"reason": "drain"}})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("publish with reentrant log sink did not return")
+	}
+	if calls != 1 {
+		t.Fatalf("log sink calls = %d, want exactly 1 (reentrant drops suppressed)", calls)
+	}
+}

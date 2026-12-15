@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
@@ -139,6 +140,7 @@ type Hub struct {
 	open     int
 
 	stopped sync.WaitGroup
+	logging   atomic.Bool
 }
 
 type ringEntry struct {
@@ -503,7 +505,18 @@ func encodeFrame(id, name string, payload []byte) []byte {
 }
 
 func (h *Hub) log(reason string, kv ...any) {
-	if h.cfg.Log != nil {
-		h.cfg.Log(reason, kv...)
+	if h.cfg.Log == nil {
+		return
 	}
+	// The composition's log sink retains records through a ring whose
+	// on-record hook publishes back into this hub. On a dropped or
+	// refused publish that cycle recurses publish→log→publish until the
+	// stack overflows (observed on SIGTERM drain). Suppress reentrant
+	// log calls; concurrent legitimate warns may rarely lose a line,
+	// which is cheaper than the process.
+	if !h.logging.CompareAndSwap(false, true) {
+		return
+	}
+	defer h.logging.Store(false)
+	h.cfg.Log(reason, kv...)
 }
