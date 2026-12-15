@@ -19,9 +19,11 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
-// Backup classes: what produced a published database copy. Only manual
-// creation has a producer in this slice; scheduled copies arrive with the
-// backup schedule, pre-migration copies with the migration hook.
+// Backup classes: what produced a published database copy. Manual copies
+// come from an operator request, scheduled copies from the persisted
+// backup schedule firing the same backup.create work, and pre-migration
+// copies from the migration hook. The class is in the published name, so
+// retention can tell scheduled copies from protected manual ones.
 const (
 	BackupManual        = "manual"
 	BackupScheduled     = "scheduled"
@@ -35,13 +37,17 @@ const (
 // ErrBackupNotFound: no owned backup carries this token.
 var ErrBackupNotFound = errors.New("install: backup_not_found")
 
+// scheduledBackupName matches exactly the files CreateScheduledBackup
+// publishes; the scheduled- stem keeps them apart from manual copies.
+var scheduledBackupName = regexp.MustCompile(`^scheduled-([0-9a-f]{32})\.db$`)
+
 // manualBackupName matches exactly the files CreateManualBackup publishes:
 // a 32-hex token in the backups directory, never a caller-chosen path.
 var manualBackupName = regexp.MustCompile(`^([0-9a-f]{32})\.db$`)
 
-// backupTokenPattern admits the two owned file stems a caller may name: a
-// manual token or a published pre-migration snapshot stem.
-var backupTokenPattern = regexp.MustCompile(`^(?:[0-9a-f]{32}|pre-migration-[0-9]+-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z)$`)
+// backupTokenPattern admits the owned file stems a caller may name: a
+// manual token, a scheduled token or a published pre-migration stem.
+var backupTokenPattern = regexp.MustCompile(`^(?:[0-9a-f]{32}|scheduled-[0-9a-f]{32}|pre-migration-[0-9]+-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z)$`)
 
 // BackupRecord is the filesystem truth of one published copy: its identity,
 // class, digest, size, schema and validation outcome. Validation is earned
@@ -96,10 +102,21 @@ func newBackupToken() (string, error) {
 // Manual copies are never pruned here: retention belongs to the scheduled
 // owner and the newest-three rule stays with pre-migration snapshots.
 func CreateManualBackup(ctx context.Context, db *store.DB, l Layout) (BackupRecord, error) {
-	return createManualBackup(ctx, osBackupFS, db, l)
+	return createBackup(ctx, osBackupFS, db, l, BackupManual)
 }
 
-func createManualBackup(ctx context.Context, fsys backupFS, db *store.DB, l Layout) (record BackupRecord, err error) {
+// CreateScheduledBackup publishes one database-only scheduled backup, the
+// same validated publication under a scheduled- stem so scheduled
+// retention can own exactly these copies and no others.
+func CreateScheduledBackup(ctx context.Context, db *store.DB, l Layout) (BackupRecord, error) {
+	return createBackup(ctx, osBackupFS, db, l, BackupScheduled)
+}
+
+func createManualBackup(ctx context.Context, fsys backupFS, db *store.DB, l Layout) (BackupRecord, error) {
+	return createBackup(ctx, fsys, db, l, BackupManual)
+}
+
+func createBackup(ctx context.Context, fsys backupFS, db *store.DB, l Layout, class string) (record BackupRecord, err error) {
 	if err := fsys.namespaceBarrier(); err != nil {
 		return BackupRecord{}, err
 	}
@@ -122,8 +139,12 @@ func createManualBackup(ctx context.Context, fsys backupFS, db *store.DB, l Layo
 	if err != nil {
 		return BackupRecord{}, fmt.Errorf("install: backup_create: %w", err)
 	}
-	tmp := filepath.Join(dir, ".tmp-manual-"+token)
-	final := filepath.Join(dir, token+".db")
+	stem := token
+	if class == BackupScheduled {
+		stem = "scheduled-" + token
+	}
+	tmp := filepath.Join(dir, ".tmp-"+class+"-"+token)
+	final := filepath.Join(dir, stem+".db")
 	linked := false
 	defer func() {
 		if err == nil {
@@ -160,7 +181,7 @@ func createManualBackup(ctx context.Context, fsys backupFS, db *store.DB, l Layo
 		return BackupRecord{}, fmt.Errorf("install: backup_publish: %w", err)
 	}
 	linked = false // published and durable through both flushes
-	return inspectBackupFile(ctx, final, token, BackupManual)
+	return inspectBackupFile(ctx, final, stem, class)
 }
 
 // InspectBackup reads one owned copy by token without writing it. A missing
@@ -170,8 +191,11 @@ func InspectBackup(ctx context.Context, l Layout, token string) (BackupRecord, e
 		return BackupRecord{}, fmt.Errorf("%w: %s", ErrBackupNotFound, token)
 	}
 	class := BackupManual
-	if strings.HasPrefix(token, "pre-migration-") {
+	switch {
+	case strings.HasPrefix(token, "pre-migration-"):
 		class = BackupPreMigration
+	case strings.HasPrefix(token, "scheduled-"):
+		class = BackupScheduled
 	}
 	path := filepath.Join(l.Backups(), token+".db")
 	info, err := os.Lstat(path)
@@ -219,6 +243,8 @@ func ListBackups(ctx context.Context, l Layout, class, after string, limit int) 
 		switch {
 		case manualBackupName.MatchString(name):
 			token, kind = manualBackupName.FindStringSubmatch(name)[1], BackupManual
+		case scheduledBackupName.MatchString(name):
+			token, kind = strings.TrimSuffix(name, ".db"), BackupScheduled
 		case snapshotName.MatchString(name):
 			token, kind = strings.TrimSuffix(name, ".db"), BackupPreMigration
 		default:

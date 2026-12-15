@@ -11,6 +11,7 @@
 	import MappingPreview from '../../lib/settings/MappingPreview.svelte';
 	import HandlingSettings from '../../lib/settings/HandlingSettings.svelte';
 	import IdentityProviders from '../../lib/settings/IdentityProviders.svelte';
+	import Delivery from '../../lib/settings/delivery.svelte';
 	import Status from '../../lib/ui/Status.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
@@ -115,5 +116,6 @@
 		<div id="settings-identity">
 			<IdentityProviders editable={rights.includes('identity:manage')} />
 		</div>
+		<div id="settings-delivery"><Delivery /></div>
 	{/if}
 </main>

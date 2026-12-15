@@ -24,9 +24,9 @@ const backupCreateKind = "backup.create"
 const backupCreateDeadline = 15 * time.Minute
 
 // backupCursorPattern admits exactly the tokens a list page returns: a
-// manual 32-hex token or a pre-migration snapshot stem. Anything else is a
-// malformed cursor, never a path.
-var backupCursorPattern = regexp.MustCompile(`^(?:[0-9a-f]{32}|pre-migration-[0-9]+-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z)$`)
+// manual 32-hex token, a scheduled- stem or a pre-migration snapshot stem.
+// Anything else is a malformed cursor, never a path.
+var backupCursorPattern = regexp.MustCompile(`^(?:[0-9a-f]{32}|scheduled-[0-9a-f]{32}|pre-migration-[0-9]+-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z)$`)
 
 func (s *Server) backupBackend() (*Backend, error) {
 	b := s.backend.Load()
@@ -145,8 +145,18 @@ func (s *Server) CreateBackup(ctx context.Context) (jobs.Job, error) {
 // succeed on a later attempt within the runtime's bound; an unsupported
 // platform barrier fails for good instead of retrying a refusal.
 func backupCreateHandler(db *store.DB, dir string) jobs.Handler {
-	run := func(ctx context.Context, _ *jobs.Attempt) jobs.Outcome {
-		record, err := install.CreateManualBackup(ctx, db, install.Layout{Dir: dir})
+	run := func(ctx context.Context, attempt *jobs.Attempt) jobs.Outcome {
+		// A schedule occurrence carries {"schedule": "backup.create"} in the
+		// job params the runtime hands the attempt; an on-demand request
+		// carries none. Scheduled copies publish under their own stem so
+		// scheduled retention can own exactly them. The retain count that
+		// would trigger that retention has no durable storage yet, so no
+		// count is invented here and nothing is pruned on this path.
+		create := install.CreateManualBackup
+		if attempt != nil && attempt.Params["schedule"] == backupCreateKind {
+			create = install.CreateScheduledBackup
+		}
+		record, err := create(ctx, db, install.Layout{Dir: dir})
 		if err != nil {
 			if errors.Is(err, install.ErrSnapshotUnsupported) {
 				return jobs.Outcome{Result: jobs.Failed, Reason: "backup_unsupported"}

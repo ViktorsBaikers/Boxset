@@ -437,3 +437,39 @@ returns 200; qBit rewrites its config but preserves the staged
 username/hash. No log scraping is used. The real acquisition loop
 (actual child journey, actual origin) remains wave-2b under separate
 MP-RUN authorization; nothing here claims MP-RUN or a GATE.
+
+## Backup schedule
+
+Backups › Automatic backups saves one explicit schedule: either every
+`intervalSeconds` (60 to 2160000) from when it was saved, or once a day at
+`localTime` in an IANA `zone`. Reading needs current private-read authority;
+saving rechecks the current `system:recover` Admin authority inside the same
+write that compare-and-swaps the schedule row on `expectedRevision`, so a
+stale form answers `409 revision_conflict` and writes nothing. A mixed
+union (interval fields on a daily rule, or vice versa), an out-of-range
+interval or an unloadable zone answers `422 validation_failed`.
+
+| Operation | Route |
+| --- | --- |
+| read the saved schedule | `GET /api/v1/system/backup-schedule` |
+| save the complete schedule | `PUT /api/v1/system/backup-schedule` |
+
+Initially there is no schedule (`unconfigured`, revision 0). Saving with
+`enabled: false` keeps the chosen rule and its revision but parks the next
+due instant, so no occurrence becomes eligible; disabling later behaves the
+same, and a backup job already admitted still finishes and stays
+reconcilable. While enabled, the persisted scheduler fires one
+`backup.create` occurrence per due instant — across downtime, restarts and
+daylight-saving gaps every missed instant coalesces into the single
+occurrence that is still due, and an occurrence already open absorbs the
+next one instead of running a second copy. Disabling before the due instant
+prevents that run entirely.
+
+Scheduled copies publish under their own class, listed as Scheduled under
+Backups; manual copies stay Manual and pre-migration copies keep their own
+newest-three rule. Scheduled retention can remove only eligible scheduled
+excess — verified scheduled copies beyond the newest retained ones, never
+manual, pre-migration, invalid, foreign or still-held copies — but the
+schedule carries no retain count yet, because its storage needs a migration
+this change does not carry. Until that count is saved and wired, nothing
+prunes automatic backups for you.

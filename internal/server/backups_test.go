@@ -120,3 +120,32 @@ func TestOpsManualBackup(t *testing.T) {
 		}
 	})
 }
+
+func TestOpsScheduledBackupPublishesScheduledClass(t *testing.T) {
+	in, cookie := backupsWorld(t)
+	handler := backupCreateHandler(in.db, filepath.Dir(in.path))
+
+	// A schedule occurrence carries the schedule param; its copy publishes
+	// under the scheduled class, never as a manual copy.
+	out := handler.Run(t.Context(), &jobs.Attempt{Params: map[string]string{"schedule": backupCreateKind}})
+	if out.Result != jobs.Succeeded {
+		t.Fatalf("scheduled run = %+v, want succeeded", out)
+	}
+	page, code := backupGET(t, in, cookie, "/api/v1/system/backups?class=scheduled")
+	if code != http.StatusOK || len(page.Items) != 1 {
+		t.Fatalf("scheduled list = %d items=%d", code, len(page.Items))
+	}
+	if page.Items[0].Class != "scheduled" || page.Items[0].State != "ready" {
+		t.Fatalf("scheduled copy = %+v, want scheduled/ready", page.Items[0])
+	}
+	manual, code := backupGET(t, in, cookie, "/api/v1/system/backups?class=manual")
+	if code != http.StatusOK || len(manual.Items) != 0 {
+		t.Fatalf("manual list = %d items=%d, want the scheduled copy absent", code, len(manual.Items))
+	}
+
+	// An on-demand attempt without the schedule param stays manual.
+	out = handler.Run(t.Context(), &jobs.Attempt{})
+	if out.Result != jobs.Succeeded || out.Params["backup"] == page.Items[0].ID {
+		t.Fatalf("manual run = %+v, want a distinct succeeded copy", out)
+	}
+}

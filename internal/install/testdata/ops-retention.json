@@ -1,0 +1,8 @@
+{
+  "foreign": ["notes.txt", "recovery-bundle.db"],
+  "planted": [
+    {"name": "pre-migration-52-20260101T000000.000000000Z.db", "kind": "pre_migration"},
+    {"name": "scheduled-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.db", "kind": "scheduled_invalid"},
+    {"name": "scheduled-ffffffffffffffffffffffffffffffff.db", "kind": "scheduled_symlink"}
+  ]
+}
