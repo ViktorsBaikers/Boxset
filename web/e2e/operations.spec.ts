@@ -7,6 +7,9 @@ const origin = process.env.BOXSET_OPERATIONS_URL;
 const password = 'correct horse battery staple';
 
 async function signIn(page: Page) {
+	await page.addInitScript(() => {
+		Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+	});
 	await page.goto(new URL('sign-in', origin).href);
 	await page.getByLabel('Username').fill('owner');
 	await page.getByLabel('Password', { exact: true }).fill(password);
