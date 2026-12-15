@@ -11,12 +11,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/api"
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/store"
 )
 
 const opsServerDDL = `
@@ -230,6 +233,59 @@ func TestOpsUpdateCheck(t *testing.T) {
 		}
 		if !strings.HasPrefix(agent, "Boxset/") {
 			t.Fatalf("user agent = %q", agent)
+		}
+	})
+
+	t.Run("survives_restart", func(t *testing.T) {
+		var calls atomic.Int32
+		in, cookie := opsWorld(t, func(_ context.Context, _ string) (string, string, error) {
+			calls.Add(1)
+			return "1.3.0", "v1.3.0", nil
+		})
+		st := updateGET(t, in, cookie)
+		w := updatePOST(t, in, cookie, updateReqA, "1", st.RestoreEpoch)
+		if w.Code != 200 {
+			t.Fatalf("check = %d %s", w.Code, w.Body.String())
+		}
+		if err := in.db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db2, err := store.Open(t.Context(), in.path, store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db2.Close() })
+		s2, err := newServer(fakeDist(t), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessions := auth.NewSetup(db2, auth.NewHasher(), filepath.Dir(in.path)).Sessions()
+		s2.Attach(Backend{
+			DB: db2, Version: "1.2.4", Sessions: sessions,
+			UpdateFetch: func(_ context.Context, _ string) (string, string, error) {
+				calls.Add(100)
+				return "", "", errors.New("fetch after restart")
+			},
+		})
+		s2.SetState(Ready)
+		w = request(s2.http.Handler, http.MethodGet, "/api/v1/system/updates?channel=stable", "", "Cookie", cookie)
+		if w.Code != 200 {
+			t.Fatalf("GET after restart = %d %s", w.Code, w.Body.String())
+		}
+		var out api.UpdateStatus
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		// The durable result survives restart; the displayed current
+		// version is the running binary's, never the older row's.
+		if out.State != "available" || out.AvailableVersion != "1.3.0" || out.Revision != "3" || out.CurrentVersion != "1.2.4" {
+			t.Fatalf("after restart = %+v", out)
+		}
+		w = request(s2.http.Handler, http.MethodPost, "/api/v1/system/updates/check",
+			fmt.Sprintf(`{"channel":"stable","requestId":%q,"restoreEpoch":%q,"expectedRevision":"1"}`, updateReqA, st.RestoreEpoch),
+			"Cookie", cookie)
+		if w.Code != 200 || calls.Load() != 1 {
+			t.Fatalf("replay after restart = %d %s calls=%d", w.Code, w.Body.String(), calls.Load())
 		}
 	})
 

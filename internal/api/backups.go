@@ -14,10 +14,13 @@ import (
 
 // BackupProblem codes the backup operations map domain refusals onto.
 var (
-	ErrBackupForbidden = errors.New("backup: forbidden")
-	ErrBackupNoService = errors.New("backup: no service")
-	ErrBackupBusy      = errors.New("backup: busy")
-	ErrBackupCursor    = errors.New("backup: cursor_invalid")
+	ErrBackupForbidden    = errors.New("backup: forbidden")
+	ErrBackupNoService    = errors.New("backup: no service")
+	ErrBackupBusy         = errors.New("backup: busy")
+	ErrBackupCursor       = errors.New("backup: cursor_invalid")
+	ErrBackupTestNotFound = errors.New("backup: backup_not_found")
+	ErrBackupTestRefused  = errors.New("backup: backup_test_refused")
+	ErrBackupTestConflict = errors.New("backup: backup_test_conflict")
 )
 
 // BackupRecord is one published database copy as an authorized reader sees
@@ -63,6 +66,7 @@ type BackupPage struct {
 // answers recovering, never a fabricated empty catalogue.
 type BackupService interface {
 	ListBackups(ctx context.Context, query BackupQuery) (BackupPage, error)
+	TestBackup(ctx context.Context, id string) (jobs.Job, error)
 	CreateBackup(ctx context.Context) (jobs.Job, error)
 }
 
@@ -83,6 +87,12 @@ func backupProblem(err error) error {
 		return NewProblem(http.StatusBadRequest, "cursor_invalid")
 	case errors.Is(err, ErrBackupForbidden), errors.Is(err, auth.ErrForbidden):
 		return NewProblem(http.StatusForbidden, "forbidden")
+	case errors.Is(err, ErrBackupTestNotFound):
+		return NewProblem(http.StatusNotFound, "backup_not_found")
+	case errors.Is(err, ErrBackupTestRefused):
+		return NewProblem(http.StatusUnprocessableEntity, "backup_test_refused")
+	case errors.Is(err, ErrBackupTestConflict):
+		return NewProblem(http.StatusConflict, "backup_test_conflict")
 	case errors.Is(err, ErrBackupBusy):
 		return NewProblem(http.StatusTooManyRequests, "backup_busy")
 	case errors.Is(err, ErrBackupNoService):
@@ -121,6 +131,21 @@ func (h *handlers) createBackup(ctx context.Context, _ *struct{}) (*backupCreate
 	return &backupCreateOutput{Body: jobOf(job)}, nil
 }
 
+type backupTestInput struct {
+	ID string `path:"id" pattern:"^(?:[0-9a-f]{32}|scheduled-[0-9a-f]{32}|pre-migration-[0-9]+-[0-9]{8}T[0-9]{6}\\.[0-9]{9}Z)$" doc:"The copy to test; never a path."`
+}
+
+func (h *handlers) testBackup(ctx context.Context, in *backupTestInput) (*backupCreateOutput, error) {
+	svc, ok := h.svc.(BackupService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	job, err := svc.TestBackup(ctx, in.ID)
+	if err != nil {
+		return nil, backupProblem(err)
+	}
+	return &backupCreateOutput{Body: jobOf(job)}, nil
+}
 func backupOperations(h *handlers) []operation {
 	readErrors := map[int][]string{
 		http.StatusBadRequest:          {"cursor_invalid", "secret_in_url"},
@@ -135,6 +160,14 @@ func backupOperations(h *handlers) []operation {
 		http.StatusTooManyRequests:    {"backup_busy"},
 		http.StatusServiceUnavailable: {"draining", "recovering"},
 	}
+	testErrors := map[int][]string{
+		http.StatusUnauthorized:        {"unauthenticated", "credential_invalid"},
+		http.StatusForbidden:           {"cross_origin_denied", "forbidden"},
+		http.StatusNotFound:            {"backup_not_found"},
+		http.StatusConflict:            {"backup_test_conflict"},
+		http.StatusUnprocessableEntity: {"backup_test_refused", "validation_failed"},
+		http.StatusServiceUnavailable:  {"draining", "recovering"},
+	}
 	return []operation{
 		{
 			op:       huma.Operation{OperationID: "listBackups", Method: http.MethodGet, Path: Prefix + "/system/backups", Summary: "List published database backups, newest first", Tags: []string{"system"}},
@@ -145,6 +178,11 @@ func backupOperations(h *handlers) []operation {
 			op:       huma.Operation{OperationID: "createBackup", Method: http.MethodPost, Path: Prefix + "/system/backups", Summary: "Admit one manual database backup job", Tags: []string{"system"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.createBackup) }, class: ClassPrincipal, right: auth.RightSystemRecover,
 			errors: createErrors,
+		},
+		{
+			op:       huma.Operation{OperationID: "testBackup", Method: http.MethodPost, Path: Prefix + "/system/backups/{id}/test", Summary: "Admit one isolated restore test of a published copy", Tags: []string{"system"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.testBackup) }, class: ClassPrincipal, right: auth.RightSystemRecover,
+			errors: testErrors,
 		},
 	}
 }

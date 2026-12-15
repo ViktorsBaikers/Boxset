@@ -79,7 +79,9 @@ test('restore preview explains the stopped procedure and offers no live restore'
 	await expect(page.getByText(/Previewing a copy changes nothing/)).toBeVisible();
 	// Preview only: restoring replaces the stopped server's database, so no
 	// live restore control may appear here.
-	expect(await page.getByRole('button', { name: /restore/i }).count()).toBe(0);
+	// The isolated "Test restore" control is not a live restore: it runs
+	// against a temporary fixture and never replaces the live database.
+	expect(await page.getByRole('button', { name: 'Restore', exact: true }).count()).toBe(0);
 	const scan = await new AxeBuilder({ page })
 		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
 		.analyze();

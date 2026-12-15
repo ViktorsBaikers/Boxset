@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
-	import { ApiError, backupList, createBackup, type BackupRecord } from '../api';
+	import { ApiError, backupList, createBackup, testBackup, type BackupRecord } from '../api';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
 	import BackupSchedule from './BackupSchedule.svelte';
@@ -11,7 +11,16 @@
 	let items = $state<BackupRecord[]>([]);
 	let phase = $state<'loading' | 'ready' | 'denied' | 'error' | 'offline'>('loading');
 	let creating = $state(false);
-	let notice = $state<'queued' | 'create_denied' | 'create_failed' | ''>('');
+	let notice = $state<
+		| 'queued'
+		| 'create_denied'
+		| 'create_failed'
+		| 'test_queued'
+		| 'test_denied'
+		| 'test_failed'
+		| ''
+	>('');
+	let testingId = $state('');
 
 	$effect(() => {
 		void load();
@@ -53,6 +62,34 @@
 		} finally {
 			creating = false;
 		}
+	}
+
+	async function testRestore(item: BackupRecord) {
+		if (testingId) return;
+		testingId = item.id;
+		notice = '';
+		try {
+			await testBackup(item.id);
+			notice = 'test_queued';
+			await load();
+		} catch (error) {
+			if (error instanceof ApiError && error.code === 'forbidden') {
+				notice = 'test_denied';
+			} else {
+				notice = 'test_failed';
+			}
+		} finally {
+			testingId = '';
+		}
+	}
+
+	function restoreTestedLabel(item: BackupRecord): string {
+		if (!item.restoreTestedAt) return '';
+		const when = new Date(item.restoreTestedAt).toLocaleString(undefined, {
+			dateStyle: 'medium',
+			timeStyle: 'short'
+		});
+		return ` · ${m.backups_restore_tested({ when })}`;
 	}
 
 	function classLabel(item: BackupRecord): string {
@@ -126,6 +163,12 @@
 		<Status tone="fault">{m.backups_create_denied()}</Status>
 	{:else if notice === 'create_failed'}
 		<Status tone="fault">{m.backups_create_failed()}</Status>
+	{:else if notice === 'test_queued'}
+		<Status>{m.backups_test_queued()}</Status>
+	{:else if notice === 'test_denied'}
+		<Status tone="fault">{m.backups_test_denied()}</Status>
+	{:else if notice === 'test_failed'}
+		<Status tone="fault">{m.backups_test_failed()}</Status>
 	{/if}
 	{#if phase === 'loading'}
 		<Status>{m.loading_status()}</Status>
@@ -152,8 +195,16 @@
 						{m.backups_contents({ size: `${item.sizeBytes ?? '0'} B` })} · {createdLabel(item)}
 					</p>
 					<p class="wrap-anywhere text-body text-ink-muted">
-						{keyLabel(item)} · {restoreLabel(item)}
+						{keyLabel(item)} · {restoreLabel(item)}{restoreTestedLabel(item)}
 					</p>
+					<div>
+						<Button
+							disabled={!canCreate || testingId === item.id || item.validation !== 'valid'}
+							onclick={() => void testRestore(item)}
+						>
+							{m.backups_test_restore()}
+						</Button>
+					</div>
 				</li>
 			{/each}
 		</ul>

@@ -161,7 +161,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 				return nil
 			}
 			return provider
-		}, func() *media.PosterCache { return posters }, db, now), backupCreateHandler(db, cfg.DataDir)})
+		}, func() *media.PosterCache { return posters }, db, now), backupCreateHandler(db, cfg.DataDir), backupTestHandler(db, cfg.DataDir)})
 	if err != nil {
 		return nil, err
 	}

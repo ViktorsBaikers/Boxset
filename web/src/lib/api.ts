@@ -1396,6 +1396,21 @@ export async function createBackup(): Promise<BackupCreated> {
 	throw failure(result.response, result.error);
 }
 
+// Admits one isolated restore test of a published copy. Acceptance is not
+// a result: the receipt reads passed or failed only when the job completes.
+export async function testBackup(id: string): Promise<BackupCreated> {
+	let result;
+	try {
+		result = await client.POST('/api/v1/system/backups/{id}/test', {
+			params: { path: { id } }
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type BackupRecovery = components['schemas']['BackupRecovery'];
 
 // Reads encryption-key recovery guidance only. No key material travels

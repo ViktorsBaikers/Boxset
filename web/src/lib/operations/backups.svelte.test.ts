@@ -6,7 +6,8 @@ import { ApiError, type BackupRecord } from '../api';
 
 const api = vi.hoisted(() => ({
 	backupList: vi.fn(),
-	createBackup: vi.fn()
+	createBackup: vi.fn(),
+	testBackup: vi.fn()
 }));
 
 vi.mock('../api', async (importOriginal) => {
@@ -14,7 +15,8 @@ vi.mock('../api', async (importOriginal) => {
 	return {
 		...actual,
 		backupList: api.backupList,
-		createBackup: api.createBackup
+		createBackup: api.createBackup,
+		testBackup: api.testBackup
 	};
 });
 
@@ -40,6 +42,7 @@ function record(overrides: Partial<BackupRecord> = {}): BackupRecord {
 
 afterEach(async () => {
 	api.backupList.mockReset();
+	api.testBackup.mockReset();
 	api.createBackup.mockReset();
 	await cleanup();
 });
@@ -85,4 +88,32 @@ test('denied read shows the denied state, never a copy', async () => {
 	render(Backups, { props: { canCreate: true } });
 	await expect.element(page.getByText('This account cannot read backups.')).toBeVisible();
 	expect(page.getByText(/Checks passed/).query()).toBeNull();
+});
+
+test('test restore admits one job for the copy and says the result appears', async () => {
+	api.backupList.mockResolvedValue({ items: [record()] });
+	api.testBackup.mockResolvedValue({ id: 9, kind: 'backup.test' });
+	render(Backups, { props: { canCreate: true } });
+	await expect.element(page.getByText(/Restore test: never run/)).toBeVisible();
+	await page.getByRole('button', { name: 'Test restore' }).click();
+	await expect.element(page.getByText(/Restore test accepted/)).toBeVisible();
+	expect(api.testBackup).toHaveBeenCalledTimes(1);
+	expect(api.testBackup).toHaveBeenCalledWith('a'.repeat(32));
+});
+
+test('a passed receipt reads passed with its test time, never a bare validation', async () => {
+	api.backupList.mockResolvedValue({
+		items: [record({ restoreTest: 'passed', restoreTestedAt: '2026-12-15T10:00:00Z' })]
+	});
+	render(Backups, { props: { canCreate: true } });
+	await expect.element(page.getByText(/Restore test: passed/)).toBeVisible();
+	await expect.element(page.getByText(/Last restore test/)).toBeVisible();
+});
+
+test('test restore stays disabled when this account cannot create', async () => {
+	api.backupList.mockResolvedValue({ items: [record()] });
+	render(Backups, { props: { canCreate: false } });
+	await expect.element(page.getByText(/Checks passed/)).toBeVisible();
+	const button = page.getByRole('button', { name: 'Test restore' });
+	expect((button.element() as HTMLButtonElement).disabled).toBe(true);
 });

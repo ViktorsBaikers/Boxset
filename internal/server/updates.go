@@ -157,8 +157,10 @@ func (s *Server) ReadUpdate(ctx context.Context, channel string) (api.UpdateStat
 
 func mapOpsUpdate(row storedb.OpsUpdate, base api.UpdateStatus) api.UpdateStatus {
 	st := base
+	// The running binary's version always wins over the durable row's: a
+	// row seeded or checked by an older binary must never display as the
+	// current version.
 	st.Revision = strconv.FormatInt(row.Revision, 10)
-	st.CurrentVersion = row.CurrentVersion
 	st.Channel = row.Channel
 	st.State = row.State
 	st.Source = row.Source
@@ -348,16 +350,23 @@ func (s *Server) CheckUpdate(ctx context.Context, check api.UpdateCheck) (api.Up
 		if reason != "" {
 			reasonNull = sql.NullString{String: reason, Valid: true}
 		}
-		_, _ = q.CASOpsUpdate(ctx, storedb.CasOpsUpdateParams{
+		// A zero-row CAS is a fenced late result: publish nothing, but the
+		// request still completes so a replay converges to the durable row
+		// instead of re-running the exchange. A real error rolls back.
+		if _, err := q.CASOpsUpdate(ctx, storedb.CasOpsUpdateParams{
 			State: state, AvailableVersion: available, CheckedAt: checkedAt,
 			SourceRevision: srcRev, ReasonCode: reasonNull,
 			RequestID: sql.NullString{String: check.RequestID, Valid: true},
 			Channel:   check.Channel, Revision: checkingRevision, OldState: "checking",
-		})
-		_, _ = q.CompleteOpsRequest(ctx, storedb.CompleteOpsRequestParams{
+		}); err != nil {
+			return err
+		}
+		if _, err := q.CompleteOpsRequest(ctx, storedb.CompleteOpsRequestParams{
 			InstallationEpoch: epoch, PrincipalRef: principalRef,
 			Operation: updateOperationCheck, RequestID: check.RequestID,
-		})
+		}); err != nil {
+			return err
+		}
 		st, serr := s.readUpdateTx(ctx, q, b, check.Channel)
 		if serr != nil {
 			return serr

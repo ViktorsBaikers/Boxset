@@ -22,7 +22,7 @@ func backupsWorld(t *testing.T) (*installation, string) {
 		Boot:            "boot-backups",
 		BackgroundSlots: 1,
 		Log:             func(string, ...any) {},
-	}, []jobs.Handler{backupCreateHandler(in.db, dir)})
+	}, []jobs.Handler{backupCreateHandler(in.db, dir), backupTestHandler(in.db, dir)})
 	if err != nil {
 		t.Fatal(err)
 	}
