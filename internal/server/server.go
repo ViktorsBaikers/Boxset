@@ -213,6 +213,9 @@ type Server struct {
 	settingsMu      sync.Mutex
 	settingsSvc     *settings.Service
 	settingsBackend *Backend
+	// profiles is the one bounded runtime-profile collector for this
+	// process; it is never replaced, so a restarted Server collects afresh.
+	profiles *profileCollector
 }
 
 // benchSlowHooks is the slow control's seam: the benchslow build defines the
@@ -255,7 +258,7 @@ func newServer(dist fs.FS, base string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{started: time.Now(), throttle: newThrottle(), loginThrottle: newThrottle(), base: sh.base, cop: http.NewCrossOriginProtection(), admission: newAdmission(), compat: compatSvc, routeDeadline: routeDeadline}
+	s := &Server{started: time.Now(), throttle: newThrottle(), loginThrottle: newThrottle(), base: sh.base, cop: http.NewCrossOriginProtection(), admission: newAdmission(), compat: compatSvc, routeDeadline: routeDeadline, profiles: newProfileCollector()}
 	s.state.Store(Starting)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ping", s.ping)
@@ -273,6 +276,11 @@ func newServer(dist fs.FS, base string) (*Server, error) {
 	apiRoutes = append(apiRoutes, api.Route{Pattern: "GET /api/v1/artwork/{titleId}/{kind}/{name}", Class: api.ClassPrincipal, Right: auth.RightLibraryRead})
 	mux.HandleFunc("GET /metrics", s.metrics)
 	apiRoutes = append(apiRoutes, api.Route{Pattern: "GET /metrics", Class: api.ClassPrincipal, Right: auth.RightStatusRead})
+	for _, name := range profileRouteNames {
+		pattern := "GET /api/v1/system/profiles/" + name
+		mux.HandleFunc(pattern, s.runtimeProfile)
+		apiRoutes = append(apiRoutes, api.Route{Pattern: pattern, Class: api.ClassPrincipal, Right: auth.RightAccountsManage})
+	}
 	for _, r := range apiRoutes {
 		routes[r.Pattern] = r
 	}

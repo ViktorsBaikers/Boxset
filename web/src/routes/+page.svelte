@@ -2,7 +2,7 @@
 	import { createQuery, createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
 	import { goto } from '$app/navigation';
-	import { ApiError, logout } from '../lib/api';
+	import { ApiError, logout, runtimeProfile, type RuntimeProfileName } from '../lib/api';
 	import { leaveEvents, stopEvents } from '../lib/events/client';
 	import { access } from '../lib/session';
 	import Button from '../lib/ui/Button.svelte';
@@ -20,6 +20,110 @@
 	let visible = $state(document.visibilityState === 'visible');
 	let confirmation = $state(0);
 	let ending = $state(false);
+	let profileKind = $state<RuntimeProfileName>('heap');
+	let profileSeconds = $state('10');
+	let profileBusy = $state(false);
+	let profileNotice = $state<'done' | 'busy' | 'denied' | 'unavailable' | 'invalid' | 'error' | ''>(
+		''
+	);
+	let profileController: AbortController | null = null;
+	const profileKinds: RuntimeProfileName[] = [
+		'heap',
+		'allocs',
+		'goroutine',
+		'block',
+		'mutex',
+		'profile'
+	];
+	const profileMessage = $derived(
+		profileNotice === 'done'
+			? m.health_profile_done()
+			: profileNotice === 'busy'
+				? m.health_profile_busy()
+				: profileNotice === 'denied'
+					? m.health_profile_denied()
+					: profileNotice === 'unavailable'
+						? m.health_profile_unavailable()
+						: profileNotice === 'invalid'
+							? m.health_profile_invalid()
+							: profileNotice === 'error'
+								? m.health_profile_error()
+								: ''
+	);
+	function profileLabel(kind: RuntimeProfileName) {
+		switch (kind) {
+			case 'heap':
+				return m.health_profile_heap();
+			case 'allocs':
+				return m.health_profile_allocs();
+			case 'goroutine':
+				return m.health_profile_goroutine();
+			case 'block':
+				return m.health_profile_block();
+			case 'mutex':
+				return m.health_profile_mutex();
+			case 'profile':
+				return m.health_profile_cpu();
+		}
+	}
+	async function collectProfile() {
+		if (profileBusy) return;
+		const seconds = Number(profileSeconds);
+		if (
+			profileKind === 'profile' &&
+			(!Number.isInteger(seconds) ||
+				seconds < 1 ||
+				seconds > 30 ||
+				String(seconds) !== profileSeconds.trim())
+		) {
+			profileNotice = 'invalid';
+			return;
+		}
+		const controller = new AbortController();
+		profileController = controller;
+		profileBusy = true;
+		profileNotice = '';
+		try {
+			const blob = await runtimeProfile(profileKind, seconds, controller.signal);
+			if (controller.signal.aborted) return;
+			const url = URL.createObjectURL(blob);
+			const anchor = document.createElement('a');
+			anchor.href = url;
+			anchor.download = `boxset-${profileKind}-profile.pprof`;
+			document.body.appendChild(anchor);
+			anchor.click();
+			anchor.remove();
+			URL.revokeObjectURL(url);
+			profileNotice = 'done';
+		} catch (error) {
+			if (error instanceof Error && error.name === 'AbortError') {
+				profileNotice = '';
+			} else if (error instanceof ApiError) {
+				profileNotice =
+					error.code === 'profile_busy'
+						? 'busy'
+						: error.code === 'forbidden' || error.code === 'profile_forbidden'
+							? 'denied'
+							: error.code === 'profile_invalid'
+								? 'invalid'
+								: error.code === 'profile_unavailable' ||
+									  error.code === 'recovering' ||
+									  error.code === 'draining' ||
+									  error.code === 'offline'
+									? 'unavailable'
+									: 'error';
+			} else {
+				profileNotice = 'error';
+			}
+		} finally {
+			if (profileController === controller) profileController = null;
+			profileBusy = false;
+			document.getElementById('health-profile-download')?.focus();
+		}
+	}
+	function cancelProfile() {
+		profileController?.abort();
+	}
 	// Sticky warning fact: a fresh authoritative session decides it, so it
 	// survives pending, offline, restricted and logout-error states without
 	// keeping any private user data.
@@ -141,6 +245,50 @@
 		{/if}
 		{#if current.data.session.user?.role === 'admin'}
 			<p class="wrap-anywhere text-ink-muted">{m.health_metrics_guidance()}</p>
+			<section class="flex flex-col gap-3" aria-labelledby="health-profile-title">
+				<h2 id="health-profile-title" class="text-title text-ink">{m.health_profile_title()}</h2>
+				<p class="wrap-anywhere text-body text-ink-muted">{m.health_profile_intro()}</p>
+				<div class="flex flex-wrap items-end gap-2">
+					<label class="flex flex-col gap-1 text-control text-ink">
+						{m.health_profile_kind()}
+						<select
+							bind:value={profileKind}
+							disabled={profileBusy}
+							class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
+						>
+							{#each profileKinds as kind (kind)}
+								<option value={kind}>{profileLabel(kind)}</option>
+							{/each}
+						</select>
+					</label>
+					{#if profileKind === 'profile'}
+						<label class="flex flex-col gap-1 text-control text-ink">
+							{m.health_profile_cpu_seconds()}
+							<input
+								type="text"
+								inputmode="numeric"
+								bind:value={profileSeconds}
+								disabled={profileBusy}
+								class="rounded-control border border-rule bg-ground px-3 py-2 text-control text-ink"
+							/>
+						</label>
+					{/if}
+					{#if profileBusy}
+						<Button onclick={cancelProfile}>{m.health_profile_cancel()}</Button>
+					{:else}
+						<Button
+							id="health-profile-download"
+							variant="primary"
+							onclick={() => void collectProfile()}>{m.health_profile_download()}</Button
+						>
+					{/if}
+				</div>
+				{#if profileBusy}
+					<Status>{m.health_profile_collecting()}</Status>
+				{:else if profileMessage}
+					<Status tone={profileNotice === 'done' ? 'done' : 'fault'}>{profileMessage}</Status>
+				{/if}
+			</section>
 		{/if}
 		{#if current.data.session.canLogout}
 			<Button onclick={() => signOut.mutate()} disabled={signOut.isPending}

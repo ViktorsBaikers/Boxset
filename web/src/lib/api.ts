@@ -1444,6 +1444,40 @@ export async function diagnosticsExport(signal?: AbortSignal): Promise<Blob> {
 	throw failure(response, problem);
 }
 
+export type RuntimeProfileName = 'heap' | 'allocs' | 'goroutine' | 'block' | 'mutex' | 'profile';
+
+// Downloads one bounded runtime profile as a blob. The server collects the
+// whole profile under current Admin authority before any byte is sent, so a
+// refusal or a cancellation never yields a partial profile to save. An abort
+// propagates as the fetch AbortError so the caller can tell a cancel from a
+// failure.
+export async function runtimeProfile(
+	name: RuntimeProfileName,
+	seconds: number,
+	signal?: AbortSignal
+): Promise<Blob> {
+	const query = name === 'profile' ? `?seconds=${seconds}` : '';
+	let response: Response;
+	try {
+		response = await globalThis.fetch(`${base}/api/v1/system/profiles/${name}${query}`, {
+			cache: 'no-store',
+			credentials: 'same-origin',
+			signal
+		});
+	} catch (error) {
+		if (error instanceof Error && error.name === 'AbortError') throw error;
+		throw new ApiError(0, 'offline');
+	}
+	if (response.ok) return response.blob();
+	let problem: Problem | undefined;
+	try {
+		problem = (await response.json()) as Problem;
+	} catch {
+		problem = undefined;
+	}
+	throw failure(response, problem);
+}
+
 export type BackupRecord = components['schemas']['BackupRecord'];
 export type BackupPage = components['schemas']['BackupPage'];
 export type BackupCreated = components['schemas']['Job'];

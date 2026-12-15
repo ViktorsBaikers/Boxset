@@ -38,6 +38,6 @@ func TestOpsOperationsUI(t *testing.T) {
 	cmd := browserCommand(ctx, "bun", filepath.Join("node_modules", "@playwright", "test", "cli.js"), "test", "operations.spec.ts")
 	cmd.Dir = filepath.Join("..", "..", "web")
 	cmd.Env = append(browserEnv(), "BOXSET_OPERATIONS_URL="+in.loopback)
-	runSessionBrowser(t, cmd, 5, nil)
-	t.Logf("OPS-UI passed=5 recovery=grouped+partial")
+	runSessionBrowser(t, cmd, 7, nil)
+	t.Logf("OPS-UI passed=7 recovery=grouped+partial")
 }

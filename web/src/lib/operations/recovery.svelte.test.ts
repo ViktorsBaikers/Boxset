@@ -168,3 +168,30 @@ test('retained pending work shows exact identity spend and review', async () => 
 		.element(page.getByText(/Recovery attempt fileplace\.file_operation #501 — Root/))
 		.toBeVisible();
 });
+
+test('capped pending page discloses the full denominator', async () => {
+	api.scopedRecovery.mockResolvedValue(
+		recovery({
+			overallReady: false,
+			reviewRequired: true,
+			pending: [
+				{
+					family: 'job',
+					name: 'backup.create',
+					state: 'queued',
+					id: 81001,
+					attempts: 0,
+					maxAttempts: 3,
+					revision: 1,
+					review: false
+				}
+			],
+			pendingTotal: 1101
+		})
+	);
+	render(Recovery);
+	await expect
+		.element(page.getByText(/Showing the first 1 of 1101 items still being checked/))
+		.toBeVisible();
+	await expect.element(page.getByText(/Some work still needs checking/)).toBeVisible();
+});

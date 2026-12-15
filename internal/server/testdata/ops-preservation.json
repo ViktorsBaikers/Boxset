@@ -1,0 +1,22 @@
+{
+  "fillerJobs": 1100,
+  "fillerFirstID": 81001,
+  "reviewJob": {"id": 82200, "kind": "backup.create", "state": "review", "attempts": 1, "maxAttempts": 3, "revision": 2},
+  "unknownJob": {"id": 82201, "kind": "future.preservation_probe", "state": "queued", "attempts": 0, "maxAttempts": 3, "revision": 1},
+  "budgetFillers": 10001,
+  "budgetFirstID": 83001,
+  "attempts": [
+    {"id": 601, "namespace": "fileplace.file_operation", "blocker": "root", "state": "unknown", "ordinal": 2}
+  ],
+  "custody": {
+    "titleID": 9001,
+    "retiredSlotID": 9101,
+    "liveSlotID": 9102,
+    "retirementRevision": 7,
+    "needsRevision": 5,
+    "keepsRevision": 4,
+    "coverageRevision": 3,
+    "retiredNeedID": 9201,
+    "liveNeedID": 9202
+  }
+}

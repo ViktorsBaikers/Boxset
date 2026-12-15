@@ -124,3 +124,23 @@ test('restart recovery panel shows truthful readiness and no private counts', as
 	expect(scan.violations).toEqual([]);
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test('health runtime profile downloads a bounded profile without a body preview', async ({
+	page
+}) => {
+	if (!origin) throw new Error('BOXSET_OPERATIONS_URL is required');
+	await signIn(page);
+	await expect(page.getByRole('heading', { name: 'Runtime profile' })).toBeVisible();
+	await expect(page.getByText(/never passwords, keys or addresses/)).toBeVisible();
+	const downloadPromise = page.waitForEvent('download');
+	await page.getByRole('button', { name: 'Download profile' }).click();
+	const download = await downloadPromise;
+	expect(download.suggestedFilename()).toContain('profile.pprof');
+	await expect(page.getByText('Profile downloaded.')).toBeVisible();
+	expect(await page.locator('pre').count()).toBe(0);
+	const scan = await new AxeBuilder({ page })
+		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
+		.analyze();
+	expect(scan.violations).toEqual([]);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});

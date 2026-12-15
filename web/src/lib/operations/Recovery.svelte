@@ -195,6 +195,14 @@
 					<li class="wrap-anywhere text-body text-ink">{pendingLabel(item)}</li>
 				{/each}
 			</ul>
+			{#if recovery.pending && recovery.pendingTotal && recovery.pendingTotal > recovery.pending.length}
+				<p class="text-body text-ink-muted">
+					{m.scoped_recovery_pending_more({
+						shown: recovery.pending.length,
+						total: recovery.pendingTotal
+					})}
+				</p>
+			{/if}
 		{/if}
 		<div><Button onclick={() => void load()}>{m.backups_retry()}</Button></div>
 	{/if}

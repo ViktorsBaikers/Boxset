@@ -13,6 +13,17 @@ import (
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
+// Bounded enumeration for the recovery check: every affected known
+// job/attempt path is visited in keyset pages of at most 500 rows,
+// each page under its own deadline, and the total scanned work is
+// capped. Exhausting the budget fails closed (review required) —
+// unscanned rows past the budget can never read as a clean recovery.
+const (
+	recoveryPageSize    = 500
+	recoveryScanBudget  = 10000
+	recoveryPageTimeout = 5 * time.Second
+)
+
 // ScopedRecovery is the getScopedRecovery service: current authority
 // first, then the durable affected-recovery ledger grouped by blocker
 // kind and state. It writes nothing and runs no owner: restart already
@@ -109,63 +120,118 @@ func (s *Server) ScopedRecovery(ctx context.Context) (api.ScopedRecovery, error)
 			return err
 		}
 		pendingTotal += attemptCount
-		const pendingCap = 500
-		jobRows, err := tx.QueryContext(ctx, `SELECT id, kind, state, coalesce(reason_code, ''), attempts, max_attempts, revision
-			FROM job WHERE state IN ('queued', 'running', 'reconciling', 'review')
-				OR (state = 'failed' AND reason_code = 'handler_missing')
-			ORDER BY id LIMIT ?`, pendingCap+1)
-		if err != nil {
-			return err
-		}
-		for jobRows.Next() {
-			var item api.RecoveryPendingItem
-			item.Family = "job"
-			if err := jobRows.Scan(&item.ID, &item.Name, &item.State, &item.Reason, &item.Attempts, &item.MaxAttempts, &item.Revision); err != nil {
-				_ = jobRows.Close()
+		const pendingCap = recoveryPageSize
+		scanned := 0
+		budgetOut := false
+		var afterJobID int64
+		for {
+			if scanned >= recoveryScanBudget {
+				budgetOut = true
+				break
+			}
+			pageCtx, cancel := context.WithTimeout(ctx, recoveryPageTimeout)
+			jobRows, err := tx.QueryContext(pageCtx, `SELECT id, kind, state, coalesce(reason_code, ''), attempts, max_attempts, revision
+				FROM job WHERE (state IN ('queued', 'running', 'reconciling', 'review')
+					OR (state = 'failed' AND reason_code = 'handler_missing')) AND id > ?
+				ORDER BY id LIMIT ?`, afterJobID, recoveryPageSize)
+			if err != nil {
+				cancel()
 				return err
 			}
-			unknownKind := knownKinds != nil && !knownKinds[item.Name]
-			item.Review = item.State == "review" || item.Reason == "handler_missing" || unknownKind
-			if item.Review {
-				unresolved = true
-				out.ReviewRequired = true
+			page := 0
+			for jobRows.Next() {
+				page++
+				scanned++
+				var item api.RecoveryPendingItem
+				item.Family = "job"
+				if err := jobRows.Scan(&item.ID, &item.Name, &item.State, &item.Reason, &item.Attempts, &item.MaxAttempts, &item.Revision); err != nil {
+					_ = jobRows.Close()
+					cancel()
+					return err
+				}
+				afterJobID = item.ID
+				unknownKind := knownKinds != nil && !knownKinds[item.Name]
+				item.Review = item.State == "review" || item.Reason == "handler_missing" || unknownKind
+				if item.Review {
+					unresolved = true
+					out.ReviewRequired = true
+				}
+				if detail && len(pending) < pendingCap {
+					pending = append(pending, item)
+				}
 			}
-			if detail && len(pending) < pendingCap {
-				pending = append(pending, item)
-			}
-		}
-		if err := jobRows.Err(); err != nil {
-			_ = jobRows.Close()
-			return err
-		}
-		if err := jobRows.Close(); err != nil {
-			return err
-		}
-		attemptRows, err := tx.QueryContext(ctx, `SELECT operation_namespace, operation_id, blocker_kind, state, ordinal, revision
-			FROM client_recovery_attempt
-			WHERE state IN ('reserved', 'running', 'unknown', 'failed', 'review')
-			ORDER BY operation_namespace, operation_id, blocker_kind, ordinal LIMIT ?`, pendingCap+1)
-		if err != nil {
-			return err
-		}
-		for attemptRows.Next() {
-			var item api.RecoveryPendingItem
-			item.Family = "recovery_attempt"
-			item.MaxAttempts = queue.RecoveryMaxAttempts
-			if err := attemptRows.Scan(&item.OperationNamespace, &item.ID, &item.Name, &item.State, &item.Attempts, &item.Revision); err != nil {
-				_ = attemptRows.Close()
+			err = jobRows.Err()
+			cerr := jobRows.Close()
+			cancel()
+			if err != nil {
 				return err
 			}
-			item.Review = item.State == queue.RecoveryReview || item.State == queue.RecoveryUnknown
-			if detail && len(pending) < pendingCap {
-				pending = append(pending, item)
+			if cerr != nil {
+				return cerr
+			}
+			if page < recoveryPageSize {
+				break
 			}
 		}
-		if err := attemptRows.Err(); err != nil {
-			_ = attemptRows.Close()
-			return err
+		var afterNS, afterBlocker string
+		var afterOpID, afterOrdinal int64
+		for {
+			if scanned >= recoveryScanBudget {
+				budgetOut = true
+				break
+			}
+			pageCtx, cancel := context.WithTimeout(ctx, recoveryPageTimeout)
+			attemptRows, err := tx.QueryContext(pageCtx, `SELECT operation_namespace, operation_id, blocker_kind, state, ordinal, revision
+				FROM client_recovery_attempt
+				WHERE state IN ('reserved', 'running', 'unknown', 'failed', 'review')
+					AND (operation_namespace, operation_id, blocker_kind, ordinal) > (?, ?, ?, ?)
+				ORDER BY operation_namespace, operation_id, blocker_kind, ordinal LIMIT ?`,
+				afterNS, afterOpID, afterBlocker, afterOrdinal, recoveryPageSize)
+			if err != nil {
+				cancel()
+				return err
+			}
+			page := 0
+			for attemptRows.Next() {
+				page++
+				scanned++
+				var item api.RecoveryPendingItem
+				item.Family = "recovery_attempt"
+				item.MaxAttempts = queue.RecoveryMaxAttempts
+				if err := attemptRows.Scan(&item.OperationNamespace, &item.ID, &item.Name, &item.State, &item.Attempts, &item.Revision); err != nil {
+					_ = attemptRows.Close()
+					cancel()
+					return err
+				}
+				afterNS, afterOpID, afterBlocker = item.OperationNamespace, item.ID, item.Name
+				afterOrdinal = item.Attempts
+				item.Review = item.State == queue.RecoveryReview || item.State == queue.RecoveryUnknown
+				if item.Review {
+					unresolved = true
+					out.ReviewRequired = true
+				}
+				if detail && len(pending) < pendingCap {
+					pending = append(pending, item)
+				}
+			}
+			err = attemptRows.Err()
+			cerr := attemptRows.Close()
+			cancel()
+			if err != nil {
+				return err
+			}
+			if cerr != nil {
+				return cerr
+			}
+			if page < recoveryPageSize {
+				break
+			}
 		}
-		return attemptRows.Close()
+		if budgetOut {
+			unresolved = true
+			out.ReviewRequired = true
+		}
+		return nil
 	})
 	if authErr != nil {
 		if errors.Is(authErr, auth.ErrForbidden) || errors.Is(authErr, api.ErrBackupForbidden) ||
