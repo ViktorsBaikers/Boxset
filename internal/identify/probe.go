@@ -6,6 +6,7 @@ package identify
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -100,24 +101,35 @@ func (p Prober) Inspect(ctx context.Context, material string) ProbeResult {
 	if err != nil || !info.Mode().IsRegular() {
 		return ProbeResult{Reason: "probe_input_not_regular"}
 	}
+	file, err := openMaterial(material)
+	if err != nil {
+		return ProbeResult{Reason: "probe_input_unreadable"}
+	}
+	defer func() { _ = file.Close() }()
+	if sniffPlaylist(file) {
+		return ProbeResult{Reason: "probe_input_playlist"}
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return ProbeResult{Reason: "probe_input_unreadable"}
+	}
 	timeout := p.Timeout
 	if timeout <= 0 {
 		timeout = probeTimeout
 	}
-	run := p.Run
-	if run == nil {
-		run = child.Run
-	}
-	result, err := run(ctx, child.Spec{
+	spec := child.Spec{
 		Path:    p.Admission.Executable,
-		Args:    probeArgs(material),
+		Args:    probeArgs(),
 		Timeout: timeout,
-	})
-	if err != nil {
-		return ProbeResult{Admitted: true, Reason: "probe_child_failed"}
+	}
+	result, containmentUnknown, runErr := p.run(ctx, spec, file)
+	if containmentUnknown {
+		return ProbeResult{Admitted: true, Reason: "probe_containment_unknown"}
 	}
 	if result.TimedOut {
 		return ProbeResult{Admitted: true, Reason: "probe_timeout"}
+	}
+	if runErr != nil {
+		return ProbeResult{Admitted: true, Reason: "probe_child_failed"}
 	}
 	if result.Exit != 0 {
 		return ProbeResult{Admitted: true, Reason: "probe_exit_nonzero"}
@@ -130,6 +142,58 @@ func (p Prober) Inspect(ctx context.Context, material string) ProbeResult {
 		return ProbeResult{Admitted: true, Reason: "probe_output_invalid"}
 	}
 	return ProbeResult{Admitted: true, Fields: fields}
+}
+
+// run executes one probe child. The injected Run seam is orchestration
+// only; production starts the bounded child with the material as its
+// stdin regular file and requires matching tree quiescence, mirroring
+// the notify script containment rule.
+func (p Prober) run(ctx context.Context, spec child.Spec, file *os.File) (child.Result, bool, error) {
+	if p.Run != nil {
+		result, err := p.Run(ctx, spec)
+		return result, false, err
+	}
+	if err := child.PrepareManagedOwner(); err != nil {
+		return child.Result{}, true, err
+	}
+	id, err := randomAttemptID()
+	if err != nil {
+		return child.Result{}, true, err
+	}
+	spec.AttemptID = id
+	proc, err := child.Start(ctx, spec, file)
+	if err != nil {
+		return child.Result{}, true, err
+	}
+	result, waitErr := proc.Wait()
+	if result.Completion.AttemptID != id || result.Completion.State != child.TreeQuiescent {
+		return result, true, waitErr
+	}
+	return result, false, waitErr
+}
+
+func randomAttemptID() (child.AttemptID, error) {
+	var id child.AttemptID
+	if _, err := rand.Read(id[:]); err != nil {
+		return child.AttemptID{}, err
+	}
+	if id == (child.AttemptID{}) {
+		id[0] = 1
+	}
+	return id, nil
+}
+
+// sniffPlaylist reports whether the bounded prefix is a playlist or
+// concat document ffprobe must never dereference. Only the first
+// 64 KiB are read; Inspect seeks back to zero before the child runs.
+func sniffPlaylist(file *os.File) bool {
+	buf := make([]byte, 64<<10)
+	n, _ := io.ReadFull(file, buf)
+	lower := strings.ToLower(string(buf[:n]))
+	trimmed := strings.TrimLeft(lower, " \t\r\n")
+	return strings.HasPrefix(trimmed, "ffconcat") ||
+		strings.Contains(lower, "#extm3u") ||
+		strings.Contains(lower, "<mpd")
 }
 
 // verifyExecutable proves the admitted build bytes, not just a claimed hash.
@@ -155,14 +219,16 @@ func verifyExecutable(path, want string) (string, bool) {
 	return "", true
 }
 
-// probeArgs is the fixed minimal ffprobe invocation. The path is the only
-// variable, and it is an argument, never a shell word.
-func probeArgs(material string) []string {
+// probeArgs is the fixed minimal ffprobe invocation. The input is the
+// inherited stdin descriptor (/dev/fd/0): a verified regular file the
+// child can seek, never a path ffprobe could reopen, and never a
+// network-capable protocol URL.
+func probeArgs() []string {
 	return []string{
 		"-v", "error",
 		"-of", "json",
 		"-show_entries", "format=format_name,duration:stream=codec_type,codec_name,width,height",
-		"-i", material,
+		"-i", "/dev/fd/0",
 	}
 }
 
@@ -186,7 +252,6 @@ func parseTechnicalOutput(output string) (TechnicalFields, bool) {
 		return TechnicalFields{}, false
 	}
 	decoder := json.NewDecoder(strings.NewReader(output))
-	decoder.DisallowUnknownFields()
 	var doc probeDocument
 	if err := decoder.Decode(&doc); err != nil {
 		return TechnicalFields{}, false

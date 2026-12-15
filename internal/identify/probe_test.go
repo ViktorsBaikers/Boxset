@@ -102,7 +102,7 @@ func TestProbe(t *testing.T) {
 		if !result.Admitted || result.Reason != "" || result.Fields.Codec != "h264" || result.Fields.Height != 1080 {
 			t.Fatalf("result = %+v", result)
 		}
-		if spec.Path != admission.Executable || spec.Timeout != time.Second || !contains(spec.Args, material) {
+		if spec.Path != admission.Executable || spec.Timeout != time.Second || !contains(spec.Args, "/dev/fd/0") || contains(spec.Args, material) {
 			t.Fatalf("spec = %+v", spec)
 		}
 	})
@@ -136,6 +136,21 @@ func TestProbe(t *testing.T) {
 		result := prober.Inspect(ctx, material)
 		if !result.Admitted || result.Reason != "probe_child_failed" || strings.Contains(result.Reason, "secret") {
 			t.Fatalf("child error = %+v", result)
+		}
+	})
+
+	t.Run("playlist input is refused before execution", func(t *testing.T) {
+		playlist := filepath.Join(t.TempDir(), "movie.m3u8")
+		if err := os.WriteFile(playlist, []byte("#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1/x.mp4\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		prober := Prober{Admission: readyAdmission(t), Run: func(context.Context, child.Spec) (child.Result, error) {
+			t.Fatal("a playlist input reached the child")
+			return child.Result{}, nil
+		}}
+		result := prober.Inspect(ctx, playlist)
+		if result.Admitted || result.Reason != "probe_input_playlist" {
+			t.Fatalf("result = %+v", result)
 		}
 	})
 }

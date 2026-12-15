@@ -301,7 +301,7 @@ func NewEffects(db *store.DB, setup *auth.Setup, cfg ServeConfig, log *slog.Logg
 	placer := fileplace.NewPlacer(roots, db)
 	importer := &identify.Importer{
 		DB: db, Identifier: identify.NewIdentifier(parser, engine), Library: lib,
-		Roots: roots, Placer: placer, Now: now,
+		Roots: roots, Placer: placer, Now: now, Prober: identify.PackagedProber(),
 	}
 	importer.Locate = func(ctx context.Context, clientID, itemID string) (client.SelectedMember, error) {
 		if configuredDrivers == nil {

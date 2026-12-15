@@ -96,12 +96,12 @@ if [ "$MOVIE_CHECK" = 1 ]; then
 	cp -R "$MP_HOST/entry-fixture/$MP_ID" "$MP_ISO/docs/spikes/movie-proof/$MP_ID" || exit 1
 	chmod 0700 "$MP_ISO/docs/spikes/movie-proof/$MP_ID" || exit 1
 	find "$MP_ISO/docs/spikes/movie-proof/$MP_ID" -type f -exec chmod 0600 {} + || exit 1
-	mkdir -p "$MP_ISO/deploy/dev" "$MP_ISO/internal/movieproof" "$MP_ISO/internal/proof" "$MP_ISO/testdata/import" || exit 1
+	mkdir -p "$MP_ISO/deploy/dev" "$MP_ISO/internal/movieproof" "$MP_ISO/internal/proof" "$MP_ISO/internal/identify" "$MP_ISO/testdata/import" || exit 1
 	cp "$MP_ROOT/go.mod" "$MP_ISO/go.mod" || exit 1
 	cp "$MP_ROOT/deploy/dev/Dockerfile" "$MP_ISO/deploy/dev/Dockerfile" || exit 1
 	cp "$MP_ROOT/internal/movieproof/contract.go" "$MP_ISO/internal/movieproof/contract.go" || exit 1
 	cp "$MP_ROOT/internal/proof/qbit.image" "$MP_ISO/internal/proof/qbit.image" || exit 1
-	cp "$MP_ROOT/internal/proof/ffprobe.pin" "$MP_ISO/internal/proof/ffprobe.pin" || exit 1
+	cp "$MP_ROOT/internal/identify/ffprobe.pin" "$MP_ISO/internal/identify/ffprobe.pin" || exit 1
 	cp "$MP_ROOT/testdata/import/movie.mp4" "$MP_ISO/testdata/import/movie.mp4" || exit 1
 	[ "$(sha256sum "$MP_ISO/scripts/movie-proof.sh" | cut -d' ' -f1)" = "$(sha256sum "$MP_ROOT/scripts/movie-proof.sh" | cut -d' ' -f1)" ] || exit 1
 	MP_CASES=0
@@ -170,17 +170,17 @@ if [ "$MOVIE_CHECK" = 1 ]; then
 	case "$MP_OUT" in *"probe ok"*) MP_FAIL=1 ;; esac
 	[ "$MP_ST" = 5 ] || MP_FAIL=1
 	MP_CASES=$((MP_CASES + 1))
-	cp "$MP_ISO/internal/proof/ffprobe.pin" "$MP_TMP/ffprobe.pin.bak" || exit 1
-	sed 's/^sha256=.*/sha256=0000000000000000000000000000000000000000000000000000000000000000/' "$MP_TMP/ffprobe.pin.bak" >"$MP_ISO/internal/proof/ffprobe.pin" || exit 1
+	cp "$MP_ISO/internal/identify/ffprobe.pin" "$MP_TMP/ffprobe.pin.bak" || exit 1
+	sed 's/^sha256=.*/sha256=0000000000000000000000000000000000000000000000000000000000000000/' "$MP_TMP/ffprobe.pin.bak" >"$MP_ISO/internal/identify/ffprobe.pin" || exit 1
 	MP_OUT=$(cd "$MP_ISO" && timeout 30 "$MP_HELPER" probe-check "$MP_ISO/testdata/import/movie.mp4" 2>&1); MP_ST=$?
 	case "$MP_OUT" in *ffprobe_asset_mismatch*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: pin-tamper out=%s\n' "$MP_OUT" >&2 ;; esac
 	[ "$MP_ST" = 5 ] || MP_FAIL=1
 	MP_CASES=$((MP_CASES + 1))
-	printf 'path=/usr/bin/ffprobe\n' >>"$MP_ISO/internal/proof/ffprobe.pin" || exit 1
+	printf 'path=/usr/bin/ffprobe\n' >>"$MP_ISO/internal/identify/ffprobe.pin" || exit 1
 	MP_OUT=$(cd "$MP_ISO" && timeout 30 "$MP_HELPER" probe-check "$MP_ISO/testdata/import/movie.mp4" 2>&1); MP_ST=$?
 	case "$MP_OUT" in *ffprobe_pin_malformed*) ;; *) MP_FAIL=1; printf 'MOVIE-PROOF-ENTRY-FAIL: pin-dup out=%s\n' "$MP_OUT" >&2 ;; esac
 	[ "$MP_ST" = 5 ] || MP_FAIL=1
-	cp "$MP_TMP/ffprobe.pin.bak" "$MP_ISO/internal/proof/ffprobe.pin" || exit 1
+	cp "$MP_TMP/ffprobe.pin.bak" "$MP_ISO/internal/identify/ffprobe.pin" || exit 1
 	MP_CASES=$((MP_CASES + 1))
 	mp_run run
 	# Terminal outcome honesty: unadmitted -> admission_required; admitted

@@ -2497,7 +2497,7 @@ const (
 	probeMaxInput  = 1 << 20
 	probeMaxAsset  = 512 << 20
 	probeOutCap    = 64 << 10
-	probePinPath   = "internal/proof/ffprobe.pin"
+	probePinPath   = "internal/identify/ffprobe.pin"
 	probeTimeout   = 30 * time.Second
 	movieExitProbe = 5
 )

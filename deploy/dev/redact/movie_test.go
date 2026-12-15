@@ -575,7 +575,7 @@ func probeRoot(t *testing.T, files map[string][]byte, pin string) string {
 		}
 	}
 	if pin != "" {
-		pd := filepath.Join(root, "internal", "proof")
+		pd := filepath.Join(root, "internal", "identify")
 		if err := os.MkdirAll(pd, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -683,7 +683,7 @@ func TestProbeCheckAssetPaths(t *testing.T) {
 	// Tampered declared sha must mismatch before probe exec.
 	lines := strings.Split(strings.TrimSuffix(pin, "\n"), "\n")
 	lines[2] = "sha256=" + strings.Repeat("0", 64)
-	if err := os.WriteFile("internal/proof/ffprobe.pin", []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+	if err := os.WriteFile("internal/identify/ffprobe.pin", []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	code, _, errOut = runProbe(t, "testdata/import/movie.mp4")
@@ -691,7 +691,7 @@ func TestProbeCheckAssetPaths(t *testing.T) {
 		t.Fatalf("tamper code=%d err=%q", code, errOut)
 	}
 	// Restore pin; valid-media probe_ok when ffmpeg can mint a tiny mp4.
-	if err := os.WriteFile("internal/proof/ffprobe.pin", []byte(pin), 0o644); err != nil {
+	if err := os.WriteFile("internal/identify/ffprobe.pin", []byte(pin), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ff, err := os.Stat("/usr/bin/ffmpeg")
@@ -788,7 +788,7 @@ func TestProbeCheckWholeImportSymlink(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(root, "testdata", "import")); err != nil {
 		t.Fatal(err)
 	}
-	pd := filepath.Join(root, "internal", "proof")
+	pd := filepath.Join(root, "internal", "identify")
 	if err := os.MkdirAll(pd, 0o755); err != nil {
 		t.Fatal(err)
 	}
