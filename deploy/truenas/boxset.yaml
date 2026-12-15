@@ -1,22 +1,51 @@
-# Boxset for TrueNAS custom apps.
+# Boxset for TrueNAS custom apps (docker compose shape).
+# Source-qualified against the TrueNAS catalogue (truenas/apps,
+# trains/community/uptime-kuma 1.2.32, lib_version 2.3.22,
+# min_scale_version 24.10.2.2): the catalogue ix-app library renders a
+# compose service whose image is the ix_values repository pinned by
+# digest, with platform, healthcheck and stop_grace_period fields.
+# This file is that rendered shape for Boxset, installed through the
+# TrueNAS custom-app compose path. It is not a catalogue entry and no
+# catalogue publication is implied.
+# The image digest is pinned to the linux/amd64 entry in
+# deploy/release/assets.json; update it in the same change whenever
+# assets.json is recaptured. The /media bind below is a placeholder:
+# replace /mnt/media with the host path of your media dataset before
+# installing. /config uses the named boxset_config volume.
+# pid: host is required by the managed child guardian and
+# stop_grace_period 40s leaves room for the thirty-second application
+# drain. The image is distroless and ships no shell; its shell-free
+# HEALTHCHECK runs /boxset healthcheck.
 # The optional setup token ships empty: leave it blank and retrieve the
-# token with docker exec -it on a terminal, or set your own value (at least
-# 16 characters) before first start. A configured token is consumed once
-# and ignored after the first administrator exists; clear it after setup.
-# It never appears in the startup log, an API response or a child process
-# environment.
+# token with docker exec -it on a terminal, or set your own value (at
+# least 16 characters) before first start. A configured token is
+# consumed once and ignored after the first administrator exists; clear
+# it after setup. It never appears in the startup log, an API response
+# or a child process environment.
 services:
   boxset:
-    image: ghcr.io/viktorsbaikers/boxset:latest
+    image: ghcr.io/viktorsbaikers/boxset@sha256:de24f66964b9b5720ee4c7b8b63a7c1384566d93aa87cf1edeace389e79f5b6a
+    platform: linux/amd64
     container_name: boxset
     restart: unless-stopped
+    pid: host
     ports:
       - "8484:8484"
     volumes:
       - boxset_config:/config
+      - /mnt/media:/media
     environment:
-      # Optional first-admin setup token: leave empty, or set at least 16
-      # characters of your own choosing before the first start.
+      - PUID=1000
+      - PGID=1000
+      - UMASK=022
+      - TZ=Etc/UTC
       - BOXSET_SETUP_TOKEN=
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD", "/boxset", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 volumes:
   boxset_config:
