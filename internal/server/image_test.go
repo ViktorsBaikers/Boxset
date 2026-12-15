@@ -1,8 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
-	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -12,12 +10,10 @@ import (
 // image_test.go is the C04 arm: it reads the same deploy/release/assets.json
 // as package_probe_test.go with that same independent validator, re-asserts
 // all seven literal C11 vectors from the carrier, pins the three-target
-// distroless Dockerfile shape, and proves the six-digest image-closure
-// encoding against a synthetic image entry built from the actual
-// boxset/ffprobe subject digests. The assets.json publisher emits only
-// boxset/ffprobe entries today, so no image row is claimed here; the
-// mutation matrix proves wrong-kind/target/evidence/digest and
-// forbidden-field image entries refuse.
+// distroless Dockerfile shape, and proves the stored six-digest image
+// closure resolves to the stored same-target boxset/base subjects and the
+// sole probe subject. The mutation matrix proves wrong-kind/target/
+// variant/evidence/version/digest image entries refuse.
 
 const imageDockerfilePath = "../../deploy/release/Dockerfile"
 
@@ -92,101 +88,102 @@ func imageCell(t *testing.T, arch, variant string) {
 		}
 	}
 
-	// Manifest arm: actual manifest validates; a synthetic exact-target
-	// image entry whose six digests are computed with the independent C11
-	// encoders (boxset/ffprobe digests taken from the actual subjects)
-	// also validates, proving the closure encoding resolves same-target.
+	// Manifest arm: the stored image row's six inputs resolve to the
+	// stored same-target boxset/base subjects and the sole probe subject;
+	// its sha256 is the built OCI manifest digest, never an input digest
+	// or the pinned base index digest.
 	m := loadManifest(t)
 	boxsetEntry := findEntry(m, "boxset", "linux", arch, variant)
 	if boxsetEntry == nil {
 		t.Fatalf("missing boxset subject linux/%s/%s", arch, variant)
+	}
+	baseEntry := findEntry(m, "base", "linux", arch, variant)
+	if baseEntry == nil {
+		t.Fatalf("missing base subject linux/%s/%s", arch, variant)
 	}
 	carrier := loadCarrier(t)
 	probeEntry := findEntry(m, "ffprobe", carrier.Probe.TargetOS, carrier.Probe.TargetArch, "")
 	if probeEntry == nil {
 		t.Fatal("missing ffprobe subject for image closure")
 	}
-	hexOf := func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
-	inputs := map[string]any{
-		"boxsetSha256":      *boxsetEntry.SHA256,
-		"ffprobeSha256":     *probeEntry.SHA256,
-		"baseSha256":        hexOf([]byte("distroless-static-debian12-" + platform)),
-		"buildInputsSha256": hexOf(buildInputsPreimage([]biRecord{{"deploy/release/Dockerfile", "file", "0644", df}})),
-		"configSha256":      hexOf([]byte("{}")),
-		"layerSetSha256": hexOf(layerSetPreimage([]struct {
-			mediaType string
-			blob      []byte
-		}{{mt, []byte(binName)}})),
+	stored := findEntry(m, "image", "linux", arch, variant)
+	if stored == nil {
+		t.Fatalf("missing stored image subject linux/%s/%s", arch, variant)
 	}
-	imageEntry := func() map[string]any {
-		e := map[string]any{
-			"artifactKind":           "image",
-			"targetOS":               "linux",
-			"targetArch":             arch,
-			"version":                "devel",
-			"sourceUrl":              "https://github.com/ViktorsBaikers/Boxset/releases",
-			"sha256":                 hexOf([]byte("oci-manifest-" + platform)),
-			"licence":                "GPL-3.0-or-later",
-			"licenceFiles":           []any{"COPYING"},
-			"configureFlags":         []any{"CGO_ENABLED=0"},
-			"imageEvidenceRef":       "image-linux-" + arch + "-v1",
-			"maintenanceEvidenceRef": "build-targets-sh-v1",
-			"capabilityEvidenceRef":  "docs-user-container-image",
-			"admissionScope":         "release-image-v1",
-			"imageInputs":            inputs,
-		}
-		if variant != "" {
-			e["targetVariant"] = variant
-		}
-		return e
+	if stored.ImageInputs == nil {
+		t.Fatal("stored image subject has no imageInputs")
 	}
-	positive := mutateManifest(t, func(top map[string]any, entries []any) {
-		top["entries"] = append(entries, imageEntry())
-	})
-	if _, err := validateManifestBytes(positive); err != nil {
-		t.Fatalf("synthetic exact-target image entry refused: %v", err)
+	ins := stored.ImageInputs
+	if *ins.BoxsetSha256 != *boxsetEntry.SHA256 || *ins.BaseSha256 != *baseEntry.SHA256 ||
+		*ins.FfprobeSha256 != *probeEntry.SHA256 {
+		t.Fatalf("stored image %s inputs do not resolve to stored subjects", platform)
+	}
+	if *stored.Version != *boxsetEntry.Version {
+		t.Fatalf("stored image %s version %q != boxset version %q", platform, *stored.Version, *boxsetEntry.Version)
+	}
+	if *stored.SHA256 == *boxsetEntry.SHA256 || *stored.SHA256 == *baseEntry.SHA256 {
+		t.Fatalf("stored image %s sha256 aliases an input subject", platform)
+	}
+	if at := strings.Index(text, "@sha256:"); at >= 0 && len(text) >= at+72 {
+		if pin := text[at+8 : at+72]; *baseEntry.SHA256 == pin {
+			t.Fatalf("base %s sha256 is the pinned multiarch index digest, not the target manifest", platform)
+		}
+	}
+	for name, v := range map[string]*string{
+		"buildInputsSha256": ins.BuildInputsSha256, "configSha256": ins.ConfigSha256, "layerSetSha256": ins.LayerSetSha256,
+	} {
+		if !validSHA(*v) {
+			t.Fatalf("stored image %s imageInputs.%s not a SHA", platform, name)
+		}
 	}
 
+	storedAt := func(entries []any) map[string]any { return entryAt(entries, "image", "linux", arch) }
+	inputsOf := func(e map[string]any) map[string]any { return e["imageInputs"].(map[string]any) }
+	otherArch := "arm64"
+	if arch == "arm64" {
+		otherArch = "amd64"
+	}
 	refusals := map[string]func(top map[string]any, entries []any){
-		"image_forbids_static_evidence": func(top map[string]any, entries []any) {
-			e := imageEntry()
-			e["staticEvidenceRef"] = "boxset-linux-" + arch + "-static-v1"
-			top["entries"] = append(entries, e)
+		"image_forbids_static_evidence": func(_ map[string]any, entries []any) {
+			storedAt(entries)["staticEvidenceRef"] = "boxset-linux-" + arch + "-static-v1"
 		},
-		"image_missing_ffprobe_input": func(top map[string]any, entries []any) {
-			e := imageEntry()
-			ins := map[string]any{}
-			for k, v := range inputs {
-				if k != "ffprobeSha256" {
-					ins[k] = v
-				}
+		"image_missing_ffprobe_input": func(_ map[string]any, entries []any) {
+			delete(inputsOf(storedAt(entries)), "ffprobeSha256")
+		},
+		"image_wrong_digest_shape": func(_ map[string]any, entries []any) {
+			inputsOf(storedAt(entries))["configSha256"] = "not-a-digest"
+		},
+		"image_wrong_target_os": func(_ map[string]any, entries []any) {
+			storedAt(entries)["targetOS"] = "windows"
+		},
+		"image_wrong_variant": func(_ map[string]any, entries []any) {
+			e := storedAt(entries)
+			if arch == "arm" {
+				e["targetVariant"] = "v6"
+			} else {
+				e["targetVariant"] = "v7"
 			}
-			e["imageInputs"] = ins
-			top["entries"] = append(entries, e)
-		},
-		"image_wrong_digest_shape": func(top map[string]any, entries []any) {
-			e := imageEntry()
-			ins := map[string]any{}
-			for k, v := range inputs {
-				ins[k] = v
-			}
-			ins["configSha256"] = "not-a-digest"
-			e["imageInputs"] = ins
-			top["entries"] = append(entries, e)
-		},
-		"image_wrong_target_os": func(top map[string]any, entries []any) {
-			e := imageEntry()
-			e["targetOS"] = "windows"
-			top["entries"] = append(entries, e)
 		},
 		"image_duplicate": func(top map[string]any, entries []any) {
-			top["entries"] = append(append(entries, imageEntry()), imageEntry())
+			top["entries"] = append(append([]any{}, entries...), storedAt(entries))
+		},
+		"image_input_wrong_kind": func(_ map[string]any, entries []any) {
+			inputsOf(storedAt(entries))["boxsetSha256"] = entryAt(entries, "ffprobe", "linux", "amd64")["sha256"]
+		},
+		"image_input_wrong_target": func(_ map[string]any, entries []any) {
+			inputsOf(storedAt(entries))["boxsetSha256"] = entryAt(entries, "boxset", "linux", otherArch)["sha256"]
+		},
+		"image_input_base_wrong_digest": func(_ map[string]any, entries []any) {
+			inputsOf(storedAt(entries))["baseSha256"] = strings.Repeat("0", 64)
+		},
+		"image_version_mismatch": func(_ map[string]any, entries []any) {
+			storedAt(entries)["version"] = "other"
 		},
 		"nonimage_forbids_image_evidence": func(_ map[string]any, entries []any) {
 			entryAt(entries, "boxset", "linux", arch)["imageEvidenceRef"] = "image-linux-v1"
 		},
 		"nonimage_forbids_image_inputs": func(_ map[string]any, entries []any) {
-			entryAt(entries, "boxset", "linux", arch)["imageInputs"] = inputs
+			entryAt(entries, "boxset", "linux", arch)["imageInputs"] = storedAt(entries)["imageInputs"]
 		},
 	}
 	for name, fn := range refusals {

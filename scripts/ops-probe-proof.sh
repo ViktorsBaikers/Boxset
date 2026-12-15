@@ -13,10 +13,16 @@
 # script's output). The eight boxset subjects are rebuilt here with
 # CGO_ENABLED=0 -tags=nodynamic -trimpath -buildvcs=false and hashed from
 # the shipped bytes. The bundled probe subject is the exact file at the
-# carrier path; any digest mismatch refuses before publication. No file is
-# fetched from the network by this script: the carrier sourceUrl records
-# where the admitted build came from, and a missing or different local
-# file blocks the probe claim instead of falling back.
+# carrier path; any digest mismatch refuses before publication. The three
+# linux targets are then packed into their exact distroless images from
+# deploy/release/Dockerfile (docker buildx, the ops-image-proof pattern):
+# base subjects carry the pinned distroless index's per-target manifest
+# digests and image subjects carry the built OCI manifest digest plus its
+# config/layer-set/build-inputs digests, all extracted from the actual
+# image tar bytes. No file is fetched from the network by this script
+# except the pinned base index resolution through docker: the carrier
+# sourceUrl records where the admitted build came from, and a missing or
+# different local file blocks the probe claim instead of falling back.
 #
 # Publication is checked, never unchecked: when assets.json exists the
 # caller must pass BOXSET_EXPECTED_PRIOR_SHA256 equal to its current
@@ -182,6 +188,272 @@ ffprobe_entry() {
 	printf '    }'
 }
 
+base_entry() {
+	_arch=$1; _variant=$2; _sha=$3
+	_ref=base-linux-$_arch-distroless-v1
+	[ -n "$_variant" ] && _ref=base-linux-$_arch-v7-distroless-v1
+	printf '    {\n'
+	printf '      "artifactKind": "base",\n'
+	printf '      "targetOS": "linux",\n'
+	printf '      "targetArch": "%s",\n' "$_arch"
+	[ -n "$_variant" ] && printf '      "targetVariant": "%s",\n' "$_variant"
+	printf '      "version": "debian12",\n'
+	printf '      "sourceUrl": "https://github.com/GoogleContainerTools/distroless",\n'
+	printf '      "sha256": "%s",\n' "$_sha"
+	printf '      "licence": "Apache-2.0",\n'
+	printf '      "licenceFiles": ["LICENSE"],\n'
+	printf '      "configureFlags": [],\n'
+	printf '      "staticEvidenceRef": "%s",\n' "$_ref"
+	printf '      "maintenanceEvidenceRef": "build-targets-sh-v1",\n'
+	printf '      "capabilityEvidenceRef": "docs-user-container-image",\n'
+	printf '      "admissionScope": "release-base-v1"\n'
+	printf '    }'
+}
+
+image_entry() {
+	# $1 arch, $2 variant, $3 manifest sha, $4 boxset sha, $5 base sha,
+	# $6 buildInputs sha, $7 config sha, $8 layerSet sha
+	_arch=$1; _variant=$2
+	_ref=image-linux-$_arch-v1
+	[ -n "$_variant" ] && _ref=image-linux-$_arch-v7-v1
+	printf '    {\n'
+	printf '      "artifactKind": "image",\n'
+	printf '      "targetOS": "linux",\n'
+	printf '      "targetArch": "%s",\n' "$_arch"
+	[ -n "$_variant" ] && printf '      "targetVariant": "%s",\n' "$_variant"
+	printf '      "version": "%s",\n' "$VERSION"
+	printf '      "sourceUrl": "https://github.com/ViktorsBaikers/Boxset/releases",\n'
+	printf '      "sha256": "%s",\n' "$3"
+	printf '      "licence": "GPL-3.0-or-later",\n'
+	printf '      "licenceFiles": ["COPYING"],\n'
+	printf '      "configureFlags": ["CGO_ENABLED=0", "-tags=nodynamic", "-trimpath", "-buildvcs=false"],\n'
+	printf '      "imageEvidenceRef": "%s",\n' "$_ref"
+	printf '      "maintenanceEvidenceRef": "build-targets-sh-v1",\n'
+	printf '      "capabilityEvidenceRef": "docs-user-container-image",\n'
+	printf '      "admissionScope": "release-image-v1",\n'
+	printf '      "imageInputs": {\n'
+	printf '        "boxsetSha256": "%s",\n' "$4"
+	printf '        "ffprobeSha256": "%s",\n' "$P_SHA"
+	printf '        "baseSha256": "%s",\n' "$5"
+	printf '        "buildInputsSha256": "%s",\n' "$6"
+	printf '        "configSha256": "%s",\n' "$7"
+	printf '        "layerSetSha256": "%s"\n' "$8"
+	printf '      }\n'
+	printf '    }'
+}
+
+# OCI helper: base <index.json> <arch> <indexVariant> prints the per-target
+# manifest digest; image <tar> <dockerfile> <binary> <ffprobe> <binName>
+# <os> <arch> <variant> <version> <platform> <stage> prints
+# "<manifest> <config> <layerSet> <buildInputs>" hex digests computed from
+# the actual tar bytes (descriptor hashes/sizes verified before hashing).
+# shortcut: buildInputs membership is this publisher's staged image inputs
+# (Dockerfile, staged+subject binaries, recipe values), not the full C11
+# source-closure union; upgrade when a closure tracer lands.
+cat >"$T/oci.go" <<'GOEOF'
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+)
+
+func fail(m string) { fmt.Fprintln(os.Stderr, m); os.Exit(1) }
+func sumHex(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+func raw32(hexDigest string) []byte {
+	h := strings.TrimPrefix(hexDigest, "sha256:")
+	b, err := hex.DecodeString(h)
+	if err != nil || len(b) != 32 {
+		fail("bad digest " + hexDigest)
+	}
+	return b
+}
+func u32(n uint32) []byte { var b [4]byte; binary.BigEndian.PutUint32(b[:], n); return b[:] }
+func u64(n uint64) []byte { var b [8]byte; binary.BigEndian.PutUint64(b[:], n); return b[:] }
+func framed(b []byte) []byte { return append(u32(uint32(len(b))), b...) }
+
+type desc struct {
+	MediaType string `json:"mediaType"`
+	Digest    string `json:"digest"`
+	Size      int64  `json:"size"`
+	Platform  *struct {
+		OS           string `json:"os"`
+		Architecture string `json:"architecture"`
+		Variant      string `json:"variant"`
+	} `json:"platform"`
+}
+
+func baseMode() {
+	data, err := os.ReadFile(os.Args[2])
+	if err != nil {
+		fail("index read")
+	}
+	var idx struct {
+		Manifests []desc `json:"manifests"`
+	}
+	if err := json.Unmarshal(data, &idx); err != nil {
+		fail("index parse")
+	}
+	for _, m := range idx.Manifests {
+		if m.Platform != nil && m.Platform.OS == "linux" && m.Platform.Architecture == os.Args[3] && m.Platform.Variant == os.Args[4] {
+			fmt.Println(strings.TrimPrefix(m.Digest, "sha256:"))
+			return
+		}
+	}
+	fail("base platform missing")
+}
+
+type rec struct {
+	path, kind, mode string
+	payload          []byte
+}
+
+func imageMode() {
+	tarPath, dfPath, binPath, probePath := os.Args[2], os.Args[3], os.Args[4], os.Args[5]
+	binName, tos, arch, variant, version, platform, stage := os.Args[6], os.Args[7], os.Args[8], os.Args[9], os.Args[10], os.Args[11], os.Args[12]
+	f, err := os.Open(tarPath)
+	if err != nil {
+		fail("oci tar open")
+	}
+	defer f.Close()
+	files := map[string][]byte{}
+	tr := tar.NewReader(f)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			fail("oci tar read")
+		}
+		if h.Typeflag == tar.TypeReg {
+			b, err := io.ReadAll(tr)
+			if err != nil {
+				fail("oci tar body")
+			}
+			files[strings.TrimPrefix(h.Name, "./")] = b
+		}
+	}
+	blob := func(digest string) []byte {
+		b, ok := files["blobs/sha256/"+strings.TrimPrefix(digest, "sha256:")]
+		if !ok {
+			fail("blob missing " + digest)
+		}
+		if sumHex(b) != strings.TrimPrefix(digest, "sha256:") {
+			fail("blob digest mismatch " + digest)
+		}
+		return b
+	}
+	var idx struct {
+		Manifests []desc `json:"manifests"`
+	}
+	if err := json.Unmarshal(files["index.json"], &idx); err != nil || len(idx.Manifests) == 0 {
+		fail("oci index parse")
+	}
+	manDigest := ""
+	for _, m := range idx.Manifests {
+		if m.MediaType == "application/vnd.oci.image.manifest.v1+json" {
+			manDigest = m.Digest
+			break
+		}
+	}
+	if manDigest == "" {
+		fail("oci manifest missing")
+	}
+	manBytes := blob(manDigest)
+	var man struct {
+		Config desc   `json:"config"`
+		Layers []desc `json:"layers"`
+	}
+	if err := json.Unmarshal(manBytes, &man); err != nil {
+		fail("oci manifest parse")
+	}
+	cfgBytes := blob(man.Config.Digest)
+	if int64(len(cfgBytes)) != man.Config.Size {
+		fail("config size mismatch")
+	}
+	var lp bytes.Buffer
+	lp.WriteString("boxset.c11.layer-set.v1")
+	lp.WriteByte(0)
+	lp.Write(u32(uint32(len(man.Layers))))
+	for _, l := range man.Layers {
+		lb := blob(l.Digest)
+		if int64(len(lb)) != l.Size {
+			fail("layer size mismatch")
+		}
+		lp.Write(framed([]byte(l.MediaType)))
+		lp.Write(raw32(l.Digest))
+		lp.Write(u64(uint64(l.Size)))
+	}
+	df, err := os.ReadFile(dfPath)
+	if err != nil {
+		fail("dockerfile read")
+	}
+	bin, err := os.ReadFile(binPath)
+	if err != nil {
+		fail("binary read")
+	}
+	probe, err := os.ReadFile(probePath)
+	if err != nil {
+		fail("probe read")
+	}
+	var argv bytes.Buffer
+	argvArgs := []string{"docker", "buildx", "build", "--platform", platform, "--target", stage, "--provenance=false", "--sbom=false", "--output", "type=oci", "."}
+	argv.Write(u32(uint32(len(argvArgs))))
+	for _, a := range argvArgs {
+		argv.Write(framed([]byte(a)))
+	}
+	var tgt bytes.Buffer
+	tgt.Write(framed([]byte(tos)))
+	tgt.Write(framed([]byte(arch)))
+	tgt.Write(framed([]byte(variant)))
+	recs := []rec{
+		{"context/" + binName, "file", "0755", bin},
+		{"recipe/Dockerfile", "file", "0644", df},
+		{"recipe/argv", "value", "0000", argv.Bytes()},
+		{"recipe/context-ignore", "value", "0000", []byte{0}},
+		{"recipe/target", "value", "0000", tgt.Bytes()},
+		{"recipe/version", "value", "0000", []byte(version)},
+		{"subject/boxset", "file", "0755", bin},
+		{"subject/ffprobe", "file", "0755", probe},
+	}
+	sort.Slice(recs, func(i, j int) bool { return recs[i].path < recs[j].path })
+	var bp bytes.Buffer
+	bp.WriteString("boxset.c11.build-inputs.v1")
+	bp.WriteByte(0)
+	bp.Write(u32(uint32(len(recs))))
+	for _, r := range recs {
+		bp.Write(framed([]byte(r.path)))
+		bp.Write(framed([]byte(r.kind)))
+		bp.Write(framed([]byte(r.mode)))
+		bp.Write(u64(uint64(len(r.payload))))
+		h := sha256.Sum256(r.payload)
+		bp.Write(h[:])
+	}
+	fmt.Printf("%s %s %s %s\n", strings.TrimPrefix(manDigest, "sha256:"), strings.TrimPrefix(man.Config.Digest, "sha256:"), sumHex(lp.Bytes()), sumHex(bp.Bytes()))
+}
+
+func main() {
+	switch os.Args[1] {
+	case "base":
+		baseMode()
+	case "image":
+		imageMode()
+	default:
+		fail("mode")
+	}
+}
+GOEOF
+
 # ffprobe configure tokens from its own -version line (evidenced, not guessed).
 _ff_line=$("$PROBE_PATH" -version </dev/null 2>/dev/null | grep -m1 '^configuration:') || fail probe_version_unreadable
 _ff_line=${_ff_line#configuration: }
@@ -222,6 +494,48 @@ _count=$(cat "$T/count")
 
 printf ',\n' >>"$_out"
 ffprobe_entry "$P_SHA" >>"$_out"
+
+# --- base + image subjects for the three linux targets ---
+command -v docker >/dev/null 2>&1 || fail tool_missing docker
+docker buildx version >/dev/null 2>&1 || fail buildx_missing
+_basepins=$(sed -n 's/.*@sha256:\([0-9a-f]*\).*/\1/p' deploy/release/Dockerfile | sort -u)
+[ "$(printf '%s\n' "$_basepins" | grep -c .)" = 1 ] || fail base_pin_ambiguous
+_baseindex="gcr.io/distroless/static-debian12@sha256:$_basepins"
+docker buildx imagetools inspect --format '{{json .Manifest}}' "$_baseindex" >"$T/base-index.json" 2>"$T/base-index.err" || fail base_index_inspect_failed
+
+emit_image_target() {
+	_key=$1; _arch=$2; _ivariant=$3; _variant=$4; _platform=$5
+	_stage="linux-$_key"; _binname="boxset-linux-$_key"
+	_bin="$T/boxset.linux.$_arch"
+	[ -s "$_bin" ] || fail "linux_binary_missing $_key"
+	_ctx="$T/ctx-$_key"
+	mkdir -p "$_ctx" || fail stage_failed
+	cp "$_bin" "$_ctx/$_binname" || fail stage_failed
+	cp deploy/release/Dockerfile "$_ctx/Dockerfile" || fail stage_failed
+	_tar="$T/img-$_key.tar"
+	docker buildx build --platform "$_platform" --target "$_stage" \
+		--provenance=false --sbom=false --output "type=oci,dest=$_tar" "$_ctx" \
+		>"$T/build-$_key.log" 2>&1 || fail "image_build_failed $_key"
+	_base=$(GOFLAGS= GOTOOLCHAIN=local "$GO" run "$T/oci.go" base "$T/base-index.json" "$_arch" "$_ivariant") \
+		|| fail "base_digest_failed $_key"
+	[ "${#_base}" = 64 ] || fail base_digest_shape
+	case "$_base" in *[!0-9a-f]*) fail base_digest_shape ;; esac
+	_vals=$(GOFLAGS= GOTOOLCHAIN=local "$GO" run "$T/oci.go" image "$_tar" \
+		deploy/release/Dockerfile "$_bin" "$PROBE_PATH" "$_binname" \
+		linux "$_arch" "$_variant" "$VERSION" "$_platform" "$_stage") \
+		|| fail "image_digest_failed $_key"
+	set -- $_vals
+	[ $# = 4 ] || fail image_digest_count
+	_man=$1; _cfg=$2; _layers=$3; _inputs=$4
+	_bsha=$(sha256sum "$_bin" | cut -d' ' -f1)
+	printf ',\n' >>"$_out"
+	base_entry "$_arch" "$_variant" "$_base" >>"$_out"
+	printf ',\n' >>"$_out"
+	image_entry "$_arch" "$_variant" "$_man" "$_bsha" "$_base" "$_inputs" "$_cfg" "$_layers" >>"$_out"
+}
+emit_image_target amd64 amd64 "" "" linux/amd64
+emit_image_target arm64 arm64 v8 "" linux/arm64
+emit_image_target arm-v7 arm v7 v7 linux/arm/v7
 {
 	printf '\n  ]\n}\n'
 } >>"$_out"
@@ -250,7 +564,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if m.SchemaVersion != 1 || len(m.Entries) != 9 {
+	if m.SchemaVersion != 1 || len(m.Entries) != 15 {
 		fmt.Fprintf(os.Stderr, "entries=%d schema=%d\n", len(m.Entries), m.SchemaVersion)
 		os.Exit(1)
 	}
@@ -280,7 +594,7 @@ mv "$_tmp" "$DEST" || fail publish_failed
 trap 'rm -rf "$T"' EXIT
 
 _after=$(sha256sum "$DEST" | cut -d' ' -f1)
-printf 'OPS-PROBE-PUBLISHED entries=9 prior=%s manifestSha256=%s\n' "$_prior" "$_after"
+printf 'OPS-PROBE-PUBLISHED entries=15 prior=%s manifestSha256=%s\n' "$_prior" "$_after"
 
 if [ "$mode" = --publish-only ]; then
 	exit 0

@@ -303,6 +303,57 @@ func validateManifestBytes(data []byte) (*manifest, error) {
 		}
 		seen[key] = i
 	}
+	// Image-input resolution: boxset/base inputs must resolve exactly one
+	// same-kind, same-target entry; the ffprobe input must resolve the sole
+	// probe subject (only linux/amd64 exists); image version binds boxset.
+	for i, e := range *m.Entries {
+		if *e.ArtifactKind != "image" {
+			continue
+		}
+		bad := func(reason string) error { return fmt.Errorf("entry %d: %s", i, reason) }
+		variant := ""
+		if e.TargetVariant != nil {
+			variant = *e.TargetVariant
+		}
+		resolve := func(kind, sha string, sameTarget bool) *manifestEntry {
+			var found *manifestEntry
+			n := 0
+			for j := range *m.Entries {
+				c := &(*m.Entries)[j]
+				if *c.ArtifactKind != kind || *c.SHA256 != sha {
+					continue
+				}
+				if sameTarget {
+					cv := ""
+					if c.TargetVariant != nil {
+						cv = *c.TargetVariant
+					}
+					if *c.TargetOS != *e.TargetOS || *c.TargetArch != *e.TargetArch || cv != variant {
+						continue
+					}
+				}
+				found, n = c, n+1
+			}
+			if n != 1 {
+				return nil
+			}
+			return found
+		}
+		ins := e.ImageInputs
+		box := resolve("boxset", *ins.BoxsetSha256, true)
+		if box == nil {
+			return nil, bad("imageInputs.boxsetSha256 unresolved/wrong-kind/wrong-target")
+		}
+		if resolve("base", *ins.BaseSha256, true) == nil {
+			return nil, bad("imageInputs.baseSha256 unresolved/wrong-kind/wrong-target")
+		}
+		if resolve("ffprobe", *ins.FfprobeSha256, false) == nil {
+			return nil, bad("imageInputs.ffprobeSha256 unresolved/ambiguous")
+		}
+		if *box.Version != *e.Version {
+			return nil, bad("image version != resolved boxset version")
+		}
+	}
 	return &m, nil
 }
 
@@ -344,11 +395,10 @@ func findEntry(m *manifest, kind, osName, arch, variant string) *manifestEntry {
 	return nil
 }
 
-// assertActualSubjects pins the eight static subjects and the one
-// evidenced probe subject. Base, tool and image subjects are absent
-// until their exact admitted producers exist (SLICE-004/delivery);
-// claiming them here would fabricate evidence, so absence is asserted
-// and documented instead of invented rows.
+// assertActualSubjects pins the eight static subjects, the one evidenced
+// probe subject, and the three actual base+image subjects the publisher
+// builds from the pinned distroless index. Tool subjects stay absent
+// until an admitted tool producer exists.
 func assertActualSubjects(t *testing.T, m *manifest) {
 	t.Helper()
 	c := loadCarrier(t)
@@ -396,6 +446,28 @@ func assertActualSubjects(t *testing.T, m *manifest) {
 		adm.Source != c.Probe.Source || adm.Licence != c.Probe.Licence || adm.Maintenance != c.Probe.Maintenance {
 		t.Fatalf("carrier disagrees with packaged admission: %+v", adm)
 	}
+	// Three actual base+image subjects: stored image inputs must match the
+	// stored same-target boxset/base subjects and the carrier probe pin.
+	for _, w := range wantBoxsetSubjects[:3] {
+		base := findEntry(m, "base", w.os, w.arch, w.variant)
+		if base == nil {
+			t.Fatalf("missing base subject %s/%s/%s", w.os, w.arch, w.variant)
+		}
+		img := findEntry(m, "image", w.os, w.arch, w.variant)
+		if img == nil {
+			t.Fatalf("missing image subject %s/%s/%s", w.os, w.arch, w.variant)
+		}
+		box := findEntry(m, "boxset", w.os, w.arch, w.variant)
+		ins := img.ImageInputs
+		if *ins.BoxsetSha256 != *box.SHA256 || *ins.BaseSha256 != *base.SHA256 ||
+			*ins.FfprobeSha256 != c.Probe.SHA256 || *img.Version != *box.Version {
+			t.Fatalf("image %s/%s inputs do not resolve to stored subjects", w.os, w.arch)
+		}
+		if *img.SHA256 == *box.SHA256 || *img.SHA256 == *base.SHA256 || *base.SHA256 == *box.SHA256 {
+			t.Fatalf("image/base %s/%s sha256 aliases an input subject", w.os, w.arch)
+		}
+	}
+	baseCount, imageCount := 0, 0
 	for i := range *m.Entries {
 		e := &(*m.Entries)[i]
 		switch *e.ArtifactKind {
@@ -404,9 +476,16 @@ func assertActualSubjects(t *testing.T, m *manifest) {
 			if e != probe {
 				t.Fatalf("unexpected extra ffprobe subject %s/%s", *e.TargetOS, *e.TargetArch)
 			}
+		case "base":
+			baseCount++
+		case "image":
+			imageCount++
 		default:
 			t.Fatalf("unclaimed kind %q present before its admitted producer exists", *e.ArtifactKind)
 		}
+	}
+	if baseCount != 3 || imageCount != 3 {
+		t.Fatalf("base subjects=%d image subjects=%d, want 3/3", baseCount, imageCount)
 	}
 	if boxset != 8 {
 		t.Fatalf("boxset subjects=%d want 8", boxset)
@@ -630,6 +709,27 @@ func TestPackageProbeRefusals(t *testing.T) {
 		},
 		"forbidden-image-evidence": func(_ map[string]any, entries []any) {
 			entryAt(entries, "ffprobe", "linux", "amd64")["imageEvidenceRef"] = "x-y-z"
+		},
+		"image-input-wrong-kind": func(_ map[string]any, entries []any) {
+			e := entryAt(entries, "image", "linux", "amd64")
+			e["imageInputs"].(map[string]any)["boxsetSha256"] = entryAt(entries, "ffprobe", "linux", "amd64")["sha256"]
+		},
+		"image-input-wrong-target": func(_ map[string]any, entries []any) {
+			e := entryAt(entries, "image", "linux", "amd64")
+			e["imageInputs"].(map[string]any)["boxsetSha256"] = entryAt(entries, "boxset", "linux", "arm64")["sha256"]
+		},
+		"image-input-base-wrong-digest": func(_ map[string]any, entries []any) {
+			e := entryAt(entries, "image", "linux", "amd64")
+			e["imageInputs"].(map[string]any)["baseSha256"] = strings.Repeat("0", 64)
+		},
+		"image-version-mismatch": func(_ map[string]any, entries []any) {
+			entryAt(entries, "image", "linux", "amd64")["version"] = "other"
+		},
+		"image-forbids-static-evidence": func(_ map[string]any, entries []any) {
+			entryAt(entries, "image", "linux", "amd64")["staticEvidenceRef"] = "boxset-linux-amd64-static-v1"
+		},
+		"image-wrong-target-os": func(_ map[string]any, entries []any) {
+			entryAt(entries, "image", "linux", "amd64")["targetOS"] = "windows"
 		},
 		"wrong-schema-version": func(top map[string]any, _ []any) {
 			top["schemaVersion"] = 2
