@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -205,7 +206,8 @@ func TestOpsPendingFormats(t *testing.T) {
 				again, created, werr = queue.ReserveRecovery(ctx, tx, key, time.Now().Unix()+5000)
 				return werr
 			})
-			if err != nil || created || again.Ordinal != a.Ordinal {
+			exhausted := errors.Is(err, queue.ErrRecoveryExhausted)
+			if (err != nil && !exhausted) || created || again.Ordinal != a.Ordinal || exhausted != (a.State == "review" && a.Ordinal >= a.MaxAttempts) {
 				t.Fatalf("reserve after restart = %+v created=%v err=%v, want spent ordinal %d retained", again, created, err, a.Ordinal)
 			}
 		}

@@ -187,8 +187,11 @@ func ReserveRecovery(ctx context.Context, tx *sql.Tx, k RecoveryKey, now int64) 
 	args := recoveryKeyArgs(k)
 	attempt, err := scanRecovery(tx.QueryRowContext(ctx,
 		`SELECT `+recoveryColumns+` FROM client_recovery_attempt WHERE `+recoveryKeyWhere+
-			` AND state IN ('reserved', 'running', 'unknown') ORDER BY ordinal DESC LIMIT 1`, args...))
+			` AND state IN ('reserved', 'running', 'unknown', 'review') ORDER BY ordinal DESC LIMIT 1`, args...))
 	if err == nil {
+		if attempt.State == RecoveryReview && attempt.Ordinal >= RecoveryMaxAttempts {
+			return attempt, false, fmt.Errorf("%w: key spent %d attempts", ErrRecoveryExhausted, attempt.Ordinal)
+		}
 		return attempt, false, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -205,7 +208,7 @@ func ReserveRecovery(ctx context.Context, tx *sql.Tx, k RecoveryKey, now int64) 
 	}
 	var spent int64
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM client_recovery_attempt WHERE `+recoveryKeyWhere, args...).Scan(&spent); err != nil {
+		`SELECT COALESCE(MAX(ordinal), 0) FROM client_recovery_attempt WHERE `+recoveryKeyWhere, args...).Scan(&spent); err != nil {
 		return RecoveryAttempt{}, false, err
 	}
 	if spent >= RecoveryMaxAttempts {
