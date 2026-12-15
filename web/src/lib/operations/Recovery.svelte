@@ -206,6 +206,29 @@
 		{/if}
 		<div><Button onclick={() => void load()}>{m.backups_retry()}</Button></div>
 	{/if}
+	{#if recovery?.bin}
+		<div class="flex flex-col gap-1">
+			<h4 class="text-title text-ink">{m.scoped_recovery_bin_title()}</h4>
+			<p class="text-body text-ink">
+				{m.scoped_recovery_bin_summary({
+					adopted: recovery.bin.adopted,
+					protected: recovery.bin.protected,
+					eligible: recovery.bin.eligible,
+					pressure: recovery.bin.pressureEligible
+				})}
+			</p>
+			{#if recovery.bin.unknownOrigin > 0}
+				<p class="text-body text-ink">
+					{m.scoped_recovery_bin_unknown({ count: recovery.bin.unknownOrigin })}
+				</p>
+			{/if}
+			{#if recovery.bin.unavailableRoots > 0}
+				<p class="text-body text-ink">
+					{m.scoped_recovery_bin_unavailable({ count: recovery.bin.unavailableRoots })}
+				</p>
+			{/if}
+		</div>
+	{/if}
 	{#if horizonPhase === 'ready' && horizon}
 		<div class="flex flex-col gap-1">
 			<h4 class="text-title text-ink">{m.horizon_title()}</h4>

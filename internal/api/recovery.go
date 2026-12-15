@@ -23,6 +23,24 @@ type ScopedRecovery struct {
 	Groups         []RecoveryGroup       `json:"groups,omitempty"`
 	Pending        []RecoveryPendingItem `json:"pending,omitempty"`
 	PendingTotal   int64                 `json:"pendingTotal,omitempty"`
+	Bin            *RecoveryBin          `json:"bin,omitempty"`
+}
+
+// RecoveryBin is the historical-bin adoption summary: adopted entries
+// by purge eligibility against the one durable origin. Protected
+// entries are inside the 24-hour floor no policy may shorten;
+// PressureEligible entries passed that floor but not the normal
+// seven-day retention, so only explicit low-space pressure may purge
+// them; Eligible entries passed normal retention. UnknownOrigin
+// entries have no corroborated dating and are held from destruction,
+// as are adopted entries on unavailable roots. Admin detail only.
+type RecoveryBin struct {
+	Adopted          int64 `json:"adopted" minimum:"0"`
+	Protected        int64 `json:"protected" minimum:"0"`
+	PressureEligible int64 `json:"pressureEligible" minimum:"0"`
+	Eligible         int64 `json:"eligible" minimum:"0"`
+	UnknownOrigin    int64 `json:"unknownOrigin" minimum:"0"`
+	UnavailableRoots int64 `json:"unavailableRoots" minimum:"0"`
 }
 
 // RecoveryPendingItem is one retained piece of accepted pending work:

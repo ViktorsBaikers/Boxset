@@ -8,6 +8,7 @@ import (
 
 	"github.com/ViktorsBaikers/Boxset/internal/api"
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/requests"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
@@ -53,6 +54,7 @@ func (s *Server) ScopedRecovery(ctx context.Context) (api.ScopedRecovery, error)
 	var groups []api.RecoveryGroup
 	var pending []api.RecoveryPendingItem
 	var pendingTotal int64
+	var bin api.RecoveryBin
 	// Registered job kinds decide unknown version/provenance: a pending
 	// row whose kind has no handler in this binary is explicit review,
 	// never silent completion. Read before the main transaction so the
@@ -231,6 +233,34 @@ func (s *Server) ScopedRecovery(ctx context.Context) (api.ScopedRecovery, error)
 			unresolved = true
 			out.ReviewRequired = true
 		}
+		// Historical bin adoption: one durable origin per entry under
+		// the bin owner. Eligibility buckets run from that origin
+		// only — never media time. An adopted entry with no origin
+		// is a dating hold: it blocks overall readiness for review,
+		// and no count here purges anything.
+		nowSeconds := time.Now().UTC().Unix()
+		floorCutoff := nowSeconds - int64(fileplace.BinFloor/time.Second)
+		normalCutoff := nowSeconds - int64(fileplace.BinRetention/time.Second)
+		if err := tx.QueryRowContext(ctx, `SELECT
+			count(*),
+			coalesce(sum(CASE WHEN adopted_at IS NOT NULL AND adopted_at > ? THEN 1 ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN adopted_at IS NOT NULL AND adopted_at <= ? AND adopted_at > ? THEN 1 ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN adopted_at IS NOT NULL AND adopted_at <= ? THEN 1 ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN adopted_at IS NULL THEN 1 ELSE 0 END), 0)
+			FROM fileplace_bin_entry WHERE origin = 'adopted' AND state = 'adopted'`,
+			floorCutoff, floorCutoff, normalCutoff, normalCutoff).Scan(
+			&bin.Adopted, &bin.Protected, &bin.PressureEligible, &bin.Eligible, &bin.UnknownOrigin); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT e.root_id)
+			FROM fileplace_bin_entry e JOIN fileplace_root r ON r.id = e.root_id
+			WHERE e.origin = 'adopted' AND e.state = 'adopted' AND r.state <> 'available'`).Scan(&bin.UnavailableRoots); err != nil {
+			return err
+		}
+		if bin.UnknownOrigin > 0 {
+			unresolved = true
+			out.ReviewRequired = true
+		}
 		return nil
 	})
 	if authErr != nil {
@@ -245,6 +275,7 @@ func (s *Server) ScopedRecovery(ctx context.Context) (api.ScopedRecovery, error)
 		out.Groups = groups
 		out.Pending = pending
 		out.PendingTotal = pendingTotal
+		out.Bin = &bin
 	}
 	return out, nil
 }

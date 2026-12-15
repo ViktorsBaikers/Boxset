@@ -195,3 +195,39 @@ test('capped pending page discloses the full denominator', async () => {
 		.toBeVisible();
 	await expect.element(page.getByText(/Some work still needs checking/)).toBeVisible();
 });
+
+test('adopted bin summary shows retention buckets and holds, with no purge action', async () => {
+	api.scopedRecovery.mockResolvedValue(
+		recovery({
+			overallReady: false,
+			reviewRequired: true,
+			bin: {
+				adopted: 5,
+				protected: 2,
+				pressureEligible: 1,
+				eligible: 1,
+				unknownOrigin: 1,
+				unavailableRoots: 1
+			}
+		})
+	);
+	render(Recovery);
+	await expect.element(page.getByText(/Recycle bin entries kept after a restore/)).toBeVisible();
+	await expect
+		.element(page.getByText(/5 adopted entries are being kept under their recorded start time/))
+		.toBeVisible();
+	await expect
+		.element(page.getByText(/could only be removed early under explicit low-space pressure/))
+		.toBeVisible();
+	await expect
+		.element(
+			page.getByText(/no trustworthy start time yet, so they are kept and never treated as expired/)
+		)
+		.toBeVisible();
+	await expect
+		.element(
+			page.getByText(/bin whose location is currently unavailable, so nothing there can be removed/)
+		)
+		.toBeVisible();
+	expect(page.getByRole('button', { name: /purge|remove now|empty bin/i }).query()).toBeNull();
+});

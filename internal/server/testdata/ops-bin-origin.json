@@ -1,0 +1,13 @@
+{
+  "roots": [
+    {"id": "media", "state": "available"},
+    {"id": "gone", "state": "unavailable"}
+  ],
+  "entries": [
+    {"relativePath": ".boxset-recycle/protected.mkv", "rootID": "media", "adoptedAgeHours": 1},
+    {"relativePath": ".boxset-recycle/pressure.mkv", "rootID": "media", "adoptedAgeHours": 25},
+    {"relativePath": ".boxset-recycle/eligible.mkv", "rootID": "media", "adoptedAgeHours": 192},
+    {"relativePath": ".boxset-recycle/undated.mkv", "rootID": "media", "adoptedAgeHours": null},
+    {"relativePath": ".boxset-recycle/stranded.mkv", "rootID": "gone", "adoptedAgeHours": 2}
+  ]
+}

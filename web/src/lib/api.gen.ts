@@ -7094,6 +7094,20 @@ export interface components {
             revision: number;
             state: string;
         };
+        RecoveryBin: {
+            /** Format: int64 */
+            adopted: number;
+            /** Format: int64 */
+            eligible: number;
+            /** Format: int64 */
+            pressureEligible: number;
+            /** Format: int64 */
+            protected: number;
+            /** Format: int64 */
+            unavailableRoots: number;
+            /** Format: int64 */
+            unknownOrigin: number;
+        };
         RecoveryChoiceBody: {
             checkedIds: number[] | null;
             excludedIds: number[] | null;
@@ -7546,6 +7560,7 @@ export interface components {
             target: components["schemas"]["TargetScope"];
         };
         ScopedRecovery: {
+            bin?: components["schemas"]["RecoveryBin"];
             groups?: components["schemas"]["RecoveryGroup"][] | null;
             overallReady: boolean;
             pending?: components["schemas"]["RecoveryPendingItem"][] | null;
