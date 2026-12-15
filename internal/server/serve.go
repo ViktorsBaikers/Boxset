@@ -16,6 +16,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/fileplace"
 	"github.com/ViktorsBaikers/Boxset/internal/install"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
+	"github.com/ViktorsBaikers/Boxset/internal/logs"
 	"github.com/ViktorsBaikers/Boxset/internal/outbound"
 	"github.com/ViktorsBaikers/Boxset/internal/queue"
 	"github.com/ViktorsBaikers/Boxset/internal/secret"
@@ -85,6 +86,11 @@ type ServeConfig struct {
 
 	// Log opens the installation's retained log and its closing step.
 	Log func(dir string) (*slog.Logger, func() error, error)
+	// LogRing returns the retained-log handler the Log func's logger
+	// retains in. It is read after Log opens the logger, so the command's
+	// closure can capture the handler it builds there. Nil (or a nil
+	// return) leaves the log read recovering.
+	LogRing func() *logs.RingHandler
 	// CrashMonitor starts the runtime crash recorder and returns its stop.
 	CrashMonitor func(dir string) (func(), error)
 	// PublishSnapshot publishes the verified pre-migration snapshot.
@@ -286,7 +292,11 @@ func Start(ctx context.Context, cfg ServeConfig) (*Serving, error) {
 	}
 	s.db = db
 	migrationMs := time.Since(migrationStart).Milliseconds()
-	backend, err := prepareAccess(ctx, db, cfg.DataDir, cfg.EnvSetupToken, log, cfg.SetupHint)
+	var logRing *logs.RingHandler
+	if cfg.LogRing != nil {
+		logRing = cfg.LogRing()
+	}
+	backend, err := prepareAccess(ctx, db, cfg.DataDir, cfg.EnvSetupToken, log, cfg.SetupHint, logRing)
 	if err != nil {
 		return fail("setup_unavailable", err)
 	}
@@ -616,8 +626,8 @@ func openStore(ctx context.Context, layout install.Layout, log *slog.Logger, pub
 
 // prepareAccess arms setup while it is open and reads the facts the status
 // route reports. The setup token itself is never logged.
-func prepareAccess(ctx context.Context, db *store.DB, dir, envToken string, log *slog.Logger, hint string) (Backend, error) {
-	b := Backend{Setup: auth.NewSetup(db, auth.NewHasher(), dir), Log: log}
+func prepareAccess(ctx context.Context, db *store.DB, dir, envToken string, log *slog.Logger, hint string, ring *logs.RingHandler) (Backend, error) {
+	b := Backend{Setup: auth.NewSetup(db, auth.NewHasher(), dir), Log: log, LogRing: ring}
 	start := time.Now()
 	open, err := b.Setup.Arm(ctx, envToken)
 	if err != nil {

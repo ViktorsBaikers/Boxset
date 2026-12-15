@@ -7,7 +7,9 @@
 	import { access } from '../lib/session';
 	import Button from '../lib/ui/Button.svelte';
 	import Updates from '../lib/operations/Updates.svelte';
+	import Logs from '../lib/operations/Logs.svelte';
 	import Backups from '../lib/operations/Backups.svelte';
+	import Recovery from '../lib/operations/Recovery.svelte';
 	import Status from '../lib/ui/Status.svelte';
 	import Home from '../lib/everyday/home.svelte';
 	import Browse from '../lib/onboarding/browse.svelte';
@@ -142,7 +144,9 @@
 			>
 		{/if}
 		<Updates canCheck={Boolean(current.data.session.user)} />
+		<Logs />
 		<Backups canCreate={Boolean(current.data.session.user)} />
+		<Recovery />
 		<Home canManage={(current.data.session.rights ?? []).includes('library:manage')} />
 		<Browse />
 		{#if bypassOnly}

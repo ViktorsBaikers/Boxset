@@ -4,7 +4,7 @@
 import type { QueryClient } from '@tanstack/svelte-query';
 import { resolve } from '$app/paths';
 import { announceProtectedInvalidation, closeProtectedGate } from '../restoration.svelte';
-import type { EventsFrame, EventsIdentity, EventHello } from '../api';
+import type { EventsFrame, EventsIdentity, EventHello, LogEntry } from '../api';
 import { LIVE_REFETCH_WINDOW_MS, RevisionGate } from '../library/live';
 
 type Message =
@@ -30,8 +30,26 @@ const affected: Record<EventsFrame['event'], readonly string[]> = {
 	connections: ['settings-connections'],
 	interop: ['settings-connections'],
 	request: ['requests', 'request'],
-	system: ['access']
+	system: ['access'],
+	log: []
 };
+
+// Live-tail subscribers: a log frame is data for a mounted viewer, not a
+// query invalidation, so confirmed frames reach subscribers directly. A
+// null entry names an identity change or loss: subscribers clear before
+// any new identity paints protected records again.
+const logSubscribers = new Set<(entry: LogEntry | null) => void>();
+
+export function subscribeLogs(fn: (entry: LogEntry | null) => void): () => void {
+	logSubscribers.add(fn);
+	return () => {
+		logSubscribers.delete(fn);
+	};
+}
+
+function notifyLogs(entry: LogEntry | null): void {
+	for (const fn of logSubscribers) fn(entry);
+}
 const protectedKeys = new Set(['access', 'library', 'series', 'requests', 'request']);
 
 let port: MessagePort | undefined;
@@ -120,18 +138,21 @@ function receive(event: MessageEvent): void {
 			// A stale or duplicate committed revision never invalidates again;
 			// arrival order is not commit order.
 			if (frame.event === 'movie' && !revisions.accept(frame.data.collectionRevision)) return;
+			if (frame.event === 'log') notifyLogs(frame.data);
 			invalidate(affected[frame.event]);
 			return;
 		}
 		case 'identity-changed':
 			stale = confirmed ?? stale;
 			confirmed = undefined;
+			notifyLogs(null);
 			reset();
 			return;
 		case 'identity-lost':
 			// Nothing is confirmed any more: this tab confirms again only from a fresh
 			// session response of its own.
 			confirmed = undefined;
+			notifyLogs(null);
 			reset();
 			return;
 	}

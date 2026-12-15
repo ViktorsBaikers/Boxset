@@ -3214,6 +3214,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read one bounded page of retained safe log records */
+        get: operations["getLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read scoped recovery readiness; private groups only for administrators */
+        get: operations["getScopedRecovery"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/restore-preview": {
         parameters: {
             query?: never;
@@ -6017,6 +6051,36 @@ export interface components {
             locales: components["schemas"]["PreferenceLocale"][];
             subject: components["schemas"]["SettingsSubject"];
         };
+        LogEntry: {
+            attrs?: {
+                [key: string]: string;
+            };
+            /** @enum {string} */
+            level: "debug" | "info" | "warn" | "error";
+            message: string;
+            /**
+             * Format: int64
+             * @description Sequence within the retaining handler's boot.
+             */
+            seq: number;
+            /**
+             * Format: date-time
+             * @description When the record was logged, UTC.
+             */
+            time: string;
+        };
+        LogPage: {
+            /** @description Identity of the start that retained these records. */
+            boot: string;
+            entries: components["schemas"]["LogEntry"][] | null;
+            /** @description A retained record could not be projected; the page is partial. */
+            gap: boolean;
+            /**
+             * Format: int64
+             * @description Last appended sequence at the read.
+             */
+            watermark: number;
+        };
         ManagerField: {
             baselineDigest: string;
             /** Format: int64 */
@@ -6936,6 +7000,16 @@ export interface components {
             restoreEpoch: number;
             unknownIds: number[] | null;
         };
+        RecoveryGroup: {
+            /** @enum {string} */
+            blockerKind: "identity" | "selection" | "probe" | "root" | "permission" | "space" | "corrupt" | "incomplete" | "encrypted" | "unsupported" | "non_media";
+            /** Format: int64 */
+            count: number;
+            /** @enum {string} */
+            nextAction: "retry_affected" | "reconciling" | "review";
+            /** @enum {string} */
+            state: "reserved" | "running" | "unknown" | "failed" | "review";
+        };
         RecoveryItem: {
             /** @enum {string} */
             bucket: "checked" | "excluded" | "unknown";
@@ -7338,6 +7412,14 @@ export interface components {
             /** Format: int64 */
             slotId: number;
             target: components["schemas"]["TargetScope"];
+        };
+        ScopedRecovery: {
+            groups?: components["schemas"]["RecoveryGroup"][] | null;
+            overallReady: boolean;
+            readReady: boolean;
+            reviewRequired: boolean;
+            /** @enum {string} */
+            state: "starting" | "recovering" | "ready" | "draining";
         };
         SearchCheckpoint: {
             /** Format: int32 */
@@ -11846,7 +11928,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "text/event-stream": components["schemas"]["EventHello"] | components["schemas"]["EventResync"] | components["schemas"]["EventJob"] | components["schemas"]["EventUsers"] | components["schemas"]["EventSystem"] | components["schemas"]["EventMovie"] | components["schemas"]["EventIndexers"] | components["schemas"]["EventConnections"] | components["schemas"]["EventInterop"] | components["schemas"]["EventRequest"];
+                    "text/event-stream": components["schemas"]["EventHello"] | components["schemas"]["EventResync"] | components["schemas"]["EventJob"] | components["schemas"]["EventUsers"] | components["schemas"]["EventSystem"] | components["schemas"]["EventMovie"] | components["schemas"]["EventIndexers"] | components["schemas"]["EventConnections"] | components["schemas"]["EventInterop"] | components["schemas"]["EventRequest"] | components["schemas"]["LogEntry"];
                 };
             };
             /** @description Unauthorized */
@@ -29034,6 +29116,153 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getLogs: {
+        parameters: {
+            query?: {
+                /** @description Minimum level; all levels when omitted. */
+                level?: "debug" | "info" | "warn" | "error";
+                /** @description Case-insensitive text matched against the message and attribute values. */
+                q?: string;
+                /** @description Latest entries to return; 100 when omitted. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getScopedRecovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopedRecovery"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -89,38 +89,54 @@ func (s *Stream) signal() {
 // watermark of the last frame it did accept.
 func (s *Stream) enqueue(seq int64, next queuedFrame) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.halted || s.draining {
+		s.mu.Unlock()
 		return
 	}
 	// Once a frame has been refused the stream ends at the announced watermark:
 	// a frame accepted after it could only reach the wire behind that watermark.
 	if s.overflowAt != 0 {
+		s.mu.Unlock()
 		return
 	}
 	if len(s.queue) >= queueFrames || s.bytes+len(next.frame) > queueBytes {
 		s.overflowLocked(s.lastQueued)
 		s.signal()
+		s.mu.Unlock()
+		s.resynced()
 		return
 	}
 	s.queue = append(s.queue, next)
 	s.bytes += len(next.frame)
 	s.lastQueued = seq
 	s.signal()
+	s.mu.Unlock()
 }
 
 // overflow records that seq cannot be represented: the stream announces the
 // recovery watermark once its earlier queued frames are delivered, then closes.
 func (s *Stream) overflow(seq int64) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	first := s.overflowAt == 0
 	s.overflowLocked(seq)
 	s.signal()
+	s.mu.Unlock()
+	if first {
+		s.resynced()
+	}
 }
 
 func (s *Stream) overflowLocked(seq int64) {
 	if seq > s.overflowAt {
 		s.overflowAt = seq
+	}
+}
+
+// resynced tells the composition's bounded resync seam once, outside every
+// lock. The default is no hook: the resync frame itself is the contract.
+func (s *Stream) resynced() {
+	if hook := s.hub.cfg.ResyncHook; hook != nil {
+		hook("overflow")
 	}
 }
 

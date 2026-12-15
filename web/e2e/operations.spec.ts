@@ -36,6 +36,21 @@ test('updates panel shows the durable channel state and checks without installin
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test('logs panel filters the retained records and tails without leaking a secret', async ({
+	page
+}) => {
+	if (!origin) throw new Error('BOXSET_OPERATIONS_URL is required');
+	await signIn(page);
+	await expect(page.getByRole('heading', { name: 'Logs' })).toBeVisible();
+	await expect(page.getByLabel('Search logs')).toBeVisible();
+	const search = page.getByPlaceholder('Search messages');
+	await search.fill('zzz-no-such-record');
+	await page.getByRole('button', { name: 'Search logs' }).click();
+	await expect(page.getByText('No log records match this filter yet.')).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Pause tail' })).toBeVisible();
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test('automatic backup schedule panel shows its state and save control', async ({ page }) => {
 	if (!origin) throw new Error('BOXSET_OPERATIONS_URL is required');
 	await signIn(page);
@@ -82,6 +97,20 @@ test('restore preview explains the stopped procedure and offers no live restore'
 	// The isolated "Test restore" control is not a live restore: it runs
 	// against a temporary fixture and never replaces the live database.
 	expect(await page.getByRole('button', { name: 'Restore', exact: true }).count()).toBe(0);
+	const scan = await new AxeBuilder({ page })
+		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
+		.analyze();
+	expect(scan.violations).toEqual([]);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test('restart recovery panel shows truthful readiness and no private counts', async ({ page }) => {
+	if (!origin) throw new Error('BOXSET_OPERATIONS_URL is required');
+	await signIn(page);
+	await expect(page.getByRole('heading', { name: 'Restart recovery' })).toBeVisible();
+	await expect(
+		page.getByText(/Recovered — everything is checked|Some work still needs checking/)
+	).toBeVisible();
 	const scan = await new AxeBuilder({ page })
 		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
 		.analyze();

@@ -46,6 +46,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/interop"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
 	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/logs"
 	"github.com/ViktorsBaikers/Boxset/internal/media"
 	"github.com/ViktorsBaikers/Boxset/internal/metadata"
 	"github.com/ViktorsBaikers/Boxset/internal/naming"
@@ -82,6 +83,10 @@ type Backend struct {
 	// Log receives one structured line per setup decision; it must be a
 	// redacting logger (redact.NewHandler).
 	Log *slog.Logger
+	// LogRing is the retained-log handler the live tail reads and publishes
+	// from. Nil until the composition attaches the ring its logger retains
+	// in: the read then refuses recovering, never an empty page.
+	LogRing *logs.RingHandler
 	// AllowedHosts (BOXSET_ALLOWED_HOSTS) are host names, besides IP literals
 	// and localhost, that may reach setup while it is open.
 	AllowedHosts  []string
@@ -358,6 +363,16 @@ func (s *Server) Attach(b Backend) {
 	}
 	b.Connections = defaultConnections(b, s.connectionsAuthorize())
 	b.Interop = defaultInterop(b, s.connectionsAuthorize())
+	// The live tail publishes its safe entries through the one hub, so it
+	// shares that hub's stream quota, queue bounds and per-frame current
+	// revalidation. A backend without a hub keeps retention and snapshot
+	// reads, and simply has no live tail to publish to.
+	if b.LogRing != nil && b.Hub != nil {
+		hub := b.Hub
+		b.LogRing.SetOnRecord(func(e logs.Entry) {
+			hub.Publish(events.Event{Name: events.NameLog, Payload: apiLogEntry(e)})
+		})
+	}
 	s.backend.Store(&b)
 }
 
@@ -920,6 +935,27 @@ func (s *Server) Status(context.Context) (api.Status, error) {
 		st.ReadyAt = time.Unix(0, ns).UTC().Truncate(time.Second)
 	}
 	return st, nil
+}
+
+// ReadLogs is the retained-log read behind GET /api/v1/system/logs: the
+// guard has required status:read, and this projects the attached ring
+// through the one safe-record owner. Without a ring it refuses recovering,
+// never an empty page presented as success.
+func (s *Server) ReadLogs(_ context.Context, f api.LogFilter) (api.LogPage, error) {
+	b := s.backend.Load()
+	if b == nil || b.LogRing == nil {
+		return api.LogPage{}, api.ErrLogNoService
+	}
+	page := b.LogRing.Read(logs.Filter{MinLevel: f.MinLevel, Query: f.Query, Limit: f.Limit})
+	out := api.LogPage{Boot: page.Boot, Watermark: page.Watermark, Gap: page.Gap}
+	for _, e := range page.Entries {
+		out.Entries = append(out.Entries, apiLogEntry(e))
+	}
+	return out, nil
+}
+
+func apiLogEntry(e logs.Entry) api.LogEntry {
+	return api.LogEntry{Seq: e.Seq, Time: e.Time, Level: e.Level, Message: e.Message, Attrs: e.Attrs}
 }
 
 // Serve accepts connections on l until Shutdown or a listener failure.

@@ -45,6 +45,10 @@ const (
 	NameConnections = "connections"
 	NameInterop     = "interop"
 	NameRequest     = "request"
+	// NameLog is one retained safe log record for the live tail. It rides
+	// this hub so the tail shares the one stream quota, queue and
+	// current-authority revalidation instead of owning a second.
+	NameLog = "log"
 )
 
 // The refusal reasons the operation maps to a status.
@@ -108,7 +112,11 @@ type Config struct {
 	// for a private request frame, run on the stream's own goroutine at the
 	// final write — never under the hub mutex. Nil keeps the typed audience.
 	RequestAudience func(context.Context, auth.CredentialRef, int64) bool
-	Log             func(reason string, kv ...any)
+	// ResyncHook, when bound, is told once per stream overflow resync, with
+	// the fixed reason word. Nil is the no-op default. It runs on the
+	// publisher's goroutine and must never block.
+	ResyncHook func(reason string)
+	Log        func(reason string, kv ...any)
 	// Heartbeat overrides the recorded 15 s idle proof; a test may shorten it.
 	Heartbeat time.Duration
 }
@@ -436,6 +444,8 @@ func rightFor(name string) (string, bool) {
 		return auth.RightProvidersManage, true
 	case NameRequest:
 		return auth.RightRequestsReadOwn, true
+	case NameLog:
+		return auth.RightStatusRead, true
 	case NameSystem:
 		return "", true
 	}

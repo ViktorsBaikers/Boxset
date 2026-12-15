@@ -1359,6 +1359,31 @@ export async function checkUpdate(check: UpdateCheck): Promise<UpdateStatus> {
 	throw failure(result.response, result.error);
 }
 
+export type LogEntry = components['schemas']['LogEntry'];
+export type LogPage = components['schemas']['LogPage'];
+export type LogLevel = LogEntry['level'];
+
+// Reads one bounded page of retained safe log records. The server decides
+// current private-read authority and applies the level/search filter; this
+// call only carries the bounds.
+export async function logList(
+	level?: LogLevel,
+	q?: string,
+	signal?: AbortSignal
+): Promise<LogPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/logs', {
+			params: { query: { level, q, limit: 100 } },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type BackupRecord = components['schemas']['BackupRecord'];
 export type BackupPage = components['schemas']['BackupPage'];
 export type BackupCreated = components['schemas']['Job'];
@@ -1419,6 +1444,22 @@ export async function backupRecovery(signal?: AbortSignal): Promise<BackupRecove
 	let result;
 	try {
 		result = await client.GET('/api/v1/system/backup-recovery', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type ScopedRecovery = components['schemas']['ScopedRecovery'];
+export type RecoveryGroup = components['schemas']['RecoveryGroup'];
+
+// Reads scoped restart readiness. Groups and counts arrive only for an
+// administrator; a member's safe view carries readiness words only.
+export async function scopedRecovery(signal?: AbortSignal): Promise<ScopedRecovery> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/recovery', { signal });
 	} catch {
 		throw new ApiError(0, 'offline');
 	}
@@ -2361,7 +2402,8 @@ export type EventsFrame =
 	| { id: string; event: 'connections'; data: components['schemas']['EventConnections'] }
 	| { id: string; event: 'interop'; data: components['schemas']['EventInterop'] }
 	| { id: string; event: 'request'; data: components['schemas']['EventRequest'] }
-	| { id: string; event: 'system'; data: components['schemas']['EventSystem'] };
+	| { id: string; event: 'system'; data: components['schemas']['EventSystem'] }
+	| { id: string; event: 'log'; data: LogEntry };
 
 // The identity a tab confirms its shared stream with: exactly the values its own
 // session response carries, which the stream's hello repeats.
@@ -2486,6 +2528,17 @@ function frame(event: string, value: unknown): EventsFrame | undefined {
 			if (typeof request?.requestId !== 'number' || typeof request.revision !== 'number')
 				return undefined;
 			return { id: '', event: 'request', data: request };
+		}
+		case 'log': {
+			const entry = value as LogEntry | undefined;
+			if (
+				typeof entry?.seq !== 'number' ||
+				typeof entry?.level !== 'string' ||
+				typeof entry?.message !== 'string' ||
+				typeof entry?.time !== 'string'
+			)
+				return undefined;
+			return { id: '', event: 'log', data: entry };
 		}
 	}
 	return undefined;

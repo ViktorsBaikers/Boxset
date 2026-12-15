@@ -449,6 +449,7 @@ func serve(stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var logRing *logs.RingHandler
 	cfg := server.ServeConfig{
 		DataDir:         dir,
 		Port:            port,
@@ -459,7 +460,8 @@ func serve(stderr io.Writer) int {
 		EnvSetupToken:   envToken,
 		Version:         version(),
 		SetupHint:       setupHint(),
-		Log:             serveLog(stderr),
+		Log:             serveLog(stderr, func(ring *logs.RingHandler) { logRing = ring }),
+		LogRing:         func() *logs.RingHandler { return logRing },
 		CrashMonitor:    startCrashMonitor,
 		PublishSnapshot: publishSnapshot,
 		ResumeRestore:   resumeRestore,
@@ -495,13 +497,15 @@ func serve(stderr io.Writer) int {
 // serveLog opens the installation's retained log: the rotating file under the
 // data directory, beside stderr. Neither file ever holds more than its cap, so
 // a log flood costs a fixed amount of disk and never blocks the drain.
-func serveLog(stderr io.Writer) func(dir string) (*slog.Logger, func() error, error) {
+func serveLog(stderr io.Writer, capture func(*logs.RingHandler)) func(dir string) (*slog.Logger, func() error, error) {
 	return func(dir string) (*slog.Logger, func() error, error) {
 		rotating, err := logs.Open(dir)
 		if err != nil {
 			return nil, nil, err
 		}
-		log := slog.New(redact.NewHandler(logs.NewRingHandler(slog.NewTextHandler(logSink{file: rotating, console: stderr}, nil))))
+		ring := logs.NewRingHandler(slog.NewTextHandler(logSink{file: rotating, console: stderr}, nil))
+		capture(ring)
+		log := slog.New(redact.NewHandler(ring))
 		return log, func() error {
 			if err := rotating.Close(); err != nil {
 				say(stderr, "boxset: log_close_failed\n")

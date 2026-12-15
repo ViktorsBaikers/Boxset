@@ -199,7 +199,7 @@ func New(mux *http.ServeMux, svc Service) (huma.API, []Route) {
 func registerEvents(a huma.API) {
 	registry := a.OpenAPI().Components.Schemas
 	refs := make([]*huma.Schema, 0, 6)
-	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}, EventIndexers{}, EventConnections{}, EventInterop{}, EventRequest{}} {
+	for _, payload := range []any{events.EventHello{}, events.EventResync{}, EventJob{}, EventUsers{}, EventSystem{}, EventMovie{}, EventIndexers{}, EventConnections{}, EventInterop{}, EventRequest{}, LogEntry{}} {
 		refs = append(refs, registry.Schema(reflect.TypeOf(payload), true, ""))
 	}
 	op := a.OpenAPI().Paths[Prefix+"/events"].Get
@@ -309,6 +309,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, backupOperations(h)...)
 	ops = append(ops, backupScheduleOperations(h)...)
 	ops = append(ops, backupRecoveryOperations(h)...)
+	ops = append(ops, scopedRecoveryOperations(h)...)
 	ops = append(ops, restorePreviewOperations(h)...)
 	ops = append(ops, requestOperations(h)...)
 	ops = append(ops, householdModuleOperations(h)...)
@@ -336,6 +337,7 @@ func (h *handlers) operations() []operation {
 	ops = append(ops, discoverOperations(h)...)
 	ops = append(ops, outcomeOperations(h)...)
 	ops = append(ops, healthOperations(h)...)
+	ops = append(ops, logOperations(h)...)
 	return ops
 }
 

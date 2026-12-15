@@ -770,6 +770,9 @@ var expected = map[string]struct {
 	"GET /api/v1/system/updates": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"GET /api/v1/system/logs": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
+		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"POST /api/v1/system/updates/check": {ClassPrincipal, auth.RightProvidersManage, "200", map[string][]string{
 		"400": {"body_invalid", "secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden", "cross_origin_denied"}, "409": {"revision_conflict", "idempotency_conflict"}, "410": {"request_retired"}, "413": {"body_too_large"}, "422": {"validation_failed"}, "429": {"update_busy"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
@@ -789,6 +792,9 @@ var expected = map[string]struct {
 		"401": {"unauthenticated", "credential_invalid"}, "403": {"cross_origin_denied", "forbidden"}, "409": {"revision_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"GET /api/v1/system/backup-recovery": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
+	"GET /api/v1/system/recovery": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
 		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
 	"GET /api/v1/system/restore-preview": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{

@@ -899,6 +899,39 @@ func TestEventPayloadsMatchOpenAPI(t *testing.T) {
 	validate(t, doc, "EventSystem", system.data)
 }
 
+// TestEventLogFrame proves one retained safe record rides the one hub as a
+// log frame under the status:read right, and validates against the
+// generated LogEntry component the snapshot operation also serves.
+func TestEventLogFrame(t *testing.T) {
+	doc := openAPIDocument(t)
+	w := newWorld(t, options{})
+	stream := w.open("admin", "")
+	defer stream.close()
+	if _, err := stream.read(); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	payload := api.LogEntry{
+		Seq: 7, Time: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+		Level: "warn", Message: "tail me", Attrs: map[string]string{"reason": "job_done"},
+	}
+	w.hub.Publish(events.Event{Name: events.NameLog, Payload: payload})
+	frame, err := stream.read()
+	if err != nil {
+		t.Fatalf("log frame: %v", err)
+	}
+	if frame.event != "log" {
+		t.Fatalf("frame event = %q, want log", frame.event)
+	}
+	var got api.LogEntry
+	if err := json.Unmarshal(frame.data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Seq != 7 || got.Message != "tail me" || got.Level != "warn" || got.Attrs["reason"] != "job_done" {
+		t.Fatalf("log frame = %+v, want the published entry", got)
+	}
+	validate(t, doc, "LogEntry", frame.data)
+}
+
 // TestEventUnrepresentable proves an oversized or unencodable event consumes its
 // sequence, raises the replay bound and closes the stream with resync{overflow}:
 // none of its bytes reach the ring, a queue or the wire.

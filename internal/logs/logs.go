@@ -6,12 +6,15 @@ package logs
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ViktorsBaikers/Boxset/internal/bounded"
@@ -26,13 +29,30 @@ const (
 )
 
 // RingHandler keeps the server's log in memory as well as writing it on: every
-// record it receives is formatted into a per-record buffer, retained in a ring
-// capped by bounded.LogRingCap and bounded.LogRingAge, and forwarded unchanged.
-// Nothing reads the ring yet, and nothing but a redactor may wrap it: what it
-// retains is what it was given.
+// record it receives is formatted as one JSON line into a per-record buffer,
+// retained in a ring capped by bounded.LogRingCap and bounded.LogRingAge,
+// sequenced in this handler's boot, and forwarded unchanged. Nothing but a
+// redactor may wrap it: what it retains is what it was given.
 type RingHandler struct {
 	next slog.Handler
 	ring *bounded.Ring
+	st   *ringState
+}
+
+// ringState is shared by every WithAttrs/WithGroup copy of one handler: the
+// boot identity, the appended-record sequence and the live-tail publisher.
+type ringState struct {
+	seq  atomic.Int64
+	boot string
+
+	mu       sync.RWMutex
+	onRecord func(Entry)
+}
+
+func (s *ringState) publish() func(Entry) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.onRecord
 }
 
 // NewRingHandler wraps next with the log ring the server retains.
@@ -41,7 +61,34 @@ func NewRingHandler(next slog.Handler) *RingHandler { return newRingHandler(next
 // newRingHandler builds the same handler on an injected clock, so a case can
 // reach the age cap without waiting it out.
 func newRingHandler(next slog.Handler, now func() time.Time) *RingHandler {
-	return &RingHandler{next: next, ring: bounded.NewRingAt(bounded.LogRingCap, bounded.LogRingAge, now)}
+	return &RingHandler{
+		next: next,
+		ring: bounded.NewRingAt(bounded.LogRingCap, bounded.LogRingAge, now),
+		st:   &ringState{boot: newBoot()},
+	}
+}
+
+// newBoot mints one handler instance's identity: a mismatch against a
+// client's snapshot boot means the records were retained by another start.
+func newBoot() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%x", time.Now().UnixNano())
+}
+
+// Boot is the identity of the start whose records this handler retains.
+func (h *RingHandler) Boot() string { return h.st.boot }
+
+// SetOnRecord binds the live-tail publisher. It is set once by the
+// composition before the handler serves; nil keeps records retained-only.
+// The callback runs on the logging goroutine after retention and must
+// never block: the one stream hub's publish is that contract.
+func (h *RingHandler) SetOnRecord(fn func(Entry)) {
+	h.st.mu.Lock()
+	defer h.st.mu.Unlock()
+	h.st.onRecord = fn
 }
 
 // Ring is the ring the handler retains records in.
@@ -52,21 +99,27 @@ func (h *RingHandler) Enabled(ctx context.Context, level slog.Level) bool {
 	return h.next.Enabled(ctx, level)
 }
 
-// Handle retains r, then forwards it unchanged. A capped buffer never refuses a
-// write, so the wrapped handler's error is the only one there is to report.
+// Handle sequences and retains r as JSON, publishes its safe projection to
+// the live tail when one is bound, then forwards it unchanged. A capped
+// buffer never refuses a write, so the wrapped handler's error is the only
+// one there is to report.
 func (h *RingHandler) Handle(ctx context.Context, r slog.Record) error {
+	seq := h.st.seq.Add(1)
 	buf := cappedBuffer{max: bounded.LogRingCap}
-	_ = slog.NewTextHandler(&buf, nil).Handle(ctx, r)
+	_ = slog.NewJSONHandler(&buf, nil).Handle(ctx, r)
 	h.ring.Append(buf.data)
+	if fn := h.st.publish(); fn != nil {
+		fn(entryFromRecord(seq, r))
+	}
 	return h.next.Handle(ctx, r)
 }
 
 func (h *RingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &RingHandler{next: h.next.WithAttrs(attrs), ring: h.ring}
+	return &RingHandler{next: h.next.WithAttrs(attrs), ring: h.ring, st: h.st}
 }
 
 func (h *RingHandler) WithGroup(name string) slog.Handler {
-	return &RingHandler{next: h.next.WithGroup(name), ring: h.ring}
+	return &RingHandler{next: h.next.WithGroup(name), ring: h.ring, st: h.st}
 }
 
 // cappedBuffer collects at most max bytes of one formatted record and drops the

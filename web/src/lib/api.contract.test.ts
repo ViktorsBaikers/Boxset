@@ -41,6 +41,8 @@ import type {
 	removeMembership,
 	updateStatus,
 	checkUpdate,
+	LogEntry,
+	LogPage,
 	assignVersions,
 	catalogue,
 	UpdateStatus,
@@ -50,7 +52,9 @@ import type {
 	reportSymptom,
 	BackupScheduleSettings,
 	BackupScheduleSave,
-	RestorePreview
+	RestorePreview,
+	ScopedRecovery,
+	RecoveryGroup
 } from './api';
 
 type Equals<A, B> =
@@ -271,6 +275,15 @@ export const updatesContract: [
 	Equals<Schemas['Problem']['currentRevision'], number | undefined>
 ] = [true, true, true, true, true, true, true, true, true, true, true];
 
+// The log surface resolves through the same helpers: one safe entry is both
+// the snapshot row and the live-tail frame payload.
+export const logsContract: [
+	Equals<LogPage, Schemas['LogPage']>,
+	Equals<LogEntry, Schemas['LogEntry']>,
+	Equals<Schemas['LogEntry']['level'], 'debug' | 'info' | 'warn' | 'error'>,
+	Equals<Schemas['LogEntry']['seq'], number>
+] = [true, true, true, true];
+
 // The onboarding adoption surface resolves through the same helpers: the
 // catalogue preview and the verified assignment verdicts are generated
 // types, and only an assigned verdict carries a receipt.
@@ -320,3 +333,28 @@ export const restorePreviewContract: [
 	>,
 	Equals<RestorePreview['id'], string | undefined>
 ] = [true, true, true];
+
+// The scoped recovery surface resolves through the same helper: the
+// closed readiness unions come from the generated document, and groups
+// stay optional so a member's safe view can omit them entirely.
+export const scopedRecoveryContract: [
+	Equals<ScopedRecovery, Schemas['ScopedRecovery']>,
+	Equals<ScopedRecovery['state'], 'starting' | 'recovering' | 'ready' | 'draining'>,
+	Equals<ScopedRecovery['groups'], RecoveryGroup[] | null | undefined>,
+	Equals<
+		RecoveryGroup['blockerKind'],
+		| 'identity'
+		| 'selection'
+		| 'probe'
+		| 'root'
+		| 'permission'
+		| 'space'
+		| 'corrupt'
+		| 'incomplete'
+		| 'encrypted'
+		| 'unsupported'
+		| 'non_media'
+	>,
+	Equals<RecoveryGroup['state'], 'reserved' | 'running' | 'unknown' | 'failed' | 'review'>,
+	Equals<RecoveryGroup['nextAction'], 'retry_affected' | 'reconciling' | 'review'>
+] = [true, true, true, true, true, true];
