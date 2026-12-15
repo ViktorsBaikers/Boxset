@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
 	"regexp"
 	"strconv"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
 	"github.com/ViktorsBaikers/Boxset/internal/install"
 	"github.com/ViktorsBaikers/Boxset/internal/jobs"
+	"github.com/ViktorsBaikers/Boxset/internal/secret"
 	"github.com/ViktorsBaikers/Boxset/internal/store"
 	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
@@ -85,6 +87,76 @@ func (s *Server) ListBackups(ctx context.Context, query api.BackupQuery) (api.Ba
 		page.NextCursor = page.Items[len(page.Items)-1].ID
 	}
 	return page, nil
+}
+
+// BackupRecovery is the getBackupRecovery service: current private-read
+// authority first, then a read-only classification of every key the
+// database's records name. It verifies key files through the secret owner
+// and writes nothing — a GET never mints a replacement key, because a new
+// key cannot decrypt old ciphertext. KeyIncluded stays false: key
+// recovery is the stopped local command, never an HTTP path.
+func (s *Server) BackupRecovery(ctx context.Context) (api.BackupRecovery, error) {
+	b, err := s.backupBackend()
+	if err != nil {
+		return api.BackupRecovery{}, err
+	}
+	actor, ok := auth.ActorFrom(ctx)
+	if !ok {
+		return api.BackupRecovery{}, api.ErrBackupForbidden
+	}
+	authErr := b.DB.Read(ctx, func(tx *sql.Tx) error {
+		p, err := actor.Recheck(ctx, storedb.New(tx), auth.RightStatusRead, time.Now().UTC(), s)
+		if err != nil {
+			return err
+		}
+		if !privateReadEligible(actor, p) {
+			return api.ErrBackupForbidden
+		}
+		return nil
+	})
+	if authErr != nil {
+		if errors.Is(authErr, auth.ErrForbidden) || errors.Is(authErr, api.ErrBackupForbidden) ||
+			errors.Is(authErr, auth.ErrSessionInvalid) {
+			return api.BackupRecovery{}, api.ErrBackupForbidden
+		}
+		return api.BackupRecovery{}, authErr
+	}
+	out := api.BackupRecovery{
+		KeyState:         "unknown",
+		DatabaseIncluded: true,
+		Guidance:         "none",
+	}
+	keys := secret.New(b.DB, b.DataDir)
+	ids, err := keys.RecordedKeyIDs(ctx)
+	if err != nil {
+		return api.BackupRecovery{}, err
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	out.KeyState = "available"
+	out.Guidance = "create_include_key_bundle"
+	for _, id := range ids {
+		key, err := keys.ReadKey(id)
+		if err == nil {
+			for i := range key {
+				key[i] = 0
+			}
+			continue
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			if out.KeyState == "available" {
+				out.KeyState = "missing"
+				out.Guidance = "key_import"
+				out.ReasonCode = "key_missing"
+			}
+			continue
+		}
+		out.KeyState = "mismatch"
+		out.Guidance = "secret_reenter"
+		out.ReasonCode = "key_mismatch"
+	}
+	return out, nil
 }
 
 // CreateBackup is the createBackup service: a current system:recover Admin

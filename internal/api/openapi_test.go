@@ -785,6 +785,9 @@ var expected = map[string]struct {
 	"PUT /api/v1/system/backup-schedule": {ClassPrincipal, auth.RightSystemRecover, "200", map[string][]string{
 		"401": {"unauthenticated", "credential_invalid"}, "403": {"cross_origin_denied", "forbidden"}, "409": {"revision_conflict"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
 	}},
+	"GET /api/v1/system/backup-recovery": {ClassPrincipal, auth.RightStatusRead, "200", map[string][]string{
+		"401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"}, "422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},
+	}},
 	"GET /api/v1/calendar": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"secret_in_url"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"422": {"validation_failed"}, "500": {"internal_error"}, "503": {"draining", "recovering"},

@@ -1396,6 +1396,21 @@ export async function createBackup(): Promise<BackupCreated> {
 	throw failure(result.response, result.error);
 }
 
+export type BackupRecovery = components['schemas']['BackupRecovery'];
+
+// Reads encryption-key recovery guidance only. No key material travels
+// over HTTP in either direction; recovery is the stopped local command.
+export async function backupRecovery(signal?: AbortSignal): Promise<BackupRecovery> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/backup-recovery', { signal });
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type BackupScheduleSettings = components['schemas']['BackupScheduleSettings'];
 export type BackupScheduleSave = components['schemas']['BackupScheduleSave'];
 

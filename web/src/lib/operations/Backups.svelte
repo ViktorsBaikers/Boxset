@@ -4,6 +4,7 @@
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
 	import BackupSchedule from './BackupSchedule.svelte';
+	import BackupRecovery from './BackupRecovery.svelte';
 
 	let { canCreate }: { canCreate: boolean } = $props();
 	let items = $state<BackupRecord[]>([]);
@@ -156,5 +157,6 @@
 			{/each}
 		</ul>
 	{/if}
+	<BackupRecovery />
 	<BackupSchedule />
 </section>

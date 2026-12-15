@@ -3025,6 +3025,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/backup-recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read encryption-key recovery guidance; never carries key material */
+        get: operations["getBackupRecovery"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/backup-schedule": {
         parameters: {
             query?: never;
@@ -3643,6 +3660,16 @@ export interface components {
             state: "ready" | "review";
             /** @enum {string} */
             validation: "unknown" | "valid" | "invalid";
+        };
+        BackupRecovery: {
+            databaseIncluded: boolean;
+            /** @enum {string} */
+            guidance: "none" | "key_import" | "secret_reenter" | "create_include_key_bundle";
+            keyIncluded: boolean;
+            /** @enum {string} */
+            keyState: "unknown" | "available" | "missing" | "mismatch";
+            mediaIncluded: boolean;
+            reasonCode?: string;
         };
         BackupScheduleSave: {
             enabled: boolean;
@@ -27995,6 +28022,72 @@ export interface operations {
             };
             /** @description Too Many Requests */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getBackupRecovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupRecovery"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -14,11 +14,14 @@
 	import ImportRecovery from '../../lib/onboarding/import-recovery.svelte';
 	import Household from '../../lib/onboarding/household.svelte';
 	import Problem from '../../lib/onboarding/problem.svelte';
+	import Restore from '../../lib/onboarding/restore.svelte';
 	import { canPaintRequests, requestsQueryKey } from '../../lib/requests/cache';
 	import {
 		ApiError,
 		assignVersions,
 		catalogue,
+		chooseHouseholdRecovery,
+		getHouseholdRecovery,
 		createRequest,
 		identifySymptom,
 		joinRequest,
@@ -35,6 +38,7 @@
 		type AssignmentCandidate,
 		type AssignmentOutcome,
 		type RequestBody,
+		type RecoveryChoiceBody,
 		type Symptom
 	} from '../../lib/api';
 	import Progress from '../../lib/onboarding/progress.svelte';
@@ -301,6 +305,52 @@
 		},
 		onError: (error) => void problemFailed(error)
 	}));
+	// Restart and historical scope: the original household-recovery
+	// read, gated on the system:recover right in the fresh session
+	// before anything paints. An ordinary restart shows the current
+	// scope with no choice offered; only a historical epoch enables
+	// the dated choice, and choosing resumes nothing. A stale-epoch
+	// conflict refetches the current scope instead of replaying.
+	const canRecover = $derived((current.data?.rights ?? []).includes('system:recover'));
+	const restoreQuery = createQuery(() => ({
+		queryKey: ['onboarding-restore-scope'],
+		queryFn: ({ signal }) => getHouseholdRecovery(signal),
+		enabled: canRecover,
+		networkMode: 'always',
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	}));
+	const restoreDenied = $derived(
+		current.data !== undefined &&
+			(!canRecover ||
+				(restoreQuery.isError &&
+					restoreQuery.error instanceof ApiError &&
+					(restoreQuery.error.status === 401 || restoreQuery.error.status === 403)))
+	);
+	const restoreUnavailable = $derived(restoreQuery.isError && !restoreDenied);
+	let restoreError = $state('');
+	let restoreSaved = $state(false);
+	const restoreChoice = createMutation(() => ({
+		mutationFn: (body: RecoveryChoiceBody) => chooseHouseholdRecovery(body),
+		retry: false,
+		onSuccess: (data) => {
+			restoreError = '';
+			restoreSaved = true;
+			queryClient.setQueryData(['onboarding-restore-scope'], data);
+		},
+		onError: async (error) => {
+			restoreSaved = false;
+			if (error instanceof ApiError && error.status === 409) {
+				restoreError = m.household_recovery_conflict();
+				await queryClient.invalidateQueries({ queryKey: ['onboarding-restore-scope'] });
+			} else if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+				restoreError = m.household_recovery_denied();
+			} else {
+				restoreError = m.household_recovery_failed();
+			}
+		}
+	}));
 	const route = createQuery(() => ({
 		...(routeScope && foldersRootId
 			? onboardingRouteOptions(routeScope, foldersRootId)
@@ -437,5 +487,15 @@
 		onResolve={(symptom: Symptom) => problemResolve.mutate(symptom)}
 		onReopen={(symptom: Symptom) => problemReopen.mutate(symptom)}
 		onIdentify={(symptom: Symptom, fileId: number) => problemIdentify.mutate({ symptom, fileId })}
+	/>
+	<Restore
+		scope={canRecover ? (restoreQuery.data ?? null) : null}
+		denied={restoreDenied}
+		unavailable={restoreUnavailable}
+		busy={restoreChoice.isPending}
+		saved={restoreSaved}
+		formError={restoreError}
+		onChoose={(body: RecoveryChoiceBody) => restoreChoice.mutate(body)}
+		onRetry={() => void restoreQuery.refetch()}
 	/>
 {/if}

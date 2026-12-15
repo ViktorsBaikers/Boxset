@@ -49,3 +49,23 @@ test('automatic backup schedule panel shows its state and save control', async (
 	expect(scan.violations).toEqual([]);
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test('key recovery guidance shows stopped commands and no key download or secret form', async ({
+	page
+}) => {
+	if (!origin) throw new Error('BOXSET_OPERATIONS_URL is required');
+	await signIn(page);
+	await expect(page.getByRole('heading', { name: 'Encryption key recovery' })).toBeVisible();
+	await expect(
+		page.getByText(/database backup alone cannot open encrypted credentials/)
+	).toBeVisible();
+	// Guidance only: the key never travels over HTTP, so there is no
+	// download control and no form asking for key material.
+	expect(await page.getByRole('button', { name: /download/i }).count()).toBe(0);
+	expect(await page.locator('input[type="password"]').count()).toBe(0);
+	const scan = await new AxeBuilder({ page })
+		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
+		.analyze();
+	expect(scan.violations).toEqual([]);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
