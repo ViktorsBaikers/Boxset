@@ -13,7 +13,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ViktorsBaikers/Boxset/internal/api"
+	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/events"
+	"github.com/ViktorsBaikers/Boxset/internal/install"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
+	"github.com/ViktorsBaikers/Boxset/internal/logs"
+	"github.com/ViktorsBaikers/Boxset/internal/metadata"
+	"github.com/ViktorsBaikers/Boxset/internal/outbound"
+	"github.com/ViktorsBaikers/Boxset/internal/redact"
+	"github.com/ViktorsBaikers/Boxset/internal/secret"
+	"github.com/ViktorsBaikers/Boxset/internal/store"
+	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -33,18 +46,6 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
-
-	"github.com/ViktorsBaikers/Boxset/internal/api"
-	"github.com/ViktorsBaikers/Boxset/internal/auth"
-	"github.com/ViktorsBaikers/Boxset/internal/events"
-	"github.com/ViktorsBaikers/Boxset/internal/install"
-	"github.com/ViktorsBaikers/Boxset/internal/library"
-	"github.com/ViktorsBaikers/Boxset/internal/metadata"
-	"github.com/ViktorsBaikers/Boxset/internal/outbound"
-	"github.com/ViktorsBaikers/Boxset/internal/redact"
-	"github.com/ViktorsBaikers/Boxset/internal/secret"
-	"github.com/ViktorsBaikers/Boxset/internal/store"
-	storedb "github.com/ViktorsBaikers/Boxset/internal/store/db"
 )
 
 const fixtureEnvironment = "BOXSET_SESSION_FIXTURE_CONTRACT"
@@ -2343,12 +2344,35 @@ func newBrowserStreamInstallation(t *testing.T, base, firstAdmin string, account
 	if err != nil {
 		t.Fatal(err)
 	}
+	ringHandler := logs.NewRingHandler(redact.NewHandler(slog.NewJSONHandler(io.Discard, nil)))
 	s.Attach(Backend{
 		Setup:         setup,
 		Sessions:      effects.Sessions,
+		Keys:          effects.Keys,
+		Log:           slog.New(ringHandler),
+		LogRing:       ringHandler,
 		Hub:           effects.Hub,
 		Jobs:          effects.Jobs,
 		DB:            db,
+		DataDir:       dir,
+		Library:       effects.Library,
+		Metadata:      effects.Metadata,
+		Posters:       effects.Posters,
+		Artwork:       effects.Artwork,
+		Refresh:       effects.Refresh,
+		Indexer:       effects.Indexer,
+		Grab:          effects.Grab,
+		GrabDrivers:   effects.Drivers,
+		Clients:       effects.Clients,
+		Secrets:       effects.Secrets,
+		Queue:         effects.Queue,
+		Roots:         effects.Roots,
+		Placer:        effects.Placer,
+		Decision:      effects.Decision,
+		Files:         effects.Files,
+		Interop:       effects.Interop,
+		Outbound:      effects.Outbound,
+		Metrics:       effects.Metrics,
 		SchemaVersion: 4,
 		RestoreEpoch:  1,
 		Version:       "test",
@@ -2406,9 +2430,31 @@ func newBrowserStreamInstallation(t *testing.T, base, firstAdmin string, account
 		next.Attach(Backend{
 			Setup:         setup,
 			Sessions:      restarted.Sessions,
+			Keys:          restarted.Keys,
+			Log:           slog.New(ringHandler),
+			LogRing:       ringHandler,
 			Hub:           restarted.Hub,
 			Jobs:          restarted.Jobs,
 			DB:            db,
+			DataDir:       dir,
+			Library:       restarted.Library,
+			Metadata:      restarted.Metadata,
+			Posters:       restarted.Posters,
+			Artwork:       restarted.Artwork,
+			Refresh:       restarted.Refresh,
+			Indexer:       restarted.Indexer,
+			Grab:          restarted.Grab,
+			GrabDrivers:   restarted.Drivers,
+			Clients:       restarted.Clients,
+			Secrets:       restarted.Secrets,
+			Queue:         restarted.Queue,
+			Roots:         restarted.Roots,
+			Placer:        restarted.Placer,
+			Decision:      restarted.Decision,
+			Files:         restarted.Files,
+			Interop:       restarted.Interop,
+			Outbound:      restarted.Outbound,
+			Metrics:       restarted.Metrics,
 			SchemaVersion: 4,
 			RestoreEpoch:  1,
 			Version:       "test",

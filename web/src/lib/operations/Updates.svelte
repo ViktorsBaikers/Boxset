@@ -131,9 +131,19 @@
 	{:else if phase === 'denied'}
 		<Status tone="fault">{m.updates_denied()}</Status>
 	{:else if phase === 'offline'}
+		{#if current}
+			<p class="wrap-anywhere text-body text-ink-muted">
+				{m.updates_current_version({ version: current.currentVersion })}
+			</p>
+		{/if}
 		<Status tone="fault">{m.updates_offline()}</Status>
 		<Button onclick={() => void load(channel)}>{m.updates_retry()}</Button>
 	{:else if phase === 'error'}
+		{#if current}
+			<p class="wrap-anywhere text-body text-ink-muted">
+				{m.updates_current_version({ version: current.currentVersion })}
+			</p>
+		{/if}
 		<Status tone="fault">{m.updates_error()}</Status>
 		<Button onclick={() => void load(channel)}>{m.updates_retry()}</Button>
 	{:else if current}

@@ -81,8 +81,9 @@ test('key recovery guidance shows stopped commands and no key download or secret
 	).toBeVisible();
 	// Guidance only: the key never travels over HTTP, so there is no
 	// download control and no form asking for key material.
-	expect(await page.getByRole('button', { name: /download/i }).count()).toBe(0);
-	expect(await page.locator('input[type="password"]').count()).toBe(0);
+	const keyRecovery = page.getByRole('region', { name: 'Encryption key recovery' });
+	expect(await keyRecovery.getByRole('button', { name: /download/i }).count()).toBe(0);
+	expect(await keyRecovery.locator('input[type="password"]').count()).toBe(0);
 	const scan = await new AxeBuilder({ page })
 		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
 		.analyze();
