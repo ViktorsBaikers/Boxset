@@ -49,7 +49,8 @@ import type {
 	listSymptoms,
 	reportSymptom,
 	BackupScheduleSettings,
-	BackupScheduleSave
+	BackupScheduleSave,
+	RestorePreview
 } from './api';
 
 type Equals<A, B> =
@@ -308,3 +309,14 @@ export const backupScheduleContract: [
 	Equals<Schemas['BackupScheduleSave']['rule'], 'interval' | 'daily'>,
 	Equals<Schemas['BackupScheduleSettings']['revision'], number>
 ] = [true, true, true, true, true, true];
+
+// The restore preview surface resolves through the same helper: the closed
+// preview state union comes from the generated document.
+export const restorePreviewContract: [
+	Equals<RestorePreview, Schemas['RestorePreview']>,
+	Equals<
+		RestorePreview['state'],
+		'valid' | 'invalid' | 'missing' | 'key_required' | 'platform_unsupported' | 'recovery_required'
+	>,
+	Equals<RestorePreview['id'], string | undefined>
+] = [true, true, true];

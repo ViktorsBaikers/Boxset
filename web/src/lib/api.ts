@@ -1411,6 +1411,27 @@ export async function backupRecovery(signal?: AbortSignal): Promise<BackupRecove
 	throw failure(result.response, result.error);
 }
 
+export type RestorePreview = components['schemas']['RestorePreview'];
+
+// Previews one candidate copy for the stopped restore. The preview writes
+// nothing here either: restoring stays the stopped local command.
+export async function restorePreview(
+	token?: string,
+	signal?: AbortSignal
+): Promise<RestorePreview> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/system/restore-preview', {
+			params: { query: token ? { backup: token } : {} },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export type BackupScheduleSettings = components['schemas']['BackupScheduleSettings'];
 export type BackupScheduleSave = components['schemas']['BackupScheduleSave'];
 
@@ -3603,6 +3624,29 @@ export async function healthObservations(
 	let result;
 	try {
 		result = await client.GET('/api/v1/health/observations', {
+			params: { query: { limit, ...(cursor ? { cursor } : {}) } },
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export type OnboardingHealthPage = components['schemas']['HealthPage'];
+
+/** Read current attributable health for setup step seven. The page
+ * carries its delivery subject; callers must not paint it for
+ * another subject. Effect-free: no check, probe or correction. */
+export async function onboardingHealth(
+	limit = 50,
+	cursor?: string,
+	signal?: AbortSignal
+): Promise<OnboardingHealthPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/onboarding/health', {
 			params: { query: { limit, ...(cursor ? { cursor } : {}) } },
 			signal
 		});

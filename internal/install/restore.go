@@ -285,6 +285,128 @@ func (l Layout) Journal() string { return filepath.Join(l.Dir, "restore.journal"
 func (l Layout) SourceCopyWorking() string { return filepath.Join(l.Dir, ".source-copy-working.db") }
 func (l Layout) SourceCopyFinal() string   { return filepath.Join(l.Dir, ".source-copy-final.db") }
 
+// Restore preview states. A preview only classifies; it never stages,
+// replaces, pins or resumes anything.
+const (
+	RestorePreviewValid               = "valid"
+	RestorePreviewInvalid             = "invalid"
+	RestorePreviewMissing             = "missing"
+	RestorePreviewKeyRequired         = "key_required"
+	RestorePreviewPlatformUnsupported = "platform_unsupported"
+	RestorePreviewRecoveryRequired    = "recovery_required"
+)
+
+// RestorePreview is the read-only classification of one candidate copy for
+// the stopped restore. Identity fields stay empty until the copy itself was
+// inspected, so a missing or refused candidate never borrows the live
+// database's facts.
+type RestorePreview struct {
+	State         string
+	Token         string
+	Class         string
+	SHA256        string
+	SizeBytes     int64
+	SchemaVersion int64
+	Validation    string
+	ReasonCode    string
+}
+
+// PreviewRestore classifies token for a stopped restore without writing:
+// no pin, no staging, no journal change. keyAvailable reports whether a
+// recorded key id is present and matching in this installation; nil skips
+// the key check. The platform barrier runs first, exactly as Restore does,
+// so an unsupported platform is refused before anything is inspected.
+func PreviewRestore(ctx context.Context, l Layout, token string, keyAvailable func(string) bool) (RestorePreview, error) {
+	return previewRestore(ctx, l, token, namespaceBarrier, keyAvailable)
+}
+
+func previewRestore(ctx context.Context, l Layout, token string, barrier func() error, keyAvailable func(string) bool) (RestorePreview, error) {
+	if err := barrier(); err != nil {
+		if errors.Is(err, ErrSnapshotUnsupported) {
+			return RestorePreview{State: RestorePreviewPlatformUnsupported, ReasonCode: "restore_unsupported"}, nil
+		}
+		return RestorePreview{}, err
+	}
+	if _, err := os.Lstat(l.Journal()); err == nil {
+		return RestorePreview{State: RestorePreviewRecoveryRequired, ReasonCode: "restore_in_progress"}, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return RestorePreview{}, err
+	}
+	if token == "" {
+		return RestorePreview{State: RestorePreviewMissing, ReasonCode: "backup_missing"}, nil
+	}
+	if !backupTokenPattern.MatchString(token) {
+		return RestorePreview{State: RestorePreviewInvalid, ReasonCode: "backup_invalid"}, nil
+	}
+	record, err := InspectBackup(ctx, l, token)
+	if errors.Is(err, ErrBackupNotFound) {
+		return RestorePreview{State: RestorePreviewMissing, ReasonCode: "backup_missing"}, nil
+	}
+	if err != nil {
+		return RestorePreview{}, err
+	}
+	out := RestorePreview{
+		Token: record.Token, Class: record.Class, SHA256: record.SHA256,
+		SizeBytes: record.SizeBytes, SchemaVersion: record.SchemaVersion, Validation: record.Validation,
+	}
+	if record.Validation != BackupValid {
+		out.State = RestorePreviewInvalid
+		out.ReasonCode = "backup_invalid"
+		return out, nil
+	}
+	if keyAvailable != nil {
+		ids, err := recordedKeyIDsInFile(ctx, filepath.Join(l.Backups(), token+".db"))
+		if err != nil {
+			out.State = RestorePreviewInvalid
+			out.ReasonCode = "backup_invalid"
+			return out, nil
+		}
+		for _, id := range ids {
+			if !keyAvailable(id) {
+				out.State = RestorePreviewKeyRequired
+				out.ReasonCode = "key_missing"
+				return out, nil
+			}
+		}
+	}
+	out.State = RestorePreviewValid
+	return out, nil
+}
+
+// recordedKeyIDsInFile reads the key ids a database file itself records,
+// through a read-only connection. A file without the secret tables records
+// none; Restore's own probe refuses such a copy later if it is unusable.
+func recordedKeyIDsInFile(ctx context.Context, path string) ([]string, error) {
+	db, err := openPinned(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	var tables int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('secret', 'installation_key')`).Scan(&tables); err != nil {
+		return nil, err
+	}
+	if tables == 0 {
+		return nil, nil
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT DISTINCT key_id FROM secret UNION SELECT key_id FROM installation_key ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // ErrCapacityInsufficient: the target volume cannot hold the staged snapshot,
 // the pinned recovery copy and the new publication at the same time. Nothing
 // is created or replaced when admission refuses.

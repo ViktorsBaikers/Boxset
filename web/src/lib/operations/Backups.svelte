@@ -5,6 +5,7 @@
 	import Status from '../ui/Status.svelte';
 	import BackupSchedule from './BackupSchedule.svelte';
 	import BackupRecovery from './BackupRecovery.svelte';
+	import RestorePreview from './RestorePreview.svelte';
 
 	let { canCreate }: { canCreate: boolean } = $props();
 	let items = $state<BackupRecord[]>([]);
@@ -158,5 +159,6 @@
 		</ul>
 	{/if}
 	<BackupRecovery />
+	<RestorePreview />
 	<BackupSchedule />
 </section>

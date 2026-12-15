@@ -7,7 +7,8 @@ import {
 	libraryTitles,
 	getLibrarySelectionPreview,
 	getLibrarySelectionReceipt,
-	onboardingRoute
+	onboardingRoute,
+	onboardingHealth
 } from './../api';
 
 export type KeysetPage<T> = {
@@ -205,6 +206,64 @@ export function onboardingRouteOptions(scope: LibraryQueryScope, rootId: string)
 		gcTime: 0,
 		staleTime: 0
 	};
+}
+
+/** The current m14-health namespace key: scope-bound and cursor-bound.
+ * A different subject, base, restore epoch or permission revision is a
+ * different key, so a held health page can never paint for another
+ * identity, and a later page never resolves under an earlier cursor.
+ * The key never carries a credential. */
+export function onboardingHealthQueryKey(
+	scope: LibraryQueryScope,
+	cursor = ''
+): readonly unknown[] {
+	return [
+		'm14-health',
+		scope.installId,
+		scope.base,
+		scope.credential,
+		scope.userId,
+		scope.restoreEpoch,
+		scope.permissionKey,
+		scope.cacheSchema,
+		scope.buildCompatibility,
+		cursor
+	] as const;
+}
+
+/** The sole query options for one onboarding health page read. */
+export function onboardingHealthOptions(scope: LibraryQueryScope, cursor = '', limit = 50) {
+	return {
+		queryKey: onboardingHealthQueryKey(scope, cursor),
+		queryFn: ({ signal }: { signal?: AbortSignal }) =>
+			onboardingHealth(limit, cursor || undefined, signal),
+		networkMode: 'always' as const,
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	};
+}
+
+/** The sole correction key for one exact operation under this scope:
+ * namespace and id are part of the identity, so a result for one
+ * operation can never settle another operation's row. */
+export function onboardingHealthCorrectionKey(
+	scope: LibraryQueryScope,
+	operationNamespace: string,
+	operationId: number
+): readonly unknown[] {
+	return [
+		'm14-health-correction',
+		scope.installId,
+		scope.base,
+		scope.userId,
+		scope.restoreEpoch,
+		scope.permissionKey,
+		scope.cacheSchema,
+		scope.buildCompatibility,
+		operationNamespace,
+		operationId
+	] as const;
 }
 
 export type LibrarySelectionPreviewRequest =

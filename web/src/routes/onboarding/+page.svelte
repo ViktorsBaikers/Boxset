@@ -2,7 +2,7 @@
 	import { SvelteMap } from 'svelte/reactivity';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { libraryScope } from '../../lib/session';
-	import { onboardingRouteOptions } from '../../lib/library/query';
+	import { onboardingHealthOptions, onboardingRouteOptions } from '../../lib/library/query';
 	import Routes from '../../lib/onboarding/routes.svelte';
 	import Downloader from '../../lib/onboarding/downloader.svelte';
 	import Capacity from '../../lib/onboarding/capacity.svelte';
@@ -15,6 +15,7 @@
 	import Household from '../../lib/onboarding/household.svelte';
 	import Problem from '../../lib/onboarding/problem.svelte';
 	import Restore from '../../lib/onboarding/restore.svelte';
+	import Health from '../../lib/onboarding/health.svelte';
 	import { canPaintRequests, requestsQueryKey } from '../../lib/requests/cache';
 	import {
 		ApiError,
@@ -34,6 +35,9 @@
 		reopenSymptom,
 		reportSymptom,
 		resolveSymptom,
+		correctEverydayMatching,
+		correctEverydayTransfer,
+		correctEverydayWork,
 		session,
 		type AssignmentCandidate,
 		type AssignmentOutcome,
@@ -311,6 +315,51 @@
 	// scope with no choice offered; only a historical epoch enables
 	// the dated choice, and choosing resumes nothing. A stale-epoch
 	// conflict refetches the current scope instead of replaying.
+	// Step-seven health: the original attributable observations under
+	// the m14-health scope key, painted only when the page subject
+	// still proves this exact session and permission — a held page
+	// from another identity reads unchecked, never painted. The
+	// correction charges only the named row's original remedy; a
+	// conflict refetches current rows instead of clearing anything.
+	const healthQuery = createQuery(() => ({
+		...(routeScope
+			? onboardingHealthOptions(routeScope)
+			: {
+					queryKey: ['m14-health', 'unconfirmed'],
+					queryFn: () => Promise.reject(new Error('unconfirmed'))
+				}),
+		enabled: canManage && routeScope !== undefined
+	}));
+	const healthDenied = $derived(
+		current.data !== undefined &&
+			(!canManage ||
+				(healthQuery.isError &&
+					healthQuery.error instanceof ApiError &&
+					(healthQuery.error.status === 401 || healthQuery.error.status === 403)))
+	);
+	const healthUnavailable = $derived(healthQuery.isError && !healthDenied);
+	const healthPage = $derived.by(() => {
+		const page = healthQuery.data;
+		if (!page || !current.data || !routeScope) return null;
+		if (page.subject.permissionKey !== current.data.permissionKey) return null;
+		if (page.subject.installId !== routeScope.installId) return null;
+		return page;
+	});
+	async function healthCorrect(
+		body: import('../../lib/api').EverydayCorrectionRequest
+	): Promise<void> {
+		try {
+			if (body.remedyId === 'recheck_root') await correctEverydayWork(body);
+			else if (body.remedyId === 'reconcile_client') await correctEverydayTransfer(body);
+			else await correctEverydayMatching(body);
+		} catch (error) {
+			if (error instanceof ApiError && error.status === 409) {
+				await queryClient.invalidateQueries({ queryKey: ['m14-health'] });
+			}
+			throw error;
+		}
+		await queryClient.invalidateQueries({ queryKey: ['m14-health'] });
+	}
 	const canRecover = $derived((current.data?.rights ?? []).includes('system:recover'));
 	const restoreQuery = createQuery(() => ({
 		queryKey: ['onboarding-restore-scope'],
@@ -497,5 +546,12 @@
 		formError={restoreError}
 		onChoose={(body: RecoveryChoiceBody) => restoreChoice.mutate(body)}
 		onRetry={() => void restoreQuery.refetch()}
+	/>
+	<Health
+		page={healthPage}
+		denied={healthDenied}
+		unavailable={healthUnavailable}
+		onRetry={() => void healthQuery.refetch()}
+		onCorrect={healthCorrect}
 	/>
 {/if}

@@ -9,18 +9,22 @@ import (
 	"testing"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/onboarding"
 )
 
 type onboardingFake struct {
 	fakeService
-	snap     onboarding.Snapshot
-	err      error
-	gotStep  onboarding.Step
-	gotTrans onboarding.Transition
-	transErr error
-	route    onboarding.RouteCapability
-	routeErr error
+	snap      onboarding.Snapshot
+	err       error
+	gotStep   onboarding.Step
+	gotTrans  onboarding.Transition
+	transErr  error
+	route     onboarding.RouteCapability
+	routeErr  error
+	health    HealthPage
+	healthErr error
+	gotHealth HealthQuery
 }
 
 func (f *onboardingFake) ReadOnboardingRoute(_ context.Context, _ auth.Actor, rootID string) (onboarding.RouteCapability, error) {
@@ -44,6 +48,14 @@ func (f *onboardingFake) OnboardingTransition(_ context.Context, _ auth.Actor, s
 		return onboarding.Snapshot{}, f.transErr
 	}
 	return f.snap, nil
+}
+
+func (f *onboardingFake) OnboardingHealth(_ context.Context, _ auth.Actor, q HealthQuery) (HealthPage, error) {
+	f.gotHealth = q
+	if f.healthErr != nil {
+		return HealthPage{}, f.healthErr
+	}
+	return f.health, nil
 }
 
 func onboardingServer(t *testing.T, f *onboardingFake, rights ...string) (*http.ServeMux, context.Context) {
@@ -212,6 +224,66 @@ func TestOnboardingRouteAPI(t *testing.T) {
 	_ = json.Unmarshal(rec3.Body.Bytes(), &prob3)
 	if rec3.Code != http.StatusServiceUnavailable || prob3.Code != "owner_unavailable" {
 		t.Fatalf("absent route service = %d %q body=%s", rec3.Code, prob3.Code, rec3.Body.String())
+	}
+}
+
+// TestM14HealthContract proves the step-7 wire contract: the page
+// carries its current-delivery subject and the observations' refs
+// verbatim (no completion boolean), a caller without library:manage
+// is refused before the reader, and a composition without the
+// capability refuses 503 instead of inventing checks.
+func TestM14HealthContract(t *testing.T) {
+	page := HealthPage{
+		Subject: SettingsSubject{Kind: "user", PermissionKey: strings.Repeat("a", 64), InstallID: "0123456789ab", RestoreEpoch: "1", SubjectID: "7"},
+		Items: []library.EverydayHealthObservation{{
+			CheckID: "root", Producer: "fileplace.file_operation",
+			ResourceID: "fileplace.file_operation:42", ResourceRevision: 10, EvidenceRevision: 8,
+			State: "failed", ReasonCode: "root",
+			Cause:     &library.EverydayCause{ID: "root:fileplace.file_operation:8", AffectedCount: 2},
+			Remedies:  []library.EverydayAttentionRemedy{{Kind: "recheck_root", State: "supported"}},
+			Operation: &library.EverydayAttentionWorkRef{OperationNamespace: "fileplace.file_operation", OperationID: 42},
+		}},
+		NextCursor: "cursor-1",
+	}
+	fake := &onboardingFake{health: page}
+	mux, ctx := onboardingServer(t, fake, auth.RightLibraryManage)
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/onboarding/health?limit=7&cursor=cursor-1", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("health status = %d cache=%q body=%s", w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+	}
+	var got HealthPage
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Subject.PermissionKey != page.Subject.PermissionKey || len(got.Items) != 1 ||
+		got.Items[0].Operation == nil || got.Items[0].Operation.OperationID != 42 ||
+		got.Items[0].EvidenceRevision != 8 || got.NextCursor != "cursor-1" {
+		t.Fatalf("page = %+v", got)
+	}
+	if fake.gotHealth.Limit != 7 || fake.gotHealth.Cursor != "cursor-1" {
+		t.Fatalf("query forwarded = %+v", fake.gotHealth)
+	}
+	m2, ctx2 := onboardingServer(t, fake)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/onboarding/health", nil).WithContext(ctx2)
+	rec2 := httptest.NewRecorder()
+	m2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("unprivileged health status = %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	plain := &onboardingPlainFake{}
+	m3 := http.NewServeMux()
+	New(m3, plain)
+	ctx3 := auth.WithActor(t.Context(), auth.Actor{})
+	ctx3 = auth.WithPrincipal(ctx3, auth.Principal{Rights: []string{auth.RightLibraryManage}})
+	req3 := httptest.NewRequest(http.MethodGet, "/api/v1/onboarding/health", nil).WithContext(ctx3)
+	rec3 := httptest.NewRecorder()
+	m3.ServeHTTP(rec3, req3)
+	var prob Problem
+	_ = json.Unmarshal(rec3.Body.Bytes(), &prob)
+	if rec3.Code != http.StatusServiceUnavailable || prob.Code != "owner_unavailable" {
+		t.Fatalf("absent health service = %d %q body=%s", rec3.Code, prob.Code, rec3.Body.String())
 	}
 }
 

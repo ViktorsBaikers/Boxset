@@ -69,3 +69,20 @@ test('key recovery guidance shows stopped commands and no key download or secret
 	expect(scan.violations).toEqual([]);
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test('restore preview explains the stopped procedure and offers no live restore', async ({
+	page
+}) => {
+	if (!origin) throw new Error('BOXSET_OPERATIONS_URL is required');
+	await signIn(page);
+	await expect(page.getByRole('heading', { name: 'Restore a backup' })).toBeVisible();
+	await expect(page.getByText(/Previewing a copy changes nothing/)).toBeVisible();
+	// Preview only: restoring replaces the stopped server's database, so no
+	// live restore control may appear here.
+	expect(await page.getByRole('button', { name: /restore/i }).count()).toBe(0);
+	const scan = await new AxeBuilder({ page })
+		.withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
+		.analyze();
+	expect(scan.violations).toEqual([]);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});

@@ -10,6 +10,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 
 	"github.com/ViktorsBaikers/Boxset/internal/auth"
+	"github.com/ViktorsBaikers/Boxset/internal/library"
 	"github.com/ViktorsBaikers/Boxset/internal/onboarding"
 )
 
@@ -28,6 +29,79 @@ type OnboardingService interface {
 // capability facts. The projection carries no filesystem path.
 type OnboardingRouteService interface {
 	ReadOnboardingRoute(ctx context.Context, actor auth.Actor, rootID string) (onboarding.RouteCapability, error)
+}
+
+// HealthQuery is one bounded step-7 health read: the same filters
+// and cursor the original observation reader pages by.
+type HealthQuery struct {
+	Limit      int
+	Cursor     string
+	Producer   string
+	ResourceID string
+	CheckID    string
+}
+
+// HealthPage is one bounded page of current observations under the
+// subject minted for this exact delivery. Items carry refs, never
+// completion booleans; a page is a snapshot carrier, not a restored
+// observation.
+type HealthPage struct {
+	Subject    SettingsSubject                     `json:"subject"`
+	Items      []library.EverydayHealthObservation `json:"items" maxItems:"500" nullable:"false"`
+	NextCursor string                              `json:"nextCursor,omitempty" maxLength:"8192"`
+}
+
+// OnboardingHealthService is the optional step-7 health read. A
+// composition without it refuses with owner_unavailable instead of
+// inventing checks; the read runs no provider call or correction.
+type OnboardingHealthService interface {
+	OnboardingHealth(ctx context.Context, actor auth.Actor, q HealthQuery) (HealthPage, error)
+}
+
+type OnboardingHealthInput struct {
+	Limit      int    `query:"limit" minimum:"1" maximum:"500" default:"50"`
+	Cursor     string `query:"cursor,omitempty" maxLength:"8192"`
+	Producer   string `query:"producer,omitempty" maxLength:"128"`
+	ResourceID string `query:"resourceId,omitempty" maxLength:"128"`
+	CheckID    string `query:"checkId,omitempty" maxLength:"128"`
+}
+
+type OnboardingHealthOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         HealthPage
+}
+
+func (h *handlers) getOnboardingHealth(ctx context.Context, in *OnboardingHealthInput) (*OnboardingHealthOutput, error) {
+	actor, err := onboardingActor(ctx, auth.RightLibraryManage)
+	if err != nil {
+		return nil, err
+	}
+	svc, ok := h.svc.(OnboardingHealthService)
+	if !ok {
+		return nil, NewProblem(http.StatusServiceUnavailable, "owner_unavailable")
+	}
+	page, err := svc.OnboardingHealth(ctx, actor, HealthQuery{
+		Limit: in.Limit, Cursor: in.Cursor, Producer: in.Producer,
+		ResourceID: in.ResourceID, CheckID: in.CheckID,
+	})
+	if err != nil {
+		return nil, onboardingHealthProblem(err)
+	}
+	if page.Items == nil {
+		page.Items = []library.EverydayHealthObservation{}
+	}
+	return &OnboardingHealthOutput{CacheControl: "no-store", Body: page}, nil
+}
+
+func onboardingHealthProblem(err error) error {
+	switch {
+	case errors.Is(err, onboarding.ErrUnavailable):
+		return NewProblem(http.StatusServiceUnavailable, "owner_unavailable")
+	case errors.Is(err, library.ErrInvalidInput):
+		return NewProblem(http.StatusUnprocessableEntity, "validation_failed")
+	default:
+		return onboardingProblem(err)
+	}
 }
 
 // OnboardingRouteDTO is the wire form of one actual folder route's
@@ -319,11 +393,19 @@ func onboardingOperations(h *handlers) []operation {
 	routeErr := operationErrors(readErr, map[int][]string{
 		http.StatusNotFound: {"root_not_found"},
 	})
+	healthErr := operationErrors(readErr, map[int][]string{
+		http.StatusUnprocessableEntity: {"validation_failed"},
+	})
 	return []operation{
 		{
 			op:       huma.Operation{OperationID: "getOnboardingProgress", Method: http.MethodGet, Path: Prefix + "/onboarding", Summary: "Read the seven-step setup progress", Tags: []string{"onboarding"}},
 			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getOnboardingProgress) }, class: ClassPrincipal, right: auth.RightStatusRead,
 			errors: readErr,
+		},
+		{
+			op:       huma.Operation{OperationID: "getOnboardingHealth", Method: http.MethodGet, Path: Prefix + "/onboarding/health", Summary: "Read current attributable health observations for setup step seven", Tags: []string{"onboarding"}},
+			register: func(a huma.API, op huma.Operation) { huma.Register(a, op, h.getOnboardingHealth) }, class: ClassPrincipal, right: auth.RightLibraryManage,
+			errors: healthErr,
 		},
 		{
 			op:       huma.Operation{OperationID: "getOnboardingRoute", Method: http.MethodGet, Path: Prefix + "/onboarding/routes/{rootId}", Summary: "Read one folder route's actual capability facts", Tags: []string{"onboarding"}},

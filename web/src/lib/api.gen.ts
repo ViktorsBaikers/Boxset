@@ -1941,6 +1941,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/onboarding/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read current attributable health observations for setup step seven */
+        get: operations["getOnboardingHealth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/onboarding/routes/{rootId}": {
         parameters: {
             query?: never;
@@ -3172,6 +3189,23 @@ export interface paths {
         };
         /** List jobs */
         get: operations["listJobs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/restore-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview one backup copy for the stopped restore; writes nothing */
+        get: operations["getRestorePreview"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5206,6 +5240,11 @@ export interface components {
             receipt: components["schemas"]["Receipt"];
             reconciling?: boolean;
         };
+        HealthPage: {
+            items: components["schemas"]["EverydayHealthObservation"][];
+            nextCursor?: string;
+            subject: components["schemas"]["SettingsSubject"];
+        };
         HouseholdModuleState: {
             /** Format: int64 */
             revision: number;
@@ -7104,6 +7143,21 @@ export interface components {
             id: string;
             kind: string;
             revision: string;
+        };
+        RestorePreview: {
+            /** @enum {string} */
+            class?: "manual" | "scheduled" | "pre_migration";
+            /** @description The candidate copy's file token; never a path. */
+            id?: string;
+            reasonCode?: string;
+            schemaVersion?: string;
+            sha256?: string;
+            /** @description Exact byte count as a decimal string. */
+            sizeBytes?: string;
+            /** @enum {string} */
+            state: "valid" | "invalid" | "missing" | "key_required" | "platform_unsupported" | "recovery_required";
+            /** @enum {string} */
+            validation?: "valid" | "invalid";
         };
         RootDecision: {
             choice: string;
@@ -20565,6 +20619,87 @@ export interface operations {
             };
         };
     };
+    getOnboardingHealth: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                producer?: string;
+                resourceId?: string;
+                checkId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HealthPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getOnboardingRoute: {
         parameters: {
             query?: never;
@@ -28796,6 +28931,75 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getRestorePreview: {
+        parameters: {
+            query?: {
+                /** @description The candidate copy's token; omitted previews no selection. */
+                backup?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestorePreview"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

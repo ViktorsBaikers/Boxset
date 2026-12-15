@@ -17,7 +17,9 @@ import {
 	everydaySearchQueryKey,
 	normalizeSearchTerm,
 	onboardingRouteQueryKey,
-	onboardingRouteOptions
+	onboardingRouteOptions,
+	onboardingHealthQueryKey,
+	onboardingHealthCorrectionKey
 } from './query';
 
 test('nextAfter follows the last id and keeps the cursor on an empty page', () => {
@@ -238,4 +240,20 @@ test('everyday search key binds term, language, cursor and scope', () => {
 	expect(
 		everydaySearchQueryKey({ ...scope, permissionKey: 'b'.repeat(64) }, 'up', 'en')
 	).not.toEqual(base);
+});
+
+test('m14-health key binds scope and cursor; correction key binds exact operation', () => {
+	const first = onboardingHealthQueryKey(scope);
+	expect(onboardingHealthQueryKey(scope).at(0)).toBe('m14-health');
+	expect(onboardingHealthQueryKey(scope, 'cursor-2')).not.toEqual(first);
+	expect(onboardingHealthQueryKey({ ...scope, permissionKey: 'b'.repeat(64) })).not.toEqual(first);
+	expect(onboardingHealthQueryKey({ ...scope, restoreEpoch: scope.restoreEpoch + 1 })).not.toEqual(
+		first
+	);
+	const correction = onboardingHealthCorrectionKey(scope, 'fileplace.file_operation', 42);
+	expect(correction.at(0)).toBe('m14-health-correction');
+	expect(onboardingHealthCorrectionKey(scope, 'fileplace.file_operation', 43)).not.toEqual(
+		correction
+	);
+	expect(onboardingHealthCorrectionKey(scope, 'grab.grabbing', 42)).not.toEqual(correction);
 });

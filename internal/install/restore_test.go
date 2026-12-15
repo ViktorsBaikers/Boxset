@@ -2564,3 +2564,151 @@ func assertAdoptedBin(t *testing.T, l Layout, adoptedAt int64) {
 		t.Fatal(err)
 	}
 }
+
+// TestOpsRestorePreviewClassification proves the read-only preview tells the
+// truth about one candidate copy: valid, invalid, missing, key-required,
+// recovery-required and platform-unsupported, and a refused preview mutates
+// nothing (no journal, no staging, backup bytes unchanged).
+func TestOpsRestorePreviewClassification(t *testing.T) {
+	l := installFixture(t)
+	db, err := store.Open(t.Context(), l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := CreateManualBackup(t.Context(), db, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(l.Backups(), record.Token+".db")
+	always := func(string) bool { return true }
+	never := func(string) bool { return false }
+
+	got, err := PreviewRestore(t.Context(), l, record.Token, always)
+	if err != nil || got.State != RestorePreviewValid || got.SHA256 != record.SHA256 || got.Token != record.Token {
+		t.Fatalf("valid preview = %+v, %v", got, err)
+	}
+	for token, want := range map[string]string{
+		"":                                 RestorePreviewMissing,
+		"00000000000000000000000000000000": RestorePreviewMissing,
+		"../boxset":                        RestorePreviewInvalid,
+	} {
+		got, err := PreviewRestore(t.Context(), l, token, always)
+		if err != nil || got.State != want {
+			t.Fatalf("preview(%q) = %+v, %v; want state %s", token, got, err, want)
+		}
+	}
+	// A garbage copy validates as itself: invalid, never silently dropped.
+	garbage := "11111111111111111111111111111111"
+	if err := os.MkdirAll(l.Backups(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.Backups(), garbage+".db"), []byte("not a database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = PreviewRestore(t.Context(), l, garbage, always)
+	if err != nil || got.State != RestorePreviewInvalid {
+		t.Fatalf("garbage preview = %+v, %v; want invalid", got, err)
+	}
+	// A recorded key the installation cannot present is key-required, and
+	// the same copy is valid once the key is present.
+	raw, err := sql.Open("sqlite", backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(t.Context(),
+		`INSERT INTO secret (id, version, purpose, key_id, nonce, ciphertext, is_current, updated_at)
+		 VALUES (1, 1, 'test', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', x'000000000000000000000000', x'00000000000000000000000000000000', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err = PreviewRestore(t.Context(), l, record.Token, never)
+	if err != nil || got.State != RestorePreviewKeyRequired || got.ReasonCode != "key_missing" {
+		t.Fatalf("key preview = %+v, %v; want key_required/key_missing", got, err)
+	}
+	// A journal in place means recovery first, whatever the candidate.
+	if err := os.WriteFile(l.Journal(), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = PreviewRestore(t.Context(), l, record.Token, always)
+	if err != nil || got.State != RestorePreviewRecoveryRequired {
+		t.Fatalf("journal preview = %+v, %v; want recovery_required", got, err)
+	}
+	if err := os.Remove(l.Journal()); err != nil {
+		t.Fatal(err)
+	}
+	// Unsupported platform refuses before inspection or mutation.
+	afterKeys, err := fileSum(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = previewRestore(t.Context(), l, record.Token, func() error { return ErrSnapshotUnsupported }, always)
+	if err != nil || got.State != RestorePreviewPlatformUnsupported {
+		t.Fatalf("unsupported preview = %+v, %v; want platform_unsupported", got, err)
+	}
+	if sum, _ := fileSum(backupPath); sum != afterKeys {
+		t.Fatalf("unsupported preview changed the backup digest")
+	}
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("preview left a journal behind: %v", err)
+	}
+	if _, err := os.Lstat(l.RestoreStaged()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("preview left a staged copy behind: %v", err)
+	}
+}
+
+// TestOpsClosedRestore proves the stopped protocol end to end on temp dirs:
+// the store is closed, the current copy is pinned, the replacement drops
+// any old WAL/SHM, reconciliation sees the pinned current authority, and
+// the journal clears. A second Restore over the journal refuses instead of
+// replacing again.
+func TestOpsClosedRestore(t *testing.T) {
+	l := installFixture(t)
+	snapshot := snapshotOf(t, l)
+	db, err := store.Open(t.Context(), l.DB(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addUser(t, db, "later-admin", "admin")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	opts := rec.options()
+	opts.fs = osRestoreFS
+	opts.fs.beforeReplacement = func() error {
+		if err := os.WriteFile(l.DB()+"-wal", []byte("stale"), 0o600); err != nil {
+			return err
+		}
+		return os.WriteFile(l.DB()+"-shm", []byte("stale"), 0o600)
+	}
+	recovery, err := Restore(t.Context(), l, snapshot, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.calls != 1 {
+		t.Fatalf("reconciliations: %d", rec.calls)
+	}
+	if len(rec.current.Users) != 3 {
+		t.Fatalf("pinned current authority users = %d, want the 3 current accounts", len(rec.current.Users))
+	}
+	restored := users(t, l.DB())
+	if contains(restored, "later-admin") || len(restored) != 2 {
+		t.Fatalf("restored accounts %v, want only the snapshot's two", restored)
+	}
+	if _, err := os.Lstat(recovery.RecoveryPath); err != nil {
+		t.Fatalf("recovery copy missing: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Lstat(l.DB() + suffix); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s survived the replacement: %v", suffix, err)
+		}
+	}
+	if _, err := os.Lstat(l.Journal()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("journal survived a completed restore: %v", err)
+	}
+}
