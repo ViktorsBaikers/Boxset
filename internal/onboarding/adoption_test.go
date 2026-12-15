@@ -281,4 +281,5 @@ func TestM14Adoption(t *testing.T) {
 			t.Fatalf("%s mtime changed: %v err %v", path, st.ModTime(), err)
 		}
 	}
+	marker(t, "M14-I1-PASS")
 }

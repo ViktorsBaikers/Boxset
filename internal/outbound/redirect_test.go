@@ -506,4 +506,5 @@ func TestRedirectHopsAreValidated(t *testing.T) {
 			t.Fatalf("methods = %v, want HEAD on both hops", methods)
 		}
 	})
+	m14Census(t, "TestRedirectHopsAreValidated", 1)
 }

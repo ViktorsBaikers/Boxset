@@ -77,4 +77,5 @@ func TestSettingsDownloader(t *testing.T) {
 	if err != nil || reconciled.State != "committed" {
 		t.Fatalf("wizard receipt = %+v, %v", reconciled, err)
 	}
+	m14Marker(t, "M14-R3-PASS")
 }

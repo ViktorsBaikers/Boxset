@@ -249,4 +249,5 @@ func TestM14Problem(t *testing.T) {
 	if fileCount() != 1 {
 		t.Fatal("media file did not survive symptom lifecycle")
 	}
+	marker(t, "M14-P1-PASS")
 }

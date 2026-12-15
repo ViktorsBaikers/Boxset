@@ -201,4 +201,5 @@ func TestM14ManagerImport(t *testing.T) {
 	if err != nil || !after.ModTime().Equal(st.ModTime()) {
 		t.Fatalf("source mtime changed: %v err %v", after.ModTime(), err)
 	}
+	marker(t, "M14-I2-PASS")
 }

@@ -351,6 +351,23 @@ func TestShellOnlyListedRoutes(t *testing.T) {
 			}
 		}
 	}
+	if !t.Failed() {
+		m14Census012(t, "TestShellOnlyListedRoutes", 1)
+	}
+}
+
+// TestM14PreferenceShellRoute proves the preferences page is a listed
+// shell route served by the SPA shell.
+func TestM14PreferenceShellRoute(t *testing.T) {
+	h := mustServer(t, fakeDist(t), "")
+	if !slices.Contains(shellRoutes, "/settings/preferences") {
+		t.Fatal("/settings/preferences missing from shellRoutes")
+	}
+	w := serve(h, "GET", "/settings/preferences")
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("GET /settings/preferences = %d %q: want the shell", w.Code, w.Header().Get("Content-Type"))
+	}
+	m14Census012(t, "TestM14PreferenceShellRoute", 1)
 }
 
 // laboratoryRoutes are dev-server measurement surfaces, never product routes: the shell must not serve them.
@@ -398,6 +415,9 @@ func TestShellRoutesMatchSPA(t *testing.T) {
 		if slices.Contains(shellRoutes, r) {
 			t.Errorf("laboratory route %q must never be served by the shell", r)
 		}
+	}
+	if !t.Failed() {
+		m14Census012(t, "TestShellRoutesMatchSPA", 1)
 	}
 }
 

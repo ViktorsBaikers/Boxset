@@ -5,6 +5,7 @@
 # screenshot closure below.
 *
 !go.mod
+!compose.yaml
 !go.sum
 !.golangci.yml
 !DESIGN.md

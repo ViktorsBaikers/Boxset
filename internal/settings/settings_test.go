@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -273,4 +274,60 @@ func TestM14Settings(t *testing.T) {
 	if err != nil || reconciled.State != "committed" {
 		t.Fatalf("receipt = %+v, %v", reconciled, err)
 	}
+	m14Census010(t, "TestM14Settings", 1)
+}
+
+// TestSettingsRace proves two concurrent saves at one expected revision
+// settle exactly once: one commits, the other refuses, and the revision
+// advances by exactly one.
+func TestSettingsRace(t *testing.T) {
+	fx := newFixture(t)
+	owner := fx.createClient(t)
+	ctx := t.Context()
+	snap, err := fx.svc.Read(ctx, fx.actor, fx.current, KindClient, "cinema")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(id, prio string) SaveRequest {
+		return SaveRequest{
+			RequestID: id, ExpectedRevision: snap.Revision,
+			SchemaRevision: owner.Revision, SchemaDigest: owner.Digest,
+			Origin: OriginSettingsDownloaders,
+			Values: []Value{{FieldID: "priority", Kind: "integer", Value: prio}},
+		}
+	}
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, tc := range []struct{ id, prio string }{
+		{strings.Repeat("3", 32), "9"},
+		{strings.Repeat("4", 32), "10"},
+	} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := fx.svc.Save(ctx, fx.actor, fx.current, KindClient, "cinema", mk(tc.id, tc.prio))
+			results <- err
+		}()
+	}
+	wg.Wait()
+	close(results)
+	wins, refusals := 0, 0
+	for err := range results {
+		if err == nil {
+			wins++
+		} else {
+			refusals++
+		}
+	}
+	if wins != 1 || refusals != 1 {
+		t.Fatalf("concurrent saves wins=%d refusals=%d, want exactly one of each", wins, refusals)
+	}
+	after, err := fx.svc.Read(ctx, fx.actor, fx.current, KindClient, "cinema")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Revision != snap.Revision+1 {
+		t.Fatalf("revision after race = %d, want %d", after.Revision, snap.Revision+1)
+	}
+	m14Census010(t, "TestSettingsRace", 2)
 }

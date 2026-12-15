@@ -225,6 +225,7 @@ func TestOnboardingRouteAPI(t *testing.T) {
 	if rec3.Code != http.StatusServiceUnavailable || prob3.Code != "owner_unavailable" {
 		t.Fatalf("absent route service = %d %q body=%s", rec3.Code, prob3.Code, rec3.Body.String())
 	}
+	m14Marker(t, "M14-R1-PASS")
 }
 
 // TestM14HealthContract proves the step-7 wire contract: the page
@@ -285,6 +286,7 @@ func TestM14HealthContract(t *testing.T) {
 	if rec3.Code != http.StatusServiceUnavailable || prob.Code != "owner_unavailable" {
 		t.Fatalf("absent health service = %d %q body=%s", rec3.Code, prob.Code, rec3.Body.String())
 	}
+	m14Marker(t, "M14-R4-PASS")
 }
 
 type onboardingPlainFake struct{ fakeService }

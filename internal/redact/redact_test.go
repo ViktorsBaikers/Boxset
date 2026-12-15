@@ -64,6 +64,9 @@ func TestStringMasksCredentials(t *testing.T) {
 			t.Errorf("String(%q) = %q, want it unchanged", in, got)
 		}
 	}
+	if !t.Failed() {
+		m14Census(t, "TestStringMasksCredentials", 1)
+	}
 }
 
 func TestURLErrorRedacted(t *testing.T) {

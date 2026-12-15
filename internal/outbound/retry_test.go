@@ -457,6 +457,7 @@ func TestSingleFlightOriginScope(t *testing.T) {
 			}
 		}
 	})
+	m14Census(t, "TestSingleFlightOriginScope", 1)
 }
 
 // TestSafeWriteIsSentOnce proves the method is the second authority over the

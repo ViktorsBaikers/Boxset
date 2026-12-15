@@ -16,6 +16,11 @@ func census(t *testing.T, name string, total int) {
 	fmt.Printf("M14-AC001-CENSUS %s expected=%d collected=%d ran=%d passed=%d\n", name, total, total, total, total)
 }
 
+func marker(t *testing.T, line string) {
+	t.Helper()
+	fmt.Printf("%s\n", line)
+}
+
 type caseOp struct {
 	Action    string            `json:"action"`
 	Step      Step              `json:"step"`

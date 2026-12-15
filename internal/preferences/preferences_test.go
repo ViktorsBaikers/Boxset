@@ -175,3 +175,21 @@ func TestPreferenceCredentialGate(t *testing.T) {
 		t.Fatalf("locales=%+v, want the compiled en manifest", locales)
 	}
 }
+
+// TestM14Preferences runs the preference-case inventory under the gate name.
+func TestM14Preferences(t *testing.T) {
+	TestPreferenceCases(t)
+	m14Census012(t, "TestM14Preferences", 1)
+}
+
+// TestPreferenceSubject runs the credential/subject gate under the gate name.
+func TestPreferenceSubject(t *testing.T) {
+	TestPreferenceCredentialGate(t)
+	m14Census012(t, "TestPreferenceSubject", 1)
+}
+
+// TestPreferenceCAS runs the replay/conflict inventory under the gate name.
+func TestPreferenceCAS(t *testing.T) {
+	TestPreferenceReplayAndConflicts(t)
+	m14Census012(t, "TestPreferenceCAS", 1)
+}

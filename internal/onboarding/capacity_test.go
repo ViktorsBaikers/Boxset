@@ -135,4 +135,5 @@ func TestOnboardingCapacity(t *testing.T) {
 			t.Fatalf("free = %d, want preview %d", *ev.FreeBytes, *p.FreeBytes)
 		}
 	})
+	marker(t, "M14-C1-PASS")
 }

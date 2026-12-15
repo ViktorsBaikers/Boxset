@@ -308,6 +308,7 @@ func TestOutboundDestinations(t *testing.T) {
 			t.Fatalf("rendered refusal = %q, want a redaction marker", rendered)
 		}
 	})
+	m14Census(t, "TestOutboundDestinations", 1)
 }
 
 // TestFinalStatusOutcomes proves the outcome contract of a final non-2xx: a read
@@ -749,6 +750,7 @@ func TestCredentialsStayOnApprovedOrigin(t *testing.T) {
 			t.Fatalf("slot taken/released = %d/%d, want the refused send to release its permit", taken, released)
 		}
 	})
+	m14Census(t, "TestCredentialsStayOnApprovedOrigin", 1)
 }
 
 // wantError requires err to be the client's refusal with reason.

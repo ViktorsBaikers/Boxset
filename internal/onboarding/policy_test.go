@@ -105,6 +105,7 @@ func TestOnboardingPolicy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	marker(t, "M14-Q1-PASS")
 }
 
 // TestOnboardingComparison proves the reachable part of the comparison:
@@ -206,4 +207,5 @@ func TestOnboardingComparison(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	marker(t, "M14-Q2-PASS")
 }

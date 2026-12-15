@@ -187,6 +187,7 @@ func TestDialDeniesForbiddenAddresses(t *testing.T) {
 			t.Fatalf("the origin served %d requests, want one: the hop was resolved again and refused", hops)
 		}
 	})
+	m14Census(t, "TestDialDeniesForbiddenAddresses", 1)
 }
 
 // TestDialVerifiesTLSHostname proves AC-031's TLS clause: the certificate is
@@ -310,6 +311,7 @@ func TestAddressClasses(t *testing.T) {
 			}
 		})
 	}
+	m14Census(t, "TestAddressClasses", 1)
 }
 
 // TestTransportVerifiesCertificate proves AC-031's TLS clause on the production

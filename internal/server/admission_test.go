@@ -192,6 +192,7 @@ func TestPasswordStageHTTP(t *testing.T) {
 			})
 		}
 	}
+	m14Census016(t, "TestPasswordStageHTTP", 8)
 }
 
 func TestPasswordAdmissionForeground(t *testing.T) {
@@ -216,6 +217,7 @@ func TestPasswordAdmissionForeground(t *testing.T) {
 	if got := request(in.h, "POST", "/api/v1/session", credentials("owner")); got.Code != 201 {
 		t.Fatalf("legitimate released login=%d", got.Code)
 	}
+	m14Census016(t, "TestPasswordAdmissionForeground", 1)
 }
 
 type passwordBody struct {
@@ -315,6 +317,7 @@ func TestPasswordAdmissionBeforeWork(t *testing.T) {
 			}
 		})
 	}
+	m14Census016(t, "TestPasswordAdmissionBeforeWork", 3)
 }
 
 func TestPasswordStageSQLFailure(t *testing.T) {

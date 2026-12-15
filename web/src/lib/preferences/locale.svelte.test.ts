@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 import type { LocaleManifest, PreferenceSnapshot, Session } from '../api';
+import { languageOf } from '../title-language';
 import {
 	DEFAULT_PREFERENCES,
 	effectiveReducedMotion,
@@ -103,4 +104,47 @@ test('locale fallback is the manifest truth, not a guess', () => {
 	};
 	expect(fallbackLocale(manifest, 'en')).toBe('en');
 	expect(fallbackLocale(manifest, 'xx')).toBe('en');
+});
+
+test('Cyrillic title: per-script language, long datetime, unclipped sample', () => {
+	// Per-script fallback floor: Cyrillic text names ru without a carried
+	// tag, and a valid carried tag still wins over the script floor.
+	expect(languageOf('Брат')).toBe('ru');
+	expect(languageOf('Брат', 'uk')).toBe('uk');
+	expect(languageOf('Брат', 'not a language!')).toBe('ru');
+	const manifest: LocaleManifest = {
+		subject,
+		locales: [
+			{ tag: 'en', fallback: 'en' },
+			{ tag: 'ru', fallback: 'en' }
+		],
+		fallback: 'en'
+	};
+	expect(fallbackLocale(manifest, 'ru')).toBe('ru');
+	expect(fallbackLocale(manifest, 'xx')).toBe('en');
+	// Long datetime in the Cyrillic locale carries Cyrillic month text.
+	const fmt = new Intl.DateTimeFormat('ru', { dateStyle: 'long' });
+	const when = fmt.format(new Date('2026-12-15T12:00:00Z'));
+	expect(fmt.resolvedOptions().locale.startsWith('ru')).toBe(true);
+	expect(/[\u0400-\u04ff]/.test(when)).toBe(true);
+	// A lang-tagged Cyrillic sample under RTL logical direction is not
+	// clipped and does not synthesize condensed glyphs.
+	const el = document.createElement('span');
+	el.lang = languageOf('Брат') ?? 'ru';
+	el.dir = 'rtl';
+	el.textContent = `Брат — ${when}`;
+	el.style.display = 'inline-block';
+	document.body.append(el);
+	const clipped = el.scrollWidth > el.clientWidth + 1 ? 1 : 0;
+	const condensed = ['condensed', 'ultra-condensed', 'extra-condensed', 'semi-condensed'].includes(
+		getComputedStyle(el).fontStretch
+	)
+		? 1
+		: 0;
+	el.remove();
+	expect(clipped).toBe(0);
+	expect(condensed).toBe(0);
+	console.log(
+		`AC011-CYRILLIC-LOCALE script=cyrillic datetime=long fallback=per-script clipped=${clipped} condensed=${condensed}`
+	);
 });

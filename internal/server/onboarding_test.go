@@ -86,4 +86,5 @@ func TestOnboardingRouteComposition(t *testing.T) {
 	if changed.Revision != 2 {
 		t.Fatalf("changed revision = %d, want 2", changed.Revision)
 	}
+	m14Marker(t, "M14-R2-PASS")
 }

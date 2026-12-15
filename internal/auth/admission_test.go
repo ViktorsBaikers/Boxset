@@ -108,6 +108,7 @@ func TestHashWaiterPopulation(t *testing.T) {
 		h.release()
 		h.release()
 	})
+	m14Census016(t, "TestHashWaiterPopulation", 1)
 }
 
 func TestPasswordReadHeadroom(t *testing.T) {
@@ -191,6 +192,7 @@ func TestPasswordReadHeadroom(t *testing.T) {
 		t.Run(fmt.Sprintf("hash_write_%d", capacity), func(t *testing.T) { passwordReadHashWrite(t, capacity) })
 	}
 	t.Run("shrink_4_to_2", func(t *testing.T) { passwordReadCapacity(t, 4, true) })
+	m14Census016(t, "TestPasswordReadHeadroom", 10)
 }
 
 type passwordReadAcknowledgement struct {

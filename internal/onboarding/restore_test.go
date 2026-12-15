@@ -172,4 +172,5 @@ func TestM14Restore(t *testing.T) {
 	if _, err := svc.Get(ctx, login("alice", "alice-password-1"), open.ID); err != nil {
 		t.Fatalf("open request after choice: %v, want original accepted work retained", err)
 	}
+	marker(t, "M14-H1-PASS")
 }

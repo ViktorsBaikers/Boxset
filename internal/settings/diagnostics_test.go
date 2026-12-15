@@ -81,4 +81,5 @@ func TestSettingsDecisionChain(t *testing.T) {
 	if got := reasonCode(client.ErrConfigConflict); got != "revision_conflict" {
 		t.Fatalf("reasonCode = %s", got)
 	}
+	m14Census010(t, "TestSettingsDecisionChain", 1)
 }

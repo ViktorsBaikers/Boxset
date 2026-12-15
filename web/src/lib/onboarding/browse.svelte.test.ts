@@ -130,6 +130,27 @@ test('authorized inventory reads before setup completion, with no acquisition wr
 	expect(titlesRequests()).toHaveLength(1);
 	expect(http.fixture.requests.some((r) => r.url.pathname.includes('anchor'))).toBe(false);
 	expect(writeRequests()).toEqual([]);
+	const spy = {
+		acquisitions: writeRequests().length,
+		requests: titlesRequests().length,
+		totalcount: http.fixture.requests.filter((r) =>
+			/total|count/.test(`${r.url.pathname} ${r.url.search}`)
+		).length,
+		anchor: http.fixture.requests.filter((r) => r.url.pathname.includes('anchor')).length,
+		az: page.getByText(/A-Z/).query() === null ? 0 : 1,
+		scrollbar: page.getByRole('scrollbar').query() === null ? 0 : 1
+	};
+	expect(spy).toEqual({
+		acquisitions: 0,
+		requests: 1,
+		totalcount: 0,
+		anchor: 0,
+		az: 0,
+		scrollbar: 0
+	});
+	console.log(
+		`AC002-ACQUISITION-SPY acquisitions=${spy.acquisitions} requests=${spy.requests} totalcount=${spy.totalcount} anchor=${spy.anchor} az=${spy.az} scrollbar=${spy.scrollbar}`
+	);
 });
 
 test('paging follows the server cursor with one request per page', async () => {

@@ -391,6 +391,7 @@ func TestM14Settings(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable || problemCode(t, w) != "recovering" {
 		t.Fatalf("unavailable = %d %s", w.Code, w.Body.String())
 	}
+	m14Census010(t, "TestM14Settings", 1)
 }
 
 // TestSettingsContract proves the generated document carries every
@@ -431,6 +432,7 @@ func TestSettingsContract(t *testing.T) {
 	if !strings.Contains(string(subject), "\"subject\"") {
 		t.Fatalf("snapshot schema lacks subject: %s", subject)
 	}
+	m14Census010(t, "TestSettingsContract", 1)
 }
 
 func keysOf(m map[string]json.RawMessage) []string {

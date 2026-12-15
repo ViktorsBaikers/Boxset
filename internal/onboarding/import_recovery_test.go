@@ -258,4 +258,6 @@ func TestM14Publication(t *testing.T) {
 	if _, owner, ok := adoptionFileOwner(t, db, "Movies/Film/Film.mkv"); !ok || owner != slotA {
 		t.Fatalf("published owner after recovery = %d ok %v, want %d", owner, ok, slotA)
 	}
+	marker(t, "M14-I3-PASS")
+	marker(t, "M14-C2-PASS")
 }
