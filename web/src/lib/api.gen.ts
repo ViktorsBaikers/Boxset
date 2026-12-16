@@ -380,6 +380,23 @@ export interface paths {
         patch: operations["patchCalendarFeed"];
         trace?: never;
     };
+    "/api/v1/calendar/series": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Page series calendar in one civil window */
+        get: operations["getSeriesCalendar"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/calendar/zone": {
         parameters: {
             query?: never;
@@ -3967,6 +3984,53 @@ export interface components {
             temporaryCapBytes: number;
             /** Format: int64 */
             temporaryFiles: number;
+        };
+        CalendarInterval: {
+            endDateExclusive: string;
+            /** Format: int64 */
+            endUtcExcl: number;
+            startDate: string;
+            /** Format: int64 */
+            startUtc: number;
+            zone: string;
+        };
+        CalendarItem: {
+            air: components["schemas"]["AirValue"];
+            available: boolean;
+            desired: boolean;
+            displayDay?: string;
+            displayTime?: string;
+            displayZone?: string;
+            /** Format: int64 */
+            episodeId: number;
+            /** @enum {string} */
+            group: "timed" | "date_only" | "unknown";
+            headerDenied: boolean;
+            name?: string;
+            /** Format: int64 */
+            number: number;
+            remaining: boolean;
+            /** Format: int64 */
+            rowRevision: number;
+            /** Format: int64 */
+            season: number;
+            /** Format: int64 */
+            slotId: number;
+            state: string;
+            /** Format: int64 */
+            titleId: number;
+            titleName: string;
+        };
+        CalendarPage: {
+            /** Format: int64 */
+            evaluatedAt: number;
+            interval: components["schemas"]["CalendarInterval"];
+            items: components["schemas"]["CalendarItem"][];
+            nextCursor?: string;
+            /** Format: int64 */
+            total: number;
+            /** Format: int64 */
+            unknownTotal: number;
         };
         CalendarZonePreference: {
             calendarZone: string | null;
@@ -11008,6 +11072,128 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getSeriesCalendar: {
+        parameters: {
+            query: {
+                view?: "week" | "agenda";
+                startDate: string;
+                days?: number;
+                zone?: string;
+                libraryId?: number;
+                slotKey?: string;
+                titleId?: number;
+                state?: "all" | "desired" | "remaining";
+                precision?: "scheduled" | "unknown";
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Gone */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

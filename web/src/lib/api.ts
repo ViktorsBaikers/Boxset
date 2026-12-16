@@ -1819,6 +1819,28 @@ export async function seriesEpisodes(
 	throw failure(result.response, result.error);
 }
 
+export type SeriesCalendarPage = components['schemas']['CalendarPage'];
+export type CalendarItem = components['schemas']['CalendarItem'];
+export type SeriesCalendarRequest = paths['/api/v1/calendar/series']['get']['parameters'];
+
+export async function seriesCalendar(
+	request: SeriesCalendarRequest,
+	signal?: AbortSignal
+): Promise<SeriesCalendarPage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/calendar/series', {
+			params: request,
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export async function seriesAuthority(id: number, signal?: AbortSignal): Promise<SeriesAuthority> {
 	let result;
 	try {

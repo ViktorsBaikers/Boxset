@@ -11,8 +11,11 @@ import {
 	onboardingHealth,
 	seriesDetail,
 	seriesEpisodes,
+	seriesCalendar,
 	type SeriesDetailRequest,
-	type SeriesEpisodesRequest
+	type SeriesEpisodesRequest,
+	type SeriesCalendarRequest,
+	type SeriesCalendarPage
 } from './../api';
 
 export type KeysetPage<T> = {
@@ -264,6 +267,62 @@ export function seriesEpisodesOptions(scope: LibraryQueryScope, request: SeriesE
 	return {
 		queryKey: seriesEpisodesQueryKey(scope, request),
 		queryFn: ({ signal }: { signal?: AbortSignal }) => seriesEpisodes(request, signal),
+		networkMode: 'always' as const,
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	};
+}
+
+/** The series-calendar namespace key: every dimension that changes
+ * membership (window, zone, state, precision, library/title/slot scope)
+ * is bound, so a held result for another scope can never paint. */
+export function seriesCalendarQueryKey(
+	scope: LibraryQueryScope,
+	request: SeriesCalendarRequest
+): readonly unknown[] {
+	const q = request.query ?? {};
+	return [
+		'series-calendar',
+		scope.installId,
+		scope.base,
+		scope.credential,
+		scope.userId,
+		scope.restoreEpoch,
+		scope.permissionKey,
+		scope.cacheSchema,
+		scope.buildCompatibility,
+		q.view ?? 'agenda',
+		q.startDate ?? '',
+		q.days ?? 0,
+		q.zone ?? '',
+		q.libraryId ?? 0,
+		q.slotKey ?? '',
+		q.titleId ?? 0,
+		q.state ?? 'all',
+		q.precision ?? 'scheduled',
+		q.limit ?? 50
+	] as const;
+}
+
+/** The sole infinite-query options for the series calendar read. The
+ * cursor is a page parameter, never part of the first-page key. */
+export function seriesCalendarOptions(scope: LibraryQueryScope, request: SeriesCalendarRequest) {
+	return {
+		queryKey: seriesCalendarQueryKey(scope, request),
+		queryFn: ({ pageParam, signal }: { pageParam: string; signal?: AbortSignal }) =>
+			seriesCalendar(
+				{
+					query: {
+						...request.query,
+						...(pageParam ? { cursor: pageParam } : {})
+					}
+				},
+				signal
+			),
+		initialPageParam: '',
+		getNextPageParam: (last: SeriesCalendarPage): string | undefined =>
+			last.nextCursor ?? undefined,
 		networkMode: 'always' as const,
 		retry: false,
 		gcTime: 0,

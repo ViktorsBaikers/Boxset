@@ -23,7 +23,9 @@ import {
 	seriesDetailQueryKey,
 	seriesDetailOptions,
 	seriesEpisodesQueryKey,
-	seriesEpisodesOptions
+	seriesEpisodesOptions,
+	seriesCalendarQueryKey,
+	seriesCalendarOptions
 } from './query';
 
 test('series detail keys bind scope, title and slot; episodes also bind cursor', () => {
@@ -55,6 +57,49 @@ test('series detail keys bind scope, title and slot; episodes also bind cursor',
 	expect(seriesEpisodesOptions(scopeOf, { path: { id: 7 }, query: {} }).queryKey).toEqual(
 		seriesEpisodesQueryKey(scopeOf, { path: { id: 7 }, query: {} })
 	);
+});
+
+test('series calendar keys bind window, zone, state and title/slot scope', () => {
+	const scopeOf = {
+		installId: 'abcdef123456',
+		base: '',
+		userId: 7,
+		restoreEpoch: 2,
+		credential: 'cookie' as const,
+		permissionKey: 'a'.repeat(64),
+		cacheSchema: 1,
+		buildCompatibility: 'boxset-web.1'
+	};
+	const base = {
+		query: {
+			view: 'agenda' as const,
+			startDate: '2024-03-10',
+			days: 1,
+			zone: 'America/New_York',
+			state: 'remaining' as const,
+			slotKey: 'hd',
+			limit: 50
+		}
+	};
+	const a = seriesCalendarQueryKey(scopeOf, base);
+	expect(seriesCalendarOptions(scopeOf, base).queryKey).toEqual(a);
+	expect(
+		seriesCalendarQueryKey(scopeOf, { query: { ...base.query, state: 'desired' as const } })
+	).not.toEqual(a);
+	expect(seriesCalendarQueryKey(scopeOf, { query: { ...base.query, titleId: 7 } })).not.toEqual(a);
+	expect(seriesCalendarQueryKey(scopeOf, { query: { ...base.query, slotKey: 'uhd' } })).not.toEqual(
+		a
+	);
+	expect(seriesCalendarQueryKey(scopeOf, { query: { ...base.query, zone: 'UTC' } })).not.toEqual(a);
+	expect(
+		seriesCalendarQueryKey(scopeOf, { query: { ...base.query, startDate: '2024-03-11' } })
+	).not.toEqual(a);
+	// Next page follows the server cursor, terminal page stops.
+	const opts = seriesCalendarOptions(scopeOf, base);
+	expect(
+		opts.getNextPageParam({ items: [], total: 0, unknownTotal: 0, nextCursor: 'xyz' } as never)
+	).toBe('xyz');
+	expect(opts.getNextPageParam({ items: [], total: 0, unknownTotal: 0 } as never)).toBeUndefined();
 });
 
 test('nextAfter follows the last id and keeps the cursor on an empty page', () => {

@@ -40,6 +40,31 @@ func (s *Server) SeriesDetail(ctx context.Context, q library.SeriesDetailQuery) 
 	return out, err
 }
 
+// SeriesCalendar reads one bounded civil window of series airings in one
+// authorized snapshot; the read itself performs no writes.
+func (s *Server) SeriesCalendar(ctx context.Context, q library.CalendarQuery) (library.CalendarPage, error) {
+	b, err := s.seriesBackend()
+	if err != nil {
+		return library.CalendarPage{}, err
+	}
+	if b.DB == nil {
+		return library.CalendarPage{}, api.NewProblem(http.StatusServiceUnavailable, "recovering")
+	}
+	if q.EvaluatedAt == 0 {
+		q.EvaluatedAt = time.Now().Unix()
+	}
+	if q.Zone == "" {
+		q.Zone = installZone(nil).String()
+	}
+	var out library.CalendarPage
+	err = b.DB.Read(ctx, func(tx *sql.Tx) error {
+		var rerr error
+		out, rerr = b.Library.SeriesCalendar(ctx, tx, q)
+		return rerr
+	})
+	return out, err
+}
+
 // SeriesEpisodes reads one selected-slot episode page in one snapshot.
 func (s *Server) SeriesEpisodes(ctx context.Context, q library.SeriesDetailQuery) (library.EpisodePage, error) {
 	b, err := s.seriesBackend()

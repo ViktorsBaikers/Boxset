@@ -46,4 +46,25 @@ func TestSeriesSurfaceComposition(t *testing.T) {
 	if d.Provider != "tmdb" {
 		t.Fatalf("provider = %q, want tmdb (selected source)", d.Provider)
 	}
+	// Calendar composition opens the same authorized snapshot.
+	cal, err := w.s.SeriesCalendar(ctx, library.CalendarQuery{
+		View: "agenda", StartDate: "2026-11-07", Days: 8, Zone: "UTC", TitleID: w.titleID, EvaluatedAt: at,
+	})
+	if err != nil {
+		t.Fatalf("SeriesCalendar: %v", err)
+	}
+	if cal.Total != 2 || len(cal.Items) != 2 || cal.Interval.StartDate != "2026-11-07" || cal.Interval.EndDateExclusive != "2026-11-15" {
+		t.Fatalf("calendar = %+v total=%d", cal.Items, cal.Total)
+	}
+	for _, it := range cal.Items {
+		if it.Group != "date_only" || it.DisplayTime != "" || it.SlotID != w.slotID {
+			t.Fatalf("calendar item = %+v, want date_only on seeded slot", it)
+		}
+	}
+	// 32-day agenda is rejected by the lower read, never truncated.
+	if _, err := w.s.SeriesCalendar(ctx, library.CalendarQuery{
+		View: "agenda", StartDate: "2026-11-01", Days: 32, Zone: "UTC", TitleID: w.titleID, EvaluatedAt: at,
+	}); err == nil {
+		t.Fatal("32-day calendar accepted, want rejection")
+	}
 }

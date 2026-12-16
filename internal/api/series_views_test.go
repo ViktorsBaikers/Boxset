@@ -28,6 +28,21 @@ type seriesDetailFake struct {
 	fakeService
 	gotDetail   library.SeriesDetailQuery
 	gotEpisodes library.SeriesDetailQuery
+	gotCalendar library.CalendarQuery
+}
+
+func (s *seriesDetailFake) SeriesCalendar(_ context.Context, q library.CalendarQuery) (library.CalendarPage, error) {
+	s.gotCalendar = q
+	return library.CalendarPage{
+		Items: []library.CalendarItem{{
+			TitleID: 7, TitleName: "Wanted Show", SlotID: 10, EpisodeID: 1,
+			Season: 1, Number: 1, Air: library.Air{Precision: "instant", SourceUTC: 1710055800},
+			DisplayDay: "2024-03-10", DisplayTime: "01:30", DisplayZone: "America/New_York",
+			Group: "timed", Desired: true, Remaining: true, State: "missing",
+		}},
+		Total: 1, UnknownTotal: 2, EvaluatedAt: 1700000000,
+		Interval: library.CalendarInterval{StartDate: "2024-03-10", EndDateExclusive: "2024-03-11", Zone: "America/New_York", StartUTC: 1710046800, EndUTCExcl: 1710129600},
+	}, nil
 }
 
 func (s *seriesDetailFake) SeriesDetail(_ context.Context, q library.SeriesDetailQuery) (library.SeriesDetail, error) {
@@ -83,6 +98,22 @@ func TestSeriesSurfaceSchema(t *testing.T) {
 	}
 	if svc.gotEpisodes.Season == nil || *svc.gotEpisodes.Season != 1 {
 		t.Fatalf("episodes query season = %+v", svc.gotEpisodes)
+	}
+	// Calendar GET reaches the lower query with state/scope intact.
+	w = seriesRequest2(t, svc, http.MethodGet, "/api/v1/calendar/series?view=agenda&startDate=2024-03-10&days=1&zone=America/New_York&state=remaining&slotKey=hd&limit=2", read)
+	if w.Code != http.StatusOK {
+		t.Fatalf("calendar status = %d; body %s", w.Code, w.Body.String())
+	}
+	var cal CalendarPage
+	if err := json.Unmarshal(w.Body.Bytes(), &cal); err != nil {
+		t.Fatal(err)
+	}
+	if cal.Total != 1 || cal.UnknownTotal != 2 || len(cal.Items) != 1 || cal.Items[0].DisplayTime != "01:30" || cal.Interval.EndUTCExcl != 1710129600 {
+		t.Fatalf("calendar = %+v", cal)
+	}
+	gq := svc.gotCalendar
+	if gq.State != "remaining" || gq.SlotKey != "hd" || gq.StartDate != "2024-03-10" || gq.Days != 1 || gq.Zone != "America/New_York" || gq.Limit != 2 {
+		t.Fatalf("calendar query = %+v", gq)
 	}
 	// A principal without library:read is refused before the read.
 	w = seriesRequest2(t, svc, http.MethodGet, "/api/v1/series/7", []string{auth.RightStatusRead})
