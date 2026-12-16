@@ -97,6 +97,7 @@
 			{status}
 			detail={detail.data}
 			episodes={episodes.data}
+			canManageMonitoring={rights.includes('library:manage')}
 			onRetry={() => {
 				void detail.refetch();
 				void episodes.refetch();

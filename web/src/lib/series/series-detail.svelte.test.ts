@@ -93,7 +93,7 @@ function episodes(overrides: Partial<SeriesEpisodePage> = {}): SeriesEpisodePage
 test('ready state shows slot counts, episode name and premiere', async () => {
 	render(SeriesDetailView, { props: { status: 'ready', detail: detail(), episodes: episodes() } });
 	await expect.element(page.getByText('Wanted Show')).toBeVisible();
-	await expect.element(page.getByText(/Pilot/)).toBeVisible();
+	await expect.element(page.getByText('Pilot', { exact: true })).toBeVisible();
 	await expect.element(page.getByText(/Premiere/)).toBeVisible();
 	await expect.element(page.getByText(/Air date unknown/).first()).toBeVisible();
 });

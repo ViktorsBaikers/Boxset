@@ -1,7 +1,8 @@
 <script lang="ts">
-	import type { SeriesDetail as Detail, SeriesEpisodePage } from '../api';
+	import type { SeriesDetail as Detail, SeriesEpisodePage, SeriesOperation } from '../api';
 	import Button from '../ui/Button.svelte';
 	import Status from '../ui/Status.svelte';
+	import SeriesMonitoring from './SeriesMonitoring.svelte';
 	import { m } from '../../../.svelte-kit/paraglide/messages.js';
 
 	type Props = {
@@ -10,13 +11,17 @@
 		episodes?: SeriesEpisodePage;
 		onRetry?: () => void;
 		onLoadMore?: () => void;
+		canManageMonitoring?: boolean;
+		onMonitoringApplied?: (operation: SeriesOperation) => void;
 	};
 	let {
 		status,
 		detail = undefined,
 		episodes = undefined,
 		onRetry = undefined,
-		onLoadMore = undefined
+		onLoadMore = undefined,
+		canManageMonitoring = true,
+		onMonitoringApplied = undefined
 	}: Props = $props();
 
 	const stateWord = (state: string): string => {
@@ -124,6 +129,16 @@
 				</ul>
 			{/if}
 		</section>
+
+		<SeriesMonitoring
+			titleId={detail.titleId}
+			slotId={detail.slotId}
+			slotLabel={detail.slotLabel || detail.slotProfile}
+			expectedRevision={detail.stats.scopeRevision}
+			mappingRevision={detail.mappingRevision}
+			canManage={canManageMonitoring}
+			onApplied={onMonitoringApplied}
+		/>
 
 		<section aria-labelledby="series-detail-episodes-heading" class="flex flex-col gap-2">
 			<h3 id="series-detail-episodes-heading" class="text-control text-ink">
