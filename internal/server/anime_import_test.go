@@ -76,57 +76,81 @@ func animeRefFor(order, cour, token string, ep library.EpisodeID) (library.Episo
 }
 
 func TestAnimeContextualImport(t *testing.T) {
-	ctx := t.Context()
-	b, root, accepted, policy := animeImportFixture(t)
-	parser, err := parse.NewParser(parse.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = parser
-
 	// IM-006 shape: verbatim filename, cour correspondence token "1" in
 	// part 2 of season 2. The filename alone never supplies the target;
 	// only the verified correspondence does.
-	name := "Yozakura-san_Chi_no_Daisakusen_2nd_Season_Part_2_[01].mkv"
-	good := animeWriteMember(t, root, 1, name, "cour-episode-bytes")
-	ref, corr := animeRefFor("anidb_cour", "part2", "1", 101)
+	t.Run("IM006", func(t *testing.T) {
+		ctx := t.Context()
+		b, root, accepted, policy := animeImportFixture(t)
+		parser, err := parse.NewParser(parse.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = parser
+		name := "Yozakura-san_Chi_no_Daisakusen_2nd_Season_Part_2_[01].mkv"
+		good := animeWriteMember(t, root, 1, name, "cour-episode-bytes")
+		ref, corr := animeRefFor("anidb_cour", "part2", "1", 101)
+		results, err := ImportAnimeMembers(ctx, b, policy, accepted, []AnimeImportMember{
+			{Member: good, Reference: ref},
+		}, []library.Correspondence{corr}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != 1 || results[0].Disposition != "published" || results[0].ReceiptSHA256 == "" {
+			t.Fatalf("verified member = %+v, want published with receipt", results)
+		}
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(results[0].Destination)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != "cour-episode-bytes" {
+			t.Fatalf("destination bytes = %q, want member body", data)
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != results[0].ReceiptSHA256 {
+			t.Fatalf("receipt %s != destination bytes hash", results[0].ReceiptSHA256)
+		}
+	})
 
-	// Mixed orders in one pass: the cour member above plus an absolute-order
-	// member; the absolute member has no correspondence and must stay held
-	// while its verified sibling publishes.
-	absMember := animeWriteMember(t, root, 2, "absolute-episode.mkv", "absolute-bytes")
-
-	results, err := ImportAnimeMembers(ctx, b, policy, accepted, []AnimeImportMember{
-		{Member: good, Reference: ref},
-		{Member: absMember, Reference: func() library.EpisodeReference {
-			r, _ := animeRefFor("absolute", "part2", "14", 102)
-			return r
-		}()},
-	}, []library.Correspondence{corr}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(results) != 2 {
-		t.Fatalf("results = %+v, want 2", results)
-	}
-	if results[0].Disposition != "published" || results[0].ReceiptSHA256 == "" {
-		t.Fatalf("verified member = %+v, want published with receipt", results[0])
-	}
-	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(results[0].Destination)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(data)
-	if hex.EncodeToString(sum[:]) != results[0].ReceiptSHA256 {
-		t.Fatalf("receipt %s != destination bytes hash", results[0].ReceiptSHA256)
-	}
-	if results[1].Disposition != "held" || results[1].Reason != library.AnimeCauseMissing {
-		t.Fatalf("unmapped member = %+v, want held missing", results[1])
-	}
-	// Held member's source bytes untouched, nothing published for it.
-	if _, err := os.Stat(filepath.Join(root, "incoming", "absolute-episode.mkv")); err != nil {
-		t.Fatalf("held source moved: %v", err)
-	}
+	// Mixed orders in one pass: a verified cour member publishes while an
+	// absolute-order member without correspondence stays held.
+	t.Run("MixedCompleteMapping", func(t *testing.T) {
+		ctx := t.Context()
+		b, root, accepted, policy := animeImportFixture(t)
+		name := "Yozakura-san_Chi_no_Daisakusen_2nd_Season_Part_2_[01].mkv"
+		good := animeWriteMember(t, root, 1, name, "cour-episode-bytes")
+		ref, corr := animeRefFor("anidb_cour", "part2", "1", 101)
+		absMember := animeWriteMember(t, root, 2, "absolute-episode.mkv", "absolute-bytes")
+		absRef, _ := animeRefFor("absolute", "part2", "14", 102)
+		results, err := ImportAnimeMembers(ctx, b, policy, accepted, []AnimeImportMember{
+			{Member: good, Reference: ref},
+			{Member: absMember, Reference: absRef},
+		}, []library.Correspondence{corr}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != 2 {
+			t.Fatalf("results = %+v, want 2", results)
+		}
+		if results[0].Disposition != "published" || results[0].ReceiptSHA256 == "" {
+			t.Fatalf("verified member = %+v, want published with receipt", results[0])
+		}
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(results[0].Destination)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != results[0].ReceiptSHA256 {
+			t.Fatalf("receipt %s != destination bytes hash", results[0].ReceiptSHA256)
+		}
+		if results[1].Disposition != "held" || results[1].Reason != library.AnimeCauseMissing {
+			t.Fatalf("unmapped member = %+v, want held missing", results[1])
+		}
+		// Held member's source bytes untouched, nothing published for it.
+		if _, err := os.Stat(filepath.Join(root, "incoming", "absolute-episode.mkv")); err != nil {
+			t.Fatalf("held source moved: %v", err)
+		}
+	})
 }
 
 func TestAnimeMappingNegatives(t *testing.T) {

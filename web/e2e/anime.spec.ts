@@ -22,9 +22,19 @@ test('recorded alias, cross-reference and attribution are visible', async ({ pag
 		if (response.status() >= 500) failures.push(`${response.status()} ${response.url()}`);
 	});
 	await openAnime(page);
-	await expect(page.getByText('進撃の巨人')).toBeVisible();
-	await expect(page.getByText(/also recorded for another title/)).toBeVisible();
-	await expect(page.getByText(/anidb:9409 ↔ anilist:117929/)).toBeVisible();
+	await expect(
+		page.getByRole('region', { name: 'Evidence for this title' }).getByText('進撃の巨人')
+	).toBeVisible();
+	await expect(
+		page
+			.getByRole('region', { name: 'Evidence for this title' })
+			.getByText(/also recorded for another title/)
+	).toBeVisible();
+	await expect(
+		page
+			.getByRole('region', { name: 'Evidence for this title' })
+			.getByText(/anidb:9409 ↔ anilist:117929/)
+	).toBeVisible();
 	await expect(page.getByText(/Fribb\/anime-lists/).first()).toBeVisible();
 	await expect(page.getByText(/used with attribution/).first()).toBeVisible();
 	expect(failures).toEqual([]);
@@ -43,7 +53,9 @@ test('numbering choice persists for this title across reopen', async ({ page }) 
 test('anime scope stays accessible at phone width', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await openAnime(page);
-	await expect(page.getByText('進撃の巨人')).toBeVisible();
+	await expect(
+		page.getByRole('region', { name: 'Evidence for this title' }).getByText('進撃の巨人')
+	).toBeVisible();
 	const results = await new AxeBuilder({ page }).analyze();
 	expect(results.violations).toEqual([]);
 });
