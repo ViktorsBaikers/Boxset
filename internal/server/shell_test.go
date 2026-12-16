@@ -427,7 +427,7 @@ func TestRetainedSettingsSubroutesResolve(t *testing.T) {
 	retained := []string{
 		"/settings/acquisition", "/settings/files", "/settings/system",
 		"/settings/connections", "/settings/identity", "/settings/interop",
-		"/settings/keys", "/settings/requests", "/settings/accounts",
+		"/settings/keys", "/settings/requests", "/settings/accounts", "/settings/library",
 	}
 	h := mustServer(t, fakeDist(t), "")
 	for _, r := range retained {

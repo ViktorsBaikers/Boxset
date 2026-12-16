@@ -30,6 +30,7 @@
 	} from '../../lib/library/query';
 	import { createCalendarClock } from '../../lib/series/calendar-clock.svelte';
 	import Tonight from '../../lib/series/Tonight.svelte';
+	import TonightVisibility from '../../lib/series/TonightVisibility.svelte';
 	import Destination from '../../lib/versions/Destination.svelte';
 	import VersionState from '../../lib/versions/VersionState.svelte';
 	import Libraries from '../../lib/versions/Libraries.svelte';
@@ -313,14 +314,16 @@
 				{/key}
 			{/if}
 		{/if}
-		<Tonight
-			status={tonightStatus}
-			pages={tonightQuery.data?.pages ?? []}
-			unknownItems={tonightUnknown.data?.items ?? []}
-			today={tonightClock.today}
-			now={tonightNow}
-			onRetry={tonightRetry}
-		/>
+		<TonightVisibility>
+			<Tonight
+				status={tonightStatus}
+				pages={tonightQuery.data?.pages ?? []}
+				unknownItems={tonightUnknown.data?.items ?? []}
+				today={tonightClock.today}
+				now={tonightNow}
+				onRetry={tonightRetry}
+			/>
+		</TonightVisibility>
 		<PosterLibrary scope={browseScope} language="en" enabled={canRead} />
 		<MovieLibrary editable={canManage} />
 		<Libraries
