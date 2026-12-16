@@ -1778,6 +1778,47 @@ export async function addSeries(body: AddSeriesBody): Promise<SeriesOperation> {
 	throw failure(result.response, result.error);
 }
 
+export type SeriesDetail = components['schemas']['SeriesDetail'];
+export type SeriesEpisodePage = components['schemas']['SeriesEpisodePage'];
+export type SeriesDetailRequest = paths['/api/v1/series/{id}']['get']['parameters'];
+export type SeriesEpisodesRequest = paths['/api/v1/series/{id}/episodes']['get']['parameters'];
+
+export async function seriesDetail(
+	request: SeriesDetailRequest,
+	signal?: AbortSignal
+): Promise<SeriesDetail> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}', {
+			params: request,
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
+export async function seriesEpisodes(
+	request: SeriesEpisodesRequest,
+	signal?: AbortSignal
+): Promise<SeriesEpisodePage> {
+	let result;
+	try {
+		result = await client.GET('/api/v1/series/{id}/episodes', {
+			params: request,
+			cache: 'no-store',
+			signal
+		});
+	} catch {
+		throw new ApiError(0, 'offline');
+	}
+	if (result.data) return result.data;
+	throw failure(result.response, result.error);
+}
+
 export async function seriesAuthority(id: number, signal?: AbortSignal): Promise<SeriesAuthority> {
 	let result;
 	try {

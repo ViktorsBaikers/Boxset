@@ -555,6 +555,20 @@ var expected = map[string]struct {
 		"422": {"validation_failed"}, "500": {"internal_error"}, "502": {"upstream_unavailable"},
 		"503": {"draining", "recovering", "dependency_unavailable"},
 	}},
+	"GET /api/v1/series/{id}": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"series_not_found"},
+		"409": {"cursor_stale"}, "410": {"rights_unavailable"},
+		"422": {"validation_failed"}, "500": {"internal_error"}, "502": {"upstream_unavailable"},
+		"503": {"draining", "recovering", "dependency_unavailable"},
+	}},
+	"GET /api/v1/series/{id}/episodes": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
+		"400": {"secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
+		"404": {"series_not_found"},
+		"409": {"cursor_stale"}, "410": {"rights_unavailable"},
+		"422": {"validation_failed"}, "500": {"internal_error"}, "502": {"upstream_unavailable"},
+		"503": {"draining", "recovering", "dependency_unavailable"},
+	}},
 	"GET /api/v1/series/{id}/authority": {ClassPrincipal, auth.RightLibraryRead, "200", map[string][]string{
 		"400": {"secret_in_url", "cursor_invalid"}, "401": {"unauthenticated", "credential_invalid"}, "403": {"forbidden"},
 		"404": {"series_not_found", "preview_not_found", "operation_not_found"},

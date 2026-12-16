@@ -2319,6 +2319,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/series/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read selected-slot series detail */
+        get: operations["getSeriesDetail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/series/{id}/anime": {
         parameters: {
             query?: never;
@@ -2362,6 +2379,23 @@ export interface paths {
         };
         /** Read a series authority and its slots */
         get: operations["getSeriesAuthority"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/series/{id}/episodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Page selected-slot series episodes */
+        get: operations["getSeriesEpisodes"];
         put?: never;
         post?: never;
         delete?: never;
@@ -7760,6 +7794,12 @@ export interface components {
             /** Format: int64 */
             titleId: number;
         };
+        SeriesCastMember: {
+            character?: string;
+            name: string;
+            provider: string;
+            providerId: string;
+        };
         SeriesCompleteBody: {
             /** Format: int64 */
             executionId: number;
@@ -7780,6 +7820,63 @@ export interface components {
             titleId: number;
             /** Format: int64 */
             totalMembers: number;
+        };
+        SeriesDetail: {
+            /** Format: int64 */
+            authorityRevision: number;
+            cast: components["schemas"]["SeriesCastMember"][];
+            castKnown: boolean;
+            headerDenied: boolean;
+            /** Format: int64 */
+            mappingRevision: number;
+            metadataId: string;
+            name: string;
+            partial: boolean;
+            primary: boolean;
+            provider?: string;
+            providerId?: string;
+            seasons: components["schemas"]["SeriesSeasonView"][];
+            /** Format: int64 */
+            slotId: number;
+            slotLabel: string;
+            slotProfile: string;
+            /** @enum {string} */
+            sourceState: "current" | "denied" | "unavailable";
+            stats: components["schemas"]["SeriesSlotStatsView"];
+            /** Format: int64 */
+            titleId: number;
+        };
+        SeriesEpisodePage: {
+            headerDenied: boolean;
+            items: components["schemas"]["SeriesEpisodeRow"][];
+            nextCursor?: string;
+            /** Format: int64 */
+            slotId: number;
+            /** Format: int64 */
+            total: number;
+        };
+        SeriesEpisodeRow: {
+            air: components["schemas"]["AirValue"];
+            airConflict: boolean;
+            available: boolean;
+            desired: boolean;
+            /** Format: int64 */
+            episodeId: number;
+            finale: components["schemas"]["FactValue"];
+            headerDenied: boolean;
+            name?: string;
+            /** Format: int64 */
+            number: number;
+            overview?: string;
+            premiere: components["schemas"]["FactValue"];
+            reason?: string;
+            remaining: boolean;
+            /** Format: int64 */
+            rowRevision: number;
+            /** Format: int64 */
+            season: number;
+            special: components["schemas"]["FactValue"];
+            state: string;
         };
         SeriesFollow: {
             operation: components["schemas"]["SeriesOperation"];
@@ -7958,6 +8055,22 @@ export interface components {
             /** Format: int64 */
             season?: number;
         };
+        SeriesSeasonView: {
+            /** Format: int64 */
+            available: number;
+            /** Format: int64 */
+            conflictingAir: number;
+            /** Format: int64 */
+            monitored: number;
+            /** Format: int64 */
+            remaining: number;
+            /** Format: int64 */
+            season: number;
+            /** Format: int64 */
+            total: number;
+            /** Format: int64 */
+            unknownAir: number;
+        };
         SeriesSelectionView: {
             members: components["schemas"]["SeriesMemberView"][];
             /** Format: int64 */
@@ -7979,6 +8092,41 @@ export interface components {
             scope?: components["schemas"]["SeriesScope"];
             /** Format: int64 */
             slotId: number;
+        };
+        SeriesSlotStatsView: {
+            /** Format: int64 */
+            collectionRevision: number;
+            /** Format: int64 */
+            conflictingAirEpisodes: number;
+            /** Format: int64 */
+            coverageRevision: number;
+            /** Format: int64 */
+            downloadedEpisodes: number;
+            /** Format: int64 */
+            fileCount: number;
+            /** Format: int64 */
+            mappingRevision: number;
+            /** Format: int64 */
+            missingMonitoredReleased: number;
+            /** Format: int64 */
+            monitoredEpisodes: number;
+            /** Format: int64 */
+            progressDenominator: number;
+            progressKnown: boolean;
+            /** Format: int64 */
+            progressNumerator: number;
+            /** Format: int64 */
+            queuedEpisodes: number;
+            /** Format: int64 */
+            scopeRevision: number;
+            /** Format: int64 */
+            seasonCount: number;
+            /** Format: int64 */
+            totalEpisodes: number;
+            /** Format: int64 */
+            unairedEpisodes: number;
+            /** Format: int64 */
+            unknownAirEpisodes: number;
         };
         SeriesTargetView: {
             /** Format: int64 */
@@ -23254,6 +23402,121 @@ export interface operations {
             };
         };
     };
+    getSeriesDetail: {
+        parameters: {
+            query?: {
+                slotId?: number;
+                evaluationZone?: string;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeriesDetail"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Gone */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getAnimeView: {
         parameters: {
             query?: {
@@ -23477,6 +23740,124 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SeriesAuthority"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Gone */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getSeriesEpisodes: {
+        parameters: {
+            query?: {
+                slotId?: number;
+                season?: string;
+                limit?: number;
+                cursor?: string;
+                evaluationZone?: string;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeriesEpisodePage"];
                 };
             };
             /** @description Bad Request */

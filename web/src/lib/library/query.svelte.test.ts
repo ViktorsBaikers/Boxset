@@ -19,8 +19,43 @@ import {
 	onboardingRouteQueryKey,
 	onboardingRouteOptions,
 	onboardingHealthQueryKey,
-	onboardingHealthCorrectionKey
+	onboardingHealthCorrectionKey,
+	seriesDetailQueryKey,
+	seriesDetailOptions,
+	seriesEpisodesQueryKey,
+	seriesEpisodesOptions
 } from './query';
+
+test('series detail keys bind scope, title and slot; episodes also bind cursor', () => {
+	const scopeOf = {
+		installId: 'abcdef123456',
+		base: '',
+		userId: 7,
+		restoreEpoch: 2,
+		credential: 'cookie' as const,
+		permissionKey: 'a'.repeat(64),
+		cacheSchema: 1,
+		buildCompatibility: 'boxset-web.1'
+	};
+	const a = seriesDetailQueryKey(scopeOf, { path: { id: 7 }, query: { slotId: 10 } });
+	const b = seriesDetailQueryKey(scopeOf, { path: { id: 7 }, query: { slotId: 11 } });
+	expect(a).not.toEqual(b);
+	expect(seriesDetailOptions(scopeOf, { path: { id: 7 }, query: { slotId: 10 } }).queryKey).toEqual(
+		a
+	);
+	const e1 = seriesEpisodesQueryKey(scopeOf, {
+		path: { id: 7 },
+		query: { slotId: 10, season: '1', limit: 50, cursor: 'x' }
+	});
+	const e2 = seriesEpisodesQueryKey(scopeOf, {
+		path: { id: 7 },
+		query: { slotId: 10, season: '1', limit: 50, cursor: 'y' }
+	});
+	expect(e1).not.toEqual(e2);
+	expect(seriesEpisodesOptions(scopeOf, { path: { id: 7 }, query: {} }).queryKey).toEqual(
+		seriesEpisodesQueryKey(scopeOf, { path: { id: 7 }, query: {} })
+	);
+});
 
 test('nextAfter follows the last id and keeps the cursor on an empty page', () => {
 	expect(nextAfter({ items: [{ id: 4 }, { id: 9 }], total: 2, more: false }, 0)).toBe(9);

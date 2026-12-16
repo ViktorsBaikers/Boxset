@@ -8,7 +8,11 @@ import {
 	getLibrarySelectionPreview,
 	getLibrarySelectionReceipt,
 	onboardingRoute,
-	onboardingHealth
+	onboardingHealth,
+	seriesDetail,
+	seriesEpisodes,
+	type SeriesDetailRequest,
+	type SeriesEpisodesRequest
 } from './../api';
 
 export type KeysetPage<T> = {
@@ -194,6 +198,77 @@ export function onboardingRouteQueryKey(
 		scope.buildCompatibility,
 		rootId
 	] as const;
+}
+
+/** The series-detail namespace key: scope-bound, title/slot-bound. A held
+ * detail for another slot or identity can never paint for this one. */
+export function seriesDetailQueryKey(
+	scope: LibraryQueryScope,
+	request: SeriesDetailRequest
+): readonly unknown[] {
+	return [
+		'series-detail',
+		scope.installId,
+		scope.base,
+		scope.credential,
+		scope.userId,
+		scope.restoreEpoch,
+		scope.permissionKey,
+		scope.cacheSchema,
+		scope.buildCompatibility,
+		request.path.id,
+		request.query?.slotId ?? 0,
+		request.query?.evaluationZone ?? ''
+	] as const;
+}
+
+/** The sole query options for the selected-slot series detail read. */
+export function seriesDetailOptions(scope: LibraryQueryScope, request: SeriesDetailRequest) {
+	return {
+		queryKey: seriesDetailQueryKey(scope, request),
+		queryFn: ({ signal }: { signal?: AbortSignal }) => seriesDetail(request, signal),
+		networkMode: 'always' as const,
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	};
+}
+
+/** The series-episodes namespace key: detail identity plus season, limit
+ * and cursor, so a page can never resolve under another page's cursor. */
+export function seriesEpisodesQueryKey(
+	scope: LibraryQueryScope,
+	request: SeriesEpisodesRequest
+): readonly unknown[] {
+	return [
+		'series-episodes',
+		scope.installId,
+		scope.base,
+		scope.credential,
+		scope.userId,
+		scope.restoreEpoch,
+		scope.permissionKey,
+		scope.cacheSchema,
+		scope.buildCompatibility,
+		request.path.id,
+		request.query?.slotId ?? 0,
+		request.query?.season ?? '',
+		request.query?.limit ?? 50,
+		request.query?.cursor ?? '',
+		request.query?.evaluationZone ?? ''
+	] as const;
+}
+
+/** The sole query options for one selected-slot episode page. */
+export function seriesEpisodesOptions(scope: LibraryQueryScope, request: SeriesEpisodesRequest) {
+	return {
+		queryKey: seriesEpisodesQueryKey(scope, request),
+		queryFn: ({ signal }: { signal?: AbortSignal }) => seriesEpisodes(request, signal),
+		networkMode: 'always' as const,
+		retry: false,
+		gcTime: 0,
+		staleTime: 0
+	};
 }
 
 /** The sole query options for one onboarding route read. */
