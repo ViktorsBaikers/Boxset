@@ -94,6 +94,23 @@ test('series calendar keys bind window, zone, state and title/slot scope', () =>
 	expect(
 		seriesCalendarQueryKey(scopeOf, { query: { ...base.query, startDate: '2024-03-11' } })
 	).not.toEqual(a);
+	// A current-day Tonight window (one day, scheduled precision) is its own
+	// key: a held week result can never paint as tonight.
+	const tonight = seriesCalendarQueryKey(scopeOf, {
+		query: { ...base.query, days: 1, state: 'all' as const }
+	});
+	expect(
+		seriesCalendarOptions(scopeOf, { query: { ...base.query, days: 1, state: 'all' as const } })
+			.queryKey
+	).toEqual(tonight);
+	expect(
+		seriesCalendarQueryKey(scopeOf, { query: { ...base.query, days: 7, state: 'all' as const } })
+	).not.toEqual(tonight);
+	expect(
+		seriesCalendarQueryKey(scopeOf, {
+			query: { ...base.query, days: 1, state: 'all' as const, precision: 'unknown' as const }
+		})
+	).not.toEqual(tonight);
 	// Next page follows the server cursor, terminal page stops.
 	const opts = seriesCalendarOptions(scopeOf, base);
 	expect(

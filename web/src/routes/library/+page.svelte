@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { createInfiniteQuery, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { onDestroy, onMount, untrack } from 'svelte';
 	import { resolve } from '$app/paths';
 	import {
 		ApiError,
@@ -9,6 +10,7 @@
 		membershipComparison,
 		removeMembership,
 		session,
+		seriesCalendar,
 		versionDestination,
 		versionState
 	} from '../../lib/api';
@@ -20,7 +22,14 @@
 		restoreLibraryPage,
 		type ProtectedCommit
 	} from '../../lib/restoration.svelte';
-	import { libraryQueryKey, type LibraryQuery } from '../../lib/library/query';
+	import {
+		libraryQueryKey,
+		seriesCalendarOptions,
+		seriesCalendarQueryKey,
+		type LibraryQuery
+	} from '../../lib/library/query';
+	import { createCalendarClock } from '../../lib/series/calendar-clock.svelte';
+	import Tonight from '../../lib/series/Tonight.svelte';
 	import Destination from '../../lib/versions/Destination.svelte';
 	import VersionState from '../../lib/versions/VersionState.svelte';
 	import Libraries from '../../lib/versions/Libraries.svelte';
@@ -151,6 +160,92 @@
 	}));
 	let comparison = $state<Awaited<ReturnType<typeof membershipComparison>>>([]);
 
+	// Tonight is the current civil day from the one calendar clock, read
+	// through the same series-calendar factory as the calendar page.
+	const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+	const tonightClock = createCalendarClock({ zone: browserZone });
+	onMount(() => {
+		tonightClock.start();
+		return () => tonightClock.dispose();
+	});
+	onDestroy(() => tonightClock.dispose());
+	const tonightNow = $derived.by(() => {
+		void tonightClock.generation;
+		return new Date();
+	});
+	const tonightRequest = $derived({
+		query: {
+			view: 'agenda' as const,
+			startDate: tonightClock.today,
+			days: 1,
+			zone: tonightClock.zone,
+			state: 'all' as const,
+			precision: 'scheduled' as const,
+			limit: 50
+		}
+	});
+	const tonightQuery = createInfiniteQuery(() => ({
+		...(browseScope && canRead
+			? seriesCalendarOptions(browseScope, tonightRequest)
+			: {
+					queryKey: ['series-tonight', 'unconfirmed'],
+					queryFn: () => Promise.reject(new Error('unconfirmed')),
+					initialPageParam: '',
+					getNextPageParam: () => undefined,
+					networkMode: 'always' as const,
+					retry: false,
+					gcTime: 0,
+					staleTime: 0
+				}),
+		enabled: canRead && browseScope !== undefined && tonightClock.today !== ''
+	}));
+	const tonightUnknown = createQuery(() => ({
+		...(browseScope && canRead
+			? {
+					queryKey: seriesCalendarQueryKey(browseScope, {
+						query: { ...tonightRequest.query, precision: 'unknown' as const }
+					}),
+					queryFn: ({ signal }: { signal?: AbortSignal }) =>
+						seriesCalendar(
+							{ query: { ...tonightRequest.query, precision: 'unknown' as const } },
+							signal
+						),
+					networkMode: 'always' as const,
+					retry: false,
+					gcTime: 0,
+					staleTime: 0
+				}
+			: {
+					queryKey: ['series-tonight-unknown', 'unconfirmed'],
+					queryFn: () => Promise.reject(new Error('unconfirmed')),
+					networkMode: 'always' as const,
+					retry: false,
+					gcTime: 0,
+					staleTime: 0
+				}),
+		enabled: canRead && browseScope !== undefined && tonightClock.today !== ''
+	}));
+	const tonightStale = $derived(
+		tonightQuery.data?.pages[0] !== undefined &&
+			tonightQuery.data.pages[0].interval.startDate !== tonightClock.today
+	);
+	const tonightStatus = $derived<'loading' | 'error' | 'denied' | 'ready'>(
+		tonightQuery.isPending || tonightUnknown.isPending || tonightStale
+			? 'loading'
+			: !canRead ||
+				  (tonightQuery.error instanceof ApiError &&
+						(tonightQuery.error.status === 401 || tonightQuery.error.status === 403))
+				? 'denied'
+				: tonightQuery.isError
+					? 'error'
+					: 'ready'
+	);
+	const tonightRetry = () =>
+		untrack(() => {
+			void tonightQuery.refetch();
+			void tonightUnknown.refetch();
+		});
+
 	const failure = $derived.by(() => {
 		const status = current.error instanceof ApiError ? current.error.status : 0;
 		if (status === 401) return m.session_required();
@@ -218,6 +313,14 @@
 				{/key}
 			{/if}
 		{/if}
+		<Tonight
+			status={tonightStatus}
+			pages={tonightQuery.data?.pages ?? []}
+			unknownItems={tonightUnknown.data?.items ?? []}
+			today={tonightClock.today}
+			now={tonightNow}
+			onRetry={tonightRetry}
+		/>
 		<PosterLibrary scope={browseScope} language="en" enabled={canRead} />
 		<MovieLibrary editable={canManage} />
 		<Libraries
